@@ -37,6 +37,11 @@ pub struct GatewayConfig {
     pub secure_cookies: bool,
     /// Redirect HTTP requests to HTTPS when both listeners are active.
     pub redirect_http_to_https: bool,
+    /// `--generate-cert`: write a self-signed certificate and key to
+    /// `tls_cert` / `tls_key` and exit (run by the init script as root).
+    pub generate_cert: bool,
+    /// `--cert-name`: host names and addresses for the generated certificate.
+    pub cert_names: Vec<String>,
 }
 
 impl Default for GatewayConfig {
@@ -58,6 +63,8 @@ impl Default for GatewayConfig {
             allowed_hosts: Vec::new(),
             secure_cookies: true,
             redirect_http_to_https: true,
+            generate_cert: false,
+            cert_names: Vec::new(),
         }
     }
 }
@@ -143,6 +150,15 @@ impl GatewayConfig {
                     let h = it.next().ok_or("--allow-host requires a hostname or IP")?;
                     cfg.allowed_hosts.push(h.to_ascii_lowercase());
                 }
+                "--generate-cert" => {
+                    cfg.generate_cert = true;
+                }
+                "--cert-name" => {
+                    let n = it
+                        .next()
+                        .ok_or("--cert-name requires a host name or address")?;
+                    cfg.cert_names.push(n);
+                }
                 "--help" | "-h" => {
                     return Err(Self::usage());
                 }
@@ -170,8 +186,10 @@ impl GatewayConfig {
             "  --acl-dir PATH             acl.d directory (default /usr/share/rpcd/acl.d)",
             "  --lmo-dir PATH             .lmo translations directory (default /usr/lib/lua/luci/i18n)",
             "  --plugins-dir PATH         Native plugin manifests directory (default /usr/share/luci-rs/apps)",
-            "  --tls-cert PATH            TLS certificate PEM (auto-generated if missing)",
-            "  --tls-key PATH             TLS private key PEM (auto-generated if missing)",
+            "  --tls-cert PATH            TLS certificate, PEM or DER (temporary one if missing)",
+            "  --tls-key PATH             TLS private key, PEM or DER (temporary one if missing)",
+            "  --generate-cert            Write a self-signed certificate and key to the two paths, then exit",
+            "  --cert-name NAME           Host name or address for --generate-cert (repeatable)",
             "  --ttyd-upstream URL        Local ttyd WebSocket URL (default ws://127.0.0.1:7681/ws)",
             "  --allow-host HOST          Restrict Host header allowlist (repeatable)",
         ]

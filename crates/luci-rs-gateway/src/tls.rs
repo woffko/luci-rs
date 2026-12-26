@@ -192,21 +192,101 @@ fn load_cert_key_pair(
     Ok((certs, key))
 }
 
+/// Names every generated certificate carries.
+const DEFAULT_CERT_NAMES: &[&str] = &["localhost", "127.0.0.1", "::1"];
+/// Upper bound for the names of one certificate.
+const MAX_CERT_NAMES: usize = 32;
+/// Validity of a generated certificate. Apple platforms refuse a server
+/// certificate that is valid for more than 825 days, even one the user
+/// trusted by hand.
+const CERT_VALIDITY_DAYS: i64 = 825;
+
+/// Calendar date (year, month, day) of a day number counted from 1970-01-01.
+fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year as i32, month as u8, day as u8)
+}
+
+/// A DNS name or an IP address literal that may go into a certificate.
+fn is_valid_cert_name(name: &str) -> bool {
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// The given names (invalid ones dropped) plus the defaults, without duplicates.
+fn certificate_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names
+        .iter()
+        .map(|n| n.trim().to_ascii_lowercase())
+        .chain(DEFAULT_CERT_NAMES.iter().map(|n| (*n).to_owned()))
+    {
+        if out.len() >= MAX_CERT_NAMES {
+            break;
+        }
+        if is_valid_cert_name(&name) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "tls-ring")]
+fn self_signed(names: &[String]) -> Result<(rcgen::Certificate, rcgen::KeyPair), TlsError> {
+    let names = certificate_names(names);
+    let common_name = names.first().cloned().unwrap_or_else(|| "OpenWrt".into());
+    let mut params =
+        rcgen::CertificateParams::new(names).map_err(|e| TlsError::CertGen(e.to_string()))?;
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, common_name);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::OrganizationName, "luci-rs");
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+    let today = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days(today - 1);
+    params.not_before = rcgen::date_time_ymd(y, m, d);
+    let (y, m, d) = civil_from_days(today + CERT_VALIDITY_DAYS);
+    params.not_after = rcgen::date_time_ymd(y, m, d);
+    let key = rcgen::KeyPair::generate().map_err(|e| TlsError::CertGen(e.to_string()))?;
+    let cert = params
+        .self_signed(&key)
+        .map_err(|e| TlsError::CertGen(e.to_string()))?;
+    Ok((cert, key))
+}
+
 #[cfg(feature = "tls-ring")]
 fn generate_ephemeral_self_signed(
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
-    let subject_alt_names = vec![
-        "localhost".to_owned(),
-        "openwrt.lan".to_owned(),
-        "127.0.0.1".to_owned(),
-        "192.168.1.1".to_owned(),
-        "::1".to_owned(),
-    ];
-    let certified = rcgen::generate_simple_self_signed(subject_alt_names)
-        .map_err(|e| TlsError::CertGen(e.to_string()))?;
-    let cert_der = certified.cert.der().clone();
-    let key_der = PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
-    Ok((vec![cert_der], key_der))
+    let (cert, key) = self_signed(&[])?;
+    let key_der = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    Ok((vec![cert.der().clone()], key_der))
 }
 
 #[cfg(not(feature = "tls-ring"))]
@@ -215,6 +295,65 @@ fn generate_ephemeral_self_signed(
     Err(TlsError::CertGen(
         "self-signed generation requires the `tls-ring` feature; provide --tls-cert and --tls-key"
             .into(),
+    ))
+}
+
+/// Writes `data` to `path` through a new file with `mode`, then renames it
+/// into place, so a reader never sees a partial file and the key never exists
+/// with wider permissions.
+#[cfg(feature = "tls-ring")]
+fn write_new_file(path: &Path, data: &[u8], mode: u32) -> Result<(), TlsError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = std::path::PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    let written = file
+        .write_all(data)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
+/// Creates a self-signed certificate for `names` and stores it with its key
+/// (PEM; key mode 0600, certificate mode 0644).
+///
+/// The init script runs this once, as root, before the first start; the
+/// gateway itself has no write access to its configuration directory. A
+/// stored certificate keeps its fingerprint across restarts, so the operator
+/// can pin it or import it instead of accepting a new warning every time.
+#[cfg(feature = "tls-ring")]
+pub fn generate_persistent(
+    cert_path: &Path,
+    key_path: &Path,
+    names: &[String],
+) -> Result<CertMeta, TlsError> {
+    let (cert, key) = self_signed(names)?;
+    write_new_file(key_path, key.serialize_pem().as_bytes(), 0o600)?;
+    write_new_file(cert_path, cert.pem().as_bytes(), 0o644)?;
+    Ok(build_tls_state(cert_path, key_path)?.meta)
+}
+
+/// Builds without the `tls-ring` feature cannot create certificates; the init
+/// script then falls back to `px5g` or `openssl`.
+#[cfg(not(feature = "tls-ring"))]
+pub fn generate_persistent(
+    _cert_path: &Path,
+    _key_path: &Path,
+    _names: &[String],
+) -> Result<CertMeta, TlsError> {
+    Err(TlsError::CertGen(
+        "this build cannot create certificates; use px5g or openssl".into(),
     ))
 }
 
@@ -232,5 +371,88 @@ mod tests {
         assert!(meta.self_signed);
         assert_eq!(meta.cert_count, 1);
         assert_eq!(meta.sha256_fingerprint.len(), 64);
+    }
+
+    #[test]
+    fn civil_dates_from_day_numbers() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(19_783), (2024, 3, 1));
+        assert_eq!(civil_from_days(20_088), (2024, 12, 31));
+        assert_eq!(civil_from_days(47_482), (2100, 1, 1));
+    }
+
+    #[test]
+    fn certificate_names_are_validated_deduplicated_and_bounded() {
+        let names: Vec<String> = [
+            "Router.LAN",
+            "192.0.2.1",
+            "2001:db8::1",
+            "router.lan",
+            "bad name",
+            "-bad.example",
+            "",
+            "a/b",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(
+            certificate_names(&names),
+            [
+                "router.lan",
+                "192.0.2.1",
+                "2001:db8::1",
+                "localhost",
+                "127.0.0.1",
+                "::1"
+            ]
+        );
+        let many: Vec<String> = (0..100).map(|i| format!("host{i}.example")).collect();
+        assert_eq!(certificate_names(&many).len(), MAX_CERT_NAMES);
+    }
+
+    #[cfg(feature = "tls-ring")]
+    #[test]
+    fn stored_certificate_keeps_its_fingerprint_and_key_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("luci-rs-tls-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+
+        let names = ["router.lan".to_owned(), "192.0.2.1".to_owned()];
+        let made = generate_persistent(&cert, &key, &names).expect("generate");
+        assert!(!made.self_signed, "loaded from disk, not a temporary one");
+        assert_eq!(
+            std::fs::metadata(&key).expect("key").permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&cert).expect("cert").permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(!dir.join("key.pem.new").exists());
+
+        // Two starts load the same certificate.
+        let first = TlsManager::load_or_generate(&cert, &key).expect("first");
+        let second = TlsManager::load_or_generate(&cert, &key).expect("second");
+        assert_eq!(first.meta().sha256_fingerprint, made.sha256_fingerprint);
+        assert_eq!(second.meta().sha256_fingerprint, made.sha256_fingerprint);
+
+        // The names are in the certificate.
+        let pem = std::fs::read(&cert).expect("read");
+        let der = rustls_pemfile::certs(&mut pem.as_slice())
+            .next()
+            .expect("one certificate")
+            .expect("valid PEM");
+        let has = |needle: &[u8]| der.as_ref().windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"router.lan"));
+        assert!(has(&[192, 0, 2, 1]));
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

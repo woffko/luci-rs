@@ -31,6 +31,27 @@ async fn main() {
         }
     };
 
+    if cfg.generate_cert {
+        match luci_rs_gateway::tls::generate_persistent(
+            &cfg.tls_cert,
+            &cfg.tls_key,
+            &cfg.cert_names,
+        ) {
+            Ok(meta) => {
+                info!(
+                    cert = %cfg.tls_cert.display(),
+                    fingerprint = %meta.sha256_fingerprint,
+                    "created a self-signed TLS certificate"
+                );
+                return;
+            }
+            Err(e) => {
+                error!("cannot create a TLS certificate: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let tls_mgr = if cfg.listen_https.is_some() {
         match TlsManager::load_or_generate(&cfg.tls_cert, &cfg.tls_key) {
             Ok(mgr) => Some(mgr),

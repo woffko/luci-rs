@@ -12,6 +12,59 @@ append_allowed_host() {
 	procd_append_param command --allow-host "$1"
 }
 
+append_cert_name() {
+	CERT_NAMES="$CERT_NAMES --cert-name $1"
+}
+
+# Creates the certificate and key once, so that the fingerprint the operator
+# accepted stays the same across restarts. The gateway cannot do this itself:
+# it runs unprivileged and its jail mounts /etc/luci-rs read-only.
+ensure_certificate() {
+	local cert="$1" key="$2" host addr px5g=/usr/sbin/px5g openssl=/usr/bin/openssl gen=""
+	[ -s "$cert" ] && [ -s "$key" ] && return 0
+
+	mkdir -p "$(dirname "$cert")" "$(dirname "$key")"
+	host="$(uci -q get system.@system[0].hostname)"
+	case "$host" in
+		""|*[!A-Za-z0-9_.-]*) host="OpenWrt" ;;
+	esac
+	CERT_NAMES="--cert-name $host"
+	config_list_foreach main allowed_host append_cert_name
+	for addr in $(ip -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }' | head -n 16); do
+		append_cert_name "$addr"
+	done
+
+	rm -f "$cert.new" "$key.new"
+	# shellcheck disable=SC2086
+	if "$PROG" --generate-cert --tls-cert "$cert" --tls-key "$key" $CERT_NAMES 2>/dev/null; then
+		:
+	else
+		# Builds without the ring provider (MIPS) cannot create certificates.
+		[ -x "$openssl" ] && gen="$openssl req -x509 -sha256 -outform der -nodes"
+		[ -x "$px5g" ] && gen="$px5g selfsigned -der"
+		if [ -z "$gen" ]; then
+			logger -t luci-rs -p daemon.err "no TLS certificate at $cert and no way to create one; install px5g-mbedtls or put a certificate and key there"
+			return 1
+		fi
+		( umask 077
+		$gen -days 397 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+			-keyout "$key.new" -out "$cert.new" \
+			-subj "/O=luci-rs/CN=$host" \
+			-addext extendedKeyUsage=serverAuth -addext "subjectAltName=DNS:$host" ) >/dev/null 2>&1
+		if [ ! -s "$cert.new" ] || [ ! -s "$key.new" ]; then
+			rm -f "$cert.new" "$key.new"
+			logger -t luci-rs -p daemon.err "creating the TLS certificate at $cert failed"
+			return 1
+		fi
+		sync
+		mv "$key.new" "$key" && mv "$cert.new" "$cert"
+	fi
+	chown luci-rs:luci-rs "$key" "$cert"
+	chmod 0600 "$key"
+	chmod 0644 "$cert"
+	logger -t luci-rs "created a self-signed TLS certificate at $cert"
+}
+
 start_service() {
 	local enabled coexist https_port http_port redirect_https tls_cert tls_key ttyd_upstream
 	config_load luci-rs
@@ -25,6 +78,10 @@ start_service() {
 	config_get tls_cert main tls_cert "/etc/luci-rs/cert.pem"
 	config_get tls_key main tls_key "/etc/luci-rs/key.pem"
 	config_get ttyd_upstream main ttyd_upstream "ws://127.0.0.1:7681/ws"
+
+	# Without a stored certificate the gateway would create a temporary one
+	# at every start (or, without the ring provider, not start at all).
+	ensure_certificate "$tls_cert" "$tls_key"
 
 	procd_open_instance gateway
 	procd_set_param command "$PROG" \
