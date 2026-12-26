@@ -1379,7 +1379,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
     }
 
-    /// Policy and rpcd check for a config-less `uci.<method>` of `app_id`.
+    /// Policy check for a config-less `uci.<method>` of `app_id`, and for
+    /// `apply` the session's rpcd permission.
+    ///
+    /// The stock `luci-base` ACL lets a session call `uci apply` but neither
+    /// `revert` nor `commit`: LuCI's dispatcher performs those itself for any
+    /// signed-in session and rpcd checks the write permission of each named
+    /// config. The broker does the same, so `revert` and the commits of an
+    /// unchecked apply rely on rpcd's per-config check.
     async fn authorize_uci_op(
         &self,
         rpcd_sid: &str,
@@ -1395,6 +1402,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
             if let Decision::Deny(v) = fw.evaluate(app_id, &check) {
                 return Err(Box::new(BrokerResponse::denied_policy(v)));
             }
+        }
+        if method != "apply" {
+            return Ok(());
         }
         match rpcd_access(&self.ubus, rpcd_sid, "ubus", "uci", method).await {
             Ok(true) => Ok(()),

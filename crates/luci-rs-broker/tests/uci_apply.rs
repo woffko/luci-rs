@@ -44,7 +44,14 @@ impl UbusTransport for FakeRpcd {
             } else {
                 Map::new()
             }),
-            ("session", "access") => Ok(obj(json!({ "access": true }))),
+            // Like the stock `luci-base` ACL: a session may call `uci apply`
+            // over ubus, but not `revert` or `commit`.
+            ("session", "access") => {
+                let denied = s("scope") == "ubus"
+                    && s("object") == "uci"
+                    && matches!(s("function").as_str(), "revert" | "commit");
+                Ok(obj(json!({ "access": !denied })))
+            }
             ("uci", "changes") => {
                 let mut changes = Map::new();
                 for cfg in self.staged.lock().unwrap().iter() {

@@ -675,8 +675,13 @@ input[type="radio"] {
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
   text-align: left;
-  overflow-wrap: break-word;
+  /* Long tokens (URLs, keys, addresses) may break anywhere, so a table never
+   * grows wider than its card. Header cells break only between words, which
+   * keeps every column at least as wide as the longest word of its title. */
+  overflow-wrap: anywhere;
 }
+/* The first column usually holds a name: keep it in one piece. */
+.td:first-child { overflow-wrap: break-word; }
 .tr:last-child > .td { border-bottom: none; }
 .th,
 .tr.table-titles > .td,
