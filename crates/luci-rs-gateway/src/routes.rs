@@ -31,6 +31,7 @@ use futures_util::stream;
 use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
 use luci_rs_lmo::negotiate::negotiate as negotiate_language;
 use luci_rs_lmo::{discover_languages, Catalog};
+use luci_rs_plugin_sdk::{PluginKind, PluginRegistry, SocketPluginRequest, SocketPluginResponse};
 use luci_rs_policy::{AclSet, MenuIndex};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -49,6 +50,7 @@ pub struct AppState<B: BrokerClient> {
     pub config: GatewayConfig,
     pub broker: B,
     pub menu: RwLock<MenuIndex>,
+    pub plugins: RwLock<PluginRegistry>,
     pub languages: RwLock<Vec<String>>,
     pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
     pub js_wrapper: ModuleWrapper,
@@ -61,12 +63,15 @@ impl<B: BrokerClient> AppState<B> {
         let (acls, _acl_errs) = AclSet::load_dir(&config.acl_dir);
         let (mut menu, _errs) = MenuIndex::load_dir(&config.menu_dir);
         menu.register_builtin_native_modules(&acls);
+        let (plugins, _p_errs) = PluginRegistry::load_dir(&config.plugins_dir);
+        plugins.apply_to_menu(&mut menu);
         let languages = discover_languages(&config.lmo_dir);
         let js_wrapper = ModuleWrapper::new(&config.www_root);
         Self {
             config,
             broker,
             menu: RwLock::new(menu),
+            plugins: RwLock::new(plugins),
             languages: RwLock::new(languages),
             catalogs: RwLock::new(HashMap::new()),
             js_wrapper,
@@ -75,13 +80,16 @@ impl<B: BrokerClient> AppState<B> {
         }
     }
 
-    /// Hot-reloads `menu.d`, `acl.d` native module bindings, and `.lmo` catalogs.
+    /// Hot-reloads `menu.d`, native plugin manifests, and `.lmo` catalogs.
     pub fn reload_metadata(&self, next_cert_meta: Option<CertMeta>) {
         let (acls, _acl_errs) = AclSet::load_dir(&self.config.acl_dir);
         let (mut menu, _errs) = MenuIndex::load_dir(&self.config.menu_dir);
         menu.register_builtin_native_modules(&acls);
+        let (plugins, _p_errs) = PluginRegistry::load_dir(&self.config.plugins_dir);
+        plugins.apply_to_menu(&mut menu);
         let langs = discover_languages(&self.config.lmo_dir);
         *self.menu.write().unwrap_or_else(|e| e.into_inner()) = menu;
+        *self.plugins.write().unwrap_or_else(|e| e.into_inner()) = plugins;
         *self.languages.write().unwrap_or_else(|e| e.into_inner()) = langs;
         self.catalogs
             .write()
@@ -148,6 +156,15 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
         .route(
             "/api/native/commands/run",
             post(api_native_command_run::<B>),
+        )
+        .route("/api/plugins", get(api_plugins_list::<B>))
+        .route(
+            "/api/plugins/{plugin_id}/manifest",
+            get(api_plugin_manifest::<B>),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/action",
+            post(api_plugin_action::<B>),
         )
         .route(
             "/api/app/{app_id}/download-ticket",
@@ -1318,4 +1335,219 @@ async fn api_inspect_backup<B: BrokerClient>(
         Ok(r) => broker_json_response(r),
         Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Native Plugin SDK routes (declarative manifests + Unix-socket plugins)
+// ---------------------------------------------------------------------------
+
+async fn api_plugins_list<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    let check = match state
+        .broker
+        .send(BrokerRequest::SessionInfo {
+            cookie,
+            touch: false,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    if !check.ok {
+        return broker_json_response(check);
+    }
+    let list = state
+        .plugins
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .summaries();
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"ok": true, "plugins": list})),
+    )
+        .into_response()
+}
+
+async fn api_plugin_manifest<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(plugin_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_valid_app_id(&plugin_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid plugin_id");
+    }
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    let check = match state
+        .broker
+        .send(BrokerRequest::SessionInfo {
+            cookie,
+            touch: false,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    if !check.ok {
+        return broker_json_response(check);
+    }
+    let manifest = state
+        .plugins
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&plugin_id)
+        .cloned();
+    match manifest {
+        Some(m) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok": true, "result": m})),
+        )
+            .into_response(),
+        None => api_error(StatusCode::NOT_FOUND, "plugin not found"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginActionBody {
+    action: String,
+    #[serde(default)]
+    payload: Value,
+}
+
+async fn api_plugin_action<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(plugin_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<PluginActionBody>,
+) -> Response {
+    if !is_valid_app_id(&plugin_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid plugin_id");
+    }
+    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin plugin action blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+
+    let manifest = state
+        .plugins
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&plugin_id)
+        .cloned();
+    let Some(manifest) = manifest else {
+        return api_error(StatusCode::NOT_FOUND, "plugin not found");
+    };
+    let PluginKind::Socket { socket_path } = manifest.kind else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "declarative plugins execute via /api/app/<app_id>/rpc",
+        );
+    };
+
+    // Verify session + CSRF through broker before touching any external plugin socket.
+    let auth = match state
+        .broker
+        .send(BrokerRequest::AppRpc {
+            cookie: cookie.clone(),
+            csrf,
+            app_id: manifest.app_id.clone(),
+            object: "session".into(),
+            method: "access".into(),
+            params: json!({"scope": "uci", "object": "luci", "function": "read"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            shell_confirmed: false,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    if !auth.ok {
+        return broker_json_response(auth);
+    }
+    let sess_info = state
+        .broker
+        .send(BrokerRequest::SessionInfo {
+            cookie,
+            touch: true,
+        })
+        .await
+        .ok();
+    let username = sess_info
+        .and_then(|s| s.result)
+        .and_then(|v| v.get("username").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into());
+
+    // Pass full request JSON in body over Unix socket (never in HTTP headers!).
+    let req_wire = SocketPluginRequest {
+        plugin_id: manifest.id,
+        action: body.action,
+        username,
+        payload: body.payload,
+    };
+    match call_socket_plugin(&socket_path, &req_wire).await {
+        Ok(resp) => {
+            let status = if resp.ok {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, [(header::CACHE_CONTROL, "no-store")], Json(resp)).into_response()
+        }
+        Err(msg) => api_error(StatusCode::BAD_GATEWAY, msg),
+    }
+}
+
+async fn call_socket_plugin(
+    socket_path: &str,
+    req: &SocketPluginRequest,
+) -> Result<SocketPluginResponse, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    const MAX_PLUGIN_RESP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+    let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+
+    let fut = async {
+        let mut stream = UnixStream::connect(socket_path)
+            .await
+            .map_err(|e| format!("plugin connect failed: {e}"))?;
+        stream
+            .write_all(&line)
+            .await
+            .map_err(|e| format!("plugin write failed: {e}"))?;
+        stream.flush().await.map_err(|e| e.to_string())?;
+
+        let mut reader = BufReader::new(stream.take((MAX_PLUGIN_RESP_BYTES + 1) as u64));
+        let mut buf = Vec::new();
+        reader
+            .read_until(b'\n', &mut buf)
+            .await
+            .map_err(|e| format!("plugin read failed: {e}"))?;
+        if buf.len() > MAX_PLUGIN_RESP_BYTES {
+            return Err("plugin response exceeded 2 MiB limit".into());
+        }
+        serde_json::from_slice::<SocketPluginResponse>(&buf)
+            .map_err(|e| format!("invalid plugin response JSON: {e}"))
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(15), fut)
+        .await
+        .map_err(|_| "plugin timed out".to_owned())?
 }

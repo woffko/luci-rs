@@ -548,6 +548,145 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Native Module 4: Declarative Native Plugin Renderer (`luci-rs-plugin-sdk`)
+  // -------------------------------------------------------------------------
+  async function openDeclarativePlugin(pluginId) {
+    $("sandbox-frame").classList.add("hidden");
+    const host = $("overview-host");
+    host.classList.remove("hidden");
+    host.textContent = "";
+
+    const res = await apiFetch(`/api/plugins/${encodeURIComponent(pluginId)}/manifest`);
+    if (!res.ok || !res.json || !res.json.ok || !res.json.result) {
+      host.appendChild(el("div", { class: "card" }, "Failed to load native plugin manifest."));
+      return;
+    }
+    const m = res.json.result;
+    const appId = m.app_id;
+
+    if (m.description) {
+      host.appendChild(
+        el("div", { class: "card", style: "grid-column: 1 / -1" }, [
+          el("h3", {}, m.title),
+          el("p", { class: "muted" }, m.description),
+        ])
+      );
+    }
+
+    for (const sec of (m.sections || [])) {
+      if (sec.kind === "ubus-summary") {
+        const card = el("div", { class: "card" }, [el("h3", {}, sec.title)]);
+        const r = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ object: sec.ubus_object, method: sec.ubus_method, params: sec.params || {} }),
+        });
+        const data = (r.json && r.json.result) || {};
+        for (const f of (sec.fields || [])) {
+          card.appendChild(
+            el("div", { style: "display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-subtle)" }, [
+              el("span", { class: "muted" }, f.label),
+              el("strong", {}, String(data[f.key] ?? "—")),
+            ])
+          );
+        }
+        host.appendChild(card);
+      } else if (sec.kind === "uci-form") {
+        const card = el("div", { class: "card" }, [el("h3", {}, sec.title)]);
+        const r = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ object: "uci", method: "get", params: { config: sec.config, section: sec.section } }),
+        });
+        const vals = (r.json && r.json.result && r.json.result.values) || {};
+        const inputs = {};
+        for (const f of (sec.fields || [])) {
+          const cur = vals[f.option] ?? "";
+          let ctrl;
+          if (f.field_type === "toggle") {
+            ctrl = el("input", { type: "checkbox" });
+            ctrl.checked = cur === "1" || cur === true;
+          } else if (f.field_type === "select") {
+            ctrl = el("select", { class: "input-select" });
+            for (const opt of (f.options || [])) {
+              const o = el("option", { value: opt }, opt);
+              if (opt === cur) o.selected = true;
+              ctrl.appendChild(o);
+            }
+          } else {
+            ctrl = el("input", {
+              type: f.field_type === "secret" ? "password" : f.field_type === "number" ? "number" : "text",
+              placeholder: f.placeholder || "",
+              value: f.field_type === "secret" ? "" : String(cur),
+            });
+          }
+          inputs[f.option] = { ctrl, type: f.field_type };
+          card.appendChild(el("label", { class: "field", style: "margin-bottom:10px" }, [el("span", {}, f.label), ctrl]));
+        }
+        card.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn-primary btn-sm",
+              onclick: async () => {
+                const nextVals = {};
+                for (const [k, info] of Object.entries(inputs)) {
+                  if (info.type === "toggle") nextVals[k] = info.ctrl.checked ? "1" : "0";
+                  else if (info.type !== "secret" || info.ctrl.value) nextVals[k] = info.ctrl.value;
+                }
+                await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    object: "uci",
+                    method: "set",
+                    params: { config: sec.config, section: sec.section, values: nextVals },
+                  }),
+                });
+                refreshPending();
+              },
+            },
+            "Stage Changes"
+          )
+        );
+        host.appendChild(card);
+      } else if (sec.kind === "actions") {
+        const row = el("div", { style: "display:flex;flex-wrap:wrap;gap:8px" });
+        for (const b of (sec.buttons || [])) {
+          row.appendChild(
+            el(
+              "button",
+              {
+                type: "button",
+                class: b.danger ? "btn-danger btn-sm" : "btn-primary btn-sm",
+                onclick: async () => {
+                  if (b.confirm) {
+                    const ok = await requestShellConfirm(b.label, `Execute ${b.ubus_object}.${b.ubus_method}?`, b.params || {});
+                    if (!ok) return;
+                  }
+                  await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      object: b.ubus_object,
+                      method: b.ubus_method,
+                      params: b.params || {},
+                      shell_confirmed: Boolean(b.confirm),
+                    }),
+                  });
+                },
+              },
+              b.label
+            )
+          );
+        }
+        host.appendChild(el("div", { class: "card" }, [el("h3", {}, sec.title), row]));
+      }
+    }
+  }
+
   function openRoute(route) {
     const entry = state.flatRoutes.find((r) => r.route === route);
     if (!entry) {
@@ -561,7 +700,7 @@
     window.location.hash = `#/${entry.route}`;
     highlightActiveNav();
 
-    // Dispatch built-in native replacements (`replaces` for commands.ut & openvpn.lua)
+    // Dispatch built-in native replacements (`replaces` for commands.ut, openvpn.lua, and declarative SDK plugins)
     if (entry.action && entry.action.type === "native") {
       if (entry.action.path === "commands") {
         openNativeCommands();
@@ -569,6 +708,10 @@
       }
       if (entry.action.path === "openvpn") {
         openNativeOpenVpn();
+        return;
+      }
+      if (entry.action.path && entry.action.path.startsWith("plugin:")) {
+        openDeclarativePlugin(entry.action.path.slice("plugin:".length));
         return;
       }
     }

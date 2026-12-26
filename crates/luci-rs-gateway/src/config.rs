@@ -8,6 +8,7 @@ pub const DEFAULT_WWW_ROOT: &str = "/www";
 pub const DEFAULT_MENU_DIR: &str = "/usr/share/luci/menu.d";
 pub const DEFAULT_ACL_DIR: &str = "/usr/share/rpcd/acl.d";
 pub const DEFAULT_LMO_DIR: &str = "/usr/lib/lua/luci/i18n";
+pub const DEFAULT_PLUGINS_DIR: &str = "/usr/share/luci-rs/apps";
 pub const DEFAULT_TLS_CERT: &str = "/etc/uhttpd.crt";
 pub const DEFAULT_TLS_KEY: &str = "/etc/uhttpd.key";
 pub const DEFAULT_TTYD_UPSTREAM: &str = "ws://127.0.0.1:7681/ws";
@@ -23,6 +24,7 @@ pub struct GatewayConfig {
     pub menu_dir: PathBuf,
     pub acl_dir: PathBuf,
     pub lmo_dir: PathBuf,
+    pub plugins_dir: PathBuf,
     pub tls_cert: PathBuf,
     pub tls_key: PathBuf,
     pub ttyd_upstream: String,
@@ -46,6 +48,7 @@ impl Default for GatewayConfig {
             menu_dir: PathBuf::from(DEFAULT_MENU_DIR),
             acl_dir: PathBuf::from(DEFAULT_ACL_DIR),
             lmo_dir: PathBuf::from(DEFAULT_LMO_DIR),
+            plugins_dir: PathBuf::from(DEFAULT_PLUGINS_DIR),
             tls_cert: PathBuf::from(DEFAULT_TLS_CERT),
             tls_key: PathBuf::from(DEFAULT_TLS_KEY),
             ttyd_upstream: DEFAULT_TTYD_UPSTREAM.to_owned(),
@@ -120,6 +123,10 @@ impl GatewayConfig {
                 "--lmo-dir" => {
                     cfg.lmo_dir = PathBuf::from(it.next().ok_or("--lmo-dir requires a path")?);
                 }
+                "--plugins-dir" => {
+                    cfg.plugins_dir =
+                        PathBuf::from(it.next().ok_or("--plugins-dir requires a path")?);
+                }
                 "--tls-cert" => {
                     cfg.tls_cert = PathBuf::from(it.next().ok_or("--tls-cert requires a path")?);
                 }
@@ -159,6 +166,7 @@ impl GatewayConfig {
             "  --menu-dir PATH            menu.d directory (default /usr/share/luci/menu.d)",
             "  --acl-dir PATH             acl.d directory (default /usr/share/rpcd/acl.d)",
             "  --lmo-dir PATH             .lmo translations directory (default /usr/lib/lua/luci/i18n)",
+            "  --plugins-dir PATH         Native plugin manifests directory (default /usr/share/luci-rs/apps)",
             "  --tls-cert PATH            TLS certificate PEM (auto-generated if missing)",
             "  --tls-key PATH             TLS private key PEM (auto-generated if missing)",
             "  --ttyd-upstream URL        Local ttyd WebSocket URL (default ws://127.0.0.1:7681/ws)",

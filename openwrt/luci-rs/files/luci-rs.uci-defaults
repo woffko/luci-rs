@@ -1,0 +1,16 @@
+#!/bin/sh
+# Preserve existing `luci.main.accent` (from luci-color-patch) on first boot.
+
+accent="$(uci -q get luci.main.accent 2>/dev/null || true)"
+case "$accent" in
+	blue|sky|green|red|yellow|orange|purple|teal|rose|slate)
+		uci -q set luci-rs.ui.accent="$accent"
+		uci -q commit luci-rs
+		;;
+	\#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
+		uci -q set luci-rs.ui.accent="$accent"
+		uci -q commit luci-rs
+		;;
+esac
+
+exit 0

@@ -139,6 +139,7 @@ fn setup_env(tag: &str, ttyd_upstream: String) -> TestEnv {
     let menu_dir = dir.join("menu.d");
     let acl_dir = dir.join("acl.d");
     let lmo_dir = dir.join("i18n");
+    let plugins_dir = dir.join("plugins");
     let staging_dir = dir.join("staging");
 
     for d in [
@@ -147,10 +148,17 @@ fn setup_env(tag: &str, ttyd_upstream: String) -> TestEnv {
         &menu_dir,
         &acl_dir,
         &lmo_dir,
+        &plugins_dir,
         &staging_dir,
     ] {
         fs::create_dir_all(d).expect("mkdir");
     }
+
+    fs::write(
+        plugins_dir.join("avahi.json"),
+        include_str!("../../../examples/plugins/avahi.json"),
+    )
+    .expect("write plugin manifest");
 
     // Sample LuCI JS view with `'require ...'` directives (no eval!)
     fs::write(
@@ -276,6 +284,7 @@ fn setup_env(tag: &str, ttyd_upstream: String) -> TestEnv {
         menu_dir,
         acl_dir,
         lmo_dir,
+        plugins_dir,
         ttyd_upstream,
         allowed_hosts: vec!["router.lan".into(), "127.0.0.1".into()],
         secure_cookies: true,
@@ -599,10 +608,27 @@ async fn end_to_end_gateway_security_rpc_sandbox_download_upload_and_themes() {
     assert_eq!(items[2]["ok"], json!(false));
     assert_eq!(items[2]["status"], json!(403));
 
-    // 7d. Native built-in replacements (`commands` & `openvpn`) appear in bootstrap menu
+    // 7d. Native built-in replacements (`commands` & `openvpn`) and declarative SDK plugin (`native-avahi`) appear in bootstrap menu
     let menu_str = boot_json["result"]["menu"].to_string();
     assert!(menu_str.contains("builtin-commands"), "menu: {menu_str}");
     assert!(menu_str.contains("builtin-openvpn"), "menu: {menu_str}");
+    assert!(menu_str.contains("native-avahi"), "menu: {menu_str}");
+
+    let plugins_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/plugins/native-avahi/manifest")
+                .header(header::HOST, "router.lan")
+                .header(header::COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plugins_resp.status(), StatusCode::OK);
+    let p_json = body_json(plugins_resp).await;
+    assert_eq!(p_json["result"]["app_id"], json!("luci-app-avahi"));
 
     // 7e. Native Custom Command execution requires confirmation (428) then executes UCI command safely
     let cmd_no_confirm = app

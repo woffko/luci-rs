@@ -28,6 +28,7 @@ hyper = { version = "1.6", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 luci-rs-broker = { path = "../luci-rs-broker" }
 luci-rs-lmo = { path = "../luci-rs-lmo" }
+luci-rs-plugin-sdk = { path = "../luci-rs-plugin-sdk" }
 luci-rs-policy = { path = "../luci-rs-policy" }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }

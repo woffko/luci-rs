@@ -5,6 +5,7 @@ members = [
     "crates/luci-rs-lmo",
     "crates/luci-rs-policy",
     "crates/luci-rs-broker",
+    "crates/luci-rs-plugin-sdk",
     "crates/luci-rs-gateway",
 ]
 

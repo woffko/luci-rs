@@ -1,0 +1,24 @@
+{
+  "id": "native-wol",
+  "title": "Wake on LAN",
+  "route": "admin/network/wol",
+  "order": 90,
+  "replaces": ["admin/network/wol"],
+  "app_id": "luci-app-wol",
+  "required_acl": ["luci-app-wol"],
+  "kind": { "type": "declarative" },
+  "description": "Zero-daemon native Wake on LAN screen backed by luci.wol ubus.",
+  "sections": [
+    {
+      "kind": "uci-form",
+      "title": "Default Settings",
+      "config": "luci-wol",
+      "section": "default",
+      "fields": [
+        { "option": "interface", "label": "Network Interface", "field_type": "text", "placeholder": "br-lan" },
+        { "option": "mac", "label": "Target MAC Address", "field_type": "text", "placeholder": "AA:BB:CC:DD:EE:FF" },
+        { "option": "broadcast", "label": "Send Broadcast", "field_type": "toggle" }
+      ]
+    }
+  ]
+}

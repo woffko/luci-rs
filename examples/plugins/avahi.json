@@ -1,0 +1,43 @@
+{
+  "id": "native-avahi",
+  "title": "Avahi mDNS",
+  "route": "admin/services/avahi",
+  "order": 50,
+  "replaces": ["admin/services/avahi"],
+  "app_id": "luci-app-avahi",
+  "required_acl": ["luci-app-avahi"],
+  "kind": { "type": "declarative" },
+  "description": "Zero-daemon native Avahi mDNS/DNS-SD configuration screen powered by luci-rs Plugin SDK.",
+  "sections": [
+    {
+      "kind": "ubus-summary",
+      "title": "Service Status",
+      "ubus_object": "luci.avahi",
+      "ubus_method": "status",
+      "fields": [
+        { "key": "running", "label": "Running" },
+        { "key": "hostname", "label": "Hostname" },
+        { "key": "services", "label": "Published Services" }
+      ]
+    },
+    {
+      "kind": "uci-form",
+      "title": "General Settings",
+      "config": "avahi",
+      "section": "server",
+      "fields": [
+        { "option": "host_name", "label": "Host Name", "field_type": "text", "placeholder": "openwrt" },
+        { "option": "domain_name", "label": "Domain Name", "field_type": "text", "placeholder": "local" },
+        { "option": "enable_reflector", "label": "Enable mDNS Reflector", "field_type": "toggle" },
+        { "option": "use_ipv6", "label": "Enable IPv6", "field_type": "toggle" }
+      ]
+    },
+    {
+      "kind": "actions",
+      "title": "Service Control",
+      "buttons": [
+        { "label": "Reload Avahi", "ubus_object": "luci.avahi", "ubus_method": "reload", "confirm": false }
+      ]
+    }
+  ]
+}
