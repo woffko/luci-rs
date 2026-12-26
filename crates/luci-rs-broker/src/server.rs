@@ -12,7 +12,7 @@ use crate::fs_safe::{
 };
 use crate::peercred::{lchown_path, peer_credentials};
 use crate::protocol::{BrokerRequest, BrokerResponse, MAX_IPC_REQUEST_BYTES};
-use crate::session::{ct_eq, random_hex_256, RateLimiter, SessionStore};
+use crate::session::{ct_eq, random_hex_256, AttemptOutcome, RateLimiter, SessionStore};
 use crate::ubus_bridge::{
     extract_rpc_checks, rpcd_access, rpcd_access_triple, rpcd_destroy, rpcd_login, rpcd_renew,
     scrub_sids, LoginError, UbusTransport,
@@ -50,6 +50,16 @@ const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
 const COMMANDS_ACL_GROUP: &str = "luci-app-commands";
 const MAX_COMMAND_ARGS: usize = 256;
 const MAX_PLUGIN_ACL_GROUPS: usize = 16;
+
+/// What a login attempt means for the rate limiter: only a rejection by the
+/// backend counts against the client, an unreachable backend does not.
+fn attempt_outcome<T>(res: &Result<T, LoginError>) -> AttemptOutcome {
+    match res {
+        Ok(_) => AttemptOutcome::Success,
+        Err(LoginError::InvalidCredentials) => AttemptOutcome::BadCredentials,
+        Err(LoginError::BackendUnavailable) => AttemptOutcome::BackendError,
+    }
+}
 
 #[derive(Debug)]
 struct StagedUpload {
@@ -749,7 +759,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let login_res = rpcd_login(&self.ubus, username, password).await;
         {
             let mut limiter = self.limiter.lock().await;
-            limiter.release(client_ip, login_res.is_ok(), Instant::now());
+            limiter.release(client_ip, attempt_outcome(&login_res), Instant::now());
         }
 
         let rpcd_sid = match login_res {
@@ -933,7 +943,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let res = rpcd_login(&self.ubus, &sess.username, password).await;
         {
             let mut limiter = self.limiter.lock().await;
-            limiter.release(client_ip, res.is_ok(), Instant::now());
+            limiter.release(client_ip, attempt_outcome(&res), Instant::now());
         }
         match res {
             Ok(probe_sid) => {
