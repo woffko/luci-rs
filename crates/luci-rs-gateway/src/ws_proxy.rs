@@ -6,7 +6,9 @@
 
 use crate::broker_client::BrokerClient;
 use crate::routes::AppState;
-use crate::security::{extract_session_cookie, is_valid_app_id, validate_same_origin};
+use crate::security::{
+    extract_session_cookie, is_valid_app_id, validate_same_origin, RequestScheme,
+};
 use axum::extract::ws::{Message as AxumMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -27,6 +29,7 @@ pub async fn ws_app_handler<B: BrokerClient>(
     Path(app_id): Path<String>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     ws: WebSocketUpgrade,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
@@ -38,7 +41,7 @@ pub async fn ws_app_handler<B: BrokerClient>(
     }
 
     // Mandatory Origin verification prevents Cross-Site WebSocket Hijacking (CSWSH).
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, true) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, true) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"ok": false, "error": "cross-origin WebSocket rejected"})),

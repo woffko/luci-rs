@@ -1,0 +1,387 @@
+//! Regression tests for the findings of the 2026-12 security audit
+//! (`docs/AUDIT_REPORT.md`) on the gateway side. Each test asserts the fixed
+//! behaviour.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use http_body_util::BodyExt;
+use luci_rs_broker::protocol::BrokerRequest;
+use luci_rs_broker::server::BrokerEngine;
+use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
+use luci_rs_gateway::broker_client::{BrokerClient, InProcessBrokerClient};
+use luci_rs_gateway::config::GatewayConfig;
+use luci_rs_gateway::routes::{build_router, AppState};
+use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
+use luci_rs_ubus::UbusError;
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tower::ServiceExt;
+
+type AccessFn = fn(&str, &str, &str) -> bool;
+
+#[derive(Debug)]
+struct MockUbus {
+    access: Arc<Mutex<AccessFn>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl UbusTransport for MockUbus {
+    fn call<'a>(
+        &'a self,
+        object: &'a str,
+        method: &'a str,
+        args: Map<String, Value>,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<Map<String, Value>, UbusError>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{object}.{method}"));
+        let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+        let out = match (object, method) {
+            ("session", "login") => {
+                if s("password") == "pw" {
+                    json!({"ubus_rpc_session": "rpcd-sid"})
+                        .as_object()
+                        .cloned()
+                        .unwrap()
+                } else {
+                    Map::new()
+                }
+            }
+            ("session", "access") => {
+                let access = *self.access.lock().unwrap();
+                let ok = access(&s("scope"), &s("object"), &s("function"));
+                json!({ "access": ok }).as_object().cloned().unwrap()
+            }
+            _ => Map::new(),
+        };
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+struct Env {
+    dir: PathBuf,
+    dest: PathBuf,
+    access: Arc<Mutex<AccessFn>>,
+    calls: Arc<Mutex<Vec<String>>>,
+    state: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Env {
+    fn count(&self, call: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.as_str() == call)
+            .count()
+    }
+}
+
+fn allow_all(_: &str, _: &str, _: &str) -> bool {
+    true
+}
+
+fn setup(tag: &str) -> Env {
+    let dir = std::env::temp_dir().join(format!(
+        "luci-rs-audit-gw-regression-{}-{tag}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let www = dir.join("www");
+    let res = www.join("luci-static").join("resources");
+    let (menu_dir, acl_dir, lmo_dir, plug_dir, staging) = (
+        dir.join("menu.d"),
+        dir.join("acl.d"),
+        dir.join("i18n"),
+        dir.join("plugins"),
+        dir.join("staging"),
+    );
+    for d in [&res, &menu_dir, &acl_dir, &lmo_dir, &plug_dir, &staging] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let dest = dir.join("uploaded.bin");
+    fs::write(
+        menu_dir.join("luci-app-demo.json"),
+        r#"{ "admin/services/demo": { "title": "Demo",
+             "action": { "type": "view", "path": "demo/overview" },
+             "depends": { "acl": ["luci-app-demo"] } } }"#,
+    )
+    .unwrap();
+    fs::write(
+        acl_dir.join("luci-app-demo.json"),
+        format!(
+            r#"{{ "luci-app-demo": {{
+            "read":  {{ "ubus": {{ "luci.demo": ["status"] }} }},
+            "write": {{ "ubus": {{ "system": ["reboot"] }}, "uci": ["demo"], "cgi-io": ["upload"],
+                        "file": {{ "{}": ["write"] }} }} }} }}"#,
+            dest.display()
+        ),
+    )
+    .unwrap();
+
+    let (acls, e1) = AclSet::load_dir(&acl_dir);
+    assert!(e1.is_empty(), "{e1:?}");
+    let (menus, e2) = MenuIndex::load_dir(&menu_dir);
+    assert!(e2.is_empty(), "{e2:?}");
+    let fw = CapabilityFirewall::new(acls, &menus, PolicyMode::Enforcing);
+    let access: Arc<Mutex<AccessFn>> = Arc::new(Mutex::new(allow_all));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let ubus = MockUbus {
+        access: Arc::clone(&access),
+        calls: Arc::clone(&calls),
+    };
+    let engine = Arc::new(BrokerEngine::new(ubus, fw, &staging, None));
+    let cfg = GatewayConfig {
+        listen_https: None,
+        listen_http: None,
+        coexist: true,
+        www_root: www,
+        menu_dir,
+        acl_dir,
+        lmo_dir,
+        plugins_dir: plug_dir,
+        allowed_hosts: vec!["router.lan".into(), "127.0.0.1".into()],
+        secure_cookies: true,
+        redirect_http_to_https: false,
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(cfg, InProcessBrokerClient::new(engine), None));
+    Env {
+        dir,
+        dest,
+        access,
+        calls,
+        state,
+    }
+}
+
+async fn login(env: &Env) -> (String, String) {
+    let r = env
+        .state
+        .broker
+        .send(BrokerRequest::Login {
+            username: "root".into(),
+            password: "pw".into(),
+            client_ip: "192.0.2.20".into(),
+            user_agent: "regression".into(),
+        })
+        .await
+        .unwrap();
+    let res = r.result.unwrap();
+    (
+        res["cookie"].as_str().unwrap().to_owned(),
+        res["csrf"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn body_json(resp: axum::response::Response) -> Value {
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+fn post(uri: &str, cookie: &str, csrf: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::HOST, "router.lan")
+        .header(header::ORIGIN, "https://router.lan")
+        .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+        .header("X-CSRF-Token", csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// HIGH-03: the confirmation travels as a broker-issued id that only
+/// `POST /api/confirm` can approve; no request field asserts it.
+#[tokio::test]
+async fn high03_confirm_endpoint_and_one_time_confirm_id() {
+    let env = setup("h03");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    let rpc_uri = "/api/app/luci-app-demo/rpc";
+    let reboot = json!({"object": "system", "method": "reboot", "params": {}});
+
+    // A batch item that claims to be confirmed is still unconfirmed.
+    let batch = app
+        .clone()
+        .oneshot(post(
+            "/api/app/luci-app-demo/rpc-batch",
+            &cookie,
+            &csrf,
+            json!({"calls": [{"id": 7, "object": "system", "method": "reboot", "params": {},
+                              "shell_confirmed": true, "confirm_id": "00"}]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(batch.status(), StatusCode::OK);
+    let batch = body_json(batch).await;
+    assert_eq!(batch["results"][0]["status"], json!(428));
+    assert_eq!(batch["results"][0]["requires_confirm"], json!(true));
+    assert!(batch["results"][0]["confirm_id"].is_string());
+    assert_eq!(env.count("system.reboot"), 0);
+
+    // Single call: 428 with a confirm_id.
+    let mut flagged = reboot.clone();
+    flagged["shell_confirmed"] = json!(true);
+    let first = app
+        .clone()
+        .oneshot(post(rpc_uri, &cookie, &csrf, flagged))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::PRECONDITION_REQUIRED);
+    let first = body_json(first).await;
+    assert_eq!(first["requires_confirm"], json!(true));
+    let id = first["confirm_id"].as_str().unwrap().to_owned();
+    assert_eq!(env.count("system.reboot"), 0);
+
+    // /api/confirm needs a same-origin Origin header, the session and its CSRF token.
+    let no_origin = Request::builder()
+        .method("POST")
+        .uri("/api/confirm")
+        .header(header::HOST, "router.lan")
+        .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+        .header("X-CSRF-Token", &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"confirm_id": id}).to_string()))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(no_origin).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let null_origin = Request::builder()
+        .method("POST")
+        .uri("/api/confirm")
+        .header(header::HOST, "router.lan")
+        .header(header::ORIGIN, "null")
+        .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+        .header("X-CSRF-Token", &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"confirm_id": id}).to_string()))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(null_origin).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let bad_csrf = app
+        .clone()
+        .oneshot(post(
+            "/api/confirm",
+            &cookie,
+            "not-the-token",
+            json!({"confirm_id": id}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+    let malformed = app
+        .clone()
+        .oneshot(post(
+            "/api/confirm",
+            &cookie,
+            &csrf,
+            json!({"confirm_id": "../x"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let unknown = app
+        .clone()
+        .oneshot(post(
+            "/api/confirm",
+            &cookie,
+            &csrf,
+            json!({"confirm_id": "00112233445566778899aabbccddeeff"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+    // Approve and repeat with the id: runs exactly once.
+    let approve = app
+        .clone()
+        .oneshot(post(
+            "/api/confirm",
+            &cookie,
+            &csrf,
+            json!({"confirm_id": id}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(approve.status(), StatusCode::OK);
+    assert_eq!(body_json(approve).await, json!({"ok": true}));
+
+    let mut confirmed = reboot.clone();
+    confirmed["confirm_id"] = json!(id);
+    let done = app
+        .clone()
+        .oneshot(post(rpc_uri, &cookie, &csrf, confirmed.clone()))
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::OK);
+    assert_eq!(env.count("system.reboot"), 1);
+
+    let replay = app
+        .clone()
+        .oneshot(post(rpc_uri, &cookie, &csrf, confirmed))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(env.count("system.reboot"), 1);
+    let _ = (&env.dest, &env.access);
+}
+
+/// MED-03: the Origin check compares scheme, host and effective port.
+#[tokio::test]
+async fn med03_origin_check_includes_scheme_and_port() {
+    let env = setup("m03");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    let call = |origin: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/app/luci-app-demo/rpc")
+            .header(header::HOST, "router.lan:8443")
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .header("X-CSRF-Token", &csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"object": "luci.demo", "method": "status", "params": {}}).to_string(),
+            ))
+            .unwrap()
+    };
+
+    for foreign in [
+        "https://router.lan",
+        "https://router.lan:4443",
+        "http://router.lan:8080",
+        "http://router.lan:8443",
+        "https://evil.example",
+        "null",
+    ] {
+        let resp = app.clone().oneshot(call(foreign)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{foreign}");
+    }
+    assert_eq!(env.count("luci.demo.status"), 0);
+
+    let resp = app
+        .clone()
+        .oneshot(call("https://router.lan:8443"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(env.count("luci.demo.status"), 1);
+}

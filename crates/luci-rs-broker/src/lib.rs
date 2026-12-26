@@ -10,6 +10,8 @@
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+pub mod cmdline;
+pub mod confirm;
 pub mod fs_safe;
 pub mod peercred;
 pub mod protocol;

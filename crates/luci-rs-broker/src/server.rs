@@ -1,5 +1,7 @@
 //! Async Unix-socket broker server and request dispatcher.
 
+use crate::cmdline::{display_command_line, is_pipe_operator, split_command_line};
+use crate::confirm::{request_digest, ConfirmOutcome, ConfirmStore};
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, open_regular_nofollow,
     read_regular_chunk_locked, run_bounded_command, SafeFsError, DEFAULT_MAX_BACKUP_ENTRIES,
@@ -43,6 +45,9 @@ const MAX_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS: usize = 8;
 const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
+/// ACL group that stock LuCI requires for the Custom Commands pages.
+const COMMANDS_ACL_GROUP: &str = "luci-app-commands";
+const MAX_COMMAND_ARGS: usize = 256;
 
 #[derive(Debug)]
 struct StagedUpload {
@@ -82,6 +87,7 @@ pub struct BrokerEngine<T: UbusTransport> {
     sessions: Mutex<SessionStore>,
     limiter: Mutex<RateLimiter>,
     uploads: Mutex<UploadRegistry>,
+    confirms: Mutex<ConfirmStore>,
     firewall: RwLock<CapabilityFirewall>,
     /// Allowed root-owned staging directory for uploads and `InspectBackup`.
     staging_dir: PathBuf,
@@ -101,6 +107,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             sessions: Mutex::new(SessionStore::default()),
             limiter: Mutex::new(RateLimiter::default()),
             uploads: Mutex::new(UploadRegistry::default()),
+            confirms: Mutex::new(ConfirmStore::default()),
             firewall: RwLock::new(firewall),
             staging_dir: staging_dir.into(),
             staging_expected_uid,
@@ -167,7 +174,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 object,
                 method,
                 params,
-                shell_confirmed,
+                confirm_id,
             } => {
                 self.handle_app_rpc(
                     &cookie,
@@ -176,9 +183,17 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     &object,
                     &method,
                     params,
-                    shell_confirmed,
+                    confirm_id.as_deref(),
                 )
                 .await
+            }
+            BrokerRequest::ApproveConfirm {
+                cookie,
+                csrf,
+                confirm_id,
+            } => {
+                self.handle_approve_confirm(&cookie, &csrf, &confirm_id)
+                    .await
             }
             BrokerRequest::UciPending { cookie } => self.handle_uci_pending(&cookie).await,
             BrokerRequest::CgiExec {
@@ -239,10 +254,17 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 app_id,
                 dest_path,
                 mode,
-                shell_confirmed,
+                confirm_id,
             } => {
-                self.handle_upload_begin(&cookie, &csrf, &app_id, &dest_path, mode, shell_confirmed)
-                    .await
+                self.handle_upload_begin(
+                    &cookie,
+                    &csrf,
+                    &app_id,
+                    &dest_path,
+                    mode,
+                    confirm_id.as_deref(),
+                )
+                .await
             }
             BrokerRequest::UploadChunk {
                 cookie,
@@ -275,14 +297,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 csrf,
                 section_id,
                 extra_args,
-                shell_confirmed,
+                confirm_id,
             } => {
                 self.handle_run_configured_command(
                     &cookie,
                     &csrf,
                     &section_id,
                     &extra_args,
-                    shell_confirmed,
+                    confirm_id.as_deref(),
                 )
                 .await
             }
@@ -297,7 +319,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 https_port,
                 http_port,
                 redirect_https,
-                shell_confirmed,
+                confirm_id,
             } => {
                 self.handle_set_server_mode(
                     &cookie,
@@ -306,10 +328,74 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     https_port,
                     http_port,
                     redirect_https,
-                    shell_confirmed,
+                    confirm_id.as_deref(),
                 )
                 .await
             }
+        }
+    }
+
+    /// Enforces a broker-held confirmation for a high-risk request.
+    ///
+    /// Returns `None` when an approved confirmation for exactly this request
+    /// (`description`) was presented; it is consumed. Otherwise returns the
+    /// response to send: 428 with a new pending `confirm_id`, or 403 when the
+    /// presented confirmation was approved for a different request.
+    async fn confirmation_gate(
+        &self,
+        cookie: &str,
+        presented: Option<&str>,
+        description: &Value,
+        message: &str,
+    ) -> Option<BrokerResponse> {
+        let presented = presented.filter(|id| {
+            !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        let digest = request_digest(description);
+        let outcome = {
+            let mut store = self.confirms.lock().await;
+            store.check(cookie, digest, presented, Instant::now(), || {
+                // 128 bits of the 256-bit CSPRNG value.
+                random_hex_256().map(|mut id| {
+                    id.truncate(32);
+                    id
+                })
+            })
+        };
+        match outcome {
+            Ok(ConfirmOutcome::Confirmed) => None,
+            Ok(ConfirmOutcome::Required(id)) => Some(BrokerResponse::confirm_required(message, id)),
+            Ok(ConfirmOutcome::Mismatch) => Some(BrokerResponse::err(
+                403,
+                "confirmation does not match this request",
+            )),
+            Err(e) => Some(BrokerResponse::err(
+                500,
+                format!("confirmation id allocation failed: {e}"),
+            )),
+        }
+    }
+
+    /// Approves a pending confirmation of the caller's own session. The
+    /// gateway exposes this only to the Trusted Shell; the sandbox bridge has
+    /// no message that reaches it.
+    async fn handle_approve_confirm(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        confirm_id: &str,
+    ) -> BrokerResponse {
+        if let Err(resp) = self.lookup_authed_csrf(cookie, csrf).await {
+            return *resp;
+        }
+        let approved = {
+            let mut store = self.confirms.lock().await;
+            store.approve(cookie, confirm_id, Instant::now())
+        };
+        if approved {
+            BrokerResponse::ok(json!({"approved": true}))
+        } else {
+            BrokerResponse::err(404, "confirmation not found or expired")
         }
     }
 
@@ -400,17 +486,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
         https_port_opt: Option<u16>,
         http_port_opt: Option<u16>,
         redirect_https_opt: Option<bool>,
-        shell_confirmed: bool,
+        confirm_id: Option<&str>,
     ) -> BrokerResponse {
         let sess = match self.lookup_authed_csrf(cookie, csrf).await {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        if !shell_confirmed {
-            return BrokerResponse::confirm_required(
-                "changing the WebUI listening port requires confirmation in the main shell",
-            );
-        }
 
         // Verify operator rpcd ACL (must hold `luci-rs-admin` / superuser write rights).
         for (scope, obj, func) in [
@@ -435,6 +516,24 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
         if !target_coexist && target_redirect && target_https_port == target_http_port {
             return BrokerResponse::err(400, "https_port and http_port must differ");
+        }
+
+        if let Some(resp) = self
+            .confirmation_gate(
+                cookie,
+                confirm_id,
+                &json!([
+                    "server-mode",
+                    replace_luci,
+                    https_port_opt,
+                    http_port_opt,
+                    redirect_https_opt
+                ]),
+                "changing the WebUI listening port requires confirmation in the main shell",
+            )
+            .await
+        {
+            return resp;
         }
 
         if self
@@ -796,6 +895,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if let Some(sid) = sid {
             rpcd_destroy(&self.ubus, &sid).await;
         }
+        self.confirms.lock().await.drop_session(cookie);
         BrokerResponse::ok(json!({"logged_out": true}))
     }
 
@@ -953,7 +1053,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         object: &str,
         method: &str,
         mut params: Map<String, Value>,
-        shell_confirmed: bool,
+        confirm_id: Option<&str>,
     ) -> BrokerResponse {
         let sess = match self.lookup_authed_csrf(cookie, csrf).await {
             Ok(s) => s,
@@ -1027,14 +1127,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        // 2. Enforce out-of-iframe Trusted Shell confirmation on high-risk actions.
-        if !shell_confirmed && checks.iter().any(requires_shell_confirm) {
-            return BrokerResponse::confirm_required(
-                "this privileged action requires confirmation in the main shell",
-            );
-        }
-
-        // 3. Independently verify every check against the operator's `rpcd` session ACL.
+        // 2. Independently verify every check against the operator's `rpcd` session ACL.
         for check in &checks {
             let (scope, obj, func) = rpcd_access_triple(check);
             match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, &obj, &func).await {
@@ -1045,6 +1138,23 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Err(_) => {
                     return BrokerResponse::err(503, "rpcd authorization check failed");
                 }
+            }
+        }
+
+        // 3. High-risk actions need a broker-held confirmation that the Trusted
+        //    Shell approved for exactly this request (never a caller-set flag).
+        if checks.iter().any(requires_shell_confirm) {
+            let description = json!(["rpc", app_id, object, method, Value::Object(params.clone())]);
+            if let Some(resp) = self
+                .confirmation_gate(
+                    cookie,
+                    confirm_id,
+                    &description,
+                    "this privileged action requires confirmation in the main shell",
+                )
+                .await
+            {
+                return resp;
             }
         }
 
@@ -1406,7 +1516,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         app_id: &str,
         raw_dest: &str,
         mode: Option<u32>,
-        shell_confirmed: bool,
+        confirm_id: Option<&str>,
     ) -> BrokerResponse {
         let sess = match self.lookup_authed_csrf(cookie, csrf).await {
             Ok(s) => s,
@@ -1432,11 +1542,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 }
             }
         }
-        if !shell_confirmed && checks.iter().any(requires_shell_confirm) {
-            return BrokerResponse::confirm_required(
-                "overwriting this sensitive file requires confirmation in the main shell",
-            );
-        }
         for (scope, obj, func) in [
             ("cgi-io", "upload", "write"),
             ("file", canonical.as_str(), "write"),
@@ -1447,6 +1552,19 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     return BrokerResponse::err(403, format!("rpcd denied {scope}:{obj}.{func}"));
                 }
                 Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+        if checks.iter().any(requires_shell_confirm) {
+            if let Some(resp) = self
+                .confirmation_gate(
+                    cookie,
+                    confirm_id,
+                    &json!(["upload", app_id, canonical, mode]),
+                    "overwriting this sensitive file requires confirmation in the main shell",
+                )
+                .await
+            {
+                return resp;
             }
         }
 
@@ -1770,7 +1888,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         csrf: &str,
         section_id: &str,
         extra_args: &str,
-        shell_confirmed: bool,
+        confirm_id: Option<&str>,
     ) -> BrokerResponse {
         let sess = match self.lookup_authed_csrf(cookie, csrf).await {
             Ok(s) => s,
@@ -1790,13 +1908,19 @@ impl<T: UbusTransport> BrokerEngine<T> {
         {
             return BrokerResponse::err(400, "invalid characters in command arguments");
         }
-        if !shell_confirmed {
-            return BrokerResponse::confirm_required(
-                "executing a custom router command requires confirmation in the main shell",
-            );
-        }
-        // Require write-level ACL on `uci:luci` (matches `luci-app-commands` admin grant).
-        match rpcd_access(&self.ubus, &sess.rpcd_sid, "uci", "luci", "write").await {
+        // Stock LuCI gates the Custom Commands pages on the `luci-app-commands`
+        // ACL group (menu `depends.acl`). rpcd exposes group membership through
+        // the `access-group` meta scope. A grant on UCI `luci` alone (which the
+        // language/theme settings group also carries) is not enough.
+        match rpcd_access(
+            &self.ubus,
+            &sess.rpcd_sid,
+            "access-group",
+            COMMANDS_ACL_GROUP,
+            "read",
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => return BrokerResponse::err(403, "rpcd denied custom command execution"),
             Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
@@ -1833,26 +1957,60 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::err(403, "custom arguments are disabled for this command");
         }
 
-        let full_cmd = if extra.is_empty() {
-            cmd_template.to_owned()
-        } else {
-            format!("{cmd_template} {extra}")
-        };
-        let sh_args = vec!["-c".to_owned(), full_cmd.clone()];
+        // No shell: split the template and the extra arguments into words with
+        // the quoting rules of the stock controller and execute the argument
+        // vector directly. Shell metacharacters are plain argument characters.
+        if cmd_template.bytes().any(|b| b == 0) {
+            return BrokerResponse::err(400, "command definition contains NUL");
+        }
+        let mut argv = split_command_line(cmd_template);
+        if argv.is_empty() {
+            return BrokerResponse::err(400, "command definition is empty");
+        }
+        if argv.iter().any(|w| is_pipe_operator(w)) {
+            return BrokerResponse::err(
+                400,
+                "shell pipelines are not supported in command definitions; \
+                 put the pipeline into a script and configure the script",
+            );
+        }
+        argv.extend(split_command_line(extra));
+        if argv.len() > MAX_COMMAND_ARGS {
+            return BrokerResponse::err(400, "too many command arguments");
+        }
+        // The confirmation covers the configured command as it is right now and
+        // the exact arguments: a template edited after the approval invalidates it.
+        if let Some(resp) = self
+            .confirmation_gate(
+                cookie,
+                confirm_id,
+                &json!(["command", section_id, cmd_template, extra]),
+                "executing a custom router command requires confirmation in the main shell",
+            )
+            .await
+        {
+            return resp;
+        }
+
+        let shown = display_command_line(&argv);
+        let program = argv.remove(0);
         match run_bounded_command(
-            "/bin/sh",
-            &sh_args,
+            &program,
+            &argv,
             Duration::from_secs(30),
             DEFAULT_MAX_EXEC_OUTPUT,
         )
         .await
         {
             Ok(out) => BrokerResponse::ok(json!({
-                "command": full_cmd,
+                "command": shown,
                 "exitcode": out.code.unwrap_or(-1),
                 "stdout": String::from_utf8_lossy(&out.stdout),
                 "stderr": String::from_utf8_lossy(&out.stderr),
             })),
+            Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                BrokerResponse::err(404, format!("command not found: {program}"))
+            }
             Err(e) => BrokerResponse::err(500, e.to_string()),
         }
     }
@@ -2089,6 +2247,29 @@ mod tests {
         (eng, log)
     }
 
+    /// Sends `unconfirmed`, expects 428 and approves the returned confirmation
+    /// the way the Trusted Shell does.
+    async fn approved_confirm_id(
+        eng: &BrokerEngine<FakeUbus>,
+        cookie: &str,
+        csrf: &str,
+        unconfirmed: BrokerRequest,
+    ) -> String {
+        let first = eng.handle(unconfirmed).await;
+        assert_eq!(first.status, 428, "{first:?}");
+        assert!(first.requires_confirm);
+        let id = first.confirm_id.expect("confirm_id");
+        let approve = eng
+            .handle(BrokerRequest::ApproveConfirm {
+                cookie: cookie.to_owned(),
+                csrf: csrf.to_owned(),
+                confirm_id: id.clone(),
+            })
+            .await;
+        assert!(approve.ok, "{approve:?}");
+        id
+    }
+
     #[tokio::test]
     async fn end_to_end_login_capability_firewall_sid_injection_and_logout() {
         let (eng, log) = make_engine();
@@ -2117,7 +2298,7 @@ mod tests {
                 object: "luci.kea".into(),
                 method: "getStatus".into(),
                 params: Map::new(),
-                shell_confirmed: false,
+                confirm_id: None,
             })
             .await;
         assert!(rpc.ok, "{rpc:?}");
@@ -2144,7 +2325,7 @@ mod tests {
                     .as_object()
                     .cloned()
                     .unwrap(),
-                shell_confirmed: false,
+                confirm_id: None,
             })
             .await;
         assert!(!denied.ok);
@@ -2286,7 +2467,7 @@ mod tests {
                 app_id: "luci-app-tcpdump".into(),
                 dest_path: upload_dest.display().to_string(),
                 mode: Some(0o4755), // SUID + exec must be stripped to 0o644!
-                shell_confirmed: false,
+                confirm_id: None,
             })
             .await;
         assert!(begin.ok, "{begin:?}");
@@ -2322,7 +2503,7 @@ mod tests {
             & 0o7777;
         assert_eq!(perm_bits, 0o644);
 
-        // Upload to sensitive /etc/shadow without shell_confirmed requires confirmation (428)
+        // Upload to sensitive /etc/shadow requires a broker-held confirmation (428)
         let sensitive = eng
             .handle(BrokerRequest::UploadBegin {
                 cookie: cookie.clone(),
@@ -2330,12 +2511,13 @@ mod tests {
                 app_id: "luci-app-tcpdump".into(),
                 dest_path: "/etc/shadow".into(),
                 mode: None,
-                shell_confirmed: false,
+                confirm_id: None,
             })
             .await;
         assert!(!sensitive.ok);
         assert_eq!(sensitive.status, 428);
         assert!(sensitive.requires_confirm);
+        assert!(sensitive.confirm_id.is_some());
 
         // 3. AuthorizeWs allows luci-app-ttyd and blocks non-WS apps
         let ws_ok = eng
@@ -2400,13 +2582,16 @@ mod tests {
                 https_port: Some(443),
                 http_port: Some(80),
                 redirect_https: Some(true),
-                shell_confirmed: false,
+                confirm_id: None,
             })
             .await;
         assert!(!srv_unconfirmed.ok);
         assert_eq!(srv_unconfirmed.status, 428);
         assert!(srv_unconfirmed.requires_confirm);
 
+        assert!(srv_unconfirmed.confirm_id.is_some());
+
+        // Invalid port combinations are rejected before any confirmation is created.
         let srv_bad_port = eng
             .handle(BrokerRequest::SetServerMode {
                 cookie: cookie.clone(),
@@ -2415,39 +2600,43 @@ mod tests {
                 https_port: Some(80),
                 http_port: Some(80),
                 redirect_https: Some(true),
-                shell_confirmed: true,
+                confirm_id: None,
             })
             .await;
         assert!(!srv_bad_port.ok);
         assert_eq!(srv_bad_port.status, 400);
 
-        let srv_takeover = eng
-            .handle(BrokerRequest::SetServerMode {
-                cookie: cookie.clone(),
-                csrf: csrf.clone(),
-                replace_luci: true,
-                https_port: Some(443),
-                http_port: Some(80),
-                redirect_https: Some(true),
-                shell_confirmed: true,
-            })
-            .await;
+        let takeover = |confirm_id: Option<String>| BrokerRequest::SetServerMode {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            replace_luci: true,
+            https_port: Some(443),
+            http_port: Some(80),
+            redirect_https: Some(true),
+            confirm_id,
+        };
+        let id = approved_confirm_id(&eng, &cookie, &csrf, takeover(None)).await;
+        let srv_takeover = eng.handle(takeover(Some(id.clone()))).await;
         assert!(srv_takeover.ok, "{srv_takeover:?}");
         let res = srv_takeover.result.expect("takeover");
         assert_eq!(res["coexist"], json!(false));
         assert_eq!(res["https_port"], json!(443));
 
-        let srv_restore = eng
-            .handle(BrokerRequest::SetServerMode {
-                cookie,
-                csrf,
-                replace_luci: false,
-                https_port: Some(8443),
-                http_port: Some(80),
-                redirect_https: Some(true),
-                shell_confirmed: true,
-            })
-            .await;
+        // The confirmation was consumed: replaying it asks again.
+        let replay = eng.handle(takeover(Some(id))).await;
+        assert_eq!(replay.status, 428);
+
+        let restore = |confirm_id: Option<String>| BrokerRequest::SetServerMode {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            replace_luci: false,
+            https_port: Some(8443),
+            http_port: Some(80),
+            redirect_https: Some(true),
+            confirm_id,
+        };
+        let id = approved_confirm_id(&eng, &cookie, &csrf, restore(None)).await;
+        let srv_restore = eng.handle(restore(Some(id))).await;
         assert!(srv_restore.ok, "{srv_restore:?}");
         let res2 = srv_restore.result.expect("restore");
         assert_eq!(res2["coexist"], json!(true));

@@ -48,9 +48,17 @@ pub enum BrokerRequest {
         method: String,
         #[serde(default)]
         params: Map<String, Value>,
-        /// Set to `true` ONLY by Trusted Shell after out-of-iframe user confirmation.
+        /// Identifier of a broker-held confirmation that the Trusted Shell has
+        /// approved for exactly this request (see `ApproveConfirm`).
         #[serde(default)]
-        shell_confirmed: bool,
+        confirm_id: Option<String>,
+    },
+    /// Approves a pending confirmation of the caller's session. Issued only by
+    /// the Trusted Shell after the operator confirmed outside any sandbox.
+    ApproveConfirm {
+        cookie: String,
+        csrf: String,
+        confirm_id: String,
     },
     UciPending {
         cookie: String,
@@ -98,7 +106,7 @@ pub enum BrokerRequest {
         #[serde(default)]
         mode: Option<u32>,
         #[serde(default)]
-        shell_confirmed: bool,
+        confirm_id: Option<String>,
     },
     UploadChunk {
         cookie: String,
@@ -125,8 +133,8 @@ pub enum BrokerRequest {
         ha_role_accent: bool,
     },
     /// Executes a UCI-configured custom command (`luci.@command[section_id]`)
-    /// directly on the broker after verifying `luci-app-commands` ACL and
-    /// Trusted Shell confirmation (replaces legacy `commands.ut` + `commands.uc`).
+    /// directly on the broker after verifying the `luci-app-commands` ACL group
+    /// and a broker-held confirmation (replaces legacy `commands.ut` + `commands.uc`).
     RunConfiguredCommand {
         cookie: String,
         csrf: String,
@@ -134,7 +142,7 @@ pub enum BrokerRequest {
         #[serde(default)]
         extra_args: String,
         #[serde(default)]
-        shell_confirmed: bool,
+        confirm_id: Option<String>,
     },
     /// Evaluates the `depends` of the broker's own `menu.d` index for a session:
     /// `fs` on the real root filesystem (outside the gateway's `ujail`), `uci`
@@ -162,14 +170,14 @@ pub enum BrokerRequest {
         #[serde(default)]
         redirect_https: Option<bool>,
         #[serde(default)]
-        shell_confirmed: bool,
+        confirm_id: Option<String>,
     },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrokerResponse {
     pub ok: bool,
-    /// HTTP-equivalent status code (200, 400, 401, 403, 404, 429, 500, 502, 503).
+    /// HTTP-equivalent status code (200, 400, 401, 403, 404, 428, 429, 500, 502, 503).
     pub status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -177,6 +185,10 @@ pub struct BrokerResponse {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub requires_confirm: bool,
+    /// Set together with `requires_confirm`: the pending confirmation that the
+    /// Trusted Shell may approve and then present with the repeated request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_violation: Option<Violation>,
 }
@@ -193,6 +205,7 @@ impl BrokerResponse {
             result: Some(result),
             error: None,
             requires_confirm: false,
+            confirm_id: None,
             audit_violation: None,
         }
     }
@@ -204,6 +217,7 @@ impl BrokerResponse {
             result: Some(result),
             error: None,
             requires_confirm: false,
+            confirm_id: None,
             audit_violation: Some(violation),
         }
     }
@@ -215,17 +229,19 @@ impl BrokerResponse {
             result: None,
             error: Some(msg.into()),
             requires_confirm: false,
+            confirm_id: None,
             audit_violation: None,
         }
     }
 
-    pub fn confirm_required(msg: impl Into<String>) -> Self {
+    pub fn confirm_required(msg: impl Into<String>, confirm_id: String) -> Self {
         Self {
             ok: false,
             status: 428, // Precondition Required
             result: None,
             error: Some(msg.into()),
             requires_confirm: true,
+            confirm_id: Some(confirm_id),
             audit_violation: None,
         }
     }
@@ -238,6 +254,7 @@ impl BrokerResponse {
             result: None,
             error: Some(msg),
             requires_confirm: false,
+            confirm_id: None,
             audit_violation: Some(violation),
         }
     }
