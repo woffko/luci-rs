@@ -67,7 +67,10 @@ impl<B: BrokerClient> AppState<B> {
         let (acls, _acl_errs) = AclSet::load_dir(&config.acl_dir);
         let (mut menu, _errs) = MenuIndex::load_dir(&config.menu_dir);
         menu.register_builtin_native_modules(&acls);
-        let (plugins, _p_errs) = PluginRegistry::load_dir(&config.plugins_dir);
+        let (plugins, _p_errs) = PluginRegistry::load_dir_with_socket_root(
+            &config.plugins_dir,
+            &config.plugin_socket_root,
+        );
         plugins.apply_to_menu(&mut menu);
         let languages = discover_languages(&config.lmo_dir);
         let search = SearchIndex::build(&menu, &config.www_root);
@@ -92,7 +95,10 @@ impl<B: BrokerClient> AppState<B> {
         let (acls, _acl_errs) = AclSet::load_dir(&self.config.acl_dir);
         let (mut menu, _errs) = MenuIndex::load_dir(&self.config.menu_dir);
         menu.register_builtin_native_modules(&acls);
-        let (plugins, _p_errs) = PluginRegistry::load_dir(&self.config.plugins_dir);
+        let (plugins, _p_errs) = PluginRegistry::load_dir_with_socket_root(
+            &self.config.plugins_dir,
+            &self.config.plugin_socket_root,
+        );
         plugins.apply_to_menu(&mut menu);
         let langs = discover_languages(&self.config.lmo_dir);
         let search = SearchIndex::build(&menu, &self.config.www_root);
@@ -1814,20 +1820,20 @@ async fn api_plugin_action<B: BrokerClient>(
         );
     };
 
-    // Verify session + CSRF through broker before touching any external plugin socket.
+    // Authorize through the broker before touching any external plugin socket:
+    // session, CSRF token, and every ACL group the plugin requires. A plugin
+    // that lists no group is bound to the group named by its `app_id`.
+    let required_acl = if manifest.required_acl.is_empty() {
+        vec![manifest.app_id.clone()]
+    } else {
+        manifest.required_acl.clone()
+    };
     let auth = match state
         .broker
-        .send(BrokerRequest::AppRpc {
-            cookie: cookie.clone(),
+        .send(BrokerRequest::AuthorizePlugin {
+            cookie,
             csrf,
-            app_id: manifest.app_id.clone(),
-            object: "session".into(),
-            method: "access".into(),
-            params: json!({"scope": "uci", "object": "luci", "function": "read"})
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-            confirm_id: None,
+            required_acl,
         })
         .await
     {
@@ -1837,27 +1843,31 @@ async fn api_plugin_action<B: BrokerClient>(
     if !auth.ok {
         return broker_json_response(auth);
     }
-    let sess_info = state
-        .broker
-        .send(BrokerRequest::SessionInfo {
-            cookie,
-            touch: true,
-        })
-        .await
-        .ok();
-    let username = sess_info
-        .and_then(|s| s.result)
-        .and_then(|v| v.get("username").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| "unknown".into());
+    let Some(username) = auth
+        .result
+        .as_ref()
+        .and_then(|v| v.get("username"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return api_error(StatusCode::BAD_GATEWAY, "broker returned no operator name");
+    };
+    let readonly = auth
+        .result
+        .as_ref()
+        .and_then(|v| v.get("write"))
+        .and_then(Value::as_bool)
+        != Some(true);
 
     // Pass full request JSON in body over Unix socket (never in HTTP headers!).
     let req_wire = SocketPluginRequest {
         plugin_id: manifest.id,
         action: body.action,
         username,
+        readonly,
         payload: body.payload,
     };
-    match call_socket_plugin(&socket_path, &req_wire).await {
+    match call_socket_plugin(&state.config.plugin_socket_root, &socket_path, &req_wire).await {
         Ok(resp) => {
             let status = if resp.ok {
                 StatusCode::OK
@@ -1871,6 +1881,7 @@ async fn api_plugin_action<B: BrokerClient>(
 }
 
 async fn call_socket_plugin(
+    socket_root: &std::path::Path,
     socket_path: &str,
     req: &SocketPluginRequest,
 ) -> Result<SocketPluginResponse, String> {
@@ -1878,6 +1889,10 @@ async fn call_socket_plugin(
     use tokio::net::UnixStream;
 
     const MAX_PLUGIN_RESP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
+                                                          // Connect only to a socket that, with links resolved, lies below the
+                                                          // plugin socket root.
+    let socket_path = luci_rs_plugin_sdk::resolve_socket_path(socket_root, socket_path)
+        .map_err(|e| e.to_string())?;
     let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     line.push(b'\n');
 

@@ -345,3 +345,43 @@ async fn high03_confirmation_is_broker_held_bound_and_single_use() {
     assert_eq!(reboots(&calls), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// MED-04: plugin authorization is a dedicated request that fails with a
+/// real status when the session lacks a required ACL group.
+#[tokio::test]
+async fn med04_authorize_plugin_fails_closed() {
+    fn demo_read_only(scope: &str, object: &str, func: &str) -> bool {
+        scope == "access-group" && object == "luci-app-demo" && func == "read"
+    }
+    let (eng, _, dir) = engine("m04", demo_read_only, "true");
+    let (cookie, csrf) = login(&eng).await;
+    let authorize = |groups: &[&str], csrf: &str| BrokerRequest::AuthorizePlugin {
+        cookie: cookie.clone(),
+        csrf: csrf.to_owned(),
+        required_acl: groups.iter().map(|g| (*g).to_owned()).collect(),
+    };
+
+    let ok = eng.handle(authorize(&["luci-app-demo"], &csrf)).await;
+    assert!(ok.ok, "{ok:?}");
+    let res = ok.result.unwrap();
+    assert_eq!(res["username"], json!("operator"));
+    assert_eq!(res["write"], json!(false));
+
+    for (groups, status) in [
+        (&["luci-app-demo", "luci-app-other"][..], 403),
+        (&["luci-app-other"][..], 403),
+        (&[][..], 403),
+        (&["../etc"][..], 400),
+    ] {
+        let r = eng.handle(authorize(groups, &csrf)).await;
+        assert!(!r.ok);
+        assert_eq!(r.status, status, "{groups:?}: {r:?}");
+    }
+    assert_eq!(
+        eng.handle(authorize(&["luci-app-demo"], "bad"))
+            .await
+            .status,
+        403
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -25,6 +25,8 @@ pub struct GatewayConfig {
     pub acl_dir: PathBuf,
     pub lmo_dir: PathBuf,
     pub plugins_dir: PathBuf,
+    /// Directory that the sockets of external plugins must live in.
+    pub plugin_socket_root: PathBuf,
     pub tls_cert: PathBuf,
     pub tls_key: PathBuf,
     pub ttyd_upstream: String,
@@ -49,6 +51,7 @@ impl Default for GatewayConfig {
             acl_dir: PathBuf::from(DEFAULT_ACL_DIR),
             lmo_dir: PathBuf::from(DEFAULT_LMO_DIR),
             plugins_dir: PathBuf::from(DEFAULT_PLUGINS_DIR),
+            plugin_socket_root: PathBuf::from(luci_rs_plugin_sdk::PLUGIN_SOCKET_ROOT),
             tls_cert: PathBuf::from(DEFAULT_TLS_CERT),
             tls_key: PathBuf::from(DEFAULT_TLS_KEY),
             ttyd_upstream: DEFAULT_TTYD_UPSTREAM.to_owned(),

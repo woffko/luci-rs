@@ -112,6 +112,20 @@ fn setup(tag: &str) -> Env {
         fs::create_dir_all(d).unwrap();
     }
     let dest = dir.join("uploaded.bin");
+    // Kept short: Unix socket paths are limited to about 100 bytes.
+    let sock_root = dir.join("s");
+    fs::create_dir_all(&sock_root).unwrap();
+    fs::write(
+        plug_dir.join("native-demo.json"),
+        format!(
+            r#"{{ "id": "native-demo", "title": "Demo plugin",
+                 "route": "admin/services/demo-plugin", "app_id": "luci-app-demo",
+                 "required_acl": ["luci-app-demo", "luci-app-extra"],
+                 "kind": {{ "type": "socket", "socket_path": "{}" }} }}"#,
+            sock_root.join("d.sock").display()
+        ),
+    )
+    .unwrap();
     fs::write(
         menu_dir.join("luci-app-demo.json"),
         r#"{ "admin/services/demo": { "title": "Demo",
@@ -152,6 +166,7 @@ fn setup(tag: &str) -> Env {
         acl_dir,
         lmo_dir,
         plugins_dir: plug_dir,
+        plugin_socket_root: sock_root,
         allowed_hosts: vec!["router.lan".into(), "127.0.0.1".into()],
         secure_cookies: true,
         redirect_http_to_https: false,
@@ -525,4 +540,118 @@ async fn med05_broken_or_malformed_uploads_are_never_committed() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(fs::read(&env.dest).unwrap(), b"NEW-CONTENT");
     assert!(staged_files(&env).is_empty());
+}
+
+/// MED-04: a socket-plugin action is authorized by the broker against every
+/// ACL group the plugin requires, and a denial is a failure status. The plugin
+/// socket is not contacted for a denied session.
+#[tokio::test]
+async fn med04_plugin_action_requires_every_acl_group() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let env = setup("m04");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+
+    // A plugin that echoes what the gateway sent.
+    let listener = tokio::net::UnixListener::bind(env.dir.join("s").join("d.sock")).unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&connections);
+    let plugin = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.is_err() {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            let resp = json!({"ok": true, "result": {"seen": req}}).to_string() + "\n";
+            let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let action = || {
+        post(
+            "/api/plugins/native-demo/action",
+            &cookie,
+            &csrf,
+            json!({"action": "status", "payload": {"x": 1}}),
+        )
+    };
+    let set_access = |f: AccessFn| *env.access.lock().unwrap() = f;
+
+    // rpcd denies everything.
+    fn deny_all(_: &str, _: &str, _: &str) -> bool {
+        false
+    }
+    set_access(deny_all);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // The grant the old probe asked for is not an authorization.
+    fn only_uci_luci_read(scope: &str, object: &str, func: &str) -> bool {
+        scope == "uci" && object == "luci" && func == "read"
+    }
+    set_access(only_uci_luci_read);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // One of the two required groups is not enough.
+    fn only_demo_group(scope: &str, object: &str, _: &str) -> bool {
+        scope == "access-group" && object == "luci-app-demo"
+    }
+    set_access(only_demo_group);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // A wrong CSRF token fails even with full access.
+    set_access(allow_all);
+    let resp = app
+        .clone()
+        .oneshot(post(
+            "/api/plugins/native-demo/action",
+            &cookie,
+            "wrong",
+            json!({"action": "status"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "plugin was contacted"
+    );
+
+    // Both groups held for reading only: allowed, flagged read-only.
+    fn both_groups_read(scope: &str, object: &str, func: &str) -> bool {
+        scope == "access-group"
+            && matches!(object, "luci-app-demo" | "luci-app-extra")
+            && func == "read"
+    }
+    set_access(both_groups_read);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = body_json(resp).await["result"]["seen"].clone();
+    assert_eq!(seen["plugin_id"], json!("native-demo"));
+    assert_eq!(seen["action"], json!("status"));
+    assert_eq!(seen["username"], json!("root"));
+    assert_eq!(seen["readonly"], json!(true));
+    assert_eq!(seen["payload"], json!({"x": 1}));
+
+    // Both groups held for writing.
+    set_access(allow_all);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await["result"]["seen"]["readonly"],
+        json!(false)
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    plugin.abort();
 }

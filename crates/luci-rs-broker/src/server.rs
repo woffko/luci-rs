@@ -46,6 +46,7 @@ const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
 /// ACL group that stock LuCI requires for the Custom Commands pages.
 const COMMANDS_ACL_GROUP: &str = "luci-app-commands";
 const MAX_COMMAND_ARGS: usize = 256;
+const MAX_PLUGIN_ACL_GROUPS: usize = 16;
 
 #[derive(Debug)]
 struct StagedUpload {
@@ -184,6 +185,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     confirm_id.as_deref(),
                 )
                 .await
+            }
+            BrokerRequest::AuthorizePlugin {
+                cookie,
+                csrf,
+                required_acl,
+            } => {
+                self.handle_authorize_plugin(&cookie, &csrf, &required_acl)
+                    .await
             }
             BrokerRequest::ApproveConfirm {
                 cookie,
@@ -395,6 +404,58 @@ impl<T: UbusTransport> BrokerEngine<T> {
         } else {
             BrokerResponse::err(404, "confirmation not found or expired")
         }
+    }
+
+    /// Authorizes a socket-plugin action: the session must hold every ACL
+    /// group the plugin requires (membership as rpcd reports it through the
+    /// `access-group` scope). Fails closed: an empty list, a denied group or
+    /// an rpcd error is a failure status.
+    ///
+    /// The result tells whether all groups are also held for writing, so the
+    /// plugin can refuse state-changing actions to read-only operators.
+    async fn handle_authorize_plugin(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        required_acl: &[String],
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        if required_acl.is_empty() {
+            return BrokerResponse::err(403, "plugin declares no ACL group");
+        }
+        if required_acl.len() > MAX_PLUGIN_ACL_GROUPS {
+            return BrokerResponse::err(400, "too many ACL groups");
+        }
+        let mut write = true;
+        for group in required_acl {
+            let valid = !group.is_empty()
+                && group.len() <= 64
+                && group
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            if !valid {
+                return BrokerResponse::err(400, "invalid ACL group name");
+            }
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, "access-group", group, "read").await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return BrokerResponse::err(403, format!("rpcd denied ACL group {group}"));
+                }
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, "access-group", group, "write").await {
+                Ok(true) => {}
+                Ok(false) => write = false,
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+        BrokerResponse::ok(json!({
+            "username": sess.username,
+            "write": write,
+        }))
     }
 
     async fn read_server_mode_uci(&self, rpcd_sid: &str) -> (bool, u16, u16, bool) {
