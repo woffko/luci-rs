@@ -12,9 +12,12 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(45);
-/// Maximum NDJSON response line accepted from broker (512 KiB).
-const MAX_BROKER_RESPONSE_BYTES: usize = 512 * 1024;
+/// Longer than the broker's own request deadline (130 s), which in turn is
+/// longer than the longest command it runs (120 s).
+const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(140);
+/// Maximum NDJSON response line accepted from the broker. The broker caps
+/// command output at 16 MiB; JSON escaping adds to that.
+const MAX_BROKER_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum BrokerClientError {

@@ -34,7 +34,9 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{error, info, warn};
 
 const MAX_INFLIGHT_CONNS: usize = 32;
-const IPC_IO_TIMEOUT: Duration = Duration::from_secs(95);
+/// Deadline for one IPC request including its handling. Must exceed
+/// `MAX_EXEC_TIMEOUT_SECS`; the gateway waits a little longer still.
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(130);
 const RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_EXEC_TIMEOUT_SECS: u64 = 120;
 const MAX_CHUNK_BYTES: usize = 128 * 1024;
@@ -1068,12 +1070,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 return BrokerResponse::err(504, "ubus call timed out");
             }
             Err(luci_rs_ubus::UbusError::Status(se)) => {
-                let code = if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED {
-                    403
-                } else {
-                    502
-                };
-                return BrokerResponse::err(code, se.to_string());
+                // A ubus status code is the result of the call, not a
+                // transport failure: hand it to the page as LuCI's rpc layer
+                // expects it (`ubus_status`), e.g. 4 for a missing file.
+                if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED {
+                    return BrokerResponse::err(403, se.to_string());
+                }
+                let mut resp = BrokerResponse::err(200, format!("ubus status {}", se.code));
+                resp.result = Some(json!({ "ubus_status": se.code }));
+                return resp;
             }
             Err(e) => {
                 return BrokerResponse::err(502, e.to_string());

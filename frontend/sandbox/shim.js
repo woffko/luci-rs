@@ -177,6 +177,15 @@
     if (brokerReply && brokerReply.ok) {
       return { jsonrpc: "2.0", id, result: [0, brokerReply.result ?? {}] };
     }
+    // A ubus status code (4 = not found, 2 = invalid argument, ...) is the
+    // result of the call; LuCI's rpc layer expects it as `[code]`.
+    const ubusStatus =
+      brokerReply && brokerReply.result && Number.isInteger(brokerReply.result.ubus_status)
+        ? brokerReply.result.ubus_status
+        : (/^ubus status (\d+)$/.exec((brokerReply && brokerReply.error) || "") || [])[1];
+    if (ubusStatus !== undefined && Number(ubusStatus) > 0) {
+      return { jsonrpc: "2.0", id, result: [Number(ubusStatus)] };
+    }
     const st = (brokerReply && brokerReply.status) || 500;
     if (st === 401) {
       return { jsonrpc: "2.0", id, error: { code: -32002, message: "Access denied" } };
@@ -251,6 +260,39 @@
     };
   }
 
+  // Splits a cgi-exec command line into arguments with the rules of cgi-io's
+  // `parse_command()`: backslash escapes the next character, single and
+  // double quotes group, unquoted whitespace separates. `fs.exec_direct()`
+  // escapes whitespace inside arguments this way.
+  function splitCommandLine(cmd) {
+    const out = [];
+    let cur = "";
+    let has = false;
+    let quote = null;
+    for (let i = 0; i < cmd.length; i++) {
+      const ch = cmd[i];
+      if (ch === "\\" && i + 1 < cmd.length) {
+        cur += cmd[++i];
+        has = true;
+      } else if (quote) {
+        if (ch === quote) quote = null;
+        else cur += ch;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        has = true;
+      } else if (/\s/.test(ch)) {
+        if (has) out.push(cur);
+        cur = "";
+        has = false;
+      } else {
+        cur += ch;
+        has = true;
+      }
+    }
+    if (has) out.push(cur);
+    return out;
+  }
+
   async function handleBridgeHttp(method, url, body) {
     const cleanUrl = String(url || "");
     if (cleanUrl.includes("/ubus")) {
@@ -265,7 +307,7 @@
         const sp = new URLSearchParams(body);
         cmd = String(sp.get("command") || "").trim();
       }
-      const parts = cmd.split(/\s+/).filter(Boolean);
+      const parts = splitCommandLine(cmd);
       const res = await postBridge({ type: "cgi.exec", command: parts[0] || "", args: parts.slice(1) });
       return {
         status: res.ok ? 200 : (res.status || 500),

@@ -20,7 +20,11 @@ use tokio::process::Command;
 pub const SAFE_PATH_ENV: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 pub const DEFAULT_MAX_BACKUP_UNCOMPRESSED: u64 = 128 * 1024 * 1024; // 128 MiB
 pub const DEFAULT_MAX_BACKUP_ENTRIES: usize = 50_000;
-pub const DEFAULT_MAX_EXEC_OUTPUT: usize = 4 * 1024 * 1024; // 4 MiB
+/// Cap for the standard output of one command. Package lists of a full feed
+/// (`package-manager-call list-available`) are about 10 MiB.
+pub const DEFAULT_MAX_EXEC_OUTPUT: usize = 16 * 1024 * 1024;
+/// Part of the standard error kept from one command.
+pub const MAX_EXEC_STDERR: u64 = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum SafeFsError {
@@ -199,13 +203,21 @@ pub async fn run_bounded_command(
                 r.take((max_stdout as u64).saturating_add(1))
                     .read_to_end(&mut buf)
                     .await?;
+                // Over the cap: stop the command now. Waiting for it would
+                // only block on the full pipe until the deadline.
+                if buf.len() > max_stdout {
+                    kill_process_group(pgid);
+                }
             }
             Ok::<Vec<u8>, io::Error>(buf)
         };
         let err_fut = async {
             let mut buf = Vec::new();
             if let Some(ref mut r) = stderr_pipe {
-                r.take(64 * 1024).read_to_end(&mut buf).await?;
+                (&mut *r).take(MAX_EXEC_STDERR).read_to_end(&mut buf).await?;
+                // Keep the first part and discard the rest, so a chatty
+                // command never stalls on a full stderr pipe.
+                tokio::io::copy(r, &mut tokio::io::sink()).await?;
             }
             Ok::<Vec<u8>, io::Error>(buf)
         };

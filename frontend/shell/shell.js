@@ -1221,7 +1221,7 @@
           body: JSON.stringify({
             command: msg.command,
             args: msg.args || [],
-            timeout_secs: msg.timeout_secs || 30,
+            timeout_secs: msg.timeout_secs || 120,
           }),
         });
         reply({
