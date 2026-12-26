@@ -136,6 +136,16 @@ impl ConfirmStore {
         self.entries.retain(|_, p| p.cookie != cookie);
     }
 
+    /// Sessions that currently have confirmations.
+    pub fn session_cookies(&self) -> Vec<String> {
+        self.entries.values().map(|p| p.cookie.clone()).collect()
+    }
+
+    /// Keeps only the confirmations whose session `is_live` accepts.
+    pub fn retain_sessions(&mut self, is_live: impl Fn(&str) -> bool) {
+        self.entries.retain(|_, p| is_live(&p.cookie));
+    }
+
     pub fn prune(&mut self, now: Instant) {
         self.entries
             .retain(|_, p| now.saturating_duration_since(p.created) < CONFIRM_TTL);

@@ -541,3 +541,108 @@ async fn med10_server_mode_checks_ports_before_and_after() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// LOW-02: staged uploads do not outlive their session or a daemon restart.
+#[tokio::test]
+async fn low02_staged_uploads_are_swept() {
+    fn staged(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.join("staging"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+    let (eng, _, dir) = engine("l02", allow_all, "true");
+    let dest = dir.join("upload-target.bin");
+    let acl = format!(
+        r#"{{ "luci-app-demo": {{ "write": {{ "cgi-io": ["upload"],
+              "file": {{ "{}": ["write"] }} }} }} }}"#,
+        dest.display()
+    );
+    let mut acls = AclSet::default();
+    acls.merge_file(AclSet::parse_str("luci-app-demo", &acl).unwrap());
+    let mut menu = MenuIndex::default();
+    for e in MenuIndex::parse_str(
+        "luci-app-demo",
+        r#"{ "admin/services/demo": { "title": "Demo",
+              "action": { "type": "view", "path": "demo/overview" },
+              "depends": { "acl": ["luci-app-demo"] } } }"#,
+    )
+    .unwrap()
+    {
+        menu.insert(e);
+    }
+    eng.reload_firewall(CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing))
+        .await;
+
+    let begin = |cookie: &str, csrf: &str| BrokerRequest::UploadBegin {
+        cookie: cookie.to_owned(),
+        csrf: csrf.to_owned(),
+        app_id: "luci-app-demo".into(),
+        dest_path: dest.display().to_string(),
+        mode: None,
+        confirm_id: None,
+    };
+
+    // Left over from an earlier run, plus files that are not staged uploads.
+    let staging = dir.join("staging");
+    let stale = format!("upload-{}.part", "ab".repeat(32));
+    std::fs::write(staging.join(&stale), b"old").unwrap();
+    std::fs::write(staging.join("upload-short.part"), b"keep").unwrap();
+    std::fs::write(staging.join("backup.tar.gz"), b"keep").unwrap();
+    assert_eq!(eng.purge_stale_staging(), 1);
+    assert_eq!(staged(&dir), vec!["backup.tar.gz", "upload-short.part"]);
+
+    // Logout discards the session's staged upload at once.
+    let (cookie, csrf) = login(&eng).await;
+    let r = eng.handle(begin(&cookie, &csrf)).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(staged(&dir).len(), 3);
+    eng.handle(BrokerRequest::Logout {
+        cookie: cookie.clone(),
+    })
+    .await;
+    assert_eq!(staged(&dir).len(), 2, "{:?}", staged(&dir));
+
+    // A session that disappears otherwise (here: revoked from another
+    // session) loses its staged upload at the next periodic sweep.
+    let (cookie_a, csrf_a) = login(&eng).await;
+    let (cookie_b, csrf_b) = login(&eng).await;
+    let r = eng.handle(begin(&cookie_a, &csrf_a)).await;
+    assert!(r.ok, "{r:?}");
+    let sessions = eng
+        .handle(BrokerRequest::ListSessions {
+            cookie: cookie_b.clone(),
+        })
+        .await
+        .result
+        .unwrap();
+    let other = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["current"] == json!(false))
+        .unwrap()["mgmt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let revoked = eng
+        .handle(BrokerRequest::RevokeSession {
+            cookie: cookie_b.clone(),
+            csrf: csrf_b.clone(),
+            mgmt_id: other,
+        })
+        .await;
+    assert!(revoked.ok, "{revoked:?}");
+    assert_eq!(staged(&dir).len(), 3);
+    eng.sweep_session_state().await;
+    assert_eq!(staged(&dir).len(), 2, "{:?}", staged(&dir));
+
+    // A live session's upload is left alone by the sweep.
+    let r = eng.handle(begin(&cookie_b, &csrf_b)).await;
+    assert!(r.ok, "{r:?}");
+    eng.sweep_session_state().await;
+    assert_eq!(staged(&dir).len(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}

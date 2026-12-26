@@ -216,6 +216,11 @@ impl SessionStore {
         self.sessions.retain(|_, s| s.rpcd_sid != rpcd_sid);
     }
 
+    /// `true` while `cookie` names a session in the store.
+    pub fn contains(&self, cookie: &str) -> bool {
+        self.sessions.contains_key(cookie)
+    }
+
     pub fn sweep_expired(&mut self, now: Instant) -> Vec<String> {
         let expired_keys: Vec<String> = self
             .sessions

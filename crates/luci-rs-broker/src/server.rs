@@ -164,6 +164,78 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 store.evict_by_rpcd_sid(&sid);
             }
         }
+        self.sweep_session_state().await;
+    }
+
+    /// Discards staged uploads and pending confirmations that timed out or
+    /// whose session no longer exists (expired, revoked, evicted). Runs from
+    /// the periodic tick, so an abandoned upload does not stay on disk until
+    /// some later upload request happens to prune it.
+    pub async fn sweep_session_state(&self) {
+        let now = Instant::now();
+        // Locks are taken one at a time. A session cookie is random and never
+        // reused, so one that is gone when checked stays gone.
+        let mut owners: Vec<String> = {
+            let mut reg = self.uploads.lock().await;
+            reg.prune(now);
+            reg.uploads
+                .values()
+                .map(|u| u.owner_cookie.clone())
+                .collect()
+        };
+        {
+            let mut confirms = self.confirms.lock().await;
+            confirms.prune(now);
+            owners.extend(confirms.session_cookies());
+        }
+        let gone: std::collections::HashSet<String> = {
+            let sessions = self.sessions.lock().await;
+            owners
+                .into_iter()
+                .filter(|cookie| !sessions.contains(cookie))
+                .collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        self.uploads
+            .lock()
+            .await
+            .uploads
+            .retain(|_, u| !gone.contains(&u.owner_cookie));
+        self.confirms
+            .lock()
+            .await
+            .retain_sessions(|cookie| !gone.contains(cookie));
+    }
+
+    /// Removes staged upload files left behind by an earlier run of the
+    /// daemon (a crash or a kill mid-upload). Only files with the name
+    /// pattern of staged uploads are touched; returns how many were removed.
+    pub fn purge_stale_staging(&self) -> usize {
+        let Ok(entries) = fs::read_dir(&self.staging_dir) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let is_staged_upload = name
+                .strip_prefix("upload-")
+                .and_then(|rest| rest.strip_suffix(".part"))
+                .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            // `symlink_metadata` does not follow links; only regular files go.
+            let is_file = entry
+                .path()
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_file());
+            if is_staged_upload && is_file && fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub async fn handle(&self, req: BrokerRequest) -> BrokerResponse {
@@ -809,6 +881,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
             rpcd_destroy(&self.ubus, &sid).await;
         }
         self.confirms.lock().await.drop_session(cookie);
+        // Staged uploads of this session are discarded with it.
+        self.uploads
+            .lock()
+            .await
+            .uploads
+            .retain(|_, u| !ct_eq(u.owner_cookie.as_bytes(), cookie.as_bytes()));
         BrokerResponse::ok(json!({"logged_out": true}))
     }
 
@@ -1941,6 +2019,11 @@ pub async fn serve<T: UbusTransport>(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
+    }
+
+    let stale = engine.purge_stale_staging();
+    if stale > 0 {
+        info!(stale, "removed staged uploads left by an earlier run");
     }
 
     let listener = UnixListener::bind(socket_path)?;
