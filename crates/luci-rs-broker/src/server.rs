@@ -1331,7 +1331,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 return BrokerResponse::denied_policy(v);
             }
         }
-        match rpcd_access(&self.ubus, &sess.rpcd_sid, "cgi-io", "upload", "read").await {
+        // Real ACLs grant `cgi-io: ["upload"]` in their `write` section, so
+        // that is the function rpcd knows for it.
+        match rpcd_access(&self.ubus, &sess.rpcd_sid, "cgi-io", "upload", "write").await {
             Ok(true) => {}
             Ok(false) => return BrokerResponse::err(403, "rpcd denied backup upload inspection"),
             Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),

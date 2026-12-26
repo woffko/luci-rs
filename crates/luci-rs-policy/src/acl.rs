@@ -74,6 +74,27 @@ pub struct ScopeGrants {
     pub cgi_io: BTreeSet<String>,
 }
 
+impl ScopeGrants {
+    /// Adds every grant of `other` (set union per scope).
+    pub fn merge(&mut self, other: ScopeGrants) {
+        for (object, methods) in other.ubus {
+            let have = self.ubus.entry(object).or_default();
+            for method in methods {
+                if !have.contains(&method) {
+                    have.push(method);
+                }
+            }
+        }
+        for (config, funcs) in other.uci {
+            self.uci.entry(config).or_default().extend(funcs);
+        }
+        for (path, perms) in other.file {
+            self.file.entry(path).or_default().extend(perms);
+        }
+        self.cgi_io.extend(other.cgi_io);
+    }
+}
+
 /// One named ACL group from `/usr/share/rpcd/acl.d/*.json`.
 #[derive(Debug, Clone, Default)]
 pub struct AclGroup {
@@ -82,6 +103,17 @@ pub struct AclGroup {
     pub description: String,
     pub read: ScopeGrants,
     pub write: ScopeGrants,
+}
+
+impl AclGroup {
+    /// Merges a second definition of the same group into this one.
+    pub fn merge(&mut self, other: AclGroup) {
+        self.read.merge(other.read);
+        self.write.merge(other.write);
+        if self.description.is_empty() {
+            self.description = other.description;
+        }
+    }
 }
 
 /// Parsed single `acl.d/*.json` file.
@@ -194,11 +226,21 @@ impl AclSet {
         Ok(file)
     }
 
+    /// Adds the groups of one `acl.d` file. A group that another file already
+    /// defined is merged with it (the union of both grants), as rpcd does when
+    /// it builds a session; it does not replace the earlier definition.
     pub fn merge_file(&mut self, file: AclFile) {
         let mut names = Vec::with_capacity(file.groups.len());
         for (k, v) in file.groups {
             names.push(k.clone());
-            self.groups.insert(k, v);
+            match self.groups.entry(k) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(v);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    slot.get_mut().merge(v);
+                }
+            }
         }
         self.by_file
             .entry(file.file_stem)
@@ -415,5 +457,54 @@ mod tests {
         assert!(!glob_match("/etc/adblock/*", "/etc/shadow"));
         assert!(glob_match("network.interface.*", "network.interface.wan"));
         assert!(!glob_match("a*a*a*a*a*a*a*a*b", &"a".repeat(200)));
+    }
+
+    #[test]
+    fn a_group_defined_in_two_files_is_merged_not_replaced() {
+        let first = r#"{
+            "shared-group": {
+                "description": "First",
+                "read": {
+                    "ubus": { "service": ["list"], "luci.demo": ["status"] },
+                    "uci": ["alpha"],
+                    "file": { "/etc/demo/*": ["read"] }
+                },
+                "write": { "uci": ["alpha"] }
+            }
+        }"#;
+        let second = r#"{
+            "shared-group": {
+                "read": {
+                    "ubus": { "service": ["list", "signal"], "luci.other": ["get"] },
+                    "uci": ["beta"],
+                    "file": { "/etc/demo/*": ["list"], "/tmp/x": ["read"] },
+                    "cgi-io": ["download"]
+                },
+                "write": { "uci": ["beta"], "cgi-io": ["upload"] }
+            },
+            "only-second": { "read": { "uci": ["gamma"] } }
+        }"#;
+        let mut set = AclSet::default();
+        set.merge_file(AclSet::parse_str("luci-app-first", first).expect("first"));
+        set.merge_file(AclSet::parse_str("luci-app-second", second).expect("second"));
+
+        let g = set.group("shared-group").expect("group");
+        assert_eq!(g.description, "First");
+        assert_eq!(g.read.ubus["service"], vec!["list", "signal"]);
+        assert!(g.read.ubus.contains_key("luci.demo"));
+        assert!(g.read.ubus.contains_key("luci.other"));
+        assert!(g.read.uci.contains_key("alpha") && g.read.uci.contains_key("beta"));
+        assert_eq!(
+            g.read.file["/etc/demo/*"],
+            BTreeSet::from([FilePerm::Read, FilePerm::List])
+        );
+        assert!(g.read.file.contains_key("/tmp/x"));
+        assert!(g.read.cgi_io.contains("download"));
+        assert!(g.write.uci.contains_key("alpha") && g.write.uci.contains_key("beta"));
+        assert!(g.write.cgi_io.contains("upload"));
+        assert!(set.group("only-second").is_some());
+        // Both files still list the group as theirs.
+        assert!(set.by_file["luci-app-first"].contains(&"shared-group".to_owned()));
+        assert!(set.by_file["luci-app-second"].contains(&"shared-group".to_owned()));
     }
 }

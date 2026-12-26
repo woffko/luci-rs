@@ -646,3 +646,55 @@ async fn low02_staged_uploads_are_swept() {
     assert_eq!(staged(&dir).len(), 3);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// LOW-04 (item 3): backup inspection asks rpcd for the grant that real ACLs
+/// carry, `cgi-io upload` in the write section.
+#[tokio::test]
+async fn low04_inspect_backup_checks_the_write_grant() {
+    fn upload_write(scope: &str, object: &str, func: &str) -> bool {
+        scope == "cgi-io" && object == "upload" && func == "write"
+    }
+    fn upload_read(scope: &str, object: &str, func: &str) -> bool {
+        scope == "cgi-io" && object == "upload" && func == "read"
+    }
+    for (access, expected) in [
+        (upload_write as AccessFn, 422),
+        (upload_read as AccessFn, 403),
+    ] {
+        let (eng, _, dir) = engine("l04", access, "true");
+        let mut acls = AclSet::default();
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-app-demo",
+                r#"{ "luci-app-demo": { "write": { "cgi-io": ["upload"] } } }"#,
+            )
+            .unwrap(),
+        );
+        let mut menu = MenuIndex::default();
+        for e in MenuIndex::parse_str(
+            "luci-app-demo",
+            r#"{ "admin/services/demo": { "title": "Demo",
+                  "action": { "type": "view", "path": "demo/overview" },
+                  "depends": { "acl": ["luci-app-demo"] } } }"#,
+        )
+        .unwrap()
+        {
+            menu.insert(e);
+        }
+        eng.reload_firewall(CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing))
+            .await;
+        let (cookie, csrf) = login(&eng).await;
+        let staged = dir.join("staging").join("backup.tar.gz");
+        std::fs::write(&staged, b"not an archive").unwrap();
+        let r = eng
+            .handle(BrokerRequest::InspectBackup {
+                cookie,
+                csrf,
+                app_id: "luci-app-demo".into(),
+                staged_path: staged.display().to_string(),
+            })
+            .await;
+        assert_eq!(r.status, expected, "{r:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
