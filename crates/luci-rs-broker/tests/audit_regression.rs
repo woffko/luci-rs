@@ -385,3 +385,159 @@ async fn med04_authorize_plugin_fails_closed() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+mod server_mode {
+    use super::*;
+    use luci_rs_broker::cutover::{CutoverHost, CutoverTimings, PortOwner, ServerMode};
+    use std::collections::HashMap;
+
+    /// Stands in for the router: records what the cutover does instead of
+    /// running init scripts.
+    #[derive(Debug, Default)]
+    pub struct RecordingHost {
+        pub ports: Mutex<HashMap<u16, PortOwner>>,
+        pub log: Mutex<Vec<String>>,
+    }
+
+    impl CutoverHost for RecordingHost {
+        fn has_service(&self, _service: &str) -> bool {
+            true
+        }
+        fn service_action<'a>(
+            &'a self,
+            service: &'a str,
+            action: &'a str,
+        ) -> BoxFuture<'a, Option<i32>> {
+            Box::pin(async move {
+                self.log.lock().unwrap().push(format!("{service} {action}"));
+                let mut ports = self.ports.lock().unwrap();
+                match (service, action) {
+                    ("uhttpd", "stop") => ports.retain(|_, o| *o != PortOwner::Uhttpd),
+                    ("luci-rs", "restart") => {
+                        ports.retain(|_, o| *o != PortOwner::Gateway);
+                        for p in [443, 80] {
+                            ports.entry(p).or_insert(PortOwner::Gateway);
+                        }
+                    }
+                    _ => {}
+                }
+                Some(0)
+            })
+        }
+        fn port_owner(&self, port: u16) -> BoxFuture<'_, PortOwner> {
+            Box::pin(async move {
+                self.ports
+                    .lock()
+                    .unwrap()
+                    .get(&port)
+                    .cloned()
+                    .unwrap_or(PortOwner::Free)
+            })
+        }
+        fn restore_mode(&self, _mode: ServerMode) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.log.lock().unwrap().push("uci restore".into());
+            })
+        }
+    }
+
+    pub fn fast() -> CutoverTimings {
+        CutoverTimings {
+            settle: Duration::ZERO,
+            poll_interval: Duration::from_millis(1),
+            release_polls: 3,
+            bind_polls: 3,
+        }
+    }
+}
+
+/// MED-10: ports are restricted, a port held by another program stops the
+/// switch before anything changes, and the switch itself runs against the
+/// injected host (never the real init scripts in tests).
+#[tokio::test]
+async fn med10_server_mode_checks_ports_before_and_after() {
+    use luci_rs_broker::cutover::PortOwner;
+    use server_mode::{fast, RecordingHost};
+
+    let (eng, calls, dir) = engine("m10", allow_all, "true");
+    let host = Arc::new(RecordingHost::default());
+    let eng = eng.with_cutover_host(Arc::clone(&host) as Arc<_>, fast());
+    let (cookie, csrf) = login(&eng).await;
+    let uci_sets = |calls: &Calls| {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == "uci" && c.1 == "set")
+            .count()
+    };
+    let set_mode =
+        |https: u16, http: u16, confirm_id: Option<String>| BrokerRequest::SetServerMode {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            replace_luci: true,
+            https_port: Some(https),
+            http_port: Some(http),
+            redirect_https: Some(true),
+            confirm_id,
+        };
+
+    // Privileged ports other than the web ports are refused outright.
+    for (https, http) in [(22, 80), (443, 53), (80, 8080), (8080, 8080)] {
+        let r = eng.handle(set_mode(https, http, None)).await;
+        assert_eq!(r.status, 400, "{https}/{http}: {r:?}");
+    }
+
+    // Port 443 belongs to another program: refused before any change and
+    // before a confirmation is created.
+    host.ports
+        .lock()
+        .unwrap()
+        .insert(443, PortOwner::Other("nginx".into()));
+    let r = eng.handle(set_mode(443, 80, None)).await;
+    assert_eq!(r.status, 409, "{r:?}");
+    assert!(r.error.unwrap().contains("nginx"));
+    assert_eq!(uci_sets(&calls), 0);
+    assert!(host.log.lock().unwrap().is_empty());
+
+    // uhttpd holds the web ports: allowed, after confirmation.
+    {
+        let mut ports = host.ports.lock().unwrap();
+        ports.insert(443, PortOwner::Uhttpd);
+        ports.insert(80, PortOwner::Uhttpd);
+        ports.insert(8443, PortOwner::Gateway);
+    }
+    let first = eng.handle(set_mode(443, 80, None)).await;
+    assert_eq!(first.status, 428, "{first:?}");
+    let id = first.confirm_id.unwrap();
+    assert!(approve(&eng, &cookie, &csrf, &id).await);
+    let done = eng.handle(set_mode(443, 80, Some(id))).await;
+    assert!(done.ok, "{done:?}");
+    assert_eq!(uci_sets(&calls), 1);
+
+    // Wait for the detached cutover to finish.
+    for _ in 0..200 {
+        let st = eng
+            .handle(BrokerRequest::GetServerMode {
+                cookie: cookie.clone(),
+            })
+            .await;
+        if st.result.unwrap()["cutover_in_progress"] == json!(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let log = host.log.lock().unwrap().clone();
+    let pos = |what: &str| {
+        log.iter()
+            .position(|l| l == what)
+            .unwrap_or_else(|| panic!("{what} missing in {log:?}"))
+    };
+    assert!(pos("uhttpd stop") < pos("luci-rs restart"), "{log:?}");
+    assert!(!log.contains(&"uci restore".to_owned()), "{log:?}");
+    assert_eq!(
+        host.ports.lock().unwrap().get(&443),
+        Some(&PortOwner::Gateway)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

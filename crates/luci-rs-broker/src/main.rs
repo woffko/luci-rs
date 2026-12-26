@@ -1,5 +1,6 @@
 //! `luci-rs-broker` privileged companion daemon entrypoint.
 
+use luci_rs_broker::cutover::{CutoverTimings, SystemHost};
 use luci_rs_broker::peercred::lookup_account;
 use luci_rs_broker::server::{serve, BrokerEngine};
 use luci_rs_broker::ubus_bridge::NativeUbus;
@@ -115,10 +116,12 @@ async fn main() {
 
     let mut allowed_uids = vec![0u32];
     let mut socket_gid = None;
+    let mut gateway_uid = None;
     match lookup_account(Path::new("/etc/passwd"), &cfg.gateway_user) {
         Ok(Some((uid, gid))) => {
             allowed_uids.push(uid);
             socket_gid = Some(gid);
+            gateway_uid = Some(uid);
             info!(user = %cfg.gateway_user, uid, gid, "resolved gateway peer account");
         }
         Ok(None) => {
@@ -134,12 +137,19 @@ async fn main() {
     }
 
     let firewall = CapabilityFirewall::new(acls, &menu, cfg.policy_mode);
-    let engine = Arc::new(BrokerEngine::new(
-        NativeUbus::new(cfg.ubus_socket),
-        firewall,
-        cfg.staging_dir,
-        Some(0),
-    ));
+    let engine = Arc::new(
+        BrokerEngine::new(
+            NativeUbus::new(cfg.ubus_socket),
+            firewall,
+            cfg.staging_dir,
+            Some(0),
+        )
+        // The daemon acts on the real system for the server-mode cutover.
+        .with_cutover_host(
+            Arc::new(SystemHost::new(gateway_uid)),
+            CutoverTimings::default(),
+        ),
+    );
 
     // Handle SIGHUP gracefully (e.g. `uci commit luci-rs` procd reload trigger) by
     // hot-reloading menu.d and acl.d in-place without dropping active user sessions!

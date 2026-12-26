@@ -2,6 +2,9 @@
 
 use crate::cmdline::{display_command_line, is_pipe_operator, split_command_line};
 use crate::confirm::{request_digest, ConfirmOutcome, ConfirmStore};
+use crate::cutover::{
+    precheck, run_cutover, CutoverHost, CutoverOutcome, CutoverTimings, InertHost, ServerMode,
+};
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, open_regular_nofollow,
     read_regular_chunk_locked, run_bounded_command, SafeFsError, DEFAULT_MAX_BACKUP_ENTRIES,
@@ -31,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{error, info, warn};
 
@@ -92,6 +95,8 @@ pub struct BrokerEngine<T: UbusTransport> {
     staging_dir: PathBuf,
     staging_expected_uid: Option<u32>,
     cutover_in_progress: Arc<AtomicBool>,
+    cutover_host: Arc<dyn CutoverHost>,
+    cutover_timings: CutoverTimings,
 }
 
 impl<T: UbusTransport> BrokerEngine<T> {
@@ -111,7 +116,23 @@ impl<T: UbusTransport> BrokerEngine<T> {
             staging_dir: staging_dir.into(),
             staging_expected_uid,
             cutover_in_progress: Arc::new(AtomicBool::new(false)),
+            cutover_host: Arc::new(InertHost),
+            cutover_timings: CutoverTimings::default(),
         }
+    }
+
+    /// Installs the host that the server-mode cutover acts on. Without this
+    /// call the engine uses an inert host: no init script is run and nothing
+    /// outside the process is touched (the state of unit tests).
+    #[must_use]
+    pub fn with_cutover_host(
+        mut self,
+        host: Arc<dyn CutoverHost>,
+        timings: CutoverTimings,
+    ) -> Self {
+        self.cutover_host = host;
+        self.cutover_timings = timings;
+        self
     }
 
     pub async fn reload_firewall(&self, next: CapabilityFirewall) {
@@ -566,15 +587,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        let target_coexist = !replace_luci;
-        let target_https_port = https_port_opt.unwrap_or(if replace_luci { 443 } else { 8443 });
-        let target_http_port = http_port_opt.unwrap_or(80);
-        let target_redirect = redirect_https_opt.unwrap_or(true);
-        if target_https_port == 0 || target_http_port == 0 {
-            return BrokerResponse::err(400, "port must be between 1 and 65535");
+        let target = ServerMode {
+            coexist: !replace_luci,
+            https_port: https_port_opt.unwrap_or(if replace_luci { 443 } else { 8443 }),
+            http_port: http_port_opt.unwrap_or(80),
+            redirect_https: redirect_https_opt.unwrap_or(true),
+        };
+        if let Err(msg) = target.validate() {
+            return BrokerResponse::err(400, msg);
         }
-        if !target_coexist && target_redirect && target_https_port == target_http_port {
-            return BrokerResponse::err(400, "https_port and http_port must differ");
+        // Refuse before anything is changed (and before the operator is asked
+        // to confirm) when a port luci-rs is to listen on belongs to another
+        // program.
+        if let Err(msg) = precheck(self.cutover_host.as_ref(), &target).await {
+            return BrokerResponse::err(409, msg);
         }
 
         if let Some(resp) = self
@@ -603,7 +629,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::err(409, "port cutover is already in progress");
         }
 
-        let prev = self.read_server_mode_uci(&sess.rpcd_sid).await;
+        let (prev_coexist, prev_https, prev_http, prev_redirect) =
+            self.read_server_mode_uci(&sess.rpcd_sid).await;
+        let prev = ServerMode {
+            coexist: prev_coexist,
+            https_port: prev_https,
+            http_port: prev_http,
+            redirect_https: prev_redirect,
+        };
 
         let mut set_args = Map::new();
         set_args.insert(
@@ -615,10 +648,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
         set_args.insert(
             "values".into(),
             json!({
-                "coexist": if target_coexist { "1" } else { "0" },
-                "https_port": target_https_port.to_string(),
-                "http_port": target_http_port.to_string(),
-                "redirect_https": if target_redirect { "1" } else { "0" },
+                "coexist": if target.coexist { "1" } else { "0" },
+                "https_port": target.https_port.to_string(),
+                "http_port": target.http_port.to_string(),
+                "redirect_https": if target.redirect_https { "1" } else { "0" },
             }),
         );
         if let Err(e) = self
@@ -644,8 +677,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
         // Perform the actual service restart & rollback check in a detached task AFTER
         // returning 200 OK so the browser receives the redirect instructions cleanly.
-        if Path::new("/etc/init.d/luci-rs").is_file() {
+        if self.cutover_host.has_service("luci-rs") {
             let flag = Arc::clone(&self.cutover_in_progress);
+            let host = Arc::clone(&self.cutover_host);
+            let timings = self.cutover_timings;
             tokio::spawn(async move {
                 struct FlagGuard(Arc<AtomicBool>);
                 impl Drop for FlagGuard {
@@ -654,150 +689,16 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     }
                 }
                 let _guard = FlagGuard(flag);
-
-                // Allow the HTTPS response over the current port to flush cleanly.
-                tokio::time::sleep(Duration::from_millis(600)).await;
-
-                let uhttpd_exists = Path::new("/etc/init.d/uhttpd").is_file();
-                let uhttpd_was_running = if uhttpd_exists {
-                    run_bounded_command(
-                        "/etc/init.d/uhttpd",
-                        &["running".to_owned()],
-                        Duration::from_secs(3),
-                        4096,
-                    )
-                    .await
-                    .is_ok_and(|o| o.code == Some(0))
-                } else {
-                    false
-                };
-
-                if replace_luci {
-                    if uhttpd_exists {
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["stop".to_owned()],
-                            Duration::from_secs(10),
-                            4096,
-                        )
-                        .await;
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["disable".to_owned()],
-                            Duration::from_secs(5),
-                            4096,
-                        )
-                        .await;
-                    }
-                    let _ = run_bounded_command(
-                        "/etc/init.d/luci-rs",
-                        &["restart".to_owned()],
-                        Duration::from_secs(15),
-                        4096,
-                    )
-                    .await;
-                } else {
-                    // Restart luci-rs first to immediately release :80/:443 before starting uhttpd.
-                    let _ = run_bounded_command(
-                        "/etc/init.d/luci-rs",
-                        &["restart".to_owned()],
-                        Duration::from_secs(15),
-                        4096,
-                    )
-                    .await;
-                    if uhttpd_exists {
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["enable".to_owned()],
-                            Duration::from_secs(5),
-                            4096,
-                        )
-                        .await;
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["start".to_owned()],
-                            Duration::from_secs(10),
-                            4096,
-                        )
-                        .await;
-                    }
-                }
-
-                // Verify the new HTTPS port actually accepts TCP connections; roll back if not!
-                let mut bound = false;
-                for _ in 0..24 {
-                    if tokio::time::timeout(
-                        Duration::from_millis(200),
-                        TcpStream::connect(("127.0.0.1", target_https_port)),
-                    )
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-                    {
-                        bound = true;
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-
-                if bound {
-                    info!(
-                        coexist = target_coexist,
-                        https_port = target_https_port,
+                match run_cutover(host.as_ref(), prev, target, timings).await {
+                    CutoverOutcome::Switched => info!(
+                        coexist = target.coexist,
+                        https_port = target.https_port,
                         "luci-rs port cutover succeeded"
-                    );
-                } else {
-                    error!(
-                        https_port = target_https_port,
-                        "luci-rs failed to bind target port after cutover; rolling back"
-                    );
-                    let (prev_coexist, prev_https, prev_http, prev_redir) = prev;
-                    for arg in [
-                        format!("luci-rs.main.coexist={}", if prev_coexist { 1 } else { 0 }),
-                        format!("luci-rs.main.https_port={prev_https}"),
-                        format!("luci-rs.main.http_port={prev_http}"),
-                        format!(
-                            "luci-rs.main.redirect_https={}",
-                            if prev_redir { 1 } else { 0 }
-                        ),
-                    ] {
-                        let _ = run_bounded_command(
-                            "/sbin/uci",
-                            &["set".to_owned(), arg],
-                            Duration::from_secs(3),
-                            4096,
-                        )
-                        .await;
-                    }
-                    let _ = run_bounded_command(
-                        "/sbin/uci",
-                        &["commit".to_owned(), "luci-rs".to_owned()],
-                        Duration::from_secs(3),
-                        4096,
-                    )
-                    .await;
-                    let _ = run_bounded_command(
-                        "/etc/init.d/luci-rs",
-                        &["restart".to_owned()],
-                        Duration::from_secs(15),
-                        4096,
-                    )
-                    .await;
-                    if uhttpd_was_running && uhttpd_exists {
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["enable".to_owned()],
-                            Duration::from_secs(5),
-                            4096,
-                        )
-                        .await;
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["start".to_owned()],
-                            Duration::from_secs(10),
-                            4096,
-                        )
-                        .await;
-                    }
+                    ),
+                    CutoverOutcome::RolledBack(reason) => warn!(
+                        https_port = target.https_port,
+                        "luci-rs port cutover rolled back: {reason}"
+                    ),
                 }
             });
         } else {
@@ -805,10 +706,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
 
         BrokerResponse::ok(json!({
-            "coexist": target_coexist,
-            "https_port": target_https_port,
-            "http_port": target_http_port,
-            "redirect_https": target_redirect,
+            "coexist": target.coexist,
+            "https_port": target.https_port,
+            "http_port": target.http_port,
+            "redirect_https": target.redirect_https,
             "redirect_delay_ms": 2200,
         }))
     }
