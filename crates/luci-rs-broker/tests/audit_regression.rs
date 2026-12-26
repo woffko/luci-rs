@@ -133,6 +133,41 @@ fn allow_all(_: &str, _: &str, _: &str) -> bool {
     true
 }
 
+/// Approves a pending confirmation the way the Trusted Shell does.
+async fn approve(eng: &BrokerEngine<FakeUbus>, cookie: &str, csrf: &str, id: &str) -> bool {
+    eng.handle(BrokerRequest::ApproveConfirm {
+        cookie: cookie.to_owned(),
+        csrf: csrf.to_owned(),
+        confirm_id: id.to_owned(),
+    })
+    .await
+    .ok
+}
+
+/// Runs a configured command through the full confirmation flow.
+async fn run_command_confirmed(
+    eng: &BrokerEngine<FakeUbus>,
+    cookie: &str,
+    csrf: &str,
+    section_id: &str,
+    extra_args: &str,
+) -> luci_rs_broker::protocol::BrokerResponse {
+    let req = |confirm_id: Option<String>| BrokerRequest::RunConfiguredCommand {
+        cookie: cookie.to_owned(),
+        csrf: csrf.to_owned(),
+        section_id: section_id.to_owned(),
+        extra_args: extra_args.to_owned(),
+        confirm_id,
+    };
+    let first = eng.handle(req(None)).await;
+    if first.status != 428 {
+        return first;
+    }
+    let id = first.confirm_id.expect("confirm_id");
+    assert!(approve(eng, cookie, csrf, &id).await);
+    eng.handle(req(Some(id))).await
+}
+
 /// HIGH-01: a grant on UCI `luci` alone must not authorize custom commands;
 /// the `luci-app-commands` ACL group is required.
 #[tokio::test]
@@ -142,15 +177,7 @@ async fn high01_commands_require_the_acl_group_not_uci_luci_write() {
     }
     let (eng, _, dir) = engine("h01-acl", only_luci_write, "echo ping");
     let (cookie, csrf) = login(&eng).await;
-    let r = eng
-        .handle(BrokerRequest::RunConfiguredCommand {
-            cookie,
-            csrf,
-            section_id: "cmd_ping".into(),
-            extra_args: String::new(),
-            shell_confirmed: true,
-        })
-        .await;
+    let r = run_command_confirmed(&eng, &cookie, &csrf, "cmd_ping", "").await;
     assert_eq!(r.status, 403, "{r:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -166,19 +193,12 @@ async fn high01_extra_args_are_never_interpreted_by_a_shell() {
     let (cookie, csrf) = login(&eng).await;
     let proof = dir.join("proof");
 
-    let r = eng
-        .handle(BrokerRequest::RunConfiguredCommand {
-            cookie: cookie.clone(),
-            csrf: csrf.clone(),
-            section_id: "cmd_ping".into(),
-            extra_args: format!(
-                "-c1 127.0.0.1; echo INJECTED-uid=$(id -u) | tee {} `id` && true > {}",
-                proof.display(),
-                proof.display()
-            ),
-            shell_confirmed: true,
-        })
-        .await;
+    let extra = format!(
+        "-c1 127.0.0.1; echo INJECTED-uid=$(id -u) | tee {} `id` && true > {}",
+        proof.display(),
+        proof.display()
+    );
+    let r = run_command_confirmed(&eng, &cookie, &csrf, "cmd_ping", &extra).await;
     assert!(r.ok, "{r:?}");
     let out = r.result.unwrap();
     let stdout = out["stdout"].as_str().unwrap();
@@ -190,15 +210,7 @@ async fn high01_extra_args_are_never_interpreted_by_a_shell() {
     assert!(!proof.exists(), "no shell redirection or pipeline may run");
 
     // Quoting groups words, as in the stock controller.
-    let r = eng
-        .handle(BrokerRequest::RunConfiguredCommand {
-            cookie: cookie.clone(),
-            csrf: csrf.clone(),
-            section_id: "cmd_ping".into(),
-            extra_args: r#"'a  b' "c d""#.into(),
-            shell_confirmed: true,
-        })
-        .await;
+    let r = run_command_confirmed(&eng, &cookie, &csrf, "cmd_ping", r#"'a  b' "c d""#).await;
     assert!(r.ok, "{r:?}");
     assert_eq!(
         r.result.unwrap()["stdout"].as_str().unwrap(),
@@ -206,21 +218,13 @@ async fn high01_extra_args_are_never_interpreted_by_a_shell() {
     );
 
     // Extra arguments stay rejected when the command does not allow them.
-    let r = eng
-        .handle(BrokerRequest::RunConfiguredCommand {
-            cookie,
-            csrf,
-            section_id: "cmd_fixed".into(),
-            extra_args: "x".into(),
-            shell_confirmed: true,
-        })
-        .await;
+    let r = run_command_confirmed(&eng, &cookie, &csrf, "cmd_fixed", "x").await;
     assert_eq!(r.status, 403, "{r:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
 /// HIGH-01: a pipeline in the configured template is refused instead of being
-/// passed to a shell.
+/// passed to a shell (and before the operator is asked to confirm anything).
 #[tokio::test]
 async fn high01_template_pipelines_are_refused() {
     let (eng, _, dir) = engine("h01-pipe", allow_all, "logread | tail -n 5");
@@ -231,9 +235,113 @@ async fn high01_template_pipelines_are_refused() {
             csrf,
             section_id: "cmd_fixed".into(),
             extra_args: String::new(),
-            shell_confirmed: true,
+            confirm_id: None,
         })
         .await;
     assert_eq!(r.status, 400, "{r:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// HIGH-03: the confirmation is broker state. A caller cannot assert it, an
+/// unapproved or foreign identifier does nothing, an approval covers exactly
+/// one request and is used up by it.
+#[tokio::test]
+async fn high03_confirmation_is_broker_held_bound_and_single_use() {
+    let (eng, calls, dir) = engine("h03", allow_all, "true");
+    let (cookie, csrf) = login(&eng).await;
+    let reboots = |calls: &Calls| {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == "system" && c.1 == "reboot")
+            .count()
+    };
+    let rpc = |method: &str, params: Value, confirm_id: Option<String>| BrokerRequest::AppRpc {
+        cookie: cookie.clone(),
+        csrf: csrf.clone(),
+        app_id: "luci-app-demo".into(),
+        object: "system".into(),
+        method: method.into(),
+        params: obj(params),
+        confirm_id,
+    };
+
+    // 1. No confirmation: 428 with a fresh id, nothing forwarded.
+    let first = eng.handle(rpc("reboot", json!({}), None)).await;
+    assert_eq!(first.status, 428, "{first:?}");
+    assert!(first.requires_confirm);
+    let id = first.confirm_id.clone().expect("confirm_id");
+    assert_eq!(id.len(), 32);
+    assert_eq!(reboots(&calls), 0);
+
+    // 2. The legacy boolean is not part of the protocol any more: a request
+    //    that carries it is still unconfirmed.
+    let legacy: BrokerRequest = serde_json::from_value(json!({
+        "op": "app-rpc", "cookie": cookie, "csrf": csrf, "app_id": "luci-app-demo",
+        "object": "system", "method": "reboot", "params": {}, "shell_confirmed": true
+    }))
+    .unwrap();
+    assert_eq!(eng.handle(legacy).await.status, 428);
+
+    // 3. Presenting the id without approval does not confirm, and uses it up.
+    let unapproved = eng.handle(rpc("reboot", json!({}), Some(id.clone()))).await;
+    assert_eq!(unapproved.status, 428);
+    assert!(!approve(&eng, &cookie, &csrf, &id).await, "used id is gone");
+    assert_eq!(reboots(&calls), 0);
+
+    // 4. Approval needs the session's CSRF token and the session's own id.
+    let id = unapproved.confirm_id.expect("confirm_id");
+    assert!(!approve(&eng, &cookie, "wrong-csrf", &id).await);
+    let (cookie2, csrf2) = login(&eng).await;
+    assert!(!approve(&eng, &cookie2, &csrf2, &id).await);
+    assert!(approve(&eng, &cookie, &csrf, &id).await);
+
+    // 5. An approved id presented by another session does nothing.
+    let foreign = eng
+        .handle(BrokerRequest::AppRpc {
+            cookie: cookie2.clone(),
+            csrf: csrf2.clone(),
+            app_id: "luci-app-demo".into(),
+            object: "system".into(),
+            method: "reboot".into(),
+            params: Map::new(),
+            confirm_id: Some(id.clone()),
+        })
+        .await;
+    assert_eq!(foreign.status, 428);
+    assert_eq!(reboots(&calls), 0);
+
+    // 6. The approval is bound to the exact request: different parameters are refused.
+    let other = eng
+        .handle(rpc("reboot", json!({"delay": 1}), Some(id.clone())))
+        .await;
+    assert_eq!(other.status, 403, "{other:?}");
+    assert_eq!(reboots(&calls), 0);
+
+    // 7. Approve again, run once, and a replay asks again.
+    let again = eng.handle(rpc("reboot", json!({}), None)).await;
+    let id = again.confirm_id.expect("confirm_id");
+    assert!(approve(&eng, &cookie, &csrf, &id).await);
+    let done = eng.handle(rpc("reboot", json!({}), Some(id.clone()))).await;
+    assert!(done.ok, "{done:?}");
+    assert_eq!(reboots(&calls), 1);
+    let replay = eng.handle(rpc("reboot", json!({}), Some(id))).await;
+    assert_eq!(replay.status, 428);
+    assert_eq!(reboots(&calls), 1);
+
+    // 8. Logout drops the session's pending confirmations.
+    let pending = eng.handle(rpc("reboot", json!({}), None)).await;
+    let id = pending.confirm_id.expect("confirm_id");
+    assert!(approve(&eng, &cookie, &csrf, &id).await);
+    eng.handle(BrokerRequest::Logout {
+        cookie: cookie.clone(),
+    })
+    .await;
+    assert_eq!(
+        eng.handle(rpc("reboot", json!({}), Some(id))).await.status,
+        401
+    );
+    assert_eq!(reboots(&calls), 1);
     let _ = std::fs::remove_dir_all(dir);
 }

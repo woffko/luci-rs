@@ -16,6 +16,7 @@ luci-rs-policy = { path = "../luci-rs-policy" }
 luci-rs-ubus = { path = "../luci-rs-ubus" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 tar = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

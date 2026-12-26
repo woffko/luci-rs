@@ -394,11 +394,16 @@
               { section: secId, command: spec.command, args: extra }
             );
             if (!confirmed) return;
-            const out = await apiFetch("/api/native/commands/run", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ section_id: secId, extra_args: extra, shell_confirmed: true }),
-            });
+            const { res: out } = await withBrokerConfirm(
+              (confirmId) =>
+                apiFetch("/api/native/commands/run", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ section_id: secId, extra_args: extra, confirm_id: confirmId }),
+                }),
+              null,
+              true
+            );
             if (out.ok && out.json && out.json.ok && out.json.result) {
               const r = out.json.result;
               statusBanner.textContent = `Exit code: ${r.exitcode} (${r.command})`;
@@ -729,16 +734,25 @@
                     const ok = await requestShellConfirm(b.label, `Execute ${b.ubus_object}.${b.ubus_method}?`, b.params || {});
                     if (!ok) return;
                   }
-                  await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      object: b.ubus_object,
-                      method: b.ubus_method,
-                      params: b.params || {},
-                      shell_confirmed: Boolean(b.confirm),
-                    }),
-                  });
+                  await withBrokerConfirm(
+                    (confirmId) =>
+                      apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          object: b.ubus_object,
+                          method: b.ubus_method,
+                          params: b.params || {},
+                          confirm_id: confirmId,
+                        }),
+                      }),
+                    {
+                      title: b.label,
+                      message: `Execute ${b.ubus_object}.${b.ubus_method}?`,
+                      detail: b.params || {},
+                    },
+                    Boolean(b.confirm)
+                  );
                 },
               },
               b.label
@@ -793,26 +807,110 @@
     frame.src = `/sandbox/app/${encodeURIComponent(entry.appId)}?${params.toString()}`;
   }
 
-  // Out-of-iframe confirmation modal for HTTP 428 `requires_confirm`
+  // Out-of-iframe confirmation modal. Prompts are shown one at a time in the
+  // order they were requested: a new prompt never replaces one that is still
+  // open, so "Confirm" always belongs to the request that is on screen.
+  const confirmQueue = [];
+  let confirmOpen = false;
+
   function requestShellConfirm(title, message, detailObj) {
     return new Promise((resolve) => {
-      const backdrop = $("confirm-backdrop");
-      $("confirm-title").textContent = title || "Confirm Privileged Action";
-      $("confirm-message").textContent =
-        message || "A sandboxed app requested a high-risk router operation.";
-      $("confirm-detail").textContent =
-        typeof detailObj === "string" ? detailObj : JSON.stringify(detailObj, null, 2);
-      backdrop.classList.remove("hidden");
-
-      const cleanup = (val) => {
-        backdrop.classList.add("hidden");
-        $("confirm-ok").onclick = null;
-        $("confirm-cancel").onclick = null;
-        resolve(val);
-      };
-      $("confirm-ok").onclick = () => cleanup(true);
-      $("confirm-cancel").onclick = () => cleanup(false);
+      confirmQueue.push({ title, message, detailObj, resolve });
+      showNextShellConfirm();
     });
+  }
+
+  function showNextShellConfirm() {
+    if (confirmOpen) return;
+    const next = confirmQueue.shift();
+    if (!next) return;
+    confirmOpen = true;
+
+    const backdrop = $("confirm-backdrop");
+    $("confirm-title").textContent = next.title || "Confirm Privileged Action";
+    $("confirm-message").textContent =
+      next.message || "A sandboxed app requested a high-risk router operation.";
+    $("confirm-detail").textContent =
+      typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj, null, 2);
+    backdrop.classList.remove("hidden");
+
+    const cleanup = (val) => {
+      backdrop.classList.add("hidden");
+      $("confirm-ok").onclick = null;
+      $("confirm-cancel").onclick = null;
+      confirmOpen = false;
+      next.resolve(val);
+      showNextShellConfirm();
+    };
+    $("confirm-ok").onclick = () => cleanup(true);
+    $("confirm-cancel").onclick = () => cleanup(false);
+  }
+
+  // Broker-held confirmation flow for high-risk requests.
+  //
+  // `send(confirmId)` issues the request (first with `null`). When the broker
+  // answers HTTP 428 with a `confirm_id`, the operator is asked in the shell's
+  // own dialog; on "Confirm" the shell approves that id through
+  // `POST /api/confirm` and repeats the same request once with it. The id is
+  // bound to the session and to the exact request and is used up by the
+  // repeat. Nothing a sandboxed app sends can stand in for this.
+  //
+  // `prompt` is `{ title, message, detail }`. `preApproved` is for requests the
+  // shell itself built after the operator already confirmed exactly this
+  // operation in a shell dialog.
+  //
+  // Returns `{ res, cancelled }`.
+  async function withBrokerConfirm(send, prompt, preApproved) {
+    let res = await send(null);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!(res.status === 428 && res.json && res.json.requires_confirm && res.json.confirm_id)) {
+        return { res, cancelled: false };
+      }
+      const confirmId = String(res.json.confirm_id);
+      if (!preApproved) {
+        const accepted = await requestShellConfirm(
+          prompt.title,
+          res.json.error || prompt.message,
+          prompt.detail
+        );
+        if (!accepted) return { res, cancelled: true };
+        // The operator has now seen and accepted this exact request.
+        preApproved = true;
+      }
+      const approval = await apiFetch("/api/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm_id: confirmId }),
+      });
+      if (approval.ok) {
+        res = await send(confirmId);
+        return { res, cancelled: false };
+      }
+      if (approval.status !== 404) return { res: approval, cancelled: false };
+      // The pending confirmation expired while the dialog was open: ask the
+      // broker for a new one for the same request.
+      res = await send(null);
+    }
+    return { res, cancelled: false };
+  }
+
+  // One sandbox-originated RPC call, with the confirmation flow when the
+  // broker demands it. The dialog shows exactly the fields that are sent.
+  function brokerRpcCall(appId, object, method, params) {
+    const callParams = params && typeof params === "object" ? params : {};
+    return withBrokerConfirm(
+      (confirmId) =>
+        apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ object, method, params: callParams, confirm_id: confirmId }),
+        }),
+      {
+        title: `Confirm ${appId} action`,
+        message: "This privileged action requires confirmation.",
+        detail: { app: appId, object, method, params: callParams },
+      }
+    );
   }
 
   async function refreshServerMode() {
@@ -892,17 +990,22 @@
 
     const btn = $("server-switch-btn");
     btn.disabled = true;
-    const res = await apiFetch("/api/server/mode", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        replace_luci: replaceLuci,
-        https_port: targetPort,
-        http_port: 80,
-        redirect_https: true,
-        shell_confirmed: true,
-      }),
-    });
+    const { res } = await withBrokerConfirm(
+      (confirmId) =>
+        apiFetch("/api/server/mode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            replace_luci: replaceLuci,
+            https_port: targetPort,
+            http_port: 80,
+            redirect_https: true,
+            confirm_id: confirmId,
+          }),
+        }),
+      null,
+      true
+    );
     btn.disabled = false;
 
     if (!res.ok || !res.json || !res.json.ok) {
@@ -1046,31 +1149,10 @@
       }
 
       if (msg.type === "rpc.call") {
-        let confirmed = false;
-        const doCall = async () =>
-          apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              object: msg.object,
-              method: msg.method,
-              params: msg.params || {},
-              shell_confirmed: confirmed,
-            }),
-          });
-
-        let res = await doCall();
-        if (res.status === 428 && res.json && res.json.requires_confirm) {
-          confirmed = await requestShellConfirm(
-            `Confirm ${appId} action`,
-            res.json.error,
-            { app: appId, object: msg.object, method: msg.method, params: msg.params }
-          );
-          if (!confirmed) {
-            reply({ ok: false, status: 403, error: "Cancelled by operator" });
-            return;
-          }
-          res = await doCall();
+        const { res, cancelled } = await brokerRpcCall(appId, msg.object, msg.method, msg.params);
+        if (cancelled) {
+          reply({ ok: false, status: 403, error: "Cancelled by operator" });
+          return;
         }
         if (res.status === 401) {
           showLogin("Session expired. Please sign in again.");
@@ -1092,16 +1174,56 @@
       }
 
       if (msg.type === "rpc.batch" && Array.isArray(msg.calls)) {
+        // Forward only the call fields; nothing else a sandboxed app puts
+        // into an item reaches the gateway.
+        const calls = msg.calls.map((c) => ({
+          id: c && c.id,
+          object: String((c && c.object) || ""),
+          method: String((c && c.method) || ""),
+          params: c && c.params && typeof c.params === "object" ? c.params : {},
+        }));
         const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ calls: msg.calls }),
+          body: JSON.stringify({ calls }),
         });
         if (res.status === 401) {
           showLogin("Session expired. Please sign in again.");
           return;
         }
-        const results = (res.json && res.json.results) || [];
+        const rawResults = (res.json && res.json.results) || [];
+        const results = [];
+        for (let i = 0; i < rawResults.length; i++) {
+          let item = rawResults[i] || {};
+          const call = calls[i];
+          if (item.status === 428 && item.requires_confirm && call) {
+            // The item needs the operator's confirmation: ask in the shell and
+            // repeat only this call through the single-call endpoint.
+            const single = await brokerRpcCall(appId, call.object, call.method, call.params);
+            if (single.cancelled) {
+              item = { id: item.id, ok: false, status: 403, error: "Cancelled by operator" };
+            } else {
+              const j = single.res.json || {};
+              item = {
+                id: item.id,
+                ok: Boolean(j.ok),
+                status: single.res.status,
+                result: j.result === undefined ? null : j.result,
+                error: j.error === undefined ? null : j.error,
+                audit_violation: j.audit_violation,
+              };
+            }
+          }
+          // Confirmation internals never go into the sandbox.
+          results.push({
+            id: item.id,
+            ok: Boolean(item.ok),
+            status: item.status,
+            result: item.result === undefined ? null : item.result,
+            error: item.error === undefined ? null : item.error,
+            audit_violation: item.audit_violation,
+          });
+        }
         for (const item of results) {
           if (item && item.status === 403 && item.audit_violation) {
             showPolicyBanner(`Capability Firewall blocked ${appId}: ${item.audit_violation.reason}`);
@@ -1135,30 +1257,25 @@
       }
 
       if (msg.type === "cgi.upload" && msg.buffer instanceof ArrayBuffer) {
-        let confirmed = false;
-        const doUpload = async () => {
+        const doUpload = async (confirmId) => {
           const fd = new FormData();
           fd.append("filename", String(msg.filename || ""));
           if (msg.chmod) fd.append("chmod", String(msg.chmod));
-          if (confirmed) fd.append("shell_confirmed", "true");
+          if (confirmId) fd.append("confirm_id", confirmId);
           fd.append("filedata", new Blob([msg.buffer]), "upload.bin");
           return apiFetch(`/api/app/${encodeURIComponent(appId)}/upload`, {
             method: "POST",
             body: fd,
           });
         };
-        let res = await doUpload();
-        if (res.status === 428 && res.json && res.json.requires_confirm) {
-          confirmed = await requestShellConfirm(
-            `Confirm sensitive file upload (${appId})`,
-            res.json.error,
-            { app: appId, path: msg.filename, bytes: msg.buffer.byteLength }
-          );
-          if (!confirmed) {
-            reply({ ok: false, status: 403, error: "Cancelled by operator" });
-            return;
-          }
-          res = await doUpload();
+        const { res, cancelled } = await withBrokerConfirm(doUpload, {
+          title: `Confirm sensitive file upload (${appId})`,
+          message: "Overwriting this file requires confirmation.",
+          detail: { app: appId, path: msg.filename, bytes: msg.buffer.byteLength },
+        });
+        if (cancelled) {
+          reply({ ok: false, status: 403, error: "Cancelled by operator" });
+          return;
         }
         reply({
           ok: Boolean(res.json && res.json.ok),

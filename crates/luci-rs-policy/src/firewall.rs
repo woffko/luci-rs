@@ -257,41 +257,111 @@ impl CapabilityFirewall {
 
 /// Returns `true` for operations that require an explicit confirmation / re-auth
 /// dialog rendered by the Trusted App Shell outside any sandboxed iframe.
+///
+/// The list covers calls that change who can log in, replace or restart the
+/// system, or plant code that runs as root later. Command execution
+/// (`file.exec`, `cgi-exec`) is deliberately not listed wholesale: status pages
+/// poll through it constantly.
 pub fn requires_shell_confirm(check: &RpcCheck) -> bool {
     match check {
         RpcCheck::Ubus { object, method } => {
             matches!(
                 (object.as_str(), method.as_str()),
-                ("rpc-sys", "upgrade_start")
+                (
+                    "rpc-sys",
+                    "password_set" | "factory" | "reboot" | "upgrade_start" | "upgrade_clean"
+                ) | ("system", "signal" | "sysupgrade" | "reboot")
                     | ("luci", "setPassword")
-                    | ("system", "reboot")
                     | ("luci.advanced-reboot", "boot_partition")
             )
         }
         RpcCheck::Uci {
             config,
             write: true,
-        } => config == "rpcd",
+        } => CONFIRM_UCI_CONFIGS.contains(&config.as_str()),
         RpcCheck::File {
             path,
             perm: FilePerm::Write | FilePerm::Remove,
         } => {
+            // Unparseable or endlessly aliased paths are treated as sensitive.
             let Some(clean) = canonical_clean_path(path) else {
                 return true;
             };
-            matches!(
-                clean.as_str(),
-                "/etc/shadow"
-                    | "/etc/passwd"
-                    | "/etc/rc.local"
-                    | "/etc/crontabs/root"
-                    | "/etc/dropbear/authorized_keys"
-                    | "/etc/sysupgrade.conf"
-            ) || clean.starts_with("/etc/uci-defaults/")
-                || clean.starts_with("/etc/apk/keys/")
+            let Some(real) = strip_root_aliases(&clean) else {
+                return true;
+            };
+            CONFIRM_FILES.contains(&real)
+                || CONFIRM_TREES.iter().any(|tree| {
+                    real.strip_prefix(tree)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
         }
         _ => false,
     }
+}
+
+/// UCI packages whose modification changes authentication or the management plane.
+const CONFIRM_UCI_CONFIGS: &[&str] = &["rpcd", "dropbear", "luci-rs"];
+
+/// Single files whose replacement or removal needs a confirmation.
+const CONFIRM_FILES: &[&str] = &[
+    "/etc/shadow",
+    "/etc/passwd",
+    "/etc/rc.local",
+    "/etc/profile",
+    "/etc/sysupgrade.conf",
+    "/etc/config/rpcd",
+    "/etc/config/dropbear",
+    "/etc/config/luci-rs",
+];
+
+/// Directory trees (the directory itself and everything below it).
+const CONFIRM_TREES: &[&str] = &[
+    "/etc/init.d",
+    "/etc/hotplug.d",
+    "/etc/dropbear",
+    "/etc/crontabs",
+    "/etc/uci-defaults",
+    "/etc/apk/keys",
+    "/root/.ssh",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+];
+
+/// Maps other names of the root file system onto the plain path, so that
+/// `/overlay/upper/etc/shadow`, `/rom/etc/shadow` or `/proc/1/root/etc/shadow`
+/// are judged as `/etc/shadow`. Input must already be lexically canonical.
+/// Returns `None` when the aliases do not resolve within a few rounds.
+fn strip_root_aliases(clean: &str) -> Option<&str> {
+    let mut path = clean;
+    for _ in 0..8 {
+        match strip_one_root_alias(path) {
+            Some(rest) => path = if rest.is_empty() { "/" } else { rest },
+            None => return Some(path),
+        }
+    }
+    None
+}
+
+fn strip_one_root_alias(path: &str) -> Option<&str> {
+    fn strip_dir<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+        path.strip_prefix(dir)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
+    if let Some(rest) = strip_dir(path, "/overlay/upper").or_else(|| strip_dir(path, "/rom")) {
+        return Some(rest);
+    }
+    // /proc/<pid>/root, /proc/<pid>/cwd and the per-thread variants
+    // /proc/<pid>/task/<tid>/{root,cwd}; <pid> may be `self` or `thread-self`.
+    let rest = path.strip_prefix("/proc/")?;
+    let (_pid, rest) = rest.split_once('/')?;
+    let rest = match rest.strip_prefix("task/") {
+        Some(task) => task.split_once('/')?.1,
+        None => rest,
+    };
+    strip_dir(rest, "root").or_else(|| strip_dir(rest, "cwd"))
 }
 
 fn is_hard_denied(check: &RpcCheck) -> bool {
@@ -593,5 +663,181 @@ mod tests {
             config: "kea".into(),
             write: true
         }));
+    }
+
+    fn ubus(object: &str, method: &str) -> RpcCheck {
+        RpcCheck::Ubus {
+            object: object.into(),
+            method: method.into(),
+        }
+    }
+
+    fn file(path: &str, perm: FilePerm) -> RpcCheck {
+        RpcCheck::File {
+            path: path.into(),
+            perm,
+        }
+    }
+
+    #[test]
+    fn shell_confirm_covers_account_system_and_persistence_calls() {
+        for (object, method) in [
+            ("rpc-sys", "password_set"),
+            ("rpc-sys", "factory"),
+            ("rpc-sys", "reboot"),
+            ("rpc-sys", "upgrade_start"),
+            ("rpc-sys", "upgrade_clean"),
+            ("system", "signal"),
+            ("system", "sysupgrade"),
+            ("system", "reboot"),
+            ("luci", "setPassword"),
+            ("luci.advanced-reboot", "boot_partition"),
+        ] {
+            assert!(
+                requires_shell_confirm(&ubus(object, method)),
+                "{object}.{method}"
+            );
+        }
+        for (object, method) in [
+            ("system", "board"),
+            ("system", "info"),
+            ("rpc-sys", "packagelist"),
+            ("rpc-sys", "upgrade_test"),
+            ("luci", "getInitList"),
+            ("file", "exec"),
+        ] {
+            assert!(
+                !requires_shell_confirm(&ubus(object, method)),
+                "{object}.{method}"
+            );
+        }
+
+        for config in ["rpcd", "dropbear", "luci-rs"] {
+            assert!(requires_shell_confirm(&RpcCheck::Uci {
+                config: config.into(),
+                write: true
+            }));
+            assert!(!requires_shell_confirm(&RpcCheck::Uci {
+                config: config.into(),
+                write: false
+            }));
+        }
+        for config in ["network", "firewall", "luci", "system"] {
+            assert!(!requires_shell_confirm(&RpcCheck::Uci {
+                config: config.into(),
+                write: true
+            }));
+        }
+    }
+
+    #[test]
+    fn shell_confirm_covers_sensitive_files_and_trees() {
+        for path in [
+            "/etc/config/rpcd",
+            "/etc/config/dropbear",
+            "/etc/init.d/custom",
+            "/etc/init.d",
+            "/etc/hotplug.d/iface/99-x",
+            "/etc/rc.local",
+            "/etc/profile",
+            "/etc/passwd",
+            "/etc/shadow",
+            "/etc/dropbear/authorized_keys",
+            "/etc/dropbear/dropbear_ed25519_host_key",
+            "/etc/crontabs/root",
+            "/etc/crontabs/nobody",
+            "/etc/uci-defaults/99-x",
+            "/etc/apk/keys/k.pem",
+            "/etc/sysupgrade.conf",
+            "/root/.ssh/authorized_keys",
+            "/usr/bin/x",
+            "/usr/libexec/rpcd/x",
+            "/bin/busybox",
+            "/sbin/init",
+            "/lib/functions.sh",
+            "//etc///shadow",
+        ] {
+            assert!(
+                requires_shell_confirm(&file(path, FilePerm::Write)),
+                "{path}"
+            );
+            assert!(
+                requires_shell_confirm(&file(path, FilePerm::Remove)),
+                "{path}"
+            );
+        }
+        for path in [
+            "/etc/config/network",
+            "/etc/config/rpcd.bak",
+            "/etc/init.dx/y",
+            "/etc/hosts",
+            "/etc/profile.d/x.sh",
+            "/tmp/upload.bin",
+            "/tmp/usr/bin/x",
+            "/libexec",
+            "/usrlocal/x",
+            "/root/notes",
+            "/www/index.html",
+        ] {
+            assert!(
+                !requires_shell_confirm(&file(path, FilePerm::Write)),
+                "{path}"
+            );
+        }
+        // Reading, listing and executing are not confirm-gated here.
+        for perm in [
+            FilePerm::Read,
+            FilePerm::List,
+            FilePerm::Stat,
+            FilePerm::Exec,
+        ] {
+            assert!(!requires_shell_confirm(&file("/etc/shadow", perm)));
+        }
+        // Paths that cannot be canonicalized are treated as sensitive.
+        assert!(requires_shell_confirm(&file(
+            "/tmp/../etc/shadow",
+            FilePerm::Write
+        )));
+        assert!(requires_shell_confirm(&file("relative", FilePerm::Write)));
+    }
+
+    #[test]
+    fn shell_confirm_sees_through_root_file_system_aliases() {
+        for path in [
+            "/overlay/upper/etc/shadow",
+            "/rom/etc/shadow",
+            "/proc/1/root/etc/shadow",
+            "/proc/self/root/etc/shadow",
+            "/proc/thread-self/root/etc/passwd",
+            "/proc/1/cwd/etc/shadow",
+            "/proc/1/task/1/root/etc/rc.local",
+            "/proc/self/root/proc/1/root/overlay/upper/etc/init.d/x",
+            "/rom/overlay/upper/rom/usr/bin/x",
+            "/overlay/upper/root/.ssh/authorized_keys",
+        ] {
+            assert!(
+                requires_shell_confirm(&file(path, FilePerm::Write)),
+                "{path}"
+            );
+        }
+        for path in [
+            "/overlay/upper/etc/hosts",
+            "/rom/etc/config/network",
+            "/proc/1/root/tmp/x",
+            "/proc/sys/net/ipv4/ip_forward",
+            "/overlay/upperx/etc/shadow",
+            "/romx/etc/shadow",
+            "/proc/1/rootx/etc/shadow",
+        ] {
+            assert!(
+                !requires_shell_confirm(&file(path, FilePerm::Write)),
+                "{path}"
+            );
+        }
+        // An alias chain that does not resolve in a few rounds is sensitive.
+        let deep = format!("{}/tmp/x", "/proc/self/root".repeat(20));
+        assert!(requires_shell_confirm(&file(&deep, FilePerm::Write)));
+        assert_eq!(strip_root_aliases("/rom"), Some("/"));
+        assert_eq!(strip_root_aliases("/proc/1/root"), Some("/"));
     }
 }

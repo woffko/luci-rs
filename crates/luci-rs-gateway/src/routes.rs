@@ -166,6 +166,7 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
             get(api_get_server_mode::<B>).post(api_set_server_mode::<B>),
         )
         .route("/api/uci/pending", get(api_uci_pending::<B>))
+        .route("/api/confirm", post(api_confirm::<B>))
         .route("/api/app/{app_id}/rpc", post(api_app_rpc::<B>))
         .route("/api/app/{app_id}/rpc-batch", post(api_app_rpc_batch::<B>))
         .route("/api/app/{app_id}/exec", post(api_app_exec::<B>))
@@ -878,8 +879,10 @@ struct SetServerModeBody {
     http_port: Option<u16>,
     #[serde(default)]
     redirect_https: Option<bool>,
+    /// Broker-issued confirmation that the Trusted Shell approved through
+    /// `POST /api/confirm` for exactly this request.
     #[serde(default)]
-    shell_confirmed: bool,
+    confirm_id: Option<String>,
 }
 
 async fn api_set_server_mode<B: BrokerClient>(
@@ -904,7 +907,7 @@ async fn api_set_server_mode<B: BrokerClient>(
             https_port: body.https_port,
             http_port: body.http_port,
             redirect_https: body.redirect_https,
-            shell_confirmed: body.shell_confirmed,
+            confirm_id: body.confirm_id,
         })
         .await
     {
@@ -979,8 +982,10 @@ struct AppRpcBody {
     method: String,
     #[serde(default)]
     params: Map<String, Value>,
+    /// Broker-issued confirmation that the Trusted Shell approved through
+    /// `POST /api/confirm` for exactly this request.
     #[serde(default)]
-    shell_confirmed: bool,
+    confirm_id: Option<String>,
 }
 
 async fn api_app_rpc<B: BrokerClient>(
@@ -1009,10 +1014,59 @@ async fn api_app_rpc<B: BrokerClient>(
             object: body.object,
             method: body.method,
             params: body.params,
-            shell_confirmed: body.shell_confirmed,
+            confirm_id: body.confirm_id,
         })
         .await
     {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ConfirmBody {
+    confirm_id: String,
+}
+
+/// Approves a pending broker-held confirmation of the caller's session.
+///
+/// Called only by the Trusted Shell after the operator pressed "confirm" in
+/// the shell's own dialog. The sandbox bridge has no message that leads here,
+/// and a sandboxed frame cannot call it directly: it has an opaque origin
+/// (the `Origin: null` it sends is rejected below), no session cookie and no
+/// CSRF token.
+async fn api_confirm<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(body): Json<ConfirmBody>,
+) -> Response {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, true) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    let id = body.confirm_id.trim();
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid confirm_id");
+    }
+    match state
+        .broker
+        .send(BrokerRequest::ApproveConfirm {
+            cookie,
+            csrf,
+            confirm_id: id.to_owned(),
+        })
+        .await
+    {
+        Ok(r) if r.ok => {
+            let mut resp = Json(json!({"ok": true})).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
         Ok(r) => broker_json_response(r),
         Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -1028,8 +1082,10 @@ struct AppRpcBatchItem {
     method: String,
     #[serde(default)]
     params: Map<String, Value>,
+    /// Broker-issued confirmation that the Trusted Shell approved through
+    /// `POST /api/confirm` for exactly this request.
     #[serde(default)]
-    shell_confirmed: bool,
+    confirm_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1074,7 +1130,7 @@ async fn api_app_rpc_batch<B: BrokerClient>(
                 object: item.object,
                 method: item.method,
                 params: item.params,
-                shell_confirmed: item.shell_confirmed,
+                confirm_id: item.confirm_id,
             })
             .await
         {
@@ -1088,6 +1144,7 @@ async fn api_app_rpc_batch<B: BrokerClient>(
             "result": resp.result,
             "error": resp.error,
             "requires_confirm": resp.requires_confirm,
+            "confirm_id": resp.confirm_id,
             "audit_violation": resp.audit_violation,
         }));
     }
@@ -1110,8 +1167,10 @@ struct NativeCommandRunBody {
     section_id: String,
     #[serde(default)]
     extra_args: String,
+    /// Broker-issued confirmation that the Trusted Shell approved through
+    /// `POST /api/confirm` for exactly this request.
     #[serde(default)]
-    shell_confirmed: bool,
+    confirm_id: Option<String>,
 }
 
 async fn api_native_command_run<B: BrokerClient>(
@@ -1134,7 +1193,7 @@ async fn api_native_command_run<B: BrokerClient>(
             csrf,
             section_id: body.section_id,
             extra_args: body.extra_args,
-            shell_confirmed: body.shell_confirmed,
+            confirm_id: body.confirm_id,
         })
         .await
     {
@@ -1381,7 +1440,7 @@ async fn api_app_upload<B: BrokerClient>(
 
     let mut dest_path: Option<String> = None;
     let mut mode: Option<u32> = None;
-    let mut shell_confirmed = false;
+    let mut confirm_id: Option<String> = None;
     let mut upload_id: Option<String> = None;
 
     while let Ok(Some(mut field)) = multipart.next_field().await {
@@ -1398,9 +1457,9 @@ async fn api_app_upload<B: BrokerClient>(
                     mode = u32::from_str_radix(t.trim_start_matches("0o"), 8).ok();
                 }
             }
-            "shell_confirmed" => {
+            "confirm_id" => {
                 if let Ok(txt) = field.text().await {
-                    shell_confirmed = matches!(txt.trim(), "1" | "true");
+                    confirm_id = Some(txt.trim().to_owned());
                 }
             }
             "filedata" | "file" => {
@@ -1418,7 +1477,7 @@ async fn api_app_upload<B: BrokerClient>(
                         app_id: app_id.clone(),
                         dest_path: dest,
                         mode,
-                        shell_confirmed,
+                        confirm_id: confirm_id.clone(),
                     })
                     .await
                 {
@@ -1705,7 +1764,7 @@ async fn api_plugin_action<B: BrokerClient>(
                 .as_object()
                 .cloned()
                 .unwrap_or_default(),
-            shell_confirmed: false,
+            confirm_id: None,
         })
         .await
     {

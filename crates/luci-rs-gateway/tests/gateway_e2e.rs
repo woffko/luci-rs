@@ -651,6 +651,30 @@ async fn end_to_end_gateway_security_rpc_sandbox_download_upload_and_themes() {
         .unwrap();
     assert_eq!(cmd_no_confirm.status(), StatusCode::PRECONDITION_REQUIRED);
 
+    let cmd_confirm_id = body_json(cmd_no_confirm).await["confirm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cmd_approve = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/confirm")
+                .header(header::HOST, "router.lan")
+                .header(header::ORIGIN, "https://router.lan")
+                .header(header::COOKIE, &cookie_pair)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"confirm_id": cmd_confirm_id}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_approve.status(), StatusCode::OK);
+
     let cmd_ok = app
         .clone()
         .oneshot(
@@ -663,7 +687,9 @@ async fn end_to_end_gateway_security_rpc_sandbox_download_upload_and_themes() {
                 .header("X-CSRF-Token", &csrf)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"section_id":"cmd_echo","extra_args":"world","shell_confirmed":true}"#,
+                    json!({"section_id": "cmd_echo", "extra_args": "world",
+                           "confirm_id": cmd_confirm_id})
+                    .to_string(),
                 ))
                 .unwrap(),
         )
