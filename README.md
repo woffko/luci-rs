@@ -1,33 +1,37 @@
 # luci-rs
 
-Современный, компактный и безопасный веб-движок и интерфейс для **OpenWrt 25.12+ (`apk`)** на Rust, спроектированный с упором на **нулевую переделку существующих `luci-app-*` пакетов**, строгую песочницу в браузере и нативную расширяемость.
+A modern, compact, privilege-separated Rust WebUI engine, sandbox runtime, and `ubus` broker for **OpenWrt 25.12+ (`apk`)**, engineered for **zero modification to existing `luci-app-*` packages**, strong browser-side isolation, and gradual migration to native modules.
 
-## Ключевые цели
+## Key Goals
 
-- **Совместимость без правок пакетов:** нативный запуск всех современных JS-приложений OpenWrt 25.12 (`menu.d`, `acl.d`, `view/**/*.js`, `.lmo`, `rpcd-mod-ucode`, `status/include/*.js`) — включая **15/15 (100%)** кастомных и форкнутых `luci-app-*` и **104/107 (97,2%)** официальных `luci-app-*` OpenWrt 25.12 без `uhttpd`, `uhttpd-mod-ubus` и `cgi-io`.
-- **Безопасность по умолчанию:**
-  - Двухпроцессная изоляция: непривилегированный `luci-rs` (HTTP/TLS/WS, `#![forbid(unsafe_code)]`, **без доступа к `ubusd`**) ↔ `luci-rs-broker` (`root:root`, `SO_PEERCRED`).
-  - Реальный `rpcd` `sid` **никогда не покидает `luci-rs-broker`** и не попадает ни в браузер, ни в память веб-сервера.
-  - Каждое `luci-app-*` работает в `null`-origin песочнице (`<iframe sandbox="allow-scripts allow-forms allow-downloads">`) за `postMessage` RPC-мостом с **Per-App Capability Firewall**: $\text{Права} = \text{ACL оператора} \cap \text{ACL приложения}$.
-- **Современный UI и цветовые оттенки:** единая оболочка, тёмная/светлая темы, цветовые акценты (`blue`, `sky`, `green`, `red`, `yellow`, `orange`, кастомный hex, опциональная подсветка HA-роли) с полной обратной совместимостью с `luci.main.accent` (`luci-color-patch`), централизованный `Pending Changes / Diff / Rollback`.
-- **Мультиархитектурность и малый вес:** целевой размер статического musl-бинарника **~2–3 МБ**, RAM в простое **~5–10 МБ**, полная поддержка `aarch64_generic`, `x86_64`, `arm_cortex-*`, `mips`/`mipsel`, `riscv64`.
-- **Плавный путь в будущее:** встроенный нативный plugin SDK с механизмом `replaces` позволяет постепенно переводить ключевые сервисы на нативные экраны `luci-rs` по одному, не ломая меню.
+- **Drop-in `luci-app-*` compatibility:** Runs unmodified OpenWrt 25.12 JavaScript LuCI apps (`menu.d`, `acl.d`, `view/**/*.js`, `.lmo`, `rpcd-mod-ucode`, `status/include/*.js`) — verified against **15/15 (100%)** custom/forked packages and **104/107 (97.2%)** official `openwrt-25.12` `luci-app-*` packages (plus built-in native replacements for `luci-app-commands` and `luci-app-openvpn`), without `uhttpd`, `uhttpd-mod-ubus`, or `cgi-io`.
+- **Security by construction:**
+  - Two-process privilege separation: unprivileged `luci-rs` gateway (HTTPS/HTTP2/WS, `#![forbid(unsafe_code)]`, `procd` `ujail`, **zero access to `ubusd`**) ↔ privileged `luci-rs-broker` (`root:root`, `SO_PEERCRED`).
+  - Real `rpcd` session IDs (`ubus_rpc_session`) **never leave `luci-rs-broker`** and are never exposed to the browser or web gateway memory.
+  - Every `luci-app-*` executes inside a `null`-origin sandbox (`<iframe sandbox="allow-scripts allow-forms allow-downloads">` without `allow-same-origin`) behind a `postMessage` RPC bridge and a **Per-App Capability Firewall**: `Allowed = OperatorACL ∩ AppPolicy(app_id)`.
+  - Zero `'unsafe-eval'`: server-side LuCI JS module wrapping (`__luci_rs_define`) executes real `luci-base` (`cbi.js`, `luci.js`, `rpc.js`, `uci.js`, `fs.js`, `validation.js`) under strict `script-src 'self'`.
+- **Modern UI & color accents (`luci-color-patch` compatible):** Unified Trusted App Shell with `auto`/`light`/`dark` modes, 4 surface palettes (`neutral`, `sand`, `tokyo-night`, `catppuccin-mocha`), all 6 canonical `luci.main.accent` presets (`blue`, `sky`, `green`, `red`, `yellow`, `orange`) + 4 extended presets + validated `#RRGGBB` custom colors + optional HA cluster role tinting, `Ctrl+K` Command Palette, and centralized Pending Changes / Diff / 30s Rollback.
+- **Compact & multi-architecture:** Release binaries stripped with LTO + `opt-level = "z"` (`luci-rs` ~3.7 MB / ~1.3 MB SquashFS, `luci-rs-broker` ~1.6 MB / ~0.6 MB SquashFS); supports `aarch64_generic`, `x86_64`, `arm_cortex-*`, `mips`/`mipsel` (pure-Rust `tls-rustcrypto`), and `riscv64`.
+- **Gradual native evolution:** Declarative JSON manifests (`/usr/share/luci-rs/apps/*.json`) and Unix-socket plugins (`luci-rs-plugin-sdk`) with `replaces` shadowing allow replacing legacy LuCI screens one at a time.
 
-## Документация
+## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — полная архитектура, протоколы, модель безопасности, цветовые темы, нативный SDK, упаковка `apk` и план разработки.
-- [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — эмпирическая матрица совместимости по результатам статического сканирования **15 кастомных/форкнутых**, **33 целевых официальных**, а также **всех 107 `luci-app-*` и 8 `luci-mod-*`** ветки `openwrt-25.12`.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — full architecture, privilege-separation boundary, Capability Firewall, zero-eval JS runtime, theming system, native Plugin SDK, and packaging design.
+- [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — empirical compatibility matrix from static scanning of **15 custom/forked**, **33 targeted official**, and all **107 official `luci-app-*` + 8 `luci-mod-*`** packages on `openwrt-25.12`.
+- [docs/AUDIT_BRIEF.md](docs/AUDIT_BRIEF.md) — independent external security & architecture audit brief.
+- [docker/README.md](docker/README.md) — unprivileged OpenWrt 25.12 container lab instructions.
 
-## Быстрый старт (разработка и тесты)
+## Quick Start (Development & Testing)
 
 ```bash
-cargo test --workspace
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 
-# OpenWrt 25.12 Docker-стенд (без --privileged)
+# OpenWrt 25.12 container lab (intentionally without --privileged)
 cd docker && docker compose up --build
 ```
 
-## Лицензия
+## License
 
-`GPL-2.0-only` (см. [Cargo.toml](Cargo.toml)).
+`GPL-2.0-only` (see [Cargo.toml](Cargo.toml)).

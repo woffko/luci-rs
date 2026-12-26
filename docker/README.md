@@ -1,20 +1,20 @@
 # OpenWrt 25.12 Lab for `luci-rs`
 
-Локальный Docker-стенд для проверки `luci-rs` + `luci-rs-broker` с настоящими `ubusd`, `rpcd`, `luci-base` и установленными `luci-app-*` пакетами.
+Local container lab for testing `luci-rs` and `luci-rs-broker` alongside real OpenWrt `ubusd`, `rpcd`, `luci-base`, and installed `luci-app-*` packages.
 
-> **Важно:** контейнер намеренно запускается **без `--privileged`** (защита от доступа к хостовому watchdog и устройствам).
+> **Security note:** The container intentionally runs **without `--privileged`** (protecting the host watchdog and hardware devices).
 
-## Запуск
+## Running
 
 ```bash
 cd docker
 docker compose up --build
 ```
 
-После старта интерфейс доступен по адресу `https://127.0.0.1:8443` (самоподписанный TLS-сертификат генерируется автоматически, если `/etc/uhttpd.{crt,key}` отсутствуют).
+Once started, open `https://127.0.0.1:8443` (an ephemeral self-signed ECDSA certificate is generated automatically when `/etc/uhttpd.{crt,key}` are absent).
 
-## Тестирование сторонних и кастомных `luci-app-*`
+## Testing Custom & Third-Party `luci-app-*` Packages
 
-1. По умолчанию стенд стартует с `LUCI_RS_POLICY_MODE=learning` — вызовы вне `acl.d` логируются с готовым JSON-диффом.
-2. После проверки переключите `LUCI_RS_POLICY_MODE=enforcing` в `docker-compose.yml`.
-3. Для монтирования локальных `luci-app-*` (например, `luci-app-kea`, `luci-app-haproxy-advanced`, `luci-app-network-topology`) добавьте read-only volume-бинды на `/www/luci-static/resources/view/...`, `/usr/share/luci/menu.d/...` и `/usr/share/rpcd/acl.d/...`.
+1. By default the lab runs with `LUCI_RS_POLICY_MODE=learning`, logging out-of-policy RPC calls along with minimal suggested `acl.d` JSON diffs.
+2. Switch to `LUCI_RS_POLICY_MODE=enforcing` in `docker-compose.yml` to test strict Capability Firewall enforcement.
+3. To test local packages (e.g. `luci-app-kea`, `luci-app-haproxy-advanced`, `luci-app-network-topology`), mount their `htdocs/luci-static/resources/...`, `root/usr/share/luci/menu.d/...`, and `root/usr/share/rpcd/acl.d/...` directories read-only into the container.
