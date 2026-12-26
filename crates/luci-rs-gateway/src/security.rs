@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 pub const SESSION_COOKIE_NAME: &str = "luci_rs_sid";
 const DOWNLOAD_TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_ACTIVE_TICKETS: usize = 64;
+/// Unredeemed tickets one session may hold at a time. Well below
+/// [`MAX_ACTIVE_TICKETS`], so one session cannot use up the whole table and
+/// block downloads for everybody else.
+pub const MAX_TICKETS_PER_SESSION: usize = 8;
 
 /// Generates 256 bits of CSPRNG hex via `getrandom`.
 pub fn random_hex_256() -> Result<String, getrandom::Error> {
@@ -375,6 +379,15 @@ impl DownloadTicketStore {
         now: Instant,
     ) -> Result<String, &'static str> {
         self.prune(now);
+        let cookie_hash = sha256_bytes(cookie.as_bytes());
+        let held = self
+            .tickets
+            .values()
+            .filter(|t| t.cookie_hash == cookie_hash)
+            .count();
+        if held >= MAX_TICKETS_PER_SESSION {
+            return Err("too many pending download tickets for this session");
+        }
         if self.tickets.len() >= MAX_ACTIVE_TICKETS {
             return Err("too many pending download tickets");
         }
@@ -382,7 +395,7 @@ impl DownloadTicketStore {
         self.tickets.insert(
             id.clone(),
             DownloadTicket {
-                cookie_hash: sha256_bytes(cookie.as_bytes()),
+                cookie_hash,
                 app_id,
                 path,
                 dev,
@@ -645,5 +658,50 @@ mod tests {
         assert_eq!(t.filename, "shadowevil.pcap");
         // Replay fails
         assert!(store.take(&id, "cookie-a", now).is_none());
+    }
+
+    #[test]
+    fn download_tickets_are_limited_per_session() {
+        let mut store = DownloadTicketStore::default();
+        let now = Instant::now();
+        let issue = |store: &mut DownloadTicketStore, cookie: &str, at: Instant| {
+            store.issue(
+                cookie,
+                "luci-app-demo".into(),
+                "/tmp/file".into(),
+                1,
+                2,
+                3,
+                "file".into(),
+                at,
+            )
+        };
+
+        let mut mine = Vec::new();
+        for _ in 0..MAX_TICKETS_PER_SESSION {
+            mine.push(issue(&mut store, "cookie-a", now).expect("within the limit"));
+        }
+        assert!(issue(&mut store, "cookie-a", now).is_err());
+        // Another session is not affected by the first one's tickets.
+        assert!(issue(&mut store, "cookie-b", now).is_ok());
+
+        // Redeeming a ticket frees a place; so does expiry.
+        assert!(store.take(&mine[0], "cookie-a", now).is_some());
+        assert!(issue(&mut store, "cookie-a", now).is_ok());
+        assert!(issue(&mut store, "cookie-a", now).is_err());
+        let later = now + DOWNLOAD_TICKET_TTL + Duration::from_secs(1);
+        assert!(issue(&mut store, "cookie-a", later).is_ok());
+
+        // The table as a whole stays bounded, and no single session can fill it.
+        let mut store = DownloadTicketStore::default();
+        let mut issued = 0;
+        for n in 0..(MAX_ACTIVE_TICKETS / MAX_TICKETS_PER_SESSION + 2) {
+            for _ in 0..MAX_TICKETS_PER_SESSION {
+                if issue(&mut store, &format!("cookie-{n}"), now).is_ok() {
+                    issued += 1;
+                }
+            }
+        }
+        assert_eq!(issued, MAX_ACTIVE_TICKETS);
     }
 }

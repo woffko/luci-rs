@@ -301,6 +301,24 @@ fn setup_env(tag: &str, ttyd_upstream: String) -> TestEnv {
     }
 }
 
+/// Redeems the ticket in a `download-ticket` answer so it does not stay pending.
+async fn redeem_ticket_answer(app: &axum::Router, answer: Value, cookie_pair: &str) {
+    let id = answer["result"]["ticket"].as_str().unwrap().to_owned();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/download/{id}"))
+                .header(header::HOST, "router.lan")
+                .header(header::COOKIE, cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
 async fn body_json(resp: axum::response::Response) -> Value {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&bytes).expect("json")
@@ -763,6 +781,56 @@ async fn end_to_end_gateway_security_rpc_sandbox_download_upload_and_themes() {
         .await
         .unwrap();
     assert_eq!(dl2.status(), StatusCode::NOT_FOUND);
+
+    // One session may hold only a few unredeemed tickets (audit LOW-09);
+    // redeeming one makes room again.
+    let ticket_request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/app/luci-app-tcpdump/download-ticket")
+            .header(header::HOST, "router.lan")
+            .header(header::ORIGIN, "https://router.lan")
+            .header(header::COOKIE, &cookie_pair)
+            .header("X-CSRF-Token", &csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"path": env.download_file.display().to_string()}).to_string(),
+            ))
+            .unwrap()
+    };
+    let mut held = Vec::new();
+    for _ in 0..luci_rs_gateway::security::MAX_TICKETS_PER_SESSION {
+        let r = app.clone().oneshot(ticket_request()).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        held.push(
+            body_json(r).await["result"]["ticket"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let over = app.clone().oneshot(ticket_request()).await.unwrap();
+    assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+    for (n, id) in held.iter().enumerate() {
+        let r = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/download/{id}"))
+                    .header(header::HOST, "router.lan")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "ticket {n}");
+        if n == 0 {
+            let again = app.clone().oneshot(ticket_request()).await.unwrap();
+            assert_eq!(again.status(), StatusCode::OK);
+            redeem_ticket_answer(&app, body_json(again).await, &cookie_pair).await;
+        }
+    }
 
     // 9. Streaming multipart upload writes file safely and strips SUID/exec bits
     let boundary = "----LuciRsBoundary7MA4YWxkTrZu0gW";
