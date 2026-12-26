@@ -1,0 +1,22 @@
+[package]
+name = "luci-rs-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = { workspace = true }
+libc = { workspace = true }
+luci-rs-policy = { path = "../luci-rs-policy" }
+luci-rs-ubus = { path = "../luci-rs-ubus" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

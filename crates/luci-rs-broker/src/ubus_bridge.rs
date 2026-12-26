@@ -1,0 +1,379 @@
+//! Bridge from `luci-rs-broker` to OpenWrt `ubusd` / `rpcd`.
+//!
+//! Security invariants enforced here:
+//! - Every session-scoped call ALWAYS injects `ubus_rpc_session = sid`.
+//! - Login decoy probe is **fail-closed** (transport errors reject login rather
+//!   than accepting an unverified passwordless account).
+//! - Session renewal checks `Phase::Invoke && STATUS_NOT_FOUND` so momentary
+//!   `rpcd` restarts (`Phase::Lookup`) never evict live operators.
+//! - Responses are scrubbed so raw `ubus_rpc_session` values never leave the broker.
+
+use crate::session::random_hex_256;
+use luci_rs_policy::{FilePerm, RpcCheck};
+use luci_rs_ubus::client::{STATUS_NOT_FOUND, STATUS_PERMISSION_DENIED};
+use luci_rs_ubus::{Client, Phase, StatusError, UbusError, DEFAULT_SOCKET, DEFAULT_TIMEOUT};
+use serde_json::{Map, Value};
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::time::Duration;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Transport seam for `ubusd` / `rpcd` (real Unix socket in production, fake in tests).
+pub trait UbusTransport: Send + Sync + 'static {
+    fn call<'a>(
+        &'a self,
+        object: &'a str,
+        method: &'a str,
+        args: Map<String, Value>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<Map<String, Value>, UbusError>>;
+}
+
+/// Real native binary `ubus` transport over `/var/run/ubus/ubus.sock`.
+#[derive(Debug, Clone)]
+pub struct NativeUbus {
+    socket: PathBuf,
+}
+
+impl Default for NativeUbus {
+    fn default() -> Self {
+        Self::new(DEFAULT_SOCKET)
+    }
+}
+
+impl NativeUbus {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+        }
+    }
+}
+
+impl UbusTransport for NativeUbus {
+    fn call<'a>(
+        &'a self,
+        object: &'a str,
+        method: &'a str,
+        args: Map<String, Value>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<Map<String, Value>, UbusError>> {
+        let socket = self.socket.clone();
+        Box::pin(async move { Client::call(&socket, object, method, &args, timeout).await })
+    }
+}
+
+/// Authenticates `(username, password)` against `rpcd` `session.login`.
+///
+/// For non-empty passwords, probes with a fresh 256-bit decoy password and
+/// **fails closed** on both permissive acceptance AND transport errors.
+pub async fn rpcd_login<T: UbusTransport>(
+    ubus: &T,
+    username: &str,
+    password: &str,
+) -> Result<String, LoginError> {
+    if username.is_empty()
+        || username.len() > 64
+        || username.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || password.len() > 1024
+        || password.bytes().any(|b| b == 0)
+    {
+        return Err(LoginError::InvalidCredentials);
+    }
+
+    let sid = call_login(ubus, username, password).await?;
+
+    if !password.is_empty() {
+        let decoy = format!(
+            "luci-rs-probe-{}",
+            random_hex_256().map_err(|_| LoginError::BackendUnavailable)?
+        );
+        match call_login(ubus, username, &decoy).await {
+            // Decoy was rejected -> real password verification actually ran.
+            Err(LoginError::InvalidCredentials) => {}
+            // Decoy ALSO succeeded -> account has no password / accepts anything!
+            Ok(probe_sid) => {
+                rpcd_destroy(ubus, &sid).await;
+                rpcd_destroy(ubus, &probe_sid).await;
+                return Err(LoginError::InvalidCredentials);
+            }
+            // Transport / lookup error -> fail closed and clean up first sid!
+            Err(LoginError::BackendUnavailable) => {
+                rpcd_destroy(ubus, &sid).await;
+                return Err(LoginError::BackendUnavailable);
+            }
+        }
+    }
+
+    Ok(sid)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginError {
+    InvalidCredentials,
+    BackendUnavailable,
+}
+
+async fn call_login<T: UbusTransport>(
+    ubus: &T,
+    username: &str,
+    password: &str,
+) -> Result<String, LoginError> {
+    let mut args = Map::new();
+    args.insert("username".into(), Value::String(username.to_owned()));
+    args.insert("password".into(), Value::String(password.to_owned()));
+    match ubus.call("session", "login", args, DEFAULT_TIMEOUT).await {
+        Ok(res) => match res.get("ubus_rpc_session").and_then(Value::as_str) {
+            Some(sid) if !sid.is_empty() => Ok(sid.to_owned()),
+            _ => Err(LoginError::InvalidCredentials),
+        },
+        Err(UbusError::Status(StatusError {
+            code: STATUS_PERMISSION_DENIED,
+            phase: Phase::Invoke,
+            ..
+        })) => Err(LoginError::InvalidCredentials),
+        Err(_) => Err(LoginError::BackendUnavailable),
+    }
+}
+
+/// Immediately destroys an `rpcd` session id (best-effort).
+pub async fn rpcd_destroy<T: UbusTransport>(ubus: &T, sid: &str) {
+    let mut args = Map::new();
+    args.insert("ubus_rpc_session".into(), Value::String(sid.to_owned()));
+    let _ = ubus
+        .call("session", "destroy", args, Duration::from_secs(3))
+        .await;
+}
+
+/// Touches `sid` in `rpcd` to reset its 300s inactivity timer.
+/// Returns `false` ONLY when `rpcd` positively answers `STATUS_NOT_FOUND` on
+/// `Phase::Invoke` (never on `Phase::Lookup` during an `rpcd` restart!).
+pub async fn rpcd_renew<T: UbusTransport>(ubus: &T, sid: &str) -> bool {
+    let mut args = Map::new();
+    args.insert("ubus_rpc_session".into(), Value::String(sid.to_owned()));
+    args.insert("scope".into(), Value::String("ubus".into()));
+    args.insert("object".into(), Value::String("session".into()));
+    args.insert("function".into(), Value::String("access".into()));
+    !matches!(
+        ubus.call("session", "access", args, Duration::from_secs(5))
+            .await,
+        Err(UbusError::Status(StatusError {
+            code: STATUS_NOT_FOUND,
+            phase: Phase::Invoke,
+            ..
+        }))
+    )
+}
+
+/// Checks `rpcd` `session.access` for `(sid, scope, object, function)`.
+/// Fail-closed: any error or missing `access: true` returns `Ok(false)` / `Err`.
+pub async fn rpcd_access<T: UbusTransport>(
+    ubus: &T,
+    sid: &str,
+    scope: &str,
+    object: &str,
+    function: &str,
+) -> Result<bool, UbusError> {
+    let mut args = Map::new();
+    args.insert("ubus_rpc_session".into(), Value::String(sid.to_owned()));
+    args.insert("scope".into(), Value::String(scope.to_owned()));
+    args.insert("object".into(), Value::String(object.to_owned()));
+    args.insert("function".into(), Value::String(function.to_owned()));
+    let res = ubus
+        .call("session", "access", args, Duration::from_secs(5))
+        .await?;
+    Ok(res.get("access").and_then(Value::as_bool).unwrap_or(false))
+}
+
+/// Extracts all Capability Firewall checks required by a `(object, method, params)` RPC.
+pub fn extract_rpc_checks(
+    object: &str,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Vec<RpcCheck> {
+    let mut checks = vec![RpcCheck::Ubus {
+        object: object.to_owned(),
+        method: method.to_owned(),
+    }];
+
+    match object {
+        "uci" => {
+            let write = matches!(
+                method,
+                "set" | "add" | "delete" | "order" | "rename" | "revert" | "commit" | "apply"
+            );
+            if let Some(cfg) = params.get("config").and_then(Value::as_str) {
+                checks.push(RpcCheck::Uci {
+                    config: cfg.to_owned(),
+                    write,
+                });
+            }
+        }
+        "file" => {
+            let perm = match method {
+                "read" | "md5" => Some(FilePerm::Read),
+                "write" => Some(FilePerm::Write),
+                "list" => Some(FilePerm::List),
+                "stat" => Some(FilePerm::Stat),
+                "remove" => Some(FilePerm::Remove),
+                "exec" => Some(FilePerm::Exec),
+                _ => None,
+            };
+            if let Some(perm) = perm {
+                if perm == FilePerm::Exec {
+                    let cmd = params.get("command").and_then(Value::as_str).unwrap_or("");
+                    let mut full = cmd.to_owned();
+                    if let Some(arr) = params.get("params").and_then(Value::as_array) {
+                        for arg in arr.iter().filter_map(Value::as_str) {
+                            full.push(' ');
+                            full.push_str(arg);
+                        }
+                    }
+                    checks.push(RpcCheck::File { path: full, perm });
+                } else if let Some(path) = params.get("path").and_then(Value::as_str) {
+                    checks.push(RpcCheck::File {
+                        path: path.to_owned(),
+                        perm,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+
+    checks
+}
+
+/// Maps an [`RpcCheck`] to the `(scope, object, function)` triple for `rpcd session.access`.
+pub fn rpcd_access_triple(check: &RpcCheck) -> (&'static str, String, String) {
+    match check {
+        RpcCheck::Ubus { object, method } => ("ubus", object.clone(), method.clone()),
+        RpcCheck::Uci { config, write } => (
+            "uci",
+            config.clone(),
+            if *write { "write" } else { "read" }.to_owned(),
+        ),
+        RpcCheck::File { path, perm } => ("file", path.clone(), perm.as_str().to_owned()),
+        RpcCheck::CgiIo { op } => ("cgi-io", op.clone(), "read".to_owned()),
+    }
+}
+
+/// Recursively strips any `ubus_rpc_session` key from RPC JSON responses so
+/// raw `rpcd` session IDs can never leak out of `luci-rs-broker`.
+pub fn scrub_sids(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.remove("ubus_rpc_session");
+            for v in map.values_mut() {
+                scrub_sids(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                scrub_sids(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    type MockHandler = Box<
+        dyn Fn(&str, &str, &Map<String, Value>) -> Result<Map<String, Value>, UbusError> + Send,
+    >;
+
+    struct MockUbus {
+        handler: Arc<Mutex<MockHandler>>,
+    }
+
+    impl UbusTransport for MockUbus {
+        fn call<'a>(
+            &'a self,
+            object: &'a str,
+            method: &'a str,
+            args: Map<String, Value>,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, Result<Map<String, Value>, UbusError>> {
+            let res = (self.handler.lock().expect("lock"))(object, method, &args);
+            Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    async fn decoy_probe_transport_error_fails_closed_and_destroys_sid() {
+        let destroyed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let destroyed_c = Arc::clone(&destroyed);
+        let calls = Arc::new(Mutex::new(0u32));
+        let mock = MockUbus {
+            handler: Arc::new(Mutex::new(Box::new(move |obj, meth, args| {
+                if obj == "session" && meth == "login" {
+                    let mut c = calls.lock().expect("lock");
+                    *c += 1;
+                    if *c == 1 {
+                        return Ok(json!({"ubus_rpc_session": "real-sid-1"})
+                            .as_object()
+                            .cloned()
+                            .unwrap());
+                    }
+                    // Second call (decoy probe) hits a transport error!
+                    return Err(UbusError::Timeout);
+                }
+                if obj == "session" && meth == "destroy" {
+                    if let Some(s) = args.get("ubus_rpc_session").and_then(Value::as_str) {
+                        destroyed_c.lock().expect("lock").push(s.to_owned());
+                    }
+                    return Ok(Map::new());
+                }
+                Ok(Map::new())
+            }))),
+        };
+
+        let res = rpcd_login(&mock, "root", "secret").await;
+        assert_eq!(res, Err(LoginError::BackendUnavailable));
+        assert_eq!(
+            *destroyed.lock().expect("lock"),
+            vec!["real-sid-1".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn renew_keeps_session_on_rpcd_restart_lookup_miss_and_evicts_on_invoke_miss() {
+        let mock_restart = MockUbus {
+            handler: Arc::new(Mutex::new(Box::new(|_, _, _| {
+                Err(UbusError::Status(StatusError {
+                    code: STATUS_NOT_FOUND,
+                    phase: Phase::Lookup,
+                    call: "session".into(),
+                }))
+            }))),
+        };
+        assert!(rpcd_renew(&mock_restart, "sid-1").await);
+
+        let mock_expired = MockUbus {
+            handler: Arc::new(Mutex::new(Box::new(|_, _, _| {
+                Err(UbusError::Status(StatusError {
+                    code: STATUS_NOT_FOUND,
+                    phase: Phase::Invoke,
+                    call: "access".into(),
+                }))
+            }))),
+        };
+        assert!(!rpcd_renew(&mock_expired, "sid-1").await);
+    }
+
+    #[test]
+    fn scrub_sids_removes_nested_session_ids() {
+        let mut v = json!({
+            "ubus_rpc_session": "top-secret",
+            "nested": [{"ubus_rpc_session": "inner-secret", "ok": true}]
+        });
+        scrub_sids(&mut v);
+        assert_eq!(v, json!({"nested": [{"ok": true}]}));
+    }
+}

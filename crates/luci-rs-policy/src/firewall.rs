@@ -1,0 +1,507 @@
+//! Per-App Capability Firewall, per-app CSP profiles, and shell confirmation
+//! guard for high-risk administrative operations.
+
+use crate::acl::{canonical_clean_path, glob_match, AclGroup, AclSet, FilePerm, ScopeGrants};
+use crate::menu::MenuIndex;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Policy enforcement mode per app or globally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyMode {
+    /// Strictly reject RPCs outside `AppPolicy(app_id)`.
+    #[default]
+    Enforcing,
+    /// Allow within the operator's `rpcd` ACL, but emit a structured violation
+    /// and suggested minimal `acl.d` diff for auditing third-party forks.
+    Learning,
+    /// Explicit opt-in for root-equivalent admin tools (`filemanager`, `acl`,
+    /// `commands`); still blocks `session.{login,list,set,grant,destroy}` from
+    /// sandboxed iframes!
+    AdminUnrestricted,
+}
+
+/// One RPC capability check performed by `luci-rs-broker` before calling `ubusd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", rename_all = "kebab-case")]
+pub enum RpcCheck {
+    Ubus { object: String, method: String },
+    Uci { config: String, write: bool },
+    File { path: String, perm: FilePerm },
+    CgiIo { op: String },
+}
+
+/// Recorded policy violation (for Security Audit Log and `learning` mode diffing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Violation {
+    pub app_id: String,
+    pub check: RpcCheck,
+    pub reason: String,
+    pub suggested_acl_snippet: serde_json::Value,
+}
+
+/// Capability Firewall verdict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    AllowWithAudit(Violation),
+    Deny(Violation),
+}
+
+impl Decision {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allow | Self::AllowWithAudit(_))
+    }
+}
+
+/// Minimal per-app CSP profile for the sandboxed iframe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CspProfile {
+    pub connect_src: Vec<String>,
+    pub frame_src: Vec<String>,
+    pub ws_proxy: bool,
+}
+
+impl CspProfile {
+    /// Derives the tightest per-app CSP policy based on the empirically audited
+    /// OpenWrt 25.12 compatibility matrix (`docs/COMPATIBILITY_MATRIX.md`).
+    pub fn for_app(app_id: &str) -> Self {
+        match app_id {
+            "luci-app-attendedsysupgrade" => Self {
+                connect_src: vec![
+                    "https://sysupgrade.openwrt.org".into(),
+                    "https://downloads.openwrt.org".into(),
+                ],
+                frame_src: Vec::new(),
+                ws_proxy: false,
+            },
+            "luci-app-tailscale-community" => Self {
+                connect_src: vec!["https://controlplane.tailscale.com".into()],
+                frame_src: Vec::new(),
+                ws_proxy: false,
+            },
+            "luci-app-adblock" | "luci-app-banip" => Self {
+                connect_src: Vec::new(),
+                frame_src: vec!["'self'".into()],
+                ws_proxy: false,
+            },
+            "luci-app-ttyd" => Self {
+                connect_src: Vec::new(),
+                frame_src: vec!["'self'".into()],
+                ws_proxy: true,
+            },
+            _ => Self {
+                connect_src: Vec::new(),
+                frame_src: Vec::new(),
+                ws_proxy: false,
+            },
+        }
+    }
+
+    /// Formats the `Content-Security-Policy` header for the sandbox iframe.
+    pub fn header_value(&self) -> String {
+        let connect = if self.connect_src.is_empty() {
+            "'none'".to_owned()
+        } else {
+            self.connect_src.join(" ")
+        };
+        let frame = if self.frame_src.is_empty() {
+            "'none'".to_owned()
+        } else {
+            self.frame_src.join(" ")
+        };
+        format!(
+            "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data: blob:; font-src 'self'; connect-src {connect}; \
+             frame-src {frame}; object-src 'none'; base-uri 'self'; form-action 'self'"
+        )
+    }
+}
+
+/// Evaluates whether a sandboxed `luci-app-*` is allowed to issue a given RPC.
+#[derive(Debug, Clone, Default)]
+pub struct CapabilityFirewall {
+    acls: AclSet,
+    app_groups: BTreeMap<String, BTreeSet<String>>,
+    default_mode: PolicyMode,
+    mode_overrides: BTreeMap<String, PolicyMode>,
+}
+
+impl CapabilityFirewall {
+    pub fn new(acls: AclSet, menu: &MenuIndex, default_mode: PolicyMode) -> Self {
+        let mut app_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        // 1. Bind every app_id to ACL groups declared in its menu.d `depends.acl`.
+        for (app_id, groups) in &menu.app_acls {
+            app_groups
+                .entry(app_id.clone())
+                .or_default()
+                .extend(groups.iter().cloned());
+        }
+
+        // 2. Bind any acl.d file whose filename stem matches the app_id.
+        for (stem, groups) in &acls.by_file {
+            app_groups
+                .entry(stem.clone())
+                .or_default()
+                .extend(groups.iter().cloned());
+        }
+
+        Self {
+            acls,
+            app_groups,
+            default_mode,
+            mode_overrides: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_app_mode(&mut self, app_id: impl Into<String>, mode: PolicyMode) {
+        self.mode_overrides.insert(app_id.into(), mode);
+    }
+
+    pub fn mode_for(&self, app_id: &str) -> PolicyMode {
+        self.mode_overrides
+            .get(app_id)
+            .copied()
+            .unwrap_or(self.default_mode)
+    }
+
+    /// Evaluates whether sandboxed `app_id` may perform `check`.
+    ///
+    /// Note: The broker STILL checks the operator's `rpcd` `session.access`
+    /// afterward, yielding `OperatorACL ∩ AppPolicy(app_id)`.
+    pub fn evaluate(&self, app_id: &str, check: &RpcCheck) -> Decision {
+        // 1. Hard-deny session management APIs from EVERY sandboxed iframe
+        // (even under AdminUnrestricted!). Only read-only `session.access` is
+        // permitted (and evaluated against the intersected policy).
+        if is_hard_denied(check) {
+            return Decision::Deny(make_violation(
+                app_id,
+                check,
+                "session management methods are forbidden from sandboxed apps",
+            ));
+        }
+
+        // 2. Minimal read-only base grants required by the LuCI JS runtime.
+        if is_minimal_base_read(check) {
+            return Decision::Allow;
+        }
+
+        // 3. Check app's declared ACL groups from `/usr/share/rpcd/acl.d/*.json`.
+        if self.matches_app_acls(app_id, check) {
+            return Decision::Allow;
+        }
+
+        // 4. Apply enforcement mode.
+        match self.mode_for(app_id) {
+            PolicyMode::AdminUnrestricted => Decision::Allow,
+            PolicyMode::Learning => Decision::AllowWithAudit(make_violation(
+                app_id,
+                check,
+                "not declared in app's acl.d (allowed in learning mode)",
+            )),
+            PolicyMode::Enforcing => Decision::Deny(make_violation(
+                app_id,
+                check,
+                "blocked by Per-App Capability Firewall (not declared in app's acl.d)",
+            )),
+        }
+    }
+
+    fn matches_app_acls(&self, app_id: &str, check: &RpcCheck) -> bool {
+        let Some(group_names) = self.app_groups.get(app_id) else {
+            return false;
+        };
+        for name in group_names {
+            if let Some(group) = self.acls.group(name) {
+                if group_allows(group, check) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Returns `true` for operations that require an explicit confirmation / re-auth
+/// dialog rendered by the Trusted App Shell outside any sandboxed iframe.
+pub fn requires_shell_confirm(check: &RpcCheck) -> bool {
+    match check {
+        RpcCheck::Ubus { object, method } => {
+            matches!(
+                (object.as_str(), method.as_str()),
+                ("rpc-sys", "upgrade_start")
+                    | ("luci", "setPassword")
+                    | ("system", "reboot")
+                    | ("luci.advanced-reboot", "boot_partition")
+            )
+        }
+        RpcCheck::Uci {
+            config,
+            write: true,
+        } => config == "rpcd",
+        RpcCheck::File {
+            path,
+            perm: FilePerm::Write | FilePerm::Remove,
+        } => {
+            let Some(clean) = canonical_clean_path(path) else {
+                return true;
+            };
+            matches!(
+                clean.as_str(),
+                "/etc/shadow"
+                    | "/etc/passwd"
+                    | "/etc/rc.local"
+                    | "/etc/crontabs/root"
+                    | "/etc/dropbear/authorized_keys"
+                    | "/etc/sysupgrade.conf"
+            ) || clean.starts_with("/etc/uci-defaults/")
+                || clean.starts_with("/etc/apk/keys/")
+        }
+        _ => false,
+    }
+}
+
+fn is_hard_denied(check: &RpcCheck) -> bool {
+    matches!(
+        check,
+        RpcCheck::Ubus { object, method }
+            if object == "session" && method != "access"
+    )
+}
+
+fn is_minimal_base_read(check: &RpcCheck) -> bool {
+    match check {
+        RpcCheck::Ubus { object, method } => matches!(
+            (object.as_str(), method.as_str()),
+            ("system", "info" | "board") | ("uci", "get" | "changes") | ("session", "access")
+        ),
+        RpcCheck::Uci {
+            config,
+            write: false,
+        } => config == "luci",
+        _ => false,
+    }
+}
+
+fn group_allows(group: &AclGroup, check: &RpcCheck) -> bool {
+    // In rpcd, write grants also imply read grants.
+    match check {
+        RpcCheck::Ubus { object, method } => {
+            scope_allows_ubus(&group.read, object, method)
+                || scope_allows_ubus(&group.write, object, method)
+        }
+        RpcCheck::Uci { config, write } => {
+            if *write {
+                scope_allows_uci(&group.write, config, "write")
+            } else {
+                scope_allows_uci(&group.read, config, "read")
+                    || scope_allows_uci(&group.write, config, "read")
+                    || scope_allows_uci(&group.write, config, "write")
+            }
+        }
+        RpcCheck::File { path, perm } => {
+            let is_write = matches!(perm, FilePerm::Write | FilePerm::Remove);
+            if is_write {
+                scope_allows_file(&group.write, path, *perm)
+            } else {
+                scope_allows_file(&group.read, path, *perm)
+                    || scope_allows_file(&group.write, path, *perm)
+            }
+        }
+        RpcCheck::CgiIo { op } => group.read.cgi_io.contains(op) || group.write.cgi_io.contains(op),
+    }
+}
+
+fn scope_allows_ubus(scope: &ScopeGrants, object: &str, method: &str) -> bool {
+    for (obj_pat, methods) in &scope.ubus {
+        if glob_match(obj_pat, object) && methods.iter().any(|m| glob_match(m, method)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn scope_allows_uci(scope: &ScopeGrants, config: &str, func: &str) -> bool {
+    for (cfg_pat, fns) in &scope.uci {
+        if glob_match(cfg_pat, config) && fns.iter().any(|f| f == "*" || f == func) {
+            return true;
+        }
+    }
+    false
+}
+
+fn scope_allows_file(scope: &ScopeGrants, raw_path: &str, perm: FilePerm) -> bool {
+    // For non-exec filesystem paths, enforce strict canonical path validation.
+    let candidate = if perm == FilePerm::Exec {
+        if !raw_path.starts_with('/') || raw_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return false;
+        }
+        // Reject path traversal in the executable path segment (first whitespace token).
+        let exe = raw_path.split_whitespace().next().unwrap_or("");
+        if canonical_clean_path(exe).is_none() {
+            return false;
+        }
+        raw_path.to_owned()
+    } else {
+        match canonical_clean_path(raw_path) {
+            Some(clean) => clean,
+            None => return false,
+        }
+    };
+
+    for (pat, perms) in &scope.file {
+        if perms.contains(&perm) && glob_match(pat, &candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+fn make_violation(app_id: &str, check: &RpcCheck, reason: &str) -> Violation {
+    let snippet = match check {
+        RpcCheck::Ubus { object, method } => json!({ "ubus": { object: [method] } }),
+        RpcCheck::Uci { config, write } => {
+            let bucket = if *write { "write" } else { "read" };
+            json!({ bucket: { "uci": [config] } })
+        }
+        RpcCheck::File { path, perm } => json!({ "file": { path: [perm.as_str()] } }),
+        RpcCheck::CgiIo { op } => json!({ "cgi-io": [op] }),
+    };
+    Violation {
+        app_id: app_id.to_owned(),
+        check: check.clone(),
+        reason: reason.to_owned(),
+        suggested_acl_snippet: snippet,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_firewall(mode: PolicyMode) -> CapabilityFirewall {
+        let mut acls = AclSet::default();
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-app-wol",
+                r#"{
+                    "luci-app-wol": {
+                        "read": {
+                            "ubus": { "luci.wol": ["stat"] },
+                            "uci": ["luci-wol"]
+                        },
+                        "write": {
+                            "ubus": { "luci.wol": ["exec"] },
+                            "uci": ["luci-wol"]
+                        }
+                    }
+                }"#,
+            )
+            .expect("acl"),
+        );
+        let mut menu = MenuIndex::default();
+        for e in MenuIndex::parse_str(
+            "luci-app-wol",
+            r#"{
+                "admin/network/wol": {
+                    "title": "Wake on LAN",
+                    "action": { "type": "view", "path": "wol" },
+                    "depends": { "acl": ["luci-app-wol"] }
+                }
+            }"#,
+        )
+        .expect("menu")
+        {
+            menu.insert(e);
+        }
+        CapabilityFirewall::new(acls, &menu, mode)
+    }
+
+    #[test]
+    fn enforcing_blocks_cross_app_escalation_and_session_theft() {
+        let fw = sample_firewall(PolicyMode::Enforcing);
+        // Allowed: own ubus + own uci + minimal base read (`session.access`)
+        assert!(fw
+            .evaluate(
+                "luci-app-wol",
+                &RpcCheck::Ubus {
+                    object: "luci.wol".into(),
+                    method: "exec".into()
+                }
+            )
+            .is_allowed());
+        assert!(fw
+            .evaluate(
+                "luci-app-wol",
+                &RpcCheck::Ubus {
+                    object: "session".into(),
+                    method: "access".into()
+                }
+            )
+            .is_allowed());
+
+        // Denied: writing firewall or reading /etc/shadow from compromised wol
+        assert!(!fw
+            .evaluate(
+                "luci-app-wol",
+                &RpcCheck::Uci {
+                    config: "firewall".into(),
+                    write: true
+                }
+            )
+            .is_allowed());
+        assert!(!fw
+            .evaluate(
+                "luci-app-wol",
+                &RpcCheck::File {
+                    path: "/etc/shadow".into(),
+                    perm: FilePerm::Read
+                }
+            )
+            .is_allowed());
+        // Hard-denied even in AdminUnrestricted: session.list / session.destroy
+        let mut fw_unr = sample_firewall(PolicyMode::AdminUnrestricted);
+        fw_unr.set_app_mode("luci-app-wol", PolicyMode::AdminUnrestricted);
+        assert!(!fw_unr
+            .evaluate(
+                "luci-app-wol",
+                &RpcCheck::Ubus {
+                    object: "session".into(),
+                    method: "list".into()
+                }
+            )
+            .is_allowed());
+    }
+
+    #[test]
+    fn learning_mode_allows_with_suggested_acl_diff() {
+        let fw = sample_firewall(PolicyMode::Learning);
+        let verdict = fw.evaluate(
+            "luci-app-wol",
+            &RpcCheck::Uci {
+                config: "network".into(),
+                write: false,
+            },
+        );
+        assert!(matches!(verdict, Decision::AllowWithAudit(_)));
+    }
+
+    #[test]
+    fn shell_confirm_flags_critical_mutations() {
+        assert!(requires_shell_confirm(&RpcCheck::Ubus {
+            object: "rpc-sys".into(),
+            method: "upgrade_start".into()
+        }));
+        assert!(requires_shell_confirm(&RpcCheck::File {
+            path: "/etc/shadow".into(),
+            perm: FilePerm::Write
+        }));
+        assert!(!requires_shell_confirm(&RpcCheck::Uci {
+            config: "kea".into(),
+            write: true
+        }));
+    }
+}

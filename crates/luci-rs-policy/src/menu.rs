@@ -1,0 +1,381 @@
+//! OpenWrt `/usr/share/luci/menu.d/*.json` parser, navigation tree builder,
+//! and `replaces` override resolution for native `luci-rs` modules.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use thiserror::Error;
+
+const MAX_MENU_FILE_BYTES: u64 = 512 * 1024;
+
+#[derive(Debug, Error)]
+pub enum MenuError {
+    #[error("menu file too large: {0}")]
+    TooLarge(String),
+    #[error("I/O error reading {path}: {source}")]
+    Io {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("JSON parse error in {path}: {source}")]
+    Json {
+        path: String,
+        source: serde_json::Error,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum MenuAction {
+    View { path: String },
+    FirstChild,
+    Alias { path: String },
+    Template { path: String },
+    Call { module: String, function: String },
+    Function { module: String, function: String },
+    Native { plugin_id: String, path: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuDepends {
+    pub acl: Vec<String>,
+    pub uci: BTreeMap<String, Value>,
+    pub fs: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuEntry {
+    pub route: String,
+    pub app_id: String,
+    pub title: String,
+    pub order: i32,
+    pub action: Option<MenuAction>,
+    pub depends: MenuDepends,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavNode {
+    pub route: String,
+    pub segment: String,
+    pub app_id: String,
+    pub title: String,
+    pub order: i32,
+    pub action: Option<MenuAction>,
+    pub depends_acl: Vec<String>,
+    pub children: Vec<NavNode>,
+}
+
+/// Complete menu index discovered from `/usr/share/luci/menu.d/*.json` plus
+/// native module overrides (`replaces`).
+#[derive(Debug, Clone, Default)]
+pub struct MenuIndex {
+    pub entries: BTreeMap<String, MenuEntry>,
+    pub app_acls: BTreeMap<String, BTreeSet<String>>,
+    pub replaced_routes: BTreeMap<String, (String, String)>, // route -> (plugin_id, native_path)
+}
+
+impl MenuIndex {
+    pub fn load_dir(dir: &Path) -> (Self, Vec<MenuError>) {
+        let mut idx = Self::default();
+        let mut errors = Vec::new();
+        let rd = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(source) => {
+                errors.push(MenuError::Io {
+                    path: dir.display().to_string(),
+                    source,
+                });
+                return (idx, errors);
+            }
+        };
+        let mut paths = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "json") {
+                paths.push(p);
+            }
+        }
+        paths.sort();
+        for path in paths {
+            match Self::parse_file(&path) {
+                Ok(entries) => {
+                    for e in entries {
+                        idx.insert(e);
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        (idx, errors)
+    }
+
+    pub fn parse_file(path: &Path) -> Result<Vec<MenuEntry>, MenuError> {
+        let path_str = path.display().to_string();
+        let meta = fs::metadata(path).map_err(|source| MenuError::Io {
+            path: path_str.clone(),
+            source,
+        })?;
+        if meta.len() > MAX_MENU_FILE_BYTES {
+            return Err(MenuError::TooLarge(path_str));
+        }
+        let text = fs::read_to_string(path).map_err(|source| MenuError::Io {
+            path: path_str.clone(),
+            source,
+        })?;
+        let app_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_owned();
+        Self::parse_str(&app_id, &text).map_err(|source| MenuError::Json {
+            path: path_str,
+            source,
+        })
+    }
+
+    pub fn parse_str(app_id: &str, json_text: &str) -> Result<Vec<MenuEntry>, serde_json::Error> {
+        let raw: Value = serde_json::from_str(json_text)?;
+        let Some(root) = raw.as_object() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(root.len());
+        for (route, spec) in root {
+            let Some(obj) = spec.as_object() else {
+                continue;
+            };
+            let clean_route = route.trim_matches('/').to_owned();
+            if clean_route.is_empty() || clean_route.contains("..") {
+                continue;
+            }
+            let title = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let order = obj
+                .get("order")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(100);
+            let action = obj.get("action").and_then(parse_action);
+            let depends = obj.get("depends").map(parse_depends).unwrap_or_default();
+
+            out.push(MenuEntry {
+                route: clean_route,
+                app_id: app_id.to_owned(),
+                title,
+                order,
+                action,
+                depends,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn insert(&mut self, entry: MenuEntry) {
+        if !entry.depends.acl.is_empty() {
+            self.app_acls
+                .entry(entry.app_id.clone())
+                .or_default()
+                .extend(entry.depends.acl.iter().cloned());
+        }
+        self.entries.insert(entry.route.clone(), entry);
+    }
+
+    /// Registers a native `luci-rs` module overriding one or more legacy LuCI routes.
+    pub fn register_replacement(&mut self, route: &str, plugin_id: &str, native_path: &str) {
+        let clean = route.trim_matches('/').to_owned();
+        self.replaced_routes
+            .insert(clean, (plugin_id.to_owned(), native_path.to_owned()));
+    }
+
+    /// Looks up a route, applying native `replaces` shadowing if registered.
+    pub fn resolve(&self, route: &str) -> Option<MenuEntry> {
+        let clean = route.trim_matches('/');
+        let mut entry = self.entries.get(clean)?.clone();
+        if let Some((plugin_id, native_path)) = self.replaced_routes.get(clean) {
+            entry.action = Some(MenuAction::Native {
+                plugin_id: plugin_id.clone(),
+                path: native_path.clone(),
+            });
+        }
+        Some(entry)
+    }
+
+    /// Builds a sorted navigation tree under `root_prefix` (typically `"admin"`).
+    pub fn build_tree(&self, root_prefix: &str) -> Vec<NavNode> {
+        let prefix = root_prefix.trim_matches('/');
+        let mut direct: Vec<&MenuEntry> = Vec::new();
+        for entry in self.entries.values() {
+            if let Some(rest) = entry.route.strip_prefix(prefix) {
+                if let Some(rel) = rest.strip_prefix('/') {
+                    if !rel.is_empty() && !rel.contains('/') {
+                        direct.push(entry);
+                    }
+                }
+            }
+        }
+        direct.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
+        direct.into_iter().map(|e| self.build_subtree(e)).collect()
+    }
+
+    fn build_subtree(&self, entry: &MenuEntry) -> NavNode {
+        let mut children_entries: Vec<&MenuEntry> = self
+            .entries
+            .values()
+            .filter(|other| {
+                other
+                    .route
+                    .strip_prefix(&entry.route)
+                    .and_then(|r| r.strip_prefix('/'))
+                    .is_some_and(|rel| !rel.is_empty() && !rel.contains('/'))
+            })
+            .collect();
+        children_entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
+
+        let action = if let Some((plugin_id, native_path)) = self.replaced_routes.get(&entry.route)
+        {
+            Some(MenuAction::Native {
+                plugin_id: plugin_id.clone(),
+                path: native_path.clone(),
+            })
+        } else {
+            entry.action.clone()
+        };
+
+        let segment = entry
+            .route
+            .rsplit('/')
+            .next()
+            .unwrap_or(&entry.route)
+            .to_owned();
+
+        NavNode {
+            route: entry.route.clone(),
+            segment,
+            app_id: entry.app_id.clone(),
+            title: entry.title.clone(),
+            order: entry.order,
+            action,
+            depends_acl: entry.depends.acl.clone(),
+            children: children_entries
+                .into_iter()
+                .map(|c| self.build_subtree(c))
+                .collect(),
+        }
+    }
+}
+
+fn parse_action(v: &Value) -> Option<MenuAction> {
+    let obj = v.as_object()?;
+    let kind = obj.get("type")?.as_str()?;
+    match kind {
+        "view" => Some(MenuAction::View {
+            path: obj.get("path")?.as_str()?.to_owned(),
+        }),
+        "firstchild" => Some(MenuAction::FirstChild),
+        "alias" => Some(MenuAction::Alias {
+            path: obj.get("path")?.as_str()?.to_owned(),
+        }),
+        "template" => Some(MenuAction::Template {
+            path: obj.get("path")?.as_str()?.to_owned(),
+        }),
+        "call" => Some(MenuAction::Call {
+            module: obj
+                .get("module")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            function: obj
+                .get("function")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        }),
+        "function" => Some(MenuAction::Function {
+            module: obj
+                .get("module")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            function: obj
+                .get("function")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+fn parse_depends(v: &Value) -> MenuDepends {
+    let mut deps = MenuDepends::default();
+    let Some(obj) = v.as_object() else {
+        return deps;
+    };
+    if let Some(arr) = obj.get("acl").and_then(Value::as_array) {
+        deps.acl = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+    }
+    if let Some(uci) = obj.get("uci").and_then(Value::as_object) {
+        for (k, val) in uci {
+            deps.uci.insert(k.clone(), val.clone());
+        }
+    }
+    if let Some(fs_map) = obj.get("fs").and_then(Value::as_object) {
+        for (k, val) in fs_map {
+            if let Some(s) = val.as_str() {
+                deps.fs.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    deps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_sorted_tree_and_applies_native_replaces() {
+        let raw = r#"{
+            "admin/services": { "title": "Services", "order": 40, "action": { "type": "firstchild" } },
+            "admin/services/kea": {
+                "title": "Kea DHCP",
+                "order": 20,
+                "action": { "type": "view", "path": "kea/overview" },
+                "depends": { "acl": ["luci-app-kea"] }
+            },
+            "admin/services/avahi": {
+                "title": "Avahi",
+                "order": 10,
+                "action": { "type": "view", "path": "avahi/overview" },
+                "depends": { "acl": ["luci-app-avahi"] }
+            }
+        }"#;
+        let mut idx = MenuIndex::default();
+        for e in MenuIndex::parse_str("test", raw).expect("parse") {
+            idx.insert(e);
+        }
+        idx.register_replacement("admin/services/kea", "native-kea", "/");
+
+        let tree = idx.build_tree("admin");
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].children.len(), 2);
+        // Sorted by order: avahi (10) before kea (20)
+        assert_eq!(tree[0].children[0].segment, "avahi");
+        assert_eq!(tree[0].children[1].segment, "kea");
+        assert_eq!(
+            tree[0].children[1].action,
+            Some(MenuAction::Native {
+                plugin_id: "native-kea".into(),
+                path: "/".into()
+            })
+        );
+    }
+}

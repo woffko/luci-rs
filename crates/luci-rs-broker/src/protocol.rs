@@ -1,0 +1,151 @@
+//! Typed IPC wire protocol between unprivileged `luci-rs` gateway and
+//! privileged `luci-rs-broker` over Unix domain socket (NDJSON, max 256 KiB).
+
+use luci_rs_policy::Violation;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// Maximum single IPC request size (256 KiB).
+pub const MAX_IPC_REQUEST_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum BrokerRequest {
+    Ping,
+    Login {
+        username: String,
+        password: String,
+        client_ip: String,
+        user_agent: String,
+    },
+    Logout {
+        cookie: String,
+    },
+    SessionInfo {
+        cookie: String,
+        /// `false` for background polling/streams so idle timeout is not reset.
+        touch: bool,
+    },
+    ListSessions {
+        cookie: String,
+    },
+    RevokeSession {
+        cookie: String,
+        csrf: String,
+        mgmt_id: String,
+    },
+    VerifyPassword {
+        cookie: String,
+        csrf: String,
+        password: String,
+        client_ip: String,
+    },
+    AppRpc {
+        cookie: String,
+        csrf: String,
+        app_id: String,
+        object: String,
+        method: String,
+        #[serde(default)]
+        params: Map<String, Value>,
+        /// Set to `true` ONLY by Trusted Shell after out-of-iframe user confirmation.
+        #[serde(default)]
+        shell_confirmed: bool,
+    },
+    UciPending {
+        cookie: String,
+    },
+    CgiExec {
+        cookie: String,
+        csrf: String,
+        app_id: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+    InspectBackup {
+        cookie: String,
+        csrf: String,
+        app_id: String,
+        staged_path: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerResponse {
+    pub ok: bool,
+    /// HTTP-equivalent status code (200, 400, 401, 403, 404, 429, 500, 502, 503).
+    pub status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_confirm: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_violation: Option<Violation>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl BrokerResponse {
+    pub fn ok(result: Value) -> Self {
+        Self {
+            ok: true,
+            status: 200,
+            result: Some(result),
+            error: None,
+            requires_confirm: false,
+            audit_violation: None,
+        }
+    }
+
+    pub fn ok_with_audit(result: Value, violation: Violation) -> Self {
+        Self {
+            ok: true,
+            status: 200,
+            result: Some(result),
+            error: None,
+            requires_confirm: false,
+            audit_violation: Some(violation),
+        }
+    }
+
+    pub fn err(status: u16, msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            status,
+            result: None,
+            error: Some(msg.into()),
+            requires_confirm: false,
+            audit_violation: None,
+        }
+    }
+
+    pub fn confirm_required(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            status: 428, // Precondition Required
+            result: None,
+            error: Some(msg.into()),
+            requires_confirm: true,
+            audit_violation: None,
+        }
+    }
+
+    pub fn denied_policy(violation: Violation) -> Self {
+        let msg = violation.reason.clone();
+        Self {
+            ok: false,
+            status: 403,
+            result: None,
+            error: Some(msg),
+            requires_confirm: false,
+            audit_violation: Some(violation),
+        }
+    }
+}

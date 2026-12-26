@@ -1,0 +1,18 @@
+//! OpenWrt LuCI `menu.d` & `acl.d` parsers, Per-App Capability Firewall,
+//! per-app CSP profiles, and validated `luci.main.accent` color theme model.
+
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+
+pub mod accent;
+pub mod acl;
+pub mod firewall;
+pub mod menu;
+
+pub use accent::{Accent, Surface, ThemeConfig, ThemeMode};
+pub use acl::{AclFile, AclGroup, AclSet, FilePerm};
+pub use firewall::{
+    requires_shell_confirm, CapabilityFirewall, CspProfile, Decision, PolicyMode, RpcCheck,
+    Violation,
+};
+pub use menu::{MenuAction, MenuIndex, NavNode};

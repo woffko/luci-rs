@@ -1,0 +1,148 @@
+//! `luci-rs-broker` privileged companion daemon entrypoint.
+
+use luci_rs_broker::peercred::lookup_account;
+use luci_rs_broker::server::{serve, BrokerEngine};
+use luci_rs_broker::ubus_bridge::NativeUbus;
+use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
+use luci_rs_ubus::DEFAULT_SOCKET as DEFAULT_UBUS_SOCKET;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tracing::{error, info, warn};
+
+const DEFAULT_BROKER_SOCKET: &str = "/var/run/luci-rs-broker/broker.sock";
+const DEFAULT_STAGING_DIR: &str = "/var/run/luci-rs-broker/staging";
+const DEFAULT_MENU_DIR: &str = "/usr/share/luci/menu.d";
+const DEFAULT_ACL_DIR: &str = "/usr/share/rpcd/acl.d";
+const DEFAULT_GATEWAY_USER: &str = "luci-rs";
+
+struct Config {
+    socket: PathBuf,
+    ubus_socket: PathBuf,
+    menu_dir: PathBuf,
+    acl_dir: PathBuf,
+    staging_dir: PathBuf,
+    gateway_user: String,
+    policy_mode: PolicyMode,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            socket: PathBuf::from(DEFAULT_BROKER_SOCKET),
+            ubus_socket: PathBuf::from(DEFAULT_UBUS_SOCKET),
+            menu_dir: PathBuf::from(DEFAULT_MENU_DIR),
+            acl_dir: PathBuf::from(DEFAULT_ACL_DIR),
+            staging_dir: PathBuf::from(DEFAULT_STAGING_DIR),
+            gateway_user: DEFAULT_GATEWAY_USER.to_owned(),
+            policy_mode: PolicyMode::Enforcing,
+        }
+    }
+}
+
+fn parse_args() -> Result<Config, String> {
+    let mut cfg = Config::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(flag) = args.next() {
+        let mut next_val = |name: &str| -> Result<String, String> {
+            args.next()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        match flag.as_str() {
+            "--socket" => cfg.socket = PathBuf::from(next_val("--socket")?),
+            "--ubus" => cfg.ubus_socket = PathBuf::from(next_val("--ubus")?),
+            "--menu-dir" => cfg.menu_dir = PathBuf::from(next_val("--menu-dir")?),
+            "--acl-dir" => cfg.acl_dir = PathBuf::from(next_val("--acl-dir")?),
+            "--staging-dir" => cfg.staging_dir = PathBuf::from(next_val("--staging-dir")?),
+            "--gateway-user" => cfg.gateway_user = next_val("--gateway-user")?,
+            "--policy-mode" => {
+                cfg.policy_mode = match next_val("--policy-mode")?.as_str() {
+                    "enforcing" => PolicyMode::Enforcing,
+                    "learning" => PolicyMode::Learning,
+                    "admin-unrestricted" => PolicyMode::AdminUnrestricted,
+                    other => {
+                        return Err(format!(
+                            "unknown --policy-mode {other:?} (use enforcing|learning|admin-unrestricted)"
+                        ));
+                    }
+                };
+            }
+            "--help" | "-h" => {
+                return Err(
+                    "usage: luci-rs-broker [--socket PATH] [--ubus PATH] [--menu-dir DIR] \
+                     [--acl-dir DIR] [--staging-dir DIR] [--gateway-user USER] \
+                     [--policy-mode enforcing|learning|admin-unrestricted]"
+                        .into(),
+                );
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(cfg)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .without_time()
+        .init();
+
+    let cfg = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("luci-rs-broker: {msg}");
+            std::process::exit(2);
+        }
+    };
+
+    let (menu, menu_errs) = MenuIndex::load_dir(&cfg.menu_dir);
+    for err in &menu_errs {
+        warn!("menu load: {err}");
+    }
+    let (acls, acl_errs) = AclSet::load_dir(&cfg.acl_dir);
+    for err in &acl_errs {
+        warn!("acl load: {err}");
+    }
+    info!(
+        routes = menu.entries.len(),
+        acl_groups = acls.groups.len(),
+        mode = ?cfg.policy_mode,
+        "loaded OpenWrt menu.d and acl.d"
+    );
+
+    let mut allowed_uids = vec![0u32];
+    let mut socket_gid = None;
+    match lookup_account(Path::new("/etc/passwd"), &cfg.gateway_user) {
+        Ok(Some((uid, gid))) => {
+            allowed_uids.push(uid);
+            socket_gid = Some(gid);
+            info!(user = %cfg.gateway_user, uid, gid, "resolved gateway peer account");
+        }
+        Ok(None) => {
+            warn!(
+                user = %cfg.gateway_user,
+                "gateway account not found in /etc/passwd; allowing root peer only"
+            );
+        }
+        Err(e) => {
+            error!("failed to read /etc/passwd: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    let firewall = CapabilityFirewall::new(acls, &menu, cfg.policy_mode);
+    let engine = Arc::new(BrokerEngine::new(
+        NativeUbus::new(cfg.ubus_socket),
+        firewall,
+        cfg.staging_dir,
+        Some(0),
+    ));
+
+    if let Err(e) = serve(&cfg.socket, allowed_uids, socket_gid, engine).await {
+        error!("broker server exited with error: {e}");
+        std::process::exit(1);
+    }
+}
