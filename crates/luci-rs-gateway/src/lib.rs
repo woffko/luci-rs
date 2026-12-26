@@ -13,6 +13,7 @@ pub mod broker_client;
 pub mod config;
 pub mod js_wrap;
 pub mod routes;
+pub mod search;
 pub mod security;
 pub mod tls;
 pub mod ws_proxy;

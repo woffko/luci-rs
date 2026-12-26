@@ -22,6 +22,7 @@
   const NONCE = params.get("nonce") || body.dataset.nonce || "";
   const LANG = params.get("lang") || "en";
   const CARDS_RAW = params.get("cards") || "";
+  const HIGHLIGHT = (params.get("highlight") || "").trim();
 
   let seq = 1;
   const pending = new Map();
@@ -697,8 +698,59 @@
     }
   }
 
+  function scheduleSettingHighlight(mount, rawTerm) {
+    const term = String(rawTerm || "").trim().toLowerCase();
+    if (!term || term.length < 2) return;
+
+    const tryHighlight = () => {
+      const candidates = mount.querySelectorAll(
+        ".cbi-value, .cbi-section > h3, .cbi-section > legend, .tr:not(.table-titles)"
+      );
+      let matchEl = null;
+      for (const node of candidates) {
+        const txt = (node.textContent || "").toLowerCase();
+        if (txt.includes(term)) {
+          matchEl = node;
+          break;
+        }
+      }
+      if (!matchEl) return false;
+
+      // If the matched setting lives inside an inactive LuCI tab, activate that tab first!
+      const tabContainer = matchEl.closest("[data-tab]");
+      if (tabContainer && tabContainer.getAttribute("data-tab-active") === "false") {
+        const tabName = tabContainer.getAttribute("data-tab");
+        const tabLink = mount.querySelector(`.cbi-tabmenu > li[data-tab="${CSS.escape(tabName)}"] > a`);
+        if (tabLink) tabLink.click();
+      }
+
+      matchEl.classList.remove("luci-rs-search-hit");
+      void matchEl.offsetWidth;
+      matchEl.classList.add("luci-rs-search-hit");
+      matchEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      return true;
+    };
+
+    if (tryHighlight()) return;
+    let done = false;
+    const obs = new MutationObserver(() => {
+      if (!done && tryHighlight()) {
+        done = true;
+        obs.disconnect();
+      }
+    });
+    obs.observe(mount, { childList: true, subtree: true });
+    setTimeout(() => {
+      if (!done) {
+        tryHighlight();
+        obs.disconnect();
+      }
+    }, 3000);
+  }
+
   async function renderSingleView(mount, viewPath) {
     const mod = await loadLuciClass(`view/${viewPath}`);
+    if (HIGHLIGHT) scheduleSettingHighlight(mount, HIGHLIGHT);
     // Real OpenWrt `View.__init__()` already runs `load() -> render() -> addFooter()` into `#view`.
     if (window.L && typeof window.LuCI === "function" && mod && typeof mod.addFooter === "function") {
       return;
@@ -720,8 +772,10 @@
 
   async function renderOverviewCards(mount, cards) {
     mount.textContent = "";
+    const grid = window.E("div", { class: "luci-rs-overview-grid" });
     const wrap = window.E("div", { class: "cbi-map" }, [
       window.E("h2", {}, translate("Status Overview")),
+      grid,
     ]);
     mount.appendChild(wrap);
 
@@ -742,14 +796,14 @@
           const title = mod.title || cardFile.replace(/^\d+_/, "").replace(/\.js$/, "");
           sec.appendChild(window.E("h3", {}, translate(title)));
           if (content instanceof Node) sec.appendChild(content);
-          wrap.appendChild(sec);
+          grid.appendChild(sec);
         }
       } catch (err) {
         const msg = err && err.message ? err.message : String(err ?? "unavailable");
         sec.appendChild(
           window.E("div", { class: "alert-message warning" }, `Card ${cardFile}: ${msg}`)
         );
-        wrap.appendChild(sec);
+        grid.appendChild(sec);
       }
     }
   }

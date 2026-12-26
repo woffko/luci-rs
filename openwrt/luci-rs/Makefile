@@ -83,6 +83,9 @@ define Package/luci-rs/install
 	$(INSTALL_DIR) $(1)/lib/upgrade/keep.d
 	$(INSTALL_DATA) ./files/luci-rs.keep $(1)/lib/upgrade/keep.d/luci-rs
 
+	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
+	$(INSTALL_DATA) ./files/luci-rs.rpcd-acl.json $(1)/usr/share/rpcd/acl.d/luci-rs.json
+
 	$(INSTALL_DIR) $(1)/usr/share/luci-rs/apps
 	# Intentionally NO /usr/share/acl.d/luci-rs.json — gateway must never have ambient ubus access.
 endef
@@ -90,12 +93,18 @@ endef
 define Package/luci-rs/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
-if [ -x /etc/init.d/luci-rs-broker ] && /etc/init.d/luci-rs-broker running >/dev/null 2>&1; then
-	/etc/init.d/luci-rs-broker restart >/dev/null 2>&1 || true
+if [ -x /etc/uci-defaults/99-luci-rs ]; then
+	/etc/uci-defaults/99-luci-rs && rm -f /etc/uci-defaults/99-luci-rs
 fi
-if [ -x /etc/init.d/luci-rs ] && /etc/init.d/luci-rs running >/dev/null 2>&1; then
-	/etc/init.d/luci-rs restart >/dev/null 2>&1 || true
+if [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd running >/dev/null 2>&1; then
+	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
 fi
+for svc in luci-rs-broker luci-rs; do
+	if [ -x "/etc/init.d/$${svc}" ]; then
+		"/etc/init.d/$${svc}" enabled >/dev/null 2>&1 || "/etc/init.d/$${svc}" enable >/dev/null 2>&1 || true
+		"/etc/init.d/$${svc}" restart >/dev/null 2>&1 || true
+	fi
+done
 exit 0
 endef
 

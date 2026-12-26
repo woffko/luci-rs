@@ -13,10 +13,15 @@
   <div id="login-view" class="login-screen hidden">
     <form id="login-form" class="login-card" autocomplete="on">
       <div class="login-brand">
-        <span class="brand-dot"></span>
+        <div class="brand-emblem" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 5v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V5l-8-3z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
         <div>
           <h1>luci-rs</h1>
-          <p class="muted">OpenWrt 25.12 Modern WebUI</p>
+          <p class="muted">OpenWrt 25.12 Appliance Console</p>
         </div>
       </div>
       <div id="login-error" class="banner banner-danger hidden" role="alert"></div>
@@ -37,19 +42,32 @@
     <aside id="sidebar" class="sidebar" aria-label="Main navigation">
       <div class="sidebar-header">
         <div class="brand">
-          <span class="brand-dot"></span>
-          <span class="brand-name">luci-rs</span>
+          <div class="brand-emblem brand-emblem-sm" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2L4 5v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V5l-8-3z"/>
+              <path d="M9 12l2 2 4-4"/>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <span class="brand-name">luci-rs</span>
+            <span class="brand-sub">OpenWrt</span>
+          </div>
         </div>
         <span id="ha-badge" class="pill hidden"></span>
       </div>
-      <button id="cmdk-open" class="search-trigger" type="button">
-        <span>Jump to page...</span>
-        <kbd>Ctrl+K</kbd>
-      </button>
+      <div class="sidebar-search-wrap">
+        <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="sidebar-search" class="sidebar-search-input" type="search" placeholder="Search settings…" autocomplete="off" aria-label="Search settings">
+        <button id="cmdk-open" class="search-kbd-btn" type="button" title="Open full-text search (Ctrl+K)"><kbd>Ctrl+K</kbd></button>
+        <div id="sidebar-search-results" class="sidebar-search-results hidden" role="listbox" aria-label="Search results"></div>
+      </div>
       <nav id="nav-tree" class="nav-tree"></nav>
       <div class="sidebar-footer">
-        <span id="user-label" class="muted"></span>
-        <button id="logout-btn" class="btn-ghost btn-sm" type="button">Log out</button>
+        <div class="user-chip">
+          <span id="user-avatar" class="user-avatar">R</span>
+          <span id="user-label" class="user-name">root</span>
+        </div>
+        <button id="logout-btn" class="sidebar-logout" type="button" title="Sign out">Log out</button>
       </div>
     </aside>
 
@@ -64,7 +82,11 @@
             <span>Changes</span>
             <span id="pending-count" class="badge">0</span>
           </button>
-          <button id="theme-btn" class="btn-ghost btn-sm" type="button" title="Theme & Accent Colors">
+          <button id="server-btn" class="topbar-chip" type="button" title="Web Server &amp; Port 443 Settings">
+            <span id="server-dot" class="status-dot"></span>
+            <span id="server-label">Port 8443</span>
+          </button>
+          <button id="theme-btn" class="topbar-chip" type="button" title="Theme &amp; Accent Colors">
             <span class="swatch-dot"></span>
             <span>Theme</span>
           </button>
@@ -84,6 +106,26 @@
         ></iframe>
       </main>
     </div>
+  </div>
+
+  <!-- Web Server (Port 443 Takeover / Coexistence) Popover -->
+  <div id="server-popover" class="popover popover-server hidden" role="dialog" aria-label="Web Server Settings">
+    <div class="popover-title">Web Server (luci-rs)</div>
+    <div class="server-meta">
+      <div class="server-meta-row">
+        <span class="muted">Active mode</span>
+        <strong id="server-mode-text">Coexistence (:8443)</strong>
+      </div>
+      <div class="server-meta-row">
+        <span class="muted">Legacy LuCI (uhttpd)</span>
+        <span id="server-uhttpd-text" class="muted">Checking...</span>
+      </div>
+    </div>
+    <p id="server-action-desc" class="server-desc muted">
+      Stops and disables uhttpd, moves luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound.
+    </p>
+    <div id="server-error" class="banner banner-danger hidden" role="alert"></div>
+    <button id="server-switch-btn" type="button" class="btn-primary btn-full">Replace LuCI on port 443</button>
   </div>
 
   <!-- Theme & luci.main.accent Popover -->
@@ -136,10 +178,10 @@
     </div>
   </div>
 
-  <!-- Ctrl+K Command Palette -->
+  <!-- Ctrl+K Full-Text Command & Settings Search Palette -->
   <div id="cmdk-backdrop" class="modal-backdrop hidden">
-    <div class="cmdk-dialog" role="dialog" aria-label="Quick jump">
-      <input id="cmdk-input" type="search" placeholder="Type route or app name (e.g. kea, firewall, mwan3)..." autocomplete="off">
+    <div class="cmdk-dialog" role="dialog" aria-label="Full-text settings search">
+      <input id="cmdk-input" type="search" placeholder="Search any setting, option, or page (e.g. SYN-flood, NTP, port 443, timezone)..." autocomplete="off">
       <div id="cmdk-results" class="cmdk-results"></div>
     </div>
   </div>
@@ -153,6 +195,17 @@
       <div class="confirm-actions">
         <button id="confirm-cancel" class="btn-ghost" type="button">Cancel</button>
         <button id="confirm-ok" class="btn-danger" type="button">Confirm Action</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Port Cutover / Automatic Redirect Overlay -->
+  <div id="redirect-backdrop" class="modal-backdrop hidden">
+    <div class="confirm-dialog" role="status" aria-live="polite">
+      <h3 id="redirect-title">Switching WebUI Port…</h3>
+      <p id="redirect-message" class="muted"></p>
+      <div class="confirm-actions">
+        <a id="redirect-link" class="btn-primary" href="/">Open new address now</a>
       </div>
     </div>
   </div>

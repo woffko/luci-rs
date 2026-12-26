@@ -142,6 +142,26 @@ pub enum BrokerRequest {
         cookie: String,
         routes: Vec<(String, Vec<std::collections::BTreeMap<String, String>>)>,
     },
+    /// Reads `luci-rs.main` server port/coexistence configuration and `uhttpd` status.
+    GetServerMode {
+        cookie: String,
+    },
+    /// Switches `luci-rs` between coexistence mode (port 8443 alongside `uhttpd`) and
+    /// primary takeover mode (stops/disables `uhttpd`, binds `:443` + `:80` redirect)
+    /// with automatic rollback if the target port fails to bind.
+    SetServerMode {
+        cookie: String,
+        csrf: String,
+        replace_luci: bool,
+        #[serde(default)]
+        https_port: Option<u16>,
+        #[serde(default)]
+        http_port: Option<u16>,
+        #[serde(default)]
+        redirect_https: Option<bool>,
+        #[serde(default)]
+        shell_confirmed: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

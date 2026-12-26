@@ -11,6 +11,7 @@ use crate::assets::{
 use crate::broker_client::BrokerClient;
 use crate::config::GatewayConfig;
 use crate::js_wrap::{ModuleWrapper, WrapError};
+use crate::search::SearchIndex;
 use crate::security::{
     build_clear_cookie, build_session_cookie, extract_request_host, extract_session_cookie,
     is_valid_app_id, sandbox_csp, shell_csp, validate_host_header, validate_same_origin,
@@ -36,7 +37,7 @@ use luci_rs_plugin_sdk::{PluginKind, PluginRegistry, SocketPluginRequest, Socket
 use luci_rs_policy::{AclSet, MenuIndex};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -51,6 +52,8 @@ pub struct AppState<B: BrokerClient> {
     pub config: GatewayConfig,
     pub broker: B,
     pub menu: RwLock<MenuIndex>,
+    pub search: RwLock<SearchIndex>,
+    pub excluded_routes: RwLock<HashSet<String>>,
     pub plugins: RwLock<PluginRegistry>,
     pub languages: RwLock<Vec<String>>,
     pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
@@ -67,11 +70,14 @@ impl<B: BrokerClient> AppState<B> {
         let (plugins, _p_errs) = PluginRegistry::load_dir(&config.plugins_dir);
         plugins.apply_to_menu(&mut menu);
         let languages = discover_languages(&config.lmo_dir);
+        let search = SearchIndex::build(&menu, &config.www_root);
         let js_wrapper = ModuleWrapper::new(&config.www_root);
         Self {
             config,
             broker,
             menu: RwLock::new(menu),
+            search: RwLock::new(search),
+            excluded_routes: RwLock::new(HashSet::new()),
             plugins: RwLock::new(plugins),
             languages: RwLock::new(languages),
             catalogs: RwLock::new(HashMap::new()),
@@ -89,7 +95,9 @@ impl<B: BrokerClient> AppState<B> {
         let (plugins, _p_errs) = PluginRegistry::load_dir(&self.config.plugins_dir);
         plugins.apply_to_menu(&mut menu);
         let langs = discover_languages(&self.config.lmo_dir);
+        let search = SearchIndex::build(&menu, &self.config.www_root);
         *self.menu.write().unwrap_or_else(|e| e.into_inner()) = menu;
+        *self.search.write().unwrap_or_else(|e| e.into_inner()) = search;
         *self.plugins.write().unwrap_or_else(|e| e.into_inner()) = plugins;
         *self.languages.write().unwrap_or_else(|e| e.into_inner()) = langs;
         self.catalogs
@@ -147,10 +155,15 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
         .route("/api/auth/sessions/revoke", post(api_revoke_session::<B>))
         .route("/api/auth/verify", post(api_verify_password::<B>))
         .route("/api/bootstrap", get(api_bootstrap::<B>))
+        .route("/api/search", get(api_search::<B>))
         .route("/api/i18n/{lang}", get(api_i18n::<B>))
         .route(
             "/api/theme",
             get(api_get_theme::<B>).post(api_set_theme::<B>),
+        )
+        .route(
+            "/api/server/mode",
+            get(api_get_server_mode::<B>).post(api_set_server_mode::<B>),
         )
         .route("/api/uci/pending", get(api_uci_pending::<B>))
         .route("/api/app/{app_id}/rpc", post(api_app_rpc::<B>))
@@ -668,6 +681,11 @@ async fn api_bootstrap<B: BrokerClient>(
         }
     }
 
+    *state
+        .excluded_routes
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = excluded_routes.clone();
+
     let menu_tree = state
         .menu
         .read()
@@ -697,6 +715,81 @@ async fn api_bootstrap<B: BrokerClient>(
                 "available_languages": available_langs,
                 "i18n": i18n,
                 "theme": theme_resp.result,
+            }
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    lang: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn api_search<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    Query(sq): Query<SearchQuery>,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::SessionInfo {
+            cookie,
+            touch: false,
+        })
+        .await
+    {
+        Ok(r) if r.ok => {}
+        Ok(r) => return broker_json_response(r),
+        Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+
+    let catalog = if !sq.lang.is_empty()
+        && sq.lang != "en"
+        && sq.lang.len() <= 16
+        && sq
+            .lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(state.load_catalog(&sq.lang.to_ascii_lowercase()))
+    } else {
+        None
+    };
+
+    let excluded = state
+        .excluded_routes
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let limit = sq.limit.unwrap_or(14).clamp(1, 30);
+    let (total_docs, hits) = {
+        let idx = state.search.read().unwrap_or_else(|e| e.into_inner());
+        (
+            idx.doc_count(),
+            idx.query(&sq.q, catalog.as_deref(), &excluded, limit),
+        )
+    };
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "result": {
+                "query": sq.q,
+                "total_docs": total_docs,
+                "hits": hits,
             }
         })),
     )
@@ -740,6 +833,81 @@ async fn api_get_theme<B: BrokerClient>(
         return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
     };
     match state.broker.send(BrokerRequest::GetTheme { cookie }).await {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_get_server_mode<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    let live_coexist = state.config.coexist;
+    let live_https_port = state
+        .config
+        .listen_https
+        .map(|a| a.port())
+        .unwrap_or(if live_coexist { 8443 } else { 443 });
+    match state
+        .broker
+        .send(BrokerRequest::GetServerMode { cookie })
+        .await
+    {
+        Ok(mut r) => {
+            if r.ok {
+                if let Some(obj) = r.result.as_mut().and_then(Value::as_object_mut) {
+                    obj.insert("live_coexist".into(), Value::Bool(live_coexist));
+                    obj.insert("live_https_port".into(), json!(live_https_port));
+                }
+            }
+            broker_json_response(r)
+        }
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SetServerModeBody {
+    replace_luci: bool,
+    #[serde(default)]
+    https_port: Option<u16>,
+    #[serde(default)]
+    http_port: Option<u16>,
+    #[serde(default)]
+    redirect_https: Option<bool>,
+    #[serde(default)]
+    shell_confirmed: bool,
+}
+
+async fn api_set_server_mode<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(body): Json<SetServerModeBody>,
+) -> Response {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, true) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::SetServerMode {
+            cookie,
+            csrf,
+            replace_luci: body.replace_luci,
+            https_port: body.https_port,
+            http_port: body.http_port,
+            redirect_https: body.redirect_https,
+            shell_confirmed: body.shell_confirmed,
+        })
+        .await
+    {
         Ok(r) => broker_json_response(r),
         Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }

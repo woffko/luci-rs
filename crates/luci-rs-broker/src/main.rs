@@ -141,6 +141,32 @@ async fn main() {
         Some(0),
     ));
 
+    // Handle SIGHUP gracefully (e.g. `uci commit luci-rs` procd reload trigger) by
+    // hot-reloading menu.d and acl.d in-place without dropping active user sessions!
+    {
+        let eng_reload = Arc::clone(&engine);
+        let menu_dir = cfg.menu_dir.clone();
+        let acl_dir = cfg.acl_dir.clone();
+        let mode = cfg.policy_mode;
+        tokio::spawn(async move {
+            let Ok(mut sighup) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            else {
+                return;
+            };
+            while sighup.recv().await.is_some() {
+                let (next_menu, _) = MenuIndex::load_dir(&menu_dir);
+                let (next_acls, _) = AclSet::load_dir(&acl_dir);
+                let next_fw = CapabilityFirewall::new(next_acls, &next_menu, mode);
+                eng_reload.reload_firewall(next_fw).await;
+                info!(
+                    routes = next_menu.entries.len(),
+                    "reloaded OpenWrt menu.d and acl.d on SIGHUP (sessions preserved)"
+                );
+            }
+        });
+    }
+
     if let Err(e) = serve(&cfg.socket, allowed_uids, socket_gid, engine).await {
         error!("broker server exited with error: {e}");
         std::process::exit(1);

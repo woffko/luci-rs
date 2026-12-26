@@ -16,12 +16,56 @@
     ["green", "#2f9f5a"],
     ["red", "#d84b4b"],
     ["yellow", "#b08a00"],
-    ["orange", "#cf7a12"],
+    ["orange", "#d96b16"],
     ["purple", "#7c4dff"],
     ["teal", "#0d9488"],
     ["rose", "#e11d48"],
     ["slate", "#475569"],
   ];
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const NAV_ICON_PATHS = {
+    overview: ["M3 3h7v9H3z", "M14 3h7v5h-7z", "M14 12h7v9h-7z", "M3 16h7v5H3z"],
+    status: ["M22 12h-4l-3 9L9 3l-3 9H2"],
+    system: ["M4 21v-7", "M4 10V3", "M12 21v-9", "M12 8V3", "M20 21v-5", "M20 12V3", "M1 14h6", "M9 8h6", "M17 16h6"],
+    network: ["M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20z", "M2 12h20", "M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"],
+    services: ["M2 5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5z", "M2 15a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4z"],
+    vpn: ["M12 2L4 5v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V5l-8-3z"],
+    statistics: ["M18 20V10", "M12 20V4", "M6 20v-6"],
+    chevron: ["M6 9l6 6 6-6"],
+    default: ["M4 6h16", "M4 12h16", "M4 18h16"],
+  };
+
+  function makeSvgIcon(name, cls = "nav-ico") {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", cls);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.9");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const paths = NAV_ICON_PATHS[name] || NAV_ICON_PATHS.default;
+    for (const d of paths) {
+      const p = document.createElementNS(SVG_NS, "path");
+      p.setAttribute("d", d);
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  function renderBreadcrumb(parts) {
+    const box = $("breadcrumb");
+    box.textContent = "";
+    const clean = (Array.isArray(parts) ? parts : String(parts).split(" / ")).filter(Boolean);
+    clean.forEach((seg, idx) => {
+      if (idx > 0) box.appendChild(el("span", { class: "crumb-sep" }, "›"));
+      box.appendChild(
+        el("span", { class: idx < clean.length - 1 ? "crumb-muted" : "" }, seg)
+      );
+    });
+  }
 
   const state = {
     csrf: null,
@@ -43,6 +87,14 @@
     activeAppId: null,
     activeRoute: null,
     channelNonce: null,
+    serverMode: {
+      coexist: true,
+      httpsPort: 8443,
+      httpPort: 80,
+      redirectHttps: true,
+      uhttpdInstalled: false,
+      uhttpdRunning: false,
+    },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -186,10 +238,10 @@
       "button",
       {
         type: "button",
-        class: "nav-item" + (state.activeRoute === "overview" ? " active" : ""),
+        class: "nav-item nav-item-top" + (state.activeRoute === "overview" ? " active" : ""),
         onclick: () => openOverview(),
       },
-      "Overview"
+      [makeSvgIcon("overview"), el("span", {}, "Dashboard")]
     );
     container.appendChild(overviewBtn);
 
@@ -206,14 +258,24 @@
       if (!leaves.length) continue;
 
       const list = el("div", { class: "nav-children" });
+      const iconKey = String(section.segment || section.title || "").toLowerCase();
       const header = el(
         "button",
         {
           type: "button",
           class: "nav-group-btn",
-          onclick: () => list.classList.toggle("hidden"),
+          onclick: () => {
+            const hidden = list.classList.toggle("hidden");
+            header.classList.toggle("collapsed", hidden);
+          },
         },
-        section.title || section.segment
+        [
+          el("span", { class: "nav-group-left" }, [
+            makeSvgIcon(iconKey),
+            el("span", {}, section.title || section.segment),
+          ]),
+          makeSvgIcon("chevron", "nav-chevron"),
+        ]
       );
       for (const leaf of leaves) {
         const item = el(
@@ -231,7 +293,7 @@
         );
         list.appendChild(item);
       }
-      container.appendChild(el("div", {}, [header, list]));
+      container.appendChild(el("div", { class: "nav-section" }, [header, list]));
     }
   }
 
@@ -249,7 +311,7 @@
     state.activeRoute = "overview";
     state.activeAppId = "luci-mod-status-index";
     showPolicyBanner(null);
-    $("breadcrumb").textContent = "Overview";
+    renderBreadcrumb(["Dashboard", "Overview"]);
     highlightActiveNav();
 
     if (state.statusCards.length > 0) {
@@ -688,7 +750,7 @@
     }
   }
 
-  function openRoute(route) {
+  function openRoute(route, highlightTerm) {
     const entry = state.flatRoutes.find((r) => r.route === route);
     if (!entry) {
       openOverview();
@@ -697,7 +759,7 @@
     state.activeRoute = entry.route;
     state.activeAppId = entry.appId;
     showPolicyBanner(null);
-    $("breadcrumb").textContent = entry.trail;
+    renderBreadcrumb(entry.trail);
     window.location.hash = `#/${entry.route}`;
     highlightActiveNav();
 
@@ -727,6 +789,7 @@
       nonce: state.channelNonce,
       lang: state.lang,
     });
+    if (highlightTerm) params.set("highlight", highlightTerm);
     frame.src = `/sandbox/app/${encodeURIComponent(entry.appId)}?${params.toString()}`;
   }
 
@@ -750,6 +813,143 @@
       $("confirm-ok").onclick = () => cleanup(true);
       $("confirm-cancel").onclick = () => cleanup(false);
     });
+  }
+
+  async function refreshServerMode() {
+    const { ok, json } = await apiFetch("/api/server/mode");
+    if (!ok || !json || !json.ok || !json.result) return;
+    const r = json.result;
+    const liveCoexist = typeof r.live_coexist === "boolean" ? r.live_coexist : Boolean(r.coexist);
+    const livePort = Number(r.live_https_port || r.https_port || (liveCoexist ? 8443 : 443));
+    state.serverMode = {
+      coexist: liveCoexist,
+      httpsPort: livePort,
+      httpPort: Number(r.http_port || 80),
+      redirectHttps: r.redirect_https !== false,
+      uhttpdInstalled: Boolean(r.uhttpd_installed),
+      uhttpdRunning: Boolean(r.uhttpd_running),
+    };
+    renderServerControls();
+  }
+
+  function renderServerControls() {
+    const s = state.serverMode;
+    $("server-label").textContent = s.coexist ? `Port ${s.httpsPort}` : `Port ${s.httpsPort} · Primary`;
+    $("server-dot").classList.toggle("primary", !s.coexist);
+    $("server-mode-text").textContent = s.coexist
+      ? `Coexistence (:${s.httpsPort})`
+      : `Primary WebUI (:${s.httpsPort})`;
+    $("server-uhttpd-text").textContent = !s.uhttpdInstalled
+      ? "Not installed"
+      : s.uhttpdRunning
+      ? "Running"
+      : "Stopped";
+
+    const btn = $("server-switch-btn");
+    const desc = $("server-action-desc");
+    if (s.coexist) {
+      btn.textContent = "Replace LuCI on port 443";
+      btn.className = "btn-primary btn-full";
+      desc.textContent =
+        "Stops and disables uhttpd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Automatically rolls back to :8443 if port 443 cannot be bound.";
+    } else {
+      btn.textContent = "Restore LuCI coexistence (port 8443)";
+      btn.className = "btn-ghost btn-full";
+      desc.textContent =
+        "Moves luci-rs back to HTTPS :8443, re-enables uhttpd on :80/:443 (if installed), and redirects your browser to :8443.";
+    }
+  }
+
+  function buildTargetOriginUrl(targetPort) {
+    const rawHost = window.location.hostname || "127.0.0.1";
+    const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+    const hash = window.location.hash || "";
+    const portSuffix = Number(targetPort) === 443 ? "" : `:${targetPort}`;
+    return `https://${host}${portSuffix}/${hash}`;
+  }
+
+  async function triggerServerModeSwitch() {
+    const replaceLuci = state.serverMode.coexist;
+    const targetPort = replaceLuci ? 443 : 8443;
+    const errBox = $("server-error");
+    errBox.classList.add("hidden");
+    errBox.textContent = "";
+
+    const confirmed = await requestShellConfirm(
+      replaceLuci ? "Replace LuCI on port 443?" : "Restore LuCI coexistence on port 8443?",
+      replaceLuci
+        ? "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
+        : "luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically.",
+      {
+        action: replaceLuci ? "replace_luci_on_443" : "restore_coexist_8443",
+        target_https_port: targetPort,
+        http_redirect_port: replaceLuci ? 80 : null,
+        uhttpd: replaceLuci ? "stop + disable" : "enable + start",
+        automatic_rollback: true,
+      }
+    );
+    if (!confirmed) return;
+
+    const btn = $("server-switch-btn");
+    btn.disabled = true;
+    const res = await apiFetch("/api/server/mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        replace_luci: replaceLuci,
+        https_port: targetPort,
+        http_port: 80,
+        redirect_https: true,
+        shell_confirmed: true,
+      }),
+    });
+    btn.disabled = false;
+
+    if (!res.ok || !res.json || !res.json.ok) {
+      errBox.textContent = (res.json && res.json.error) || "Failed to switch server port";
+      errBox.classList.remove("hidden");
+      return;
+    }
+
+    const r = res.json.result || {};
+    const finalPort = Number(r.https_port || targetPort);
+    const delayMs = Number(r.redirect_delay_ms || 2200);
+    const targetUrl = buildTargetOriginUrl(finalPort);
+    const healthUrl = `${targetUrl.split("#")[0]}api/health`;
+
+    $("server-popover").classList.add("hidden");
+    $("redirect-title").textContent = replaceLuci
+      ? "Replacing LuCI on port 443…"
+      : "Restoring coexistence on port 8443…";
+    $("redirect-message").textContent =
+      `Waiting for luci-rs on ${targetUrl} and redirecting automatically (your session stays signed in)…`;
+    const link = $("redirect-link");
+    link.href = targetUrl;
+    link.textContent = `Open ${targetUrl} now`;
+    $("redirect-backdrop").classList.remove("hidden");
+
+    // Smart hybrid redirect: redirect immediately once the new port answers `no-cors`
+    // health probe (trusted CA/ACME cert), or navigate directly after `delayMs` so
+    // self-signed certificates on the new port transition seamlessly.
+    let navigated = false;
+    const go = () => {
+      if (navigated) return;
+      navigated = true;
+      window.location.replace(targetUrl);
+    };
+    const fallbackTimer = setTimeout(go, delayMs);
+    setTimeout(async () => {
+      while (!navigated) {
+        try {
+          await fetch(healthUrl, { mode: "no-cors", cache: "no-store" });
+          clearTimeout(fallbackTimer);
+          go();
+          return;
+        } catch (_) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+        }
+      }
+    }, 1000);
   }
 
   async function refreshPending() {
@@ -1020,38 +1220,208 @@
     }
   });
 
-  // Command Palette (Ctrl+K)
-  function openCmdk() {
-    $("cmdk-backdrop").classList.remove("hidden");
-    const input = $("cmdk-input");
-    input.value = "";
-    renderCmdkResults("");
-    input.focus();
+  // -------------------------------------------------------------------------
+  // Full-Text Settings Search Engine (Inline Sidebar Quick Menu + Ctrl+K Modal)
+  // -------------------------------------------------------------------------
+  let searchSeq = 0;
+
+  function activateSearchHit(hit, rawQuery) {
+    $("cmdk-backdrop").classList.add("hidden");
+    $("sidebar-search-results").classList.add("hidden");
+    $("sidebar").classList.remove("open");
+
+    if (hit.kind === "action") {
+      if (hit.target === "open:server") {
+        $("theme-popover").classList.add("hidden");
+        $("server-popover").classList.remove("hidden");
+        refreshServerMode();
+        return;
+      }
+      if (hit.target === "open:theme") {
+        $("server-popover").classList.add("hidden");
+        $("theme-popover").classList.remove("hidden");
+        return;
+      }
+      if (hit.target === "open:pending") {
+        refreshPending();
+        $("pending-drawer").classList.remove("hidden");
+        return;
+      }
+    }
+
+    if (hit.target === "overview") {
+      openOverview();
+    } else {
+      openRoute(hit.target, hit.highlight || rawQuery || "");
+    }
   }
 
-  function renderCmdkResults(query) {
-    const q = query.trim().toLowerCase();
-    const box = $("cmdk-results");
-    box.textContent = "";
-    const hits = state.flatRoutes
-      .filter((r) => !q || r.trail.toLowerCase().includes(q) || r.route.toLowerCase().includes(q))
-      .slice(0, 20);
-    for (const r of hits) {
-      box.appendChild(
-        el(
-          "button",
-          {
-            type: "button",
-            class: "cmdk-item",
-            onclick: () => {
-              $("cmdk-backdrop").classList.add("hidden");
-              openRoute(r.route);
-            },
-          },
-          [el("span", {}, r.trail), el("span", { class: "muted" }, r.appId)]
-        )
+  function renderHitList(container, hits, rawQuery, selectedIdx) {
+    container.textContent = "";
+    if (!hits.length) {
+      container.appendChild(
+        el("div", { class: "search-empty" }, rawQuery ? `No settings found for "${rawQuery}"` : "Type to search settings, options, or pages…")
       );
+      return;
     }
+    hits.forEach((hit, idx) => {
+      const children = [
+        el("div", { class: "search-hit-top" }, [
+          el("span", { class: "search-hit-title" }, hit.title),
+          el("span", { class: "search-hit-tag" }, hit.app_id || hit.appId || "luci-rs"),
+        ]),
+        el("div", { class: "search-hit-trail" }, String(hit.trail || "").replace(/ \/ /g, " › ")),
+      ];
+      if (Array.isArray(hit.snippets) && hit.snippets.length) {
+        children.push(
+          el(
+            "div",
+            { class: "search-hit-snippets" },
+            hit.snippets.slice(0, 3).map((s) => el("span", { class: "search-snippet-chip" }, s))
+          )
+        );
+      }
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          role: "option",
+          class: "search-hit" + (idx === selectedIdx ? " selected" : ""),
+          onclick: () => activateSearchHit(hit, rawQuery),
+        },
+        children
+      );
+      container.appendChild(btn);
+    });
+  }
+
+  function localDefaultHits() {
+    const builtins = [
+      {
+        kind: "action",
+        target: "open:server",
+        app_id: "luci-rs",
+        title: "Web Server & Port 443",
+        trail: "luci-rs / Web Server (Port 443)",
+        snippets: ["Replace LuCI on port 443", "Coexistence port 8443"],
+      },
+      {
+        kind: "action",
+        target: "open:theme",
+        app_id: "luci-rs",
+        title: "Appearance & Color Accent",
+        trail: "luci-rs / Appearance & Theme",
+        snippets: ["Dark / Light", "Tokyo Night", "luci.main.accent"],
+      },
+    ];
+    const routes = state.flatRoutes.slice(0, 12).map((r) => ({
+      kind: "route",
+      target: r.route,
+      app_id: r.appId,
+      title: r.title,
+      trail: r.trail,
+      snippets: [],
+    }));
+    return builtins.concat(routes);
+  }
+
+  async function queryFullTextSearch(rawQuery) {
+    const q = rawQuery.trim();
+    if (!q) return localDefaultHits();
+    const mySeq = ++searchSeq;
+    const params = new URLSearchParams({ q, lang: state.lang || "en", limit: "15" });
+    const res = await apiFetch(`/api/search?${params.toString()}`);
+    if (mySeq !== searchSeq) return null; // superseded by newer keystroke
+    if (res.ok && res.json && res.json.ok && res.json.result) {
+      return res.json.result.hits || [];
+    }
+    // Fallback to local route title filtering if backend is unreachable
+    const qlc = q.toLowerCase();
+    return state.flatRoutes
+      .filter((r) => r.trail.toLowerCase().includes(qlc) || r.route.toLowerCase().includes(qlc))
+      .slice(0, 15)
+      .map((r) => ({
+        kind: "route",
+        target: r.route,
+        app_id: r.appId,
+        title: r.title,
+        trail: r.trail,
+        snippets: [],
+      }));
+  }
+
+  function wireSearchController(inputEl, resultsEl, { hideWhenEmpty }) {
+    let currentHits = [];
+    let selectedIdx = 0;
+    let debounceTimer = null;
+
+    const update = async (forceShow) => {
+      const q = inputEl.value.trim();
+      if (hideWhenEmpty && !q && !forceShow) {
+        resultsEl.classList.add("hidden");
+        currentHits = [];
+        return;
+      }
+      const hits = await queryFullTextSearch(q);
+      if (hits === null) return;
+      currentHits = hits;
+      selectedIdx = 0;
+      renderHitList(resultsEl, currentHits, q, selectedIdx);
+      resultsEl.classList.remove("hidden");
+    };
+
+    inputEl.addEventListener("input", () => {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => update(false), 85);
+    });
+    inputEl.addEventListener("focus", () => {
+      if (!hideWhenEmpty || inputEl.value.trim()) update(false);
+    });
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (currentHits.length) {
+          selectedIdx = (selectedIdx + 1) % currentHits.length;
+          renderHitList(resultsEl, currentHits, inputEl.value.trim(), selectedIdx);
+        }
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (currentHits.length) {
+          selectedIdx = (selectedIdx - 1 + currentHits.length) % currentHits.length;
+          renderHitList(resultsEl, currentHits, inputEl.value.trim(), selectedIdx);
+        }
+      } else if (e.key === "Enter") {
+        if (currentHits[selectedIdx]) {
+          e.preventDefault();
+          activateSearchHit(currentHits[selectedIdx], inputEl.value.trim());
+        }
+      } else if (e.key === "Escape") {
+        resultsEl.classList.add("hidden");
+        inputEl.blur();
+      }
+    });
+
+    return { update };
+  }
+
+  const sidebarSearchCtrl = wireSearchController(
+    $("sidebar-search"),
+    $("sidebar-search-results"),
+    { hideWhenEmpty: true }
+  );
+  const cmdkSearchCtrl = wireSearchController(
+    $("cmdk-input"),
+    $("cmdk-results"),
+    { hideWhenEmpty: false }
+  );
+
+  function openCmdk() {
+    $("sidebar-search-results").classList.add("hidden");
+    $("cmdk-backdrop").classList.remove("hidden");
+    const input = $("cmdk-input");
+    input.value = $("sidebar-search").value || "";
+    cmdkSearchCtrl.update(true);
+    input.focus();
   }
 
   async function bootstrap() {
@@ -1063,6 +1433,8 @@
     state.csrf = sess.json.result.csrf;
     state.username = sess.json.result.username;
     $("user-label").textContent = state.username;
+    const av = $("user-avatar");
+    if (av && state.username) av.textContent = state.username.charAt(0).toUpperCase();
 
     const boot = await apiFetch("/api/bootstrap");
     if (boot.ok && boot.json && boot.json.ok) {
@@ -1097,6 +1469,7 @@
     renderThemeControls();
     showShell();
     refreshPending();
+    refreshServerMode();
 
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
     if (hashRoute && state.flatRoutes.some((r) => r.route === hashRoute)) {
@@ -1136,7 +1509,18 @@
   });
 
   $("theme-btn").addEventListener("click", () => {
+    $("server-popover").classList.add("hidden");
     $("theme-popover").classList.toggle("hidden");
+  });
+  $("server-btn").addEventListener("click", () => {
+    $("theme-popover").classList.add("hidden");
+    const pop = $("server-popover");
+    const opening = pop.classList.contains("hidden");
+    pop.classList.toggle("hidden");
+    if (opening) refreshServerMode();
+  });
+  $("server-switch-btn").addEventListener("click", () => {
+    triggerServerModeSwitch();
   });
   document.querySelectorAll("#mode-group button").forEach((b) => {
     b.addEventListener("click", () => persistTheme({ mode: b.dataset.mode }));
@@ -1186,9 +1570,14 @@
   });
 
   $("cmdk-open").addEventListener("click", openCmdk);
-  $("cmdk-input").addEventListener("input", (e) => renderCmdkResults(e.target.value));
   $("cmdk-backdrop").addEventListener("click", (e) => {
     if (e.target === $("cmdk-backdrop")) $("cmdk-backdrop").classList.add("hidden");
+  });
+  document.addEventListener("click", (e) => {
+    const wrap = document.querySelector(".sidebar-search-wrap");
+    if (wrap && !wrap.contains(e.target)) {
+      $("sidebar-search-results").classList.add("hidden");
+    }
   });
   $("mobile-menu-btn").addEventListener("click", () => {
     $("sidebar").classList.toggle("open");
@@ -1200,7 +1589,9 @@
       if (!$("app-shell").classList.contains("hidden")) openCmdk();
     } else if (e.key === "Escape") {
       $("cmdk-backdrop").classList.add("hidden");
+      $("sidebar-search-results").classList.add("hidden");
       $("theme-popover").classList.add("hidden");
+      $("server-popover").classList.add("hidden");
       $("pending-drawer").classList.add("hidden");
     }
   });

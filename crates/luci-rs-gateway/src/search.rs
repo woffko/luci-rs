@@ -1,0 +1,665 @@
+//! Lightweight in-memory full-text settings search index across all installed
+//! OpenWrt LuCI views (`view/**/*.js`), `menu.d` routes, and native `luci-rs`
+//! settings (Web Server port 443 takeover, Theme & Accent, Pending UCI Changes).
+//!
+//! Zero external index dependencies, `<150 KiB` RAM on a typical router, rebuilt
+//! cleanly on startup and `SIGHUP`.
+
+use luci_rs_lmo::Catalog;
+use luci_rs_policy::{MenuAction, MenuIndex, NavNode};
+use serde::Serialize;
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+
+const MAX_VIEW_BYTES: u64 = 1024 * 1024; // 1 MiB cap per JS file
+const MAX_LABELS_PER_DOC: usize = 160;
+const MAX_IDENT_TOKENS_PER_DOC: usize = 64;
+const MAX_QUERY_LEN: usize = 128;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    /// `"route"` for a LuCI/native page, `"action"` for a Shell modal/popover (`open:server`, `open:theme`, `open:pending`).
+    pub kind: &'static str,
+    pub target: String,
+    pub app_id: String,
+    pub title: String,
+    pub trail: String,
+    /// Up to 3 matched setting labels/descriptions inside the page.
+    pub snippets: Vec<String>,
+    /// Best matched setting label to scroll to & highlight inside the sandbox view.
+    pub highlight: Option<String>,
+    pub score: u32,
+}
+
+#[derive(Debug, Clone)]
+struct SearchDoc {
+    kind: &'static str,
+    target: String,
+    app_id: String,
+    title: String,
+    title_lc: String,
+    trail: String,
+    trail_lc: String,
+    route_lc: String,
+    app_id_lc: String,
+    /// Human-readable UI setting labels, headings, tabs, and descriptions (`_('...')`).
+    labels: Vec<(String, String)>, // (original, lowercase)
+    /// Technical UCI config/option identifiers (`syn_flood`, `zonename`, `masquerade`, ...).
+    identifiers_lc: Vec<String>,
+}
+
+/// Full-text search index over all installed routes, LuCI setting labels, and native controls.
+#[derive(Debug, Default)]
+pub struct SearchIndex {
+    docs: Vec<SearchDoc>,
+}
+
+impl SearchIndex {
+    /// Builds the search index from `menu` and `<www_root>/luci-static/resources/view/**/*.js`.
+    pub fn build(menu: &MenuIndex, www_root: &Path) -> Self {
+        let mut docs = builtin_shell_docs();
+        let resources_view_root = www_root.join("luci-static").join("resources").join("view");
+        let root_canon = fs::canonicalize(&resources_view_root).ok();
+
+        let tree = menu.build_tree("admin");
+        let mut queue: VecDeque<(&NavNode, Vec<String>)> = VecDeque::new();
+        for n in &tree {
+            if !n.title.is_empty() {
+                queue.push_back((n, vec![n.title.clone()]));
+            }
+        }
+
+        let mut seen_routes = HashSet::new();
+        while let Some((node, trail_parts)) = queue.pop_front() {
+            if !node.title.is_empty() {
+                if let Some(action) = &node.action {
+                    let is_navigable =
+                        matches!(action, MenuAction::View { .. } | MenuAction::Native { .. });
+                    if is_navigable && seen_routes.insert(node.route.clone()) {
+                        let (labels, identifiers_lc) = match action {
+                            MenuAction::View { path } => {
+                                index_view_file(root_canon.as_deref(), path)
+                            }
+                            MenuAction::Native { path, .. } => native_extra_terms(path),
+                            _ => (Vec::new(), Vec::new()),
+                        };
+                        let trail = trail_parts.join(" / ");
+                        docs.push(SearchDoc {
+                            kind: "route",
+                            target: node.route.clone(),
+                            app_id: node.app_id.clone(),
+                            title: node.title.clone(),
+                            title_lc: node.title.to_lowercase(),
+                            trail: trail.clone(),
+                            trail_lc: trail.to_lowercase(),
+                            route_lc: node.route.to_lowercase(),
+                            app_id_lc: node.app_id.to_lowercase(),
+                            labels,
+                            identifiers_lc,
+                        });
+                    }
+                }
+            }
+            for child in &node.children {
+                if !child.title.is_empty() {
+                    let mut next = trail_parts.clone();
+                    next.push(child.title.clone());
+                    queue.push_back((child, next));
+                }
+            }
+        }
+
+        Self { docs }
+    }
+
+    pub fn doc_count(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Executes a ranked multi-token full-text search across titles, breadcrumbs,
+    /// route/app IDs, technical option names, and UI setting labels (including
+    /// `.lmo`-translated labels when `catalog` is provided).
+    pub fn query(
+        &self,
+        raw_query: &str,
+        catalog: Option<&Catalog>,
+        excluded_routes: &HashSet<String>,
+        limit: usize,
+    ) -> Vec<SearchHit> {
+        let trimmed = raw_query.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_QUERY_LEN {
+            return Vec::new();
+        }
+        let tokens: Vec<String> = trimmed
+            .split_whitespace()
+            .take(8)
+            .map(str::to_lowercase)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let full_q = tokens.join(" ");
+        let max_hits = limit.clamp(1, 30);
+        let mut results = Vec::new();
+
+        for doc in &self.docs {
+            if doc.kind == "route" && excluded_routes.contains(&doc.target) {
+                continue;
+            }
+
+            let mut score: u32 = 0;
+            let mut matched_snippets: Vec<(u32, String)> = Vec::new();
+            let mut all_tokens_matched = true;
+
+            for tok in &tokens {
+                let mut tok_best: u32 = 0;
+
+                if doc.title_lc == *tok {
+                    tok_best = tok_best.max(120);
+                } else if doc.title_lc.starts_with(tok) {
+                    tok_best = tok_best.max(95);
+                } else if doc.title_lc.contains(tok) {
+                    tok_best = tok_best.max(75);
+                }
+
+                if doc.trail_lc.contains(tok) {
+                    tok_best = tok_best.max(60);
+                }
+                if doc.app_id_lc.contains(tok) || doc.route_lc.contains(tok) {
+                    tok_best = tok_best.max(50);
+                }
+
+                for ident in &doc.identifiers_lc {
+                    if ident == tok {
+                        tok_best = tok_best.max(58);
+                        break;
+                    } else if ident.contains(tok) {
+                        tok_best = tok_best.max(42);
+                    }
+                }
+
+                for (orig, orig_lc) in &doc.labels {
+                    if orig_lc.contains(tok) {
+                        let pts = if orig_lc.starts_with(tok) { 52 } else { 40 };
+                        tok_best = tok_best.max(pts);
+                        matched_snippets.push((pts, orig.clone()));
+                        continue;
+                    }
+                    if let Some(cat) = catalog {
+                        let tr = cat.translate(orig, None);
+                        if tr != orig {
+                            let tr_lc = tr.to_lowercase();
+                            if tr_lc.contains(tok) {
+                                let pts = if tr_lc.starts_with(tok) { 54 } else { 42 };
+                                tok_best = tok_best.max(pts);
+                                matched_snippets.push((pts, tr.to_owned()));
+                            }
+                        }
+                    }
+                }
+
+                if tok_best == 0 {
+                    all_tokens_matched = false;
+                    break;
+                }
+                score = score.saturating_add(tok_best);
+            }
+
+            if !all_tokens_matched {
+                continue;
+            }
+
+            // Phrase bonus when the full multi-word query appears contiguously.
+            if tokens.len() > 1 {
+                if doc.title_lc.contains(&full_q) || doc.trail_lc.contains(&full_q) {
+                    score = score.saturating_add(45);
+                } else if let Some((orig, _)) =
+                    doc.labels.iter().find(|(_, lc)| lc.contains(&full_q))
+                {
+                    score = score.saturating_add(35);
+                    matched_snippets.push((90, orig.clone()));
+                }
+            }
+
+            // Deduplicate and pick top 3 concise setting snippets.
+            matched_snippets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+            let mut snippets = Vec::new();
+            let mut seen_snip = HashSet::new();
+            for (_, s) in matched_snippets {
+                if seen_snip.insert(s.to_lowercase()) {
+                    snippets.push(s);
+                    if snippets.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            let highlight = snippets.first().cloned();
+
+            results.push(SearchHit {
+                kind: doc.kind,
+                target: doc.target.clone(),
+                app_id: doc.app_id.clone(),
+                title: doc.title.clone(),
+                trail: doc.trail.clone(),
+                snippets,
+                highlight,
+                score,
+            });
+        }
+
+        results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.trail.cmp(&b.trail)));
+        results.truncate(max_hits);
+        results
+    }
+}
+
+fn builtin_shell_docs() -> Vec<SearchDoc> {
+    let make = |kind: &'static str,
+                target: &str,
+                app_id: &str,
+                title: &str,
+                trail: &str,
+                labels: &[&str],
+                idents: &[&str]| {
+        SearchDoc {
+            kind,
+            target: target.to_owned(),
+            app_id: app_id.to_owned(),
+            title: title.to_owned(),
+            title_lc: title.to_lowercase(),
+            trail: trail.to_owned(),
+            trail_lc: trail.to_lowercase(),
+            route_lc: target.to_lowercase(),
+            app_id_lc: app_id.to_lowercase(),
+            labels: labels
+                .iter()
+                .map(|s| ((*s).to_owned(), s.to_lowercase()))
+                .collect(),
+            identifiers_lc: idents.iter().map(|s| s.to_lowercase()).collect(),
+        }
+    };
+
+    vec![
+        make(
+            "route",
+            "overview",
+            "luci-mod-status-index",
+            "Dashboard Overview",
+            "Dashboard / Overview",
+            &[
+                "System Overview",
+                "Hostname",
+                "Firmware Version",
+                "Kernel Version",
+                "Uptime",
+                "Load Average",
+                "Memory Usage",
+                "Storage",
+                "Network Interfaces",
+                "Active DHCP Leases",
+            ],
+            &["overview", "dashboard", "status", "memory", "uptime", "dhcp"],
+        ),
+        make(
+            "action",
+            "open:server",
+            "luci-rs",
+            "Web Server & Port 443",
+            "luci-rs / Web Server (Port 443)",
+            &[
+                "Replace LuCI on port 443",
+                "Restore LuCI coexistence (port 8443)",
+                "Stop and disable uhttpd",
+                "HTTPS port 443 & HTTP port 80 redirect",
+                "Automatic rollback",
+                "Заменить LuCI на порту 443",
+            ],
+            &["443", "8443", "80", "uhttpd", "coexist", "https", "port", "redirect", "tls"],
+        ),
+        make(
+            "action",
+            "open:theme",
+            "luci-rs",
+            "Appearance & Color Accent",
+            "luci-rs / Appearance & Theme",
+            &[
+                "Dark / Light / Auto mode",
+                "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate",
+                "Color accent presets (blue, sky, green, red, yellow, orange, purple, teal, rose, slate)",
+                "Custom hex accent (luci.main.accent)",
+                "Tint header by HA cluster role",
+                "Тема оформления и цветовой акцент",
+            ],
+            &["theme", "dark", "light", "accent", "color", "tokyo", "catppuccin", "sand", "orange", "green"],
+        ),
+        make(
+            "action",
+            "open:pending",
+            "luci-rs",
+            "Pending UCI Changes",
+            "luci-rs / Pending UCI Changes",
+            &[
+                "Review uncommitted UCI changes",
+                "Apply changes with 30s rollback",
+                "Revert all pending changes",
+                "Несохранённые изменения UCI",
+            ],
+            &["uci", "pending", "apply", "revert", "rollback", "changes"],
+        ),
+    ]
+}
+
+fn native_extra_terms(native_path: &str) -> (Vec<(String, String)>, Vec<String>) {
+    match native_path {
+        "commands" => (
+            vec![
+                ("Custom Commands".into(), "custom commands".into()),
+                (
+                    "Run router shell command".into(),
+                    "run router shell command".into(),
+                ),
+            ],
+            vec!["commands".into(), "exec".into(), "shell".into()],
+        ),
+        "openvpn" => (
+            vec![
+                ("OpenVPN Instances".into(), "openvpn instances".into()),
+                (
+                    "Start / Stop OpenVPN tunnel".into(),
+                    "start / stop openvpn tunnel".into(),
+                ),
+            ],
+            vec!["openvpn".into(), "vpn".into(), "tunnel".into()],
+        ),
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
+fn index_view_file(
+    view_root_canon: Option<&Path>,
+    rel_view: &str,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let Some(root) = view_root_canon else {
+        return (Vec::new(), Vec::new());
+    };
+    let clean = rel_view.trim_start_matches('/').trim_end_matches(".js");
+    if clean.is_empty() || clean.contains("..") || clean.contains('\\') || clean.contains('\0') {
+        return (Vec::new(), Vec::new());
+    }
+    let candidate = root.join(format!("{clean}.js"));
+    let Ok(canon) = fs::canonicalize(&candidate) else {
+        return (Vec::new(), Vec::new());
+    };
+    if !canon.starts_with(root) {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(meta) = fs::metadata(&canon) else {
+        return (Vec::new(), Vec::new());
+    };
+    if !meta.is_file() || meta.len() > MAX_VIEW_BYTES {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(src) = fs::read_to_string(&canon) else {
+        return (Vec::new(), Vec::new());
+    };
+    extract_terms_from_luci_js(&src)
+}
+
+/// Fast single-pass extractor of `_('...')` human UI labels and UCI option/config
+/// identifiers from real (minified or pretty) OpenWrt LuCI `.js` view sources.
+pub fn extract_terms_from_luci_js(source: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut labels = Vec::new();
+    let mut seen_labels = HashSet::new();
+    let mut idents = Vec::new();
+    let mut seen_idents = HashSet::new();
+
+    let mut i = 0;
+    while i < len {
+        // 1. Detect `_('...')` or `_("...")` (preceded by non-identifier char).
+        if bytes[i] == b'_'
+            && i + 2 < len
+            && bytes[i + 1] == b'('
+            && (i == 0 || !is_ident_char(bytes[i - 1]))
+        {
+            let mut j = i + 2;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && (bytes[j] == b'\'' || bytes[j] == b'"') {
+                if let Some((text, next_i)) = parse_js_string(source, j) {
+                    let clean = collapse_whitespace(&text);
+                    let char_len = clean.chars().count();
+                    if (2..=120).contains(&char_len)
+                        && !clean.starts_with("http://")
+                        && !clean.starts_with("https://")
+                        && labels.len() < MAX_LABELS_PER_DOC
+                    {
+                        let lc = clean.to_lowercase();
+                        if seen_labels.insert(lc.clone()) {
+                            labels.push((clean, lc));
+                        }
+                    }
+                    i = next_i;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Detect `.option(form.X, 'opt_name'` or `new form.Map('cfg_name'` or `.tab('tab_id'`.
+        if bytes[i] == b'.' && idents.len() < MAX_IDENT_TOKENS_PER_DOC {
+            if let Some(rest) = source.get(i + 1..) {
+                if rest.starts_with("option(") {
+                    if let Some(opt) = extract_nth_string_arg(source, i + 8, 2) {
+                        push_ident(&opt, &mut idents, &mut seen_idents);
+                    }
+                } else if rest.starts_with("Map(") || rest.starts_with("tab(") {
+                    let arg_start = i + 5;
+                    if let Some(id) = extract_nth_string_arg(source, arg_start, 1) {
+                        push_ident(&id, &mut idents, &mut seen_idents);
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+
+    (labels, idents)
+}
+
+fn push_ident(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let trimmed = raw.trim();
+    if (2..=48).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        let lc = trimmed.to_lowercase();
+        if seen.insert(lc.clone()) {
+            out.push(lc);
+        }
+    }
+}
+
+fn extract_nth_string_arg(source: &str, start: usize, target_arg: usize) -> Option<String> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut arg = 1usize;
+    let mut depth = 0usize;
+
+    while i < len && i < start + 160 {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' {
+            let (s, next_i) = parse_js_string(source, i)?;
+            if depth == 0 && arg == target_arg {
+                return Some(s);
+            }
+            i = next_i;
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                arg += 1;
+                if arg > target_arg {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_js_string(source: &str, quote_pos: usize) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let quote = *bytes.get(quote_pos)?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let mut i = quote_pos + 1;
+    let mut out = String::new();
+    let mut chunk_start = i;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' {
+            if let Some(slice) = source.get(chunk_start..i) {
+                out.push_str(slice);
+            }
+            i += 1;
+            if i >= len {
+                return None;
+            }
+            match bytes[i] {
+                b'n' | b'r' | b't' => out.push(' '),
+                b'\'' => out.push('\''),
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                other if other.is_ascii() => out.push(other as char),
+                _ => {}
+            }
+            i += 1;
+            chunk_start = i;
+            continue;
+        }
+        if b == quote {
+            if let Some(slice) = source.get(chunk_start..i) {
+                out.push_str(slice);
+            }
+            return Some((out, i + 1));
+        }
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_labels_and_uci_options_from_minified_openwrt_js() {
+        let src = r#"'use strict';'require view';'require form';return view.extend({render(){let m=new form.Map('firewall',_('Firewall - Zone Settings'));let s=m.section(form.NamedSection,'defaults','defaults',_('General Settings'));s.tab('general',_('General Settings'));s.option(form.Flag,'syn_flood',_('Enable SYN-flood protection'));s.option(form.ListValue,'flow_offloading',_('Flow offloading type'));}});"#;
+        let (labels, idents) = extract_terms_from_luci_js(src);
+        assert!(labels
+            .iter()
+            .any(|(l, _)| l == "Enable SYN-flood protection"));
+        assert!(labels.iter().any(|(l, _)| l == "Flow offloading type"));
+        assert!(idents.contains(&"firewall".to_owned()));
+        assert!(idents.contains(&"syn_flood".to_owned()));
+        assert!(idents.contains(&"flow_offloading".to_owned()));
+        assert!(idents.contains(&"general".to_owned()));
+    }
+
+    #[test]
+    fn searches_views_options_and_builtin_luci_rs_settings() {
+        let tmp = std::env::temp_dir().join(format!("luci-rs-search-test-{}", std::process::id()));
+        let view_dir = tmp.join("luci-static/resources/view/firewall");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&view_dir).expect("mkdir");
+        fs::write(
+            view_dir.join("zones.js"),
+            r#"'use strict';let m=new form.Map('firewall');s.option(form.Flag,'syn_flood',_('Enable SYN-flood protection'));"#,
+        )
+        .expect("write");
+
+        let mut menu = MenuIndex::default();
+        for e in MenuIndex::parse_str(
+            "luci-app-firewall",
+            r#"{
+                "admin/network": { "title": "Network", "order": 30 },
+                "admin/network/firewall": { "title": "Firewall", "order": 40 },
+                "admin/network/firewall/zones": {
+                    "title": "General Settings",
+                    "action": { "type": "view", "path": "firewall/zones" }
+                }
+            }"#,
+        )
+        .expect("menu")
+        {
+            menu.insert(e);
+        }
+
+        let idx = SearchIndex::build(&menu, &tmp);
+        let hits = idx.query("syn-flood", None, &HashSet::new(), 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].target, "admin/network/firewall/zones");
+        assert!(hits[0]
+            .snippets
+            .iter()
+            .any(|s| s.contains("SYN-flood protection")));
+
+        let port_hits = idx.query("port 443", None, &HashSet::new(), 10);
+        assert!(port_hits.iter().any(|h| h.target == "open:server"));
+
+        let theme_hits = idx.query("tokyo", None, &HashSet::new(), 10);
+        assert!(theme_hits.iter().any(|h| h.target == "open:theme"));
+
+        // Excluded routes are filtered out cleanly
+        let excl = HashSet::from(["admin/network/firewall/zones".to_owned()]);
+        assert!(idx.query("syn-flood", None, &excl, 10).is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

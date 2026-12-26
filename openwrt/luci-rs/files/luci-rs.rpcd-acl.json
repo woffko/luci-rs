@@ -1,0 +1,14 @@
+{
+	"luci-rs-admin": {
+		"description": "Manage luci-rs WebUI server port, coexistence mode, and theme preferences",
+		"read": {
+			"uci": [ "luci-rs" ]
+		},
+		"write": {
+			"uci": [ "luci-rs" ],
+			"ubus": {
+				"luci": [ "setInitAction" ]
+			}
+		}
+	}
+}

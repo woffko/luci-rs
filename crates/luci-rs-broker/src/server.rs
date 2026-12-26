@@ -25,10 +25,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{error, info, warn};
 
@@ -83,6 +84,7 @@ pub struct BrokerEngine<T: UbusTransport> {
     /// Allowed root-owned staging directory for uploads and `InspectBackup`.
     staging_dir: PathBuf,
     staging_expected_uid: Option<u32>,
+    cutover_in_progress: Arc<AtomicBool>,
 }
 
 impl<T: UbusTransport> BrokerEngine<T> {
@@ -100,6 +102,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             firewall: RwLock::new(firewall),
             staging_dir: staging_dir.into(),
             staging_expected_uid,
+            cutover_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -284,7 +287,370 @@ impl<T: UbusTransport> BrokerEngine<T> {
             BrokerRequest::FilterMenuRoutes { cookie, routes } => {
                 self.handle_filter_menu_routes(&cookie, &routes).await
             }
+            BrokerRequest::GetServerMode { cookie } => self.handle_get_server_mode(&cookie).await,
+            BrokerRequest::SetServerMode {
+                cookie,
+                csrf,
+                replace_luci,
+                https_port,
+                http_port,
+                redirect_https,
+                shell_confirmed,
+            } => {
+                self.handle_set_server_mode(
+                    &cookie,
+                    &csrf,
+                    replace_luci,
+                    https_port,
+                    http_port,
+                    redirect_https,
+                    shell_confirmed,
+                )
+                .await
+            }
         }
+    }
+
+    async fn read_server_mode_uci(&self, rpcd_sid: &str) -> (bool, u16, u16, bool) {
+        let mut coexist = true;
+        let mut https_port: u16 = 8443;
+        let mut http_port: u16 = 80;
+        let mut redirect_https = true;
+
+        let mut args = Map::new();
+        args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(rpcd_sid.to_owned()),
+        );
+        args.insert("config".into(), Value::String("luci-rs".into()));
+        args.insert("section".into(), Value::String("main".into()));
+        if let Ok(map) = self
+            .ubus
+            .call("uci", "get", args, Duration::from_secs(2))
+            .await
+        {
+            if let Some(vals) = map.get("values").and_then(Value::as_object) {
+                if let Some(c) = vals.get("coexist").and_then(Value::as_str) {
+                    coexist = matches!(c, "1" | "true" | "yes" | "on");
+                }
+                if let Some(p) = vals
+                    .get("https_port")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+                {
+                    https_port = p;
+                }
+                if let Some(p) = vals
+                    .get("http_port")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+                {
+                    http_port = p;
+                }
+                if let Some(r) = vals.get("redirect_https").and_then(Value::as_str) {
+                    redirect_https = matches!(r, "1" | "true" | "yes" | "on");
+                }
+            }
+        }
+        (coexist, https_port, http_port, redirect_https)
+    }
+
+    async fn handle_get_server_mode(&self, cookie: &str) -> BrokerResponse {
+        let sess = match self.lookup_session(cookie, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let (coexist, https_port, http_port, redirect_https) =
+            self.read_server_mode_uci(&sess.rpcd_sid).await;
+        let uhttpd_path = Path::new("/etc/init.d/uhttpd");
+        let uhttpd_installed = uhttpd_path.is_file();
+        let uhttpd_running = if uhttpd_installed {
+            run_bounded_command(
+                "/etc/init.d/uhttpd",
+                &["running".to_owned()],
+                Duration::from_secs(3),
+                4096,
+            )
+            .await
+            .is_ok_and(|out| out.code == Some(0))
+        } else {
+            false
+        };
+        BrokerResponse::ok(json!({
+            "coexist": coexist,
+            "https_port": https_port,
+            "http_port": http_port,
+            "redirect_https": redirect_https,
+            "uhttpd_installed": uhttpd_installed,
+            "uhttpd_running": uhttpd_running,
+            "cutover_in_progress": self.cutover_in_progress.load(Ordering::Acquire),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_set_server_mode(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        replace_luci: bool,
+        https_port_opt: Option<u16>,
+        http_port_opt: Option<u16>,
+        redirect_https_opt: Option<bool>,
+        shell_confirmed: bool,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        if !shell_confirmed {
+            return BrokerResponse::confirm_required(
+                "changing the WebUI listening port requires confirmation in the main shell",
+            );
+        }
+
+        // Verify operator rpcd ACL (must hold `luci-rs-admin` / superuser write rights).
+        for (scope, obj, func) in [
+            ("uci", "luci-rs", "write"),
+            ("ubus", "luci", "setInitAction"),
+        ] {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, obj, func).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return BrokerResponse::err(403, format!("rpcd denied {scope}:{obj}:{func}"));
+                }
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+
+        let target_coexist = !replace_luci;
+        let target_https_port = https_port_opt.unwrap_or(if replace_luci { 443 } else { 8443 });
+        let target_http_port = http_port_opt.unwrap_or(80);
+        let target_redirect = redirect_https_opt.unwrap_or(true);
+        if target_https_port == 0 || target_http_port == 0 {
+            return BrokerResponse::err(400, "port must be between 1 and 65535");
+        }
+        if !target_coexist && target_redirect && target_https_port == target_http_port {
+            return BrokerResponse::err(400, "https_port and http_port must differ");
+        }
+
+        if self
+            .cutover_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return BrokerResponse::err(409, "port cutover is already in progress");
+        }
+
+        let prev = self.read_server_mode_uci(&sess.rpcd_sid).await;
+
+        let mut set_args = Map::new();
+        set_args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
+        set_args.insert("config".into(), Value::String("luci-rs".into()));
+        set_args.insert("section".into(), Value::String("main".into()));
+        set_args.insert(
+            "values".into(),
+            json!({
+                "coexist": if target_coexist { "1" } else { "0" },
+                "https_port": target_https_port.to_string(),
+                "http_port": target_http_port.to_string(),
+                "redirect_https": if target_redirect { "1" } else { "0" },
+            }),
+        );
+        if let Err(e) = self
+            .ubus
+            .call("uci", "set", set_args, Duration::from_secs(3))
+            .await
+        {
+            self.cutover_in_progress.store(false, Ordering::Release);
+            return BrokerResponse::err(502, format!("failed to update luci-rs UCI: {e}"));
+        }
+
+        let mut commit_args = Map::new();
+        commit_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+        commit_args.insert("config".into(), Value::String("luci-rs".into()));
+        if let Err(e) = self
+            .ubus
+            .call("uci", "commit", commit_args, Duration::from_secs(3))
+            .await
+        {
+            self.cutover_in_progress.store(false, Ordering::Release);
+            return BrokerResponse::err(502, format!("failed to commit luci-rs UCI: {e}"));
+        }
+
+        // Perform the actual service restart & rollback check in a detached task AFTER
+        // returning 200 OK so the browser receives the redirect instructions cleanly.
+        if Path::new("/etc/init.d/luci-rs").is_file() {
+            let flag = Arc::clone(&self.cutover_in_progress);
+            tokio::spawn(async move {
+                struct FlagGuard(Arc<AtomicBool>);
+                impl Drop for FlagGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = FlagGuard(flag);
+
+                // Allow the HTTPS response over the current port to flush cleanly.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+
+                let uhttpd_exists = Path::new("/etc/init.d/uhttpd").is_file();
+                let uhttpd_was_running = if uhttpd_exists {
+                    run_bounded_command(
+                        "/etc/init.d/uhttpd",
+                        &["running".to_owned()],
+                        Duration::from_secs(3),
+                        4096,
+                    )
+                    .await
+                    .is_ok_and(|o| o.code == Some(0))
+                } else {
+                    false
+                };
+
+                if replace_luci {
+                    if uhttpd_exists {
+                        let _ = run_bounded_command(
+                            "/etc/init.d/uhttpd",
+                            &["stop".to_owned()],
+                            Duration::from_secs(10),
+                            4096,
+                        )
+                        .await;
+                        let _ = run_bounded_command(
+                            "/etc/init.d/uhttpd",
+                            &["disable".to_owned()],
+                            Duration::from_secs(5),
+                            4096,
+                        )
+                        .await;
+                    }
+                    let _ = run_bounded_command(
+                        "/etc/init.d/luci-rs",
+                        &["restart".to_owned()],
+                        Duration::from_secs(15),
+                        4096,
+                    )
+                    .await;
+                } else {
+                    // Restart luci-rs first to immediately release :80/:443 before starting uhttpd.
+                    let _ = run_bounded_command(
+                        "/etc/init.d/luci-rs",
+                        &["restart".to_owned()],
+                        Duration::from_secs(15),
+                        4096,
+                    )
+                    .await;
+                    if uhttpd_exists {
+                        let _ = run_bounded_command(
+                            "/etc/init.d/uhttpd",
+                            &["enable".to_owned()],
+                            Duration::from_secs(5),
+                            4096,
+                        )
+                        .await;
+                        let _ = run_bounded_command(
+                            "/etc/init.d/uhttpd",
+                            &["start".to_owned()],
+                            Duration::from_secs(10),
+                            4096,
+                        )
+                        .await;
+                    }
+                }
+
+                // Verify the new HTTPS port actually accepts TCP connections; roll back if not!
+                let mut bound = false;
+                for _ in 0..24 {
+                    if tokio::time::timeout(
+                        Duration::from_millis(200),
+                        TcpStream::connect(("127.0.0.1", target_https_port)),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                    {
+                        bound = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+
+                if bound {
+                    info!(
+                        coexist = target_coexist,
+                        https_port = target_https_port,
+                        "luci-rs port cutover succeeded"
+                    );
+                } else {
+                    error!(
+                        https_port = target_https_port,
+                        "luci-rs failed to bind target port after cutover; rolling back"
+                    );
+                    let (prev_coexist, prev_https, prev_http, prev_redir) = prev;
+                    for arg in [
+                        format!("luci-rs.main.coexist={}", if prev_coexist { 1 } else { 0 }),
+                        format!("luci-rs.main.https_port={prev_https}"),
+                        format!("luci-rs.main.http_port={prev_http}"),
+                        format!(
+                            "luci-rs.main.redirect_https={}",
+                            if prev_redir { 1 } else { 0 }
+                        ),
+                    ] {
+                        let _ = run_bounded_command(
+                            "/sbin/uci",
+                            &["set".to_owned(), arg],
+                            Duration::from_secs(3),
+                            4096,
+                        )
+                        .await;
+                    }
+                    let _ = run_bounded_command(
+                        "/sbin/uci",
+                        &["commit".to_owned(), "luci-rs".to_owned()],
+                        Duration::from_secs(3),
+                        4096,
+                    )
+                    .await;
+                    let _ = run_bounded_command(
+                        "/etc/init.d/luci-rs",
+                        &["restart".to_owned()],
+                        Duration::from_secs(15),
+                        4096,
+                    )
+                    .await;
+                    if uhttpd_was_running && uhttpd_exists {
+                        let _ = run_bounded_command(
+                            "/etc/init.d/uhttpd",
+                            &["enable".to_owned()],
+                            Duration::from_secs(5),
+                            4096,
+                        )
+                        .await;
+                        let _ = run_bounded_command(
+                            "/etc/init.d/uhttpd",
+                            &["start".to_owned()],
+                            Duration::from_secs(10),
+                            4096,
+                        )
+                        .await;
+                    }
+                }
+            });
+        } else {
+            self.cutover_in_progress.store(false, Ordering::Release);
+        }
+
+        BrokerResponse::ok(json!({
+            "coexist": target_coexist,
+            "https_port": target_https_port,
+            "http_port": target_http_port,
+            "redirect_https": target_redirect,
+            "redirect_delay_ms": 2200,
+        }))
     }
 
     async fn handle_filter_menu_routes(
@@ -1945,8 +2311,8 @@ mod tests {
 
         let theme_bad = eng
             .handle(BrokerRequest::SetTheme {
-                cookie,
-                csrf,
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
                 mode: "dark".into(),
                 surface: "neutral".into(),
                 accent: "red; background:url(evil)".into(),
@@ -1955,6 +2321,75 @@ mod tests {
             .await;
         assert!(!theme_bad.ok);
         assert_eq!(theme_bad.status, 400);
+
+        // 5. ServerMode requires out-of-iframe confirmation (428) and switches coexist <-> takeover
+        let srv_get = eng
+            .handle(BrokerRequest::GetServerMode {
+                cookie: cookie.clone(),
+            })
+            .await;
+        assert!(srv_get.ok, "{srv_get:?}");
+
+        let srv_unconfirmed = eng
+            .handle(BrokerRequest::SetServerMode {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                replace_luci: true,
+                https_port: Some(443),
+                http_port: Some(80),
+                redirect_https: Some(true),
+                shell_confirmed: false,
+            })
+            .await;
+        assert!(!srv_unconfirmed.ok);
+        assert_eq!(srv_unconfirmed.status, 428);
+        assert!(srv_unconfirmed.requires_confirm);
+
+        let srv_bad_port = eng
+            .handle(BrokerRequest::SetServerMode {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                replace_luci: true,
+                https_port: Some(80),
+                http_port: Some(80),
+                redirect_https: Some(true),
+                shell_confirmed: true,
+            })
+            .await;
+        assert!(!srv_bad_port.ok);
+        assert_eq!(srv_bad_port.status, 400);
+
+        let srv_takeover = eng
+            .handle(BrokerRequest::SetServerMode {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                replace_luci: true,
+                https_port: Some(443),
+                http_port: Some(80),
+                redirect_https: Some(true),
+                shell_confirmed: true,
+            })
+            .await;
+        assert!(srv_takeover.ok, "{srv_takeover:?}");
+        let res = srv_takeover.result.expect("takeover");
+        assert_eq!(res["coexist"], json!(false));
+        assert_eq!(res["https_port"], json!(443));
+
+        let srv_restore = eng
+            .handle(BrokerRequest::SetServerMode {
+                cookie,
+                csrf,
+                replace_luci: false,
+                https_port: Some(8443),
+                http_port: Some(80),
+                redirect_https: Some(true),
+                shell_confirmed: true,
+            })
+            .await;
+        assert!(srv_restore.ok, "{srv_restore:?}");
+        let res2 = srv_restore.result.expect("restore");
+        assert_eq!(res2["coexist"], json!(true));
+        assert_eq!(res2["https_port"], json!(8443));
 
         let _ = fs::remove_dir_all(&dir);
     }
