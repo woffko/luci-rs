@@ -5,7 +5,6 @@ use crate::security::sha256_hex;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use serde::Serialize;
-use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -86,7 +85,16 @@ impl TlsManager {
     }
 
     /// Hot-reloads TLS cert/key from disk (e.g. on `SIGHUP` after `acme` renewal).
+    /// When no cert/key files exist on disk and an ephemeral self-signed certificate
+    /// is already active, preserves the active certificate across unrelated reloads
+    /// (such as `uci commit luci`).
     pub fn reload(&self) -> Result<CertMeta, TlsError> {
+        if !(self.cert_path.exists() && self.key_path.exists()) {
+            let current = self.meta();
+            if current.self_signed {
+                return Ok(current);
+            }
+        }
         let next = build_tls_state(&self.cert_path, &self.key_path)?;
         let meta = next.meta.clone();
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = next;
@@ -111,7 +119,7 @@ fn select_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 fn build_tls_state(cert_path: &Path, key_path: &Path) -> Result<TlsState, TlsError> {
     let (certs, key, self_signed) = if cert_path.exists() && key_path.exists() {
-        let (c, k) = load_pem_pair(cert_path, key_path)?;
+        let (c, k) = load_cert_key_pair(cert_path, key_path)?;
         (c, k, false)
     } else {
         warn!(
@@ -153,21 +161,34 @@ fn build_tls_state(cert_path: &Path, key_path: &Path) -> Result<TlsState, TlsErr
     })
 }
 
-fn load_pem_pair(
+fn load_cert_key_pair(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
-    let cert_file = File::open(cert_path)?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?;
+    let cert_bytes = std::fs::read(cert_path)?;
+    let certs: Vec<CertificateDer<'static>> = if cert_bytes.windows(11).any(|w| w == b"-----BEGIN ")
+    {
+        let mut reader = BufReader::new(cert_bytes.as_slice());
+        rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?
+    } else if !cert_bytes.is_empty() {
+        // OpenWrt `px5g` generates raw ASN.1 DER certificates.
+        vec![CertificateDer::from(cert_bytes)]
+    } else {
+        Vec::new()
+    };
     if certs.is_empty() {
         return Err(TlsError::NoCertificate);
     }
 
-    let key_file = File::open(key_path)?;
-    let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)?.ok_or(TlsError::NoPrivateKey)?;
+    let key_bytes = std::fs::read(key_path)?;
+    let key = if key_bytes.windows(11).any(|w| w == b"-----BEGIN ") {
+        let mut reader = BufReader::new(key_bytes.as_slice());
+        rustls_pemfile::private_key(&mut reader)?.ok_or(TlsError::NoPrivateKey)?
+    } else if !key_bytes.is_empty() {
+        PrivateKeyDer::try_from(key_bytes).map_err(|_| TlsError::NoPrivateKey)?
+    } else {
+        return Err(TlsError::NoPrivateKey);
+    };
     Ok((certs, key))
 }
 
@@ -178,6 +199,7 @@ fn generate_ephemeral_self_signed(
         "localhost".to_owned(),
         "openwrt.lan".to_owned(),
         "127.0.0.1".to_owned(),
+        "192.168.1.1".to_owned(),
         "::1".to_owned(),
     ];
     let certified = rcgen::generate_simple_self_signed(subject_alt_names)

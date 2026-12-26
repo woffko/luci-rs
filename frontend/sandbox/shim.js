@@ -457,6 +457,7 @@
   const moduleInstances = new Map();
   const loadingScripts = new Map();
   const definedFactories = new Map();
+  let luciClasses = null;
 
   function normKey(spec) {
     return String(spec).replace(/\.js$/, "").replace(/\./g, "/");
@@ -477,12 +478,17 @@
 
     const chain = from.concat([key]);
     return Promise.all(def.deps.map((d) => loadLuciClass(d, chain))).then((resolvedDeps) => {
+      if (moduleInstances.has(key)) return moduleInstances.get(key);
       const exported = def.factory.apply(def.factory, [window, document, window.L].concat(resolvedDeps));
       let instance = exported;
       if (window.L && window.L.Class && typeof window.L.Class.isSubclass === "function" && window.L.Class.isSubclass(exported)) {
         instance = new exported();
       }
       moduleInstances.set(key, instance);
+      if (luciClasses) {
+        luciClasses[key] = instance;
+        luciClasses[key.replace(/\//g, ".")] = instance;
+      }
       // Mirror `luci.js` prototype attachment (e.g. `L.ui`, `L.rpc`, `L.uci`, `L.form`)
       if (window.L && !key.startsWith("view/")) {
         const parts = key.split("/");
@@ -500,8 +506,12 @@
     if (from.includes(key)) {
       return Promise.reject(new Error(`Circular dependency: ${key}`));
     }
-    if (definedFactories.has(key)) return instantiateFactory(key, from);
     if (loadingScripts.has(key)) return loadingScripts.get(key);
+    if (definedFactories.has(key)) {
+      const p = instantiateFactory(key, from);
+      loadingScripts.set(key, p);
+      return p;
+    }
 
     const p = new Promise((resolve, reject) => {
       const script = document.createElement("script");
@@ -651,6 +661,14 @@
         });
       };
     }
+    // Access `luci.js`'s internal `classes` registry (`baseclass`, `dom`, `poll`, `request`, `session`, `view`).
+    luciClasses = window.LuCI.__luci_rs_classes || null;
+    if (luciClasses) {
+      for (const [k, v] of Object.entries(luciClasses)) {
+        if (v != null) moduleInstances.set(normKey(k), v);
+      }
+    }
+
     // Override `LuCI.prototype.require` BEFORE `new LuCI(env)` so ZERO `eval()` is ever invoked!
     window.LuCI.prototype.require = function (name, from = []) {
       return loadLuciClass(name, from);
@@ -666,15 +684,25 @@
     }
 
     // Seed built-in classes that `luci.js` keeps internal into our zero-eval registry
-    moduleInstances.set("baseclass", L.Class);
-    moduleInstances.set("dom", L.dom);
-    moduleInstances.set("view", L.view);
-    moduleInstances.set("poll", L.Poll);
-    moduleInstances.set("request", L.Request);
+    if (!moduleInstances.has("baseclass")) moduleInstances.set("baseclass", L.Class);
+    if (!moduleInstances.has("dom")) moduleInstances.set("dom", L.dom);
+    if (!moduleInstances.has("view")) moduleInstances.set("view", L.view);
+    if (!moduleInstances.has("poll")) moduleInstances.set("poll", L.Poll);
+    if (!moduleInstances.has("request")) moduleInstances.set("request", L.Request);
+
+    // `LuCI.__init__` awaits `DOMContentLoaded` before running `setupDOM()` -> `luci-loaded`.
+    // Since `boot()` runs on/after `DOMContentLoaded`, fire a synthetic event if already loaded.
+    if (document.readyState !== "loading") {
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+    }
   }
 
   async function renderSingleView(mount, viewPath) {
     const mod = await loadLuciClass(`view/${viewPath}`);
+    // Real OpenWrt `View.__init__()` already runs `load() -> render() -> addFooter()` into `#view`.
+    if (window.L && typeof window.LuCI === "function" && mod && typeof mod.addFooter === "function") {
+      return;
+    }
     if (mod && typeof mod.render === "function") {
       const data = typeof mod.load === "function" ? await mod.load() : undefined;
       const rendered = await mod.render(data);
@@ -700,20 +728,28 @@
     for (const cardFile of cards) {
       const modId = `view/status/include/${cardFile.replace(/\.js$/, "")}`;
       const sec = window.E("div", { class: "cbi-section" });
-      wrap.appendChild(sec);
       try {
         const mod = await loadLuciClass(modId);
         if (mod && typeof mod.render === "function") {
-          const title = mod.title || cardFile.replace(/^\d+_/, "").replace(/\.js$/, "");
-          sec.appendChild(window.E("h3", {}, translate(title)));
           const data = typeof mod.load === "function" ? await mod.load() : undefined;
           const content = await mod.render(data);
+          const isEmpty =
+            !content ||
+            (content instanceof Node &&
+              !content.textContent.trim() &&
+              !(content.querySelector && content.querySelector("table,input,canvas,svg,img,progress")));
+          if (isEmpty) continue;
+          const title = mod.title || cardFile.replace(/^\d+_/, "").replace(/\.js$/, "");
+          sec.appendChild(window.E("h3", {}, translate(title)));
           if (content instanceof Node) sec.appendChild(content);
+          wrap.appendChild(sec);
         }
       } catch (err) {
+        const msg = err && err.message ? err.message : String(err ?? "unavailable");
         sec.appendChild(
-          window.E("div", { class: "alert-message warning" }, `Card ${cardFile}: ${String(err.message || err)}`)
+          window.E("div", { class: "alert-message warning" }, `Card ${cardFile}: ${msg}`)
         );
+        wrap.appendChild(sec);
       }
     }
   }
@@ -737,6 +773,8 @@
       nodespec: { satisfied: true, readonly: false },
     };
 
+    // Instantiate `window.L` synchronously BEFORE any `await` so `cbi.js`'s own
+    // `DOMContentLoaded` listener sees a live `window.L` with zero ReferenceError.
     if (typeof window.LuCI === "function") {
       wireRealLuciRuntime(env);
     } else {
@@ -745,6 +783,19 @@
 
     const ready = await postBridge({ type: "sandbox.ready", appId: APP_ID, route: ROUTE });
     if (ready && ready.i18n) i18nMap = ready.i18n;
+
+    if (typeof window.LuCI === "function" && window.L && !window.L.loaded) {
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        document.addEventListener("luci-loaded", finish, { once: true });
+        setTimeout(finish, 5000);
+      });
+    }
 
     const mount = document.getElementById("view");
     if (!VIEW_PATH) {

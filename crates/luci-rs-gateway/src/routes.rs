@@ -12,14 +12,15 @@ use crate::broker_client::BrokerClient;
 use crate::config::GatewayConfig;
 use crate::js_wrap::{ModuleWrapper, WrapError};
 use crate::security::{
-    build_clear_cookie, build_session_cookie, extract_session_cookie, is_valid_app_id, sandbox_csp,
-    shell_csp, validate_host_header, validate_same_origin, DownloadTicketStore,
+    build_clear_cookie, build_session_cookie, extract_request_host, extract_session_cookie,
+    is_valid_app_id, sandbox_csp, shell_csp, validate_host_header, validate_same_origin,
+    DownloadTicketStore,
 };
 use crate::tls::CertMeta;
 use crate::ws_proxy::ws_app_handler;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -132,8 +133,10 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
 
     Router::new()
         .route("/", get(shell_index))
+        .route("/favicon.ico", get(favicon_handler))
         .route("/assets/{*path}", get(embedded_asset))
         .route("/luci-static/{*path}", get(luci_static_handler::<B>))
+        .route("/sandbox/luci.js", get(sandbox_luci_runtime_handler::<B>))
         .route("/sandbox/app/{app_id}", get(sandbox_app_handler::<B>))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
         .route("/api/health", get(api_health::<B>))
@@ -191,7 +194,7 @@ pub fn build_redirect_router(https_port: u16, allowed_hosts: Vec<String>) -> Rou
     Router::new().fallback(move |headers: HeaderMap, req: Request| {
         let allowed = Arc::clone(&allowed);
         async move {
-            let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+            let Some(raw_host) = extract_request_host(&headers, req.uri()) else {
                 return (StatusCode::BAD_REQUEST, "missing Host header").into_response();
             };
             let Some(host) = validate_host_header(raw_host, &allowed) else {
@@ -231,10 +234,7 @@ async fn host_validation_middleware<B: BrokerClient>(
     req: Request,
     next: Next,
 ) -> Response {
-    let host_ok = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
+    let host_ok = extract_request_host(req.headers(), req.uri())
         .and_then(|h| validate_host_header(h, &state.config.allowed_hosts))
         .is_some();
     if !host_ok {
@@ -302,8 +302,36 @@ async fn shell_index() -> Response {
     resp
 }
 
+async fn favicon_handler() -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn embedded_asset(Path(path): Path<String>) -> Response {
     serve_embedded_asset(&path)
+}
+
+async fn sandbox_luci_runtime_handler<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+) -> Response {
+    match state.js_wrapper.load_luci_runtime() {
+        Ok(js) => (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/javascript; charset=utf-8",
+                ),
+                (header::CACHE_CONTROL, "public, max-age=60"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            js,
+        )
+            .into_response(),
+        Err(WrapError::NotFound) => api_error(StatusCode::NOT_FOUND, "luci.js not found"),
+        Err(WrapError::InvalidPath) => api_error(StatusCode::BAD_REQUEST, "invalid runtime path"),
+        Err(WrapError::TooLarge) => api_error(StatusCode::PAYLOAD_TOO_LARGE, "runtime too large"),
+        Err(WrapError::Io(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 async fn luci_static_handler<B: BrokerClient>(
@@ -420,10 +448,11 @@ struct LoginBody {
 async fn api_login<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
+    uri: Uri,
     ext: Extensions,
     Json(body): Json<LoginBody>,
 ) -> Response {
-    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin login blocked");
     }
     let ua = headers
@@ -609,11 +638,41 @@ async fn api_bootstrap<B: BrokerClient>(
         return broker_json_response(theme_resp);
     }
 
+    let fs_routes = state
+        .menu
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .fs_constrained_routes();
+    let mut excluded_routes = std::collections::HashSet::new();
+    if !fs_routes.is_empty() {
+        if let Ok(resp) = state
+            .broker
+            .send(BrokerRequest::FilterMenuRoutes {
+                cookie: cookie.clone(),
+                routes: fs_routes,
+            })
+            .await
+        {
+            if resp.ok {
+                if let Some(arr) = resp
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("excluded"))
+                    .and_then(Value::as_array)
+                {
+                    for r in arr.iter().filter_map(Value::as_str) {
+                        excluded_routes.insert(r.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
     let menu_tree = state
         .menu
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .build_tree("admin");
+        .build_tree_excluding("admin", &excluded_routes);
     let available_langs = state
         .languages
         .read()
@@ -698,9 +757,10 @@ struct SetThemeBody {
 async fn api_set_theme<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
+    uri: Uri,
     Json(body): Json<SetThemeBody>,
 ) -> Response {
-    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin theme update blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -759,12 +819,13 @@ async fn api_app_rpc<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     Json(body): Json<AppRpcBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin RPC blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -814,12 +875,13 @@ async fn api_app_rpc_batch<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     Json(body): Json<AppRpcBatchBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin RPC batch blocked");
     }
     if body.calls.is_empty() || body.calls.len() > MAX_RPC_BATCH_SIZE {
@@ -887,9 +949,10 @@ struct NativeCommandRunBody {
 async fn api_native_command_run<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
+    uri: Uri,
     Json(body): Json<NativeCommandRunBody>,
 ) -> Response {
-    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin command blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -925,12 +988,13 @@ async fn api_app_exec<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     Json(body): Json<CgiExecBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin exec blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -965,12 +1029,13 @@ async fn api_download_ticket<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     Json(body): Json<DownloadTicketBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin download blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -1132,12 +1197,13 @@ async fn api_app_upload<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     mut multipart: Multipart,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin upload blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -1428,12 +1494,13 @@ async fn api_plugin_action<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(plugin_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
     Json(body): Json<PluginActionBody>,
 ) -> Response {
     if !is_valid_app_id(&plugin_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid plugin_id");
     }
-    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin plugin action blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))

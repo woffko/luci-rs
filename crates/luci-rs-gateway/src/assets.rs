@@ -49,7 +49,7 @@ pub fn render_sandbox_html(
     has_luci_base: bool,
 ) -> String {
     let luci_tag = if has_luci_base {
-        "  <script src=\"/luci-static/resources/cbi.js\"></script>\n  <script src=\"/luci-static/resources/luci.js\"></script>\n"
+        "  <script src=\"/luci-static/resources/cbi.js\"></script>\n  <script src=\"/sandbox/luci.js\"></script>\n"
     } else {
         ""
     };

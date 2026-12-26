@@ -1,7 +1,7 @@
 //! Gateway security primitives: Host validation, CSP profiles, cookies,
 //! CSRF/Origin validation, and single-use download tickets.
 
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, Uri};
 use luci_rs_policy::CspProfile;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -143,16 +143,24 @@ fn is_valid_host_or_ipv4(h: &str) -> bool {
     true
 }
 
-/// Validates `Origin` (and `Sec-Fetch-Site`) against the request's `Host` header.
+/// Extracts the request host authority from HTTP/1.1 `Host` header OR HTTP/2 `:authority` (URI).
+pub fn extract_request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| uri.authority().map(|a| a.as_str()))
+}
+
+/// Validates `Origin` (and `Sec-Fetch-Site`) against the request's `Host` / HTTP/2 `:authority`.
 /// When `require_origin` is true (e.g. WebSocket upgrade), missing `Origin` is rejected.
 pub fn validate_same_origin(
     headers: &HeaderMap,
+    uri: &Uri,
     allowed_hosts: &[String],
     require_origin: bool,
 ) -> bool {
-    let host_raw = match headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        Some(h) => h,
-        None => return false,
+    let Some(host_raw) = extract_request_host(headers, uri) else {
+        return false;
     };
     let Some(expected_host) = validate_host_header(host_raw, allowed_hosts) else {
         return false;

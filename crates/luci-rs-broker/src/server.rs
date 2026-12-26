@@ -281,7 +281,27 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 )
                 .await
             }
+            BrokerRequest::FilterMenuRoutes { cookie, routes } => {
+                self.handle_filter_menu_routes(&cookie, &routes).await
+            }
         }
+    }
+
+    async fn handle_filter_menu_routes(
+        &self,
+        cookie: &str,
+        routes: &[(String, Vec<std::collections::BTreeMap<String, String>>)],
+    ) -> BrokerResponse {
+        if let Err(resp) = self.lookup_session(cookie, false).await {
+            return *resp;
+        }
+        let mut excluded = Vec::new();
+        for (route, clauses) in routes.iter().take(512) {
+            if !luci_rs_policy::menu::fs_clauses_satisfied(clauses) {
+                excluded.push(route.clone());
+            }
+        }
+        BrokerResponse::ok(json!({ "excluded": excluded }))
     }
 
     async fn handle_login(
@@ -572,6 +592,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     Decision::Deny(v) => {
                         warn!(
                             app = %v.app_id,
+                            check = ?v.check,
                             reason = %v.reason,
                             "blocked by Capability Firewall"
                         );

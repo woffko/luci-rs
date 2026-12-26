@@ -163,11 +163,11 @@
   function flattenNav(nodes, trail = []) {
     for (const n of nodes) {
       const nextTrail = [...trail, n.title || n.segment];
-      if (n.action && (n.action.type === "view" || n.action.type === "native")) {
+      if (n.title && n.action && (n.action.type === "view" || n.action.type === "native")) {
         state.flatRoutes.push({
           route: n.route,
           appId: n.app_id,
-          title: n.title || n.segment,
+          title: n.title,
           trail: nextTrail.join(" / "),
           action: n.action,
         });
@@ -194,9 +194,10 @@
     container.appendChild(overviewBtn);
 
     for (const section of state.navTree) {
+      if (!section.title) continue;
       const leaves = [];
       const collect = (node) => {
-        if (node.action && (node.action.type === "view" || node.action.type === "native")) {
+        if (node.title && node.action && (node.action.type === "view" || node.action.type === "native")) {
           leaves.push(node);
         }
         if (node.children) node.children.forEach(collect);
@@ -246,13 +247,13 @@
   // -------------------------------------------------------------------------
   function openOverview() {
     state.activeRoute = "overview";
-    state.activeAppId = "luci-mod-status";
+    state.activeAppId = "luci-mod-status-index";
     showPolicyBanner(null);
     $("breadcrumb").textContent = "Overview";
     highlightActiveNav();
 
     if (state.statusCards.length > 0) {
-      // Mount real OpenWrt `status/include/*.js` cards (41_kea.js, 90_mwan3.js, etc.) in sandbox!
+      // Mount real OpenWrt `status/include/*.js` cards (10_system.js, 40_dhcp.js, etc.) in sandbox!
       $("overview-host").classList.add("hidden");
       state.channelNonce = randomNonce();
       const frame = $("sandbox-frame");
@@ -264,7 +265,7 @@
         nonce: state.channelNonce,
         lang: state.lang,
       });
-      frame.src = `/sandbox/app/luci-mod-status?${params.toString()}`;
+      frame.src = `/sandbox/app/luci-mod-status-index?${params.toString()}`;
       return;
     }
 

@@ -315,16 +315,18 @@ fn is_minimal_base_read(check: &RpcCheck) -> bool {
                 )
                 | (
                     "luci-rpc",
-                    "getNetworkDevices" | "getHostHints" | "getBoardJSON"
+                    "getNetworkDevices" | "getWirelessDevices" | "getHostHints" | "getBoardJSON"
                 )
                 | ("network.device", "status")
                 | ("network.interface", "dump")
                 | ("network", "get_proto_handlers")
         ),
+        // Matches OpenWrt `/usr/share/rpcd/acl.d/luci-base.json` read-only baseline
+        // (`luci-base` + `luci-base-network-status`), still intersected with operator `rpcd` ACL.
         RpcCheck::Uci {
             config,
             write: false,
-        } => config == "luci",
+        } => matches!(config.as_str(), "luci" | "system" | "network" | "wireless"),
         RpcCheck::File {
             path,
             perm: FilePerm::List,
@@ -363,6 +365,13 @@ fn app_compat_overlay(app_id: &str, check: &RpcCheck) -> bool {
         ("luci-rs-shell", RpcCheck::Ubus { object, method }) => {
             object == "uci" && matches!(method.as_str(), "apply" | "revert" | "commit" | "confirm")
         }
+        (
+            "luci-mod-status-index",
+            RpcCheck::Uci {
+                config,
+                write: false,
+            },
+        ) => matches!(config.as_str(), "dhcp" | "attendedsysupgrade" | "firewall"),
         _ => false,
     }
 }
@@ -563,7 +572,7 @@ mod tests {
         let verdict = fw.evaluate(
             "luci-app-wol",
             &RpcCheck::Uci {
-                config: "network".into(),
+                config: "firewall".into(),
                 write: false,
             },
         );

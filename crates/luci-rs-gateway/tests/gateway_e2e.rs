@@ -571,7 +571,7 @@ async fn end_to_end_gateway_security_rpc_sandbox_download_upload_and_themes() {
             .to_vec(),
     )
     .unwrap();
-    assert!(sb_html.contains(r#"<script src="/luci-static/resources/luci.js"></script>"#));
+    assert!(sb_html.contains(r#"<script src="/sandbox/luci.js"></script>"#));
 
     // 7c. JSON-RPC batch enforces Capability Firewall per item (kea OK + uci.set(kea) OK + uci.set(firewall) 403)
     let batch_resp = app

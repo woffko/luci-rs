@@ -9,8 +9,8 @@ pub const DEFAULT_MENU_DIR: &str = "/usr/share/luci/menu.d";
 pub const DEFAULT_ACL_DIR: &str = "/usr/share/rpcd/acl.d";
 pub const DEFAULT_LMO_DIR: &str = "/usr/lib/lua/luci/i18n";
 pub const DEFAULT_PLUGINS_DIR: &str = "/usr/share/luci-rs/apps";
-pub const DEFAULT_TLS_CERT: &str = "/etc/uhttpd.crt";
-pub const DEFAULT_TLS_KEY: &str = "/etc/uhttpd.key";
+pub const DEFAULT_TLS_CERT: &str = "/etc/luci-rs/cert.pem";
+pub const DEFAULT_TLS_KEY: &str = "/etc/luci-rs/key.pem";
 pub const DEFAULT_TTYD_UPSTREAM: &str = "ws://127.0.0.1:7681/ws";
 
 #[derive(Debug, Clone)]

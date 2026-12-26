@@ -136,6 +136,12 @@ pub enum BrokerRequest {
         #[serde(default)]
         shell_confirmed: bool,
     },
+    /// Evaluates OpenWrt `menu.d` `depends.fs` clauses on the real root filesystem
+    /// (outside the gateway's `ujail`) and returns the list of unsatisfied routes.
+    FilterMenuRoutes {
+        cookie: String,
+        routes: Vec<(String, Vec<std::collections::BTreeMap<String, String>>)>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

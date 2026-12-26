@@ -3,8 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use thiserror::Error;
 
@@ -42,7 +43,41 @@ pub enum MenuAction {
 pub struct MenuDepends {
     pub acl: Vec<String>,
     pub uci: BTreeMap<String, Value>,
-    pub fs: BTreeMap<String, String>,
+    /// OR-of-ANDs filesystem predicates from OpenWrt `menu.d` `depends.fs`.
+    /// An empty outer vec means no filesystem constraint.
+    pub fs: Vec<BTreeMap<String, String>>,
+}
+
+impl MenuDepends {
+    /// Evaluates whether OpenWrt `depends.fs` predicates are satisfied on the
+    /// local host filesystem (`executable`, `file`, `directory`, `absent`, `present`).
+    pub fn fs_satisfied(&self) -> bool {
+        fs_clauses_satisfied(&self.fs)
+    }
+}
+
+/// Evaluates an OpenWrt `menu.d` `depends.fs` OR-of-ANDs predicate list against
+/// the local filesystem.
+pub fn fs_clauses_satisfied(clauses: &[BTreeMap<String, String>]) -> bool {
+    if clauses.is_empty() {
+        return true;
+    }
+    clauses.iter().any(|and_group| {
+        and_group.iter().all(|(path, cond)| {
+            let p = Path::new(path);
+            let meta = fs::metadata(p);
+            match cond.as_str() {
+                "absent" => meta.is_err(),
+                "present" | "readable" => meta.is_ok(),
+                "file" => meta.is_ok_and(|m| m.is_file()),
+                "directory" | "dir" => meta.is_ok_and(|m| m.is_dir()),
+                "executable" => {
+                    meta.is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                }
+                _ => meta.is_ok(),
+            }
+        })
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,9 +287,22 @@ impl MenuIndex {
 
     /// Builds a sorted navigation tree under `root_prefix` (typically `"admin"`).
     pub fn build_tree(&self, root_prefix: &str) -> Vec<NavNode> {
+        self.build_tree_excluding(root_prefix, &HashSet::new())
+    }
+
+    /// Builds a sorted navigation tree while excluding routes in `excluded_routes`
+    /// (for example, routes whose `depends.fs` predicates are unsatisfied).
+    pub fn build_tree_excluding(
+        &self,
+        root_prefix: &str,
+        excluded_routes: &HashSet<String>,
+    ) -> Vec<NavNode> {
         let prefix = root_prefix.trim_matches('/');
         let mut direct: Vec<&MenuEntry> = Vec::new();
         for entry in self.entries.values() {
+            if excluded_routes.contains(&entry.route) {
+                continue;
+            }
             if let Some(rest) = entry.route.strip_prefix(prefix) {
                 if let Some(rel) = rest.strip_prefix('/') {
                     if !rel.is_empty() && !rel.contains('/') {
@@ -264,19 +312,32 @@ impl MenuIndex {
             }
         }
         direct.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
-        direct.into_iter().map(|e| self.build_subtree(e)).collect()
+        direct
+            .into_iter()
+            .map(|e| self.build_subtree(e, excluded_routes))
+            .collect()
     }
 
-    fn build_subtree(&self, entry: &MenuEntry) -> NavNode {
+    /// Returns all routes that declare non-empty `depends.fs` predicates.
+    pub fn fs_constrained_routes(&self) -> Vec<(String, Vec<BTreeMap<String, String>>)> {
+        self.entries
+            .values()
+            .filter(|e| !e.depends.fs.is_empty())
+            .map(|e| (e.route.clone(), e.depends.fs.clone()))
+            .collect()
+    }
+
+    fn build_subtree(&self, entry: &MenuEntry, excluded_routes: &HashSet<String>) -> NavNode {
         let mut children_entries: Vec<&MenuEntry> = self
             .entries
             .values()
             .filter(|other| {
-                other
-                    .route
-                    .strip_prefix(&entry.route)
-                    .and_then(|r| r.strip_prefix('/'))
-                    .is_some_and(|rel| !rel.is_empty() && !rel.contains('/'))
+                !excluded_routes.contains(&other.route)
+                    && other
+                        .route
+                        .strip_prefix(&entry.route)
+                        .and_then(|r| r.strip_prefix('/'))
+                        .is_some_and(|rel| !rel.is_empty() && !rel.contains('/'))
             })
             .collect();
         children_entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
@@ -308,7 +369,7 @@ impl MenuIndex {
             depends_acl: entry.depends.acl.clone(),
             children: children_entries
                 .into_iter()
-                .map(|c| self.build_subtree(c))
+                .map(|c| self.build_subtree(c, excluded_routes))
                 .collect(),
         }
     }
@@ -373,10 +434,30 @@ fn parse_depends(v: &Value) -> MenuDepends {
             deps.uci.insert(k.clone(), val.clone());
         }
     }
-    if let Some(fs_map) = obj.get("fs").and_then(Value::as_object) {
-        for (k, val) in fs_map {
-            if let Some(s) = val.as_str() {
-                deps.fs.insert(k.clone(), s.to_owned());
+    if let Some(fs_val) = obj.get("fs") {
+        if let Some(fs_map) = fs_val.as_object() {
+            let mut clause = BTreeMap::new();
+            for (k, val) in fs_map {
+                if let Some(s) = val.as_str() {
+                    clause.insert(k.clone(), s.to_owned());
+                }
+            }
+            if !clause.is_empty() {
+                deps.fs.push(clause);
+            }
+        } else if let Some(fs_arr) = fs_val.as_array() {
+            for item in fs_arr {
+                if let Some(fs_map) = item.as_object() {
+                    let mut clause = BTreeMap::new();
+                    for (k, val) in fs_map {
+                        if let Some(s) = val.as_str() {
+                            clause.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                    if !clause.is_empty() {
+                        deps.fs.push(clause);
+                    }
+                }
             }
         }
     }
@@ -423,5 +504,50 @@ mod tests {
                 path: "/".into()
             })
         );
+    }
+
+    #[test]
+    fn parses_object_and_array_depends_fs_clauses() {
+        let raw = r#"{
+            "admin/status/nftables": {
+                "title": "Firewall",
+                "action": { "type": "view", "path": "status/nftables" },
+                "depends": { "fs": { "/usr/sbin/nft": "executable" } }
+            },
+            "admin/status/iptables": {
+                "title": "Firewall",
+                "action": { "type": "view", "path": "status/iptables" },
+                "depends": {
+                    "fs": [
+                        { "/usr/sbin/nft": "absent", "/usr/sbin/iptables": "executable" },
+                        { "/usr/sbin/nft": "absent", "/usr/sbin/ip6tables": "executable" }
+                    ]
+                }
+            }
+        }"#;
+        let entries = MenuIndex::parse_str("luci-mod-status", raw).expect("parse");
+        let nft = entries
+            .iter()
+            .find(|e| e.route == "admin/status/nftables")
+            .expect("nft");
+        assert_eq!(nft.depends.fs.len(), 1);
+        assert_eq!(
+            nft.depends.fs[0].get("/usr/sbin/nft").map(String::as_str),
+            Some("executable")
+        );
+
+        let ipt = entries
+            .iter()
+            .find(|e| e.route == "admin/status/iptables")
+            .expect("ipt");
+        assert_eq!(ipt.depends.fs.len(), 2);
+        assert!(!fs_clauses_satisfied(&[BTreeMap::from([(
+            "/nonexistent-luci-rs-binary".to_owned(),
+            "executable".to_owned(),
+        )])]));
+        assert!(fs_clauses_satisfied(&[BTreeMap::from([(
+            "/nonexistent-luci-rs-binary".to_owned(),
+            "absent".to_owned(),
+        )])]));
     }
 }

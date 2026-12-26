@@ -134,6 +134,25 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  scrollbar-color: var(--border-strong) transparent;
+  scrollbar-width: thin;
+}
+.nav-tree::-webkit-scrollbar,
+.stage::-webkit-scrollbar,
+.cmdk-results::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.nav-tree::-webkit-scrollbar-track,
+.stage::-webkit-scrollbar-track,
+.cmdk-results::-webkit-scrollbar-track {
+  background: transparent;
+}
+.nav-tree::-webkit-scrollbar-thumb,
+.stage::-webkit-scrollbar-thumb,
+.cmdk-results::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
 }
 .nav-group-btn {
   display: flex;
