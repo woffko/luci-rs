@@ -60,6 +60,17 @@ impl UbusTransport for FakeUbus {
                     ".type": "command", "name": "Fixed", "command": self.command_template
                 }}))
             }
+            // Stock behaviour: the call completes and reports the outcome.
+            ("luci", "setPassword") => obj(json!({ "result": s("password") == "good" })),
+            // Stock behaviour: no data; a failure is a ubus status.
+            ("rpc-sys", "password_set") if s("password") != "good" => {
+                let err = UbusError::Status(luci_rs_ubus::client::StatusError {
+                    code: 9,
+                    phase: luci_rs_ubus::client::Phase::Invoke,
+                    call: "rpc-sys.password_set".into(),
+                });
+                return Box::pin(async move { Err(err) });
+            }
             _ => Map::new(),
         };
         Box::pin(async move { Ok(out) })
@@ -697,4 +708,152 @@ async fn low04_inspect_backup_checks_the_write_grant() {
         assert_eq!(r.status, expected, "{r:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// LOW-10: other sessions of an account end when its password really changed,
+/// through either stock call, and not when the change failed.
+#[tokio::test]
+async fn low10_sessions_end_only_after_a_successful_password_change() {
+    let (eng, _, dir) = engine("l10", allow_all, "true");
+    let mut acls = AclSet::default();
+    acls.merge_file(
+        AclSet::parse_str(
+            "luci-app-demo",
+            r#"{ "luci-app-demo": { "write": { "ubus": {
+                  "luci": ["setPassword"], "rpc-sys": ["password_set"] } } } }"#,
+        )
+        .unwrap(),
+    );
+    let mut menu = MenuIndex::default();
+    for e in MenuIndex::parse_str(
+        "luci-app-demo",
+        r#"{ "admin/services/demo": { "title": "Demo",
+              "action": { "type": "view", "path": "demo/overview" },
+              "depends": { "acl": ["luci-app-demo"] } } }"#,
+    )
+    .unwrap()
+    {
+        menu.insert(e);
+    }
+    eng.reload_firewall(CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing))
+        .await;
+
+    async fn login_as(eng: &BrokerEngine<FakeUbus>, user: &str) -> (String, String) {
+        let r = eng
+            .handle(BrokerRequest::Login {
+                username: user.into(),
+                password: "pw".into(),
+                client_ip: "192.0.2.10".into(),
+                user_agent: "regression".into(),
+            })
+            .await;
+        assert!(r.ok, "{r:?}");
+        let res = r.result.unwrap();
+        (
+            res["cookie"].as_str().unwrap().to_owned(),
+            res["csrf"].as_str().unwrap().to_owned(),
+        )
+    }
+    async fn alive(eng: &BrokerEngine<FakeUbus>, cookie: &str) -> bool {
+        eng.handle(BrokerRequest::ListSessions {
+            cookie: cookie.to_owned(),
+        })
+        .await
+        .ok
+    }
+    /// Sends the call through the confirmation flow; returns the final status.
+    async fn call(
+        eng: &BrokerEngine<FakeUbus>,
+        cookie: &str,
+        csrf: &str,
+        object: &str,
+        method: &str,
+        params: Value,
+    ) -> u16 {
+        let rpc = |confirm_id: Option<String>| BrokerRequest::AppRpc {
+            cookie: cookie.to_owned(),
+            csrf: csrf.to_owned(),
+            app_id: "luci-app-demo".into(),
+            object: object.into(),
+            method: method.into(),
+            params: obj(params.clone()),
+            confirm_id,
+        };
+        let first = eng.handle(rpc(None)).await;
+        assert_eq!(first.status, 428, "{first:?}");
+        let id = first.confirm_id.unwrap();
+        assert!(approve(eng, cookie, csrf, &id).await);
+        eng.handle(rpc(Some(id))).await.status
+    }
+
+    let (me, csrf) = login_as(&eng, "operator").await;
+    let (mine_too, _) = login_as(&eng, "operator").await;
+    let (guest, _) = login_as(&eng, "guest").await;
+
+    // A rejected change ends nothing, whichever call was used.
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "luci",
+        "setPassword",
+        json!({"username": "operator", "password": "bad"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "rpc-sys",
+        "password_set",
+        json!({"user": "operator", "password": "bad"}),
+    )
+    .await;
+    assert_eq!(st, 502);
+    assert!(alive(&eng, &mine_too).await && alive(&eng, &guest).await);
+
+    // rpc-sys password_set for another account ends that account's sessions.
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "rpc-sys",
+        "password_set",
+        json!({"user": "guest", "password": "good"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(!alive(&eng, &guest).await);
+    assert!(alive(&eng, &mine_too).await && alive(&eng, &me).await);
+
+    // luci setPassword for the own account ends the other session, not this one.
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "luci",
+        "setPassword",
+        json!({"username": "operator", "password": "good"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(!alive(&eng, &mine_too).await);
+    assert!(alive(&eng, &me).await);
+
+    // The same through rpc-sys password_set.
+    let (third, _) = login_as(&eng, "operator").await;
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "rpc-sys",
+        "password_set",
+        json!({"user": "operator", "password": "good"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(!alive(&eng, &third).await);
+    assert!(alive(&eng, &me).await);
+    let _ = std::fs::remove_dir_all(dir);
 }

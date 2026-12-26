@@ -51,6 +51,28 @@ const COMMANDS_ACL_GROUP: &str = "luci-app-commands";
 const MAX_COMMAND_ARGS: usize = 256;
 const MAX_PLUGIN_ACL_GROUPS: usize = 16;
 
+/// The account whose password a completed ubus call has changed, if any.
+///
+/// - `luci setPassword {username, password}` always completes and reports the
+///   outcome in `result`; only `true` is a change.
+/// - `rpc-sys password_set {user, password}` returns no data and fails with a
+///   ubus status, so reaching this point at all means it succeeded.
+fn changed_password_account<'a>(
+    object: &str,
+    method: &str,
+    params: &'a Map<String, Value>,
+    result: &Value,
+    caller: &'a str,
+) -> Option<&'a str> {
+    let user_from = |key: &str| params.get(key).and_then(Value::as_str);
+    match (object, method) {
+        ("luci", "setPassword") => (result.get("result") == Some(&Value::Bool(true)))
+            .then(|| user_from("username").unwrap_or(caller)),
+        ("rpc-sys", "password_set") => user_from("user"),
+        _ => None,
+    }
+}
+
 /// What a login attempt means for the rate limiter: only a rejection by the
 /// backend counts against the client, an unreachable backend does not.
 fn attempt_outcome<T>(res: &Result<T, LoginError>) -> AttemptOutcome {
@@ -1195,11 +1217,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 let mut store = self.sessions.lock().await;
                 store.clear_staged(cookie, cfg);
             }
-        } else if object == "luci" && method == "setPassword" {
-            let target_user = params
-                .get("username")
-                .and_then(Value::as_str)
-                .unwrap_or(&sess.username);
+        } else if let Some(target_user) =
+            changed_password_account(object, method, &params, &raw, &sess.username)
+        {
+            // The password really changed: end every other session of that
+            // account. The caller's own session stays.
             let evicted = {
                 let mut store = self.sessions.lock().await;
                 store.destroy_account_except(target_user, &sess.mgmt_id)
