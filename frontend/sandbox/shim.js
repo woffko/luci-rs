@@ -21,7 +21,6 @@
   const VIEW_PATH = params.get("view") || body.dataset.view || "";
   const NONCE = params.get("nonce") || body.dataset.nonce || "";
   const LANG = params.get("lang") || "en";
-  const CARDS_RAW = params.get("cards") || "";
   const HIGHLIGHT = (params.get("highlight") || "").trim();
 
   let seq = 1;
@@ -293,8 +292,65 @@
     return out;
   }
 
+  // LuCI's dispatcher actions behind "Save & Apply" and "Reset"
+  // (`ui.changes`): `admin/uci/{apply_rollback,apply_unchecked,confirm,revert}`.
+  // Status codes follow the stock controller.
+  const UCI_ACTION_RE = /\/admin\/uci\/(apply_rollback|apply_unchecked|confirm|revert)(?:[/?#]|$)/;
+
+  async function handleUciAction(action) {
+    const plain = (status, text) => ({ status, contentType: "text/plain", text: text || "" });
+    if (action === "confirm") {
+      const res = await postBridge({ type: "uci.confirm" });
+      return plain((res && res.status) || 503, "");
+    }
+    if (action === "revert") {
+      const res = await postBridge({ type: "uci.revert" });
+      return plain(res && res.ok ? 200 : (res && res.status) || 500, (res && res.error) || "OK");
+    }
+    const rollback = action === "apply_rollback";
+    const res = await postBridge({ type: "uci.apply", rollback });
+    if (!res || !res.ok) {
+      return plain((res && res.status) || 500, (res && res.error) || "apply failed");
+    }
+    if (!res.applied) return plain(204, "");
+    if (!rollback) return plain(204, "");
+    return {
+      status: 200,
+      contentType: "application/json; charset=UTF-8",
+      text: JSON.stringify({ token: "luci-rs" }),
+    };
+  }
+
+  // Path of a static LuCI resource on this host (`L.resource(...)`), or null.
+  // Views read some of them with XHR, e.g. the SVG templates of the graphs.
+  function staticResourcePath(url) {
+    try {
+      const u = new URL(String(url || ""), window.location.href);
+      if (u.host !== window.location.host) return null;
+      return u.pathname.startsWith("/luci-static/") ? u.pathname : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function handleBridgeHttp(method, url, body) {
     const cleanUrl = String(url || "");
+    const uciAction = UCI_ACTION_RE.exec(cleanUrl);
+    if (uciAction) {
+      return handleUciAction(uciAction[1]);
+    }
+    const staticPath = staticResourcePath(cleanUrl);
+    if (staticPath) {
+      if (String(method || "GET").toUpperCase() !== "GET") {
+        return { status: 405, contentType: "text/plain", text: "" };
+      }
+      const res = await postBridge({ type: "static.get", path: staticPath });
+      return {
+        status: (res && res.status) || 502,
+        contentType: (res && res.contentType) || "text/plain",
+        text: (res && res.text) || "",
+      };
+    }
     if (cleanUrl.includes("/ubus")) {
       return handleJsonRpcPayload(body);
     }
@@ -356,6 +412,8 @@
   function isInterceptedUrl(url) {
     const s = String(url || "");
     return (
+      UCI_ACTION_RE.test(s) ||
+      staticResourcePath(s) !== null ||
       s.includes("/ubus") ||
       s.includes("/cgi-bin/cgi-exec") ||
       s.includes("/cgi-bin/cgi-upload") ||
@@ -812,42 +870,35 @@
     }
   }
 
-  async function renderOverviewCards(mount, cards) {
-    mount.textContent = "";
-    const grid = window.E("div", { class: "luci-rs-overview-grid" });
-    const wrap = window.E("div", { class: "cbi-map" }, [
-      window.E("h2", {}, translate("Status Overview")),
-      grid,
-    ]);
-    mount.appendChild(wrap);
+  // Helpers that LuCI's status overview page provides to its cards as
+  // globals (`view/status/include/*.js` call them unqualified).
+  function installStatusHelpers() {
+    const E = window.E;
+    const pairs = (args, from) =>
+      window.L.itemlist(E("span"), Array.prototype.slice.call(args, from));
 
-    for (const cardFile of cards) {
-      const modId = `view/status/include/${cardFile.replace(/\.js$/, "")}`;
-      const sec = window.E("div", { class: "cbi-section" });
-      try {
-        const mod = await loadLuciClass(modId);
-        if (mod && typeof mod.render === "function") {
-          const data = typeof mod.load === "function" ? await mod.load() : undefined;
-          const content = await mod.render(data);
-          const isEmpty =
-            !content ||
-            (content instanceof Node &&
-              !content.textContent.trim() &&
-              !(content.querySelector && content.querySelector("table,input,canvas,svg,img,progress")));
-          if (isEmpty) continue;
-          const title = mod.title || cardFile.replace(/^\d+_/, "").replace(/\.js$/, "");
-          sec.appendChild(window.E("h3", {}, translate(title)));
-          if (content instanceof Node) sec.appendChild(content);
-          grid.appendChild(sec);
-        }
-      } catch (err) {
-        const msg = err && err.message ? err.message : String(err ?? "unavailable");
-        sec.appendChild(
-          window.E("div", { class: "alert-message warning" }, `Card ${cardFile}: ${msg}`)
-        );
-        grid.appendChild(sec);
-      }
-    }
+    window.progressbar = function (selector, value, max, asBytes) {
+      const bar = document.querySelector(selector);
+      if (!bar || !bar.firstElementChild) return;
+      const cur = parseInt(value, 10) || 0;
+      const top = parseInt(max, 10) || 100;
+      const pct = Math.floor((100 * cur) / top);
+      const show = (n) => (asBytes ? String.format("%1024.2mB", n) : n);
+      bar.firstElementChild.style.width = `${pct}%`;
+      bar.setAttribute("title", "%s / %s (%d%%)".format(show(value), show(max), pct));
+    };
+    window.renderBox = function (title, active, children) {
+      return E("div", { class: "ifacebox" }, [
+        E("div", { class: "ifacebox-head center" + (active ? " active" : "") }, E("strong", {}, title)),
+        E("div", { class: "ifacebox-body left" }, [pairs(arguments, 3)].concat(children || [])),
+      ]);
+    };
+    window.renderBadge = function (icon, title) {
+      return E("span", { class: "ifacebadge" }, [
+        E("img", { src: icon, title: title || "" }),
+        pairs(arguments, 2),
+      ]);
+    };
   }
 
   async function boot() {
@@ -862,6 +913,11 @@
       lang: LANG,
       pollinterval: 5,
       rpctimeout: 20,
+      // Timing of "Save & Apply" (defaults of LuCI's `luci.apply` section).
+      apply_rollback: 90,
+      apply_holdoff: 4,
+      apply_timeout: 5,
+      apply_display: 1.5,
       dispatchpath: ROUTE.split("/").filter(Boolean),
       requestpath: ROUTE.split("/").filter(Boolean),
       sessionid: "__luci_rs_sandbox__",
@@ -900,12 +956,10 @@
     }
 
     try {
-      if (VIEW_PATH === "__overview__") {
-        const cards = CARDS_RAW.split(",").map((s) => s.trim()).filter(Boolean);
-        await renderOverviewCards(mount, cards);
-      } else {
-        await renderSingleView(mount, VIEW_PATH);
+      if (VIEW_PATH === "status/index" && typeof window.LuCI === "function") {
+        installStatusHelpers();
       }
+      await renderSingleView(mount, VIEW_PATH);
     } catch (err) {
       mount.textContent = "";
       mount.appendChild(

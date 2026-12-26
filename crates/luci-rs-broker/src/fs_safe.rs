@@ -214,7 +214,10 @@ pub async fn run_bounded_command(
         let err_fut = async {
             let mut buf = Vec::new();
             if let Some(ref mut r) = stderr_pipe {
-                (&mut *r).take(MAX_EXEC_STDERR).read_to_end(&mut buf).await?;
+                (&mut *r)
+                    .take(MAX_EXEC_STDERR)
+                    .read_to_end(&mut buf)
+                    .await?;
                 // Keep the first part and discard the rest, so a chatty
                 // command never stalls on a full stderr pipe.
                 tokio::io::copy(r, &mut tokio::io::sink()).await?;

@@ -405,13 +405,13 @@
     highlightActiveNav();
 
     if (state.statusCards.length > 0) {
-      // Mount real OpenWrt `status/include/*.js` cards (10_system.js, 40_dhcp.js, etc.) in sandbox!
+      // LuCI's own status overview view; it loads the cards that the
+      // installed packages provide (`view/status/include/*.js`).
       mountSandbox(
         "luci-mod-status-index",
         new URLSearchParams({
           route: "admin/status/overview",
-          view: "__overview__",
-          cards: state.statusCards.join(","),
+          view: "status/index",
           lang: state.lang,
         })
       );
@@ -1151,19 +1151,206 @@
     }, 1000);
   }
 
+  // One staged change as rpcd reports it: [op, section, option?, value?].
+  function describeChange(config, change) {
+    const [op, section, option, value] = change;
+    const target = [config, section, option].filter((p) => p !== undefined && p !== "").join(".");
+    switch (op) {
+      case "set":
+      case "list-add":
+      case "list-del":
+        return value === undefined
+          ? `${op}  ${config}.${section} = ${option}`
+          : `${op}  ${target} = ${JSON.stringify(value)}`;
+      case "add":
+        return `add  ${config}.${section} (${option || "section"})`;
+      case "remove":
+        return `remove  ${target}`;
+      default:
+        return `${op}  ${change.slice(1).join(" ")}`;
+    }
+  }
+
   async function refreshPending() {
     const { ok, json } = await apiFetch("/api/uci/pending");
     if (!ok || !json || !json.ok) return;
     const changes = (json.result && json.result.changes && json.result.changes.changes) || {};
+    const stagedBy = (json.result && json.result.staged_by_app) || {};
     const count = Object.values(changes).reduce(
       (acc, list) => acc + (Array.isArray(list) ? list.length : 0),
       0
     );
     $("pending-count").textContent = String(count);
-    $("pending-btn").classList.toggle("hidden", count === 0);
-    $("pending-body").textContent = count
-      ? JSON.stringify(json.result, null, 2)
-      : "No uncommitted UCI changes.";
+    $("pending-btn").classList.toggle("hidden", count === 0 && applyState.phase !== "confirming");
+    const body = $("pending-body");
+    body.textContent = "";
+    if (!count) {
+      body.textContent = "No pending changes.";
+    }
+    for (const [config, list] of Object.entries(changes)) {
+      if (!Array.isArray(list) || !list.length) continue;
+      const box = document.createElement("div");
+      box.className = "pending-config";
+      const head = document.createElement("h4");
+      head.textContent = `/etc/config/${config}`;
+      const apps = Array.isArray(stagedBy[config]) ? stagedBy[config] : [];
+      if (apps.length) {
+        const by = document.createElement("span");
+        by.className = "pending-apps";
+        by.textContent = `changed by ${apps.join(", ")}`;
+        head.appendChild(by);
+      }
+      box.appendChild(head);
+      for (const change of list) {
+        if (!Array.isArray(change)) continue;
+        const line = document.createElement("span");
+        line.className = `pending-line op-${String(change[0]).replace(/[^a-z-]/g, "")}`;
+        line.textContent = describeChange(config, change);
+        box.appendChild(line);
+      }
+      body.appendChild(box);
+    }
+    $("pending-apply").disabled = count === 0 || applyState.phase === "confirming";
+    $("pending-revert").disabled = count === 0 || applyState.phase === "confirming";
+  }
+
+  // -------------------------------------------------------------------------
+  // Applying staged UCI changes.
+  //
+  // The changes are applied with rpcd's rollback: rpcd restores the previous
+  // configuration unless the apply is confirmed within `rollback_secs`. The
+  // shell confirms, from here, as soon as the device answers again. That proves
+  // the operator can still reach the device with the new configuration. The
+  // shell owns the confirmation for applies started from a page as well, so it
+  // does not depend on that page staying open.
+  // -------------------------------------------------------------------------
+  const APPLY_HOLDOFF_MS = 4000; // time for services to pick up the new settings
+  const applyState = { phase: "idle", deadline: 0, promise: null };
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function setPendingStatus(kind, text) {
+    const el = $("pending-status");
+    el.className = `drawer-status ${kind || ""}`.trim();
+    el.textContent = text || "";
+    el.classList.toggle("hidden", !text);
+  }
+
+  async function confirmOnce() {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 5000);
+    try {
+      const res = await apiFetch("/api/uci/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+        signal: ctl.signal,
+      });
+      if (res.ok && res.json && res.json.result) {
+        return res.json.result.confirmed === true ? "confirmed" : "nothing";
+      }
+      return "retry";
+    } catch (_) {
+      return "retry"; // device not reachable (yet)
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function startConfirmLoop(rollbackSecs) {
+    applyState.phase = "confirming";
+    applyState.deadline = Date.now() + rollbackSecs * 1000;
+    const tick = setInterval(() => {
+      if (applyState.phase !== "confirming") return;
+      const left = Math.max(0, Math.ceil((applyState.deadline - Date.now()) / 1000));
+      setPendingStatus("", `Applying configuration changes… ${left}s`);
+    }, 500);
+    applyState.promise = (async () => {
+      await sleep(APPLY_HOLDOFF_MS);
+      let outcome = "retry";
+      while (Date.now() < applyState.deadline) {
+        outcome = await confirmOnce();
+        if (outcome !== "retry") break;
+        await sleep(1000);
+      }
+      clearInterval(tick);
+      if (outcome === "confirmed") {
+        applyState.phase = "confirmed";
+        setPendingStatus("ok", "Configuration changes applied.");
+      } else {
+        // Not confirmed in time, or rpcd no longer waits for a confirmation:
+        // rpcd has restored the previous configuration.
+        applyState.phase = "rolled-back";
+        setPendingStatus(
+          "warn",
+          "The device could not be reached in time after applying the changes, so the " +
+            "previous configuration was restored. The changes are still pending: edit them, " +
+            "apply again, or revert."
+        );
+        $("pending-drawer").classList.remove("hidden");
+      }
+      refreshPending();
+      return outcome === "confirmed";
+    })();
+    return applyState.promise;
+  }
+
+  // Starts an apply on behalf of `appId`. Returns the API response.
+  async function uciApply(appId, rollback) {
+    if (applyState.phase === "confirming") {
+      return { ok: false, status: 409, json: { ok: false, error: "an apply is already in progress" } };
+    }
+    setPendingStatus("", "Starting configuration apply…");
+    const res = await apiFetch("/api/uci/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ app_id: appId, rollback }),
+    });
+    const result = res.ok && res.json && res.json.result;
+    if (!result) {
+      applyState.phase = "idle";
+      setPendingStatus("err", `Apply failed: ${(res.json && res.json.error) || res.status}`);
+    } else if (!result.applied) {
+      applyState.phase = "idle";
+      setPendingStatus("", "There are no changes to apply.");
+    } else if (result.rollback) {
+      startConfirmLoop(Number(result.rollback_secs) || 90);
+    } else {
+      applyState.phase = "confirmed";
+      setPendingStatus("ok", "Configuration changes applied (without rollback).");
+    }
+    refreshPending();
+    return res;
+  }
+
+  async function uciRevert(appId) {
+    const res = await apiFetch("/api/uci/revert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ app_id: appId }),
+    });
+    if (res.ok) {
+      setPendingStatus("", "Pending changes were reverted.");
+    } else {
+      setPendingStatus("err", `Revert failed: ${(res.json && res.json.error) || res.status}`);
+    }
+    refreshPending();
+    return res;
+  }
+
+  // Answer for a page that asks whether its apply is confirmed (LuCI's
+  // `admin/uci/confirm` poll): 200 = confirmed, 204 = nothing waits for a
+  // confirmation (after the rollback time: rolled back), 503 = ask again.
+  async function applyStatusForPage() {
+    if (applyState.phase === "confirming" && applyState.promise) {
+      const done = await Promise.race([applyState.promise, sleep(3000).then(() => null)]);
+      if (done === true) return 200;
+      if (done === null) return 503;
+    }
+    if (applyState.phase === "confirmed") return 200;
+    if (applyState.phase === "rolled-back") {
+      return Date.now() >= applyState.deadline ? 204 : 503;
+    }
+    return 204;
   }
 
   async function persistTheme(partial) {
@@ -1405,6 +1592,35 @@
         return;
       }
 
+      // Static LuCI resources (`/luci-static/...`) that a view reads as text.
+      // The sandbox has no network access of its own.
+      if (msg.type === "static.get") {
+        const path = String(msg.path || "");
+        const valid =
+          /^\/luci-static\/[A-Za-z0-9._\/-]{1,300}$/.test(path) &&
+          !path.includes("..") &&
+          !path.includes("//");
+        if (!valid) {
+          reply({ ok: false, status: 400 });
+          return;
+        }
+        const resp = await fetch(path, { credentials: "same-origin" });
+        const limit = 2 * 1024 * 1024;
+        const declared = Number(resp.headers.get("content-length") || 0);
+        const text = declared > limit ? "" : await resp.text();
+        if (declared > limit || text.length > limit) {
+          reply({ ok: false, status: 413 });
+          return;
+        }
+        reply({
+          ok: resp.ok,
+          status: resp.status,
+          text,
+          contentType: resp.headers.get("content-type") || "text/plain",
+        });
+        return;
+      }
+
       if (msg.type === "storage.op") {
         const prefix = `luci-rs:${appId}:`;
         if (msg.op === "get") {
@@ -1430,6 +1646,34 @@
       }
       if (msg.type === "uci.dirty") {
         refreshPending();
+        return;
+      }
+
+      // LuCI's `admin/uci/*` actions, used by the "Save & Apply" and "Reset"
+      // buttons of every page (`ui.changes`).
+      if (msg.type === "uci.apply") {
+        const res = await uciApply(appId, msg.rollback !== false);
+        const result = res.ok && res.json && res.json.result;
+        if (res.status === 403 && res.json && res.json.audit_violation) {
+          showPolicyBanner(`Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`);
+        }
+        reply({
+          ok: Boolean(result),
+          status: res.status,
+          applied: Boolean(result && result.applied),
+          rollback: Boolean(result && result.rollback),
+          error: res.json ? res.json.error : "apply failed",
+        });
+        return;
+      }
+      if (msg.type === "uci.confirm") {
+        reply({ ok: true, status: await applyStatusForPage() });
+        return;
+      }
+      if (msg.type === "uci.revert") {
+        const res = await uciRevert(appId);
+        reply({ ok: res.ok, status: res.status, error: res.json ? res.json.error : "revert failed" });
+        return;
       }
     } catch (err) {
       reply({ ok: false, error: String(err) });
@@ -1776,25 +2020,20 @@
   $("pending-close").addEventListener("click", () => {
     $("pending-drawer").classList.add("hidden");
   });
+  // After an apply or a revert the open page shows stale values: load it again.
+  function reloadOpenPage() {
+    if (state.activeRoute) openRoute(state.activeRoute);
+  }
   $("pending-revert").addEventListener("click", async () => {
-    await apiFetch("/api/app/luci-rs-shell/rpc", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ object: "uci", method: "revert", params: {} }),
-    });
-    refreshPending();
+    const res = await uciRevert("luci-rs-shell");
+    if (res.ok) reloadOpenPage();
   });
   $("pending-apply").addEventListener("click", async () => {
-    await apiFetch("/api/app/luci-rs-shell/rpc", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        object: "uci",
-        method: "apply",
-        params: { rollback: true, timeout: 30 },
-      }),
-    });
-    refreshPending();
+    const res = await uciApply("luci-rs-shell", true);
+    if (res.ok && applyState.promise && applyState.phase === "confirming") {
+      await applyState.promise;
+    }
+    if (res.ok) reloadOpenPage();
   });
 
   $("cmdk-open").addEventListener("click", openCmdk);

@@ -101,7 +101,7 @@
         <iframe
           id="sandbox-frame"
           class="sandbox-frame hidden"
-          sandbox="allow-scripts allow-forms allow-downloads"
+          sandbox="allow-scripts allow-forms allow-downloads allow-modals"
           referrerpolicy="no-referrer"
           title="Sandboxed LuCI Application"
         ></iframe>
@@ -173,9 +173,10 @@
       <button id="pending-close" class="btn-ghost btn-sm" type="button">✕</button>
     </div>
     <div id="pending-body" class="drawer-body"></div>
+    <div id="pending-status" class="drawer-status hidden" role="status" aria-live="polite"></div>
     <div class="drawer-foot">
       <button id="pending-revert" class="btn-ghost" type="button">Revert All</button>
-      <button id="pending-apply" class="btn-primary" type="button">Apply (30s rollback)</button>
+      <button id="pending-apply" class="btn-primary" type="button">Save &amp; Apply</button>
     </div>
   </div>
 

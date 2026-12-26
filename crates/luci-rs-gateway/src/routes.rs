@@ -166,6 +166,9 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
             get(api_get_server_mode::<B>).post(api_set_server_mode::<B>),
         )
         .route("/api/uci/pending", get(api_uci_pending::<B>))
+        .route("/api/uci/apply", post(api_uci_apply::<B>))
+        .route("/api/uci/confirm", post(api_uci_confirm::<B>))
+        .route("/api/uci/revert", post(api_uci_revert::<B>))
         .route("/api/confirm", post(api_confirm::<B>))
         .route("/api/app/{app_id}/rpc", post(api_app_rpc::<B>))
         .route("/api/app/{app_id}/rpc-batch", post(api_app_rpc_batch::<B>))
@@ -975,6 +978,114 @@ async fn api_uci_pending<B: BrokerClient>(
         Ok(r) => broker_json_response(r),
         Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UciOpBody {
+    /// App on whose behalf the Trusted Shell acts; the shell's own identity
+    /// when the operator used the pending-changes drawer.
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    rollback: Option<bool>,
+}
+
+const SHELL_APP_ID: &str = "luci-rs-shell";
+
+/// Common checks of the `/api/uci/{apply,confirm,revert}` endpoints.
+fn uci_op_prelude<B: BrokerClient>(
+    state: &AppState<B>,
+    headers: &HeaderMap,
+    uri: &Uri,
+    scheme: RequestScheme,
+    body: &UciOpBody,
+) -> Result<(String, String, String), Response> {
+    if !validate_same_origin(headers, uri, scheme, &state.config.allowed_hosts, true) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "cross-origin request blocked",
+        ));
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(headers), extract_csrf(headers))
+    else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "missing session or CSRF token",
+        ));
+    };
+    let app_id = body.app_id.as_deref().unwrap_or(SHELL_APP_ID).to_owned();
+    if !is_valid_app_id(&app_id) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid app id"));
+    }
+    Ok((cookie, csrf, app_id))
+}
+
+async fn uci_op_send<B: BrokerClient>(state: &AppState<B>, req: BrokerRequest) -> Response {
+    match state.broker.send(req).await {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+/// Applies the staged UCI changes; by default with rpcd's rollback, which
+/// the caller cancels through `/api/uci/confirm`.
+async fn api_uci_apply<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
+    Json(body): Json<UciOpBody>,
+) -> Response {
+    let (cookie, csrf, app_id) = match uci_op_prelude(&state, &headers, &uri, scheme, &body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    uci_op_send(
+        &state,
+        BrokerRequest::UciApply {
+            cookie,
+            csrf,
+            app_id,
+            rollback: body.rollback.unwrap_or(true),
+        },
+    )
+    .await
+}
+
+async fn api_uci_confirm<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
+    Json(body): Json<UciOpBody>,
+) -> Response {
+    let (cookie, csrf, _) = match uci_op_prelude(&state, &headers, &uri, scheme, &body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    uci_op_send(&state, BrokerRequest::UciConfirm { cookie, csrf }).await
+}
+
+async fn api_uci_revert<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
+    Json(body): Json<UciOpBody>,
+) -> Response {
+    let (cookie, csrf, app_id) = match uci_op_prelude(&state, &headers, &uri, scheme, &body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    uci_op_send(
+        &state,
+        BrokerRequest::UciRevert {
+            cookie,
+            csrf,
+            app_id,
+        },
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------

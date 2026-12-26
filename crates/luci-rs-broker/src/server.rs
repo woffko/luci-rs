@@ -36,6 +36,25 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{error, info, warn};
 
 const MAX_INFLIGHT_CONNS: usize = 32;
+/// Time rpcd waits for `uci confirm` before it restores the configuration
+/// (the default of LuCI's `luci.apply.rollback`).
+const UCI_ROLLBACK_SECS: u64 = 90;
+/// `UBUS_STATUS_NO_DATA`: rpcd has no apply waiting for a confirmation.
+const UBUS_STATUS_NO_DATA: i32 = 5;
+
+/// Maps a failed ubus call of a broker-driven operation to a response.
+fn ubus_failure(what: &str, e: &luci_rs_ubus::UbusError) -> BrokerResponse {
+    match e {
+        luci_rs_ubus::UbusError::Timeout => BrokerResponse::err(504, format!("{what} timed out")),
+        luci_rs_ubus::UbusError::Status(se)
+            if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED =>
+        {
+            BrokerResponse::err(403, format!("{what}: permission denied"))
+        }
+        other => BrokerResponse::err(502, format!("{what} failed: {other}")),
+    }
+}
+
 /// Deadline for one IPC request including its handling. Must exceed
 /// `MAX_EXEC_TIMEOUT_SECS`; the gateway waits a little longer still.
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(130);
@@ -196,6 +215,23 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     .await
             }
             BrokerRequest::UciPending { cookie } => self.handle_uci_pending(&cookie).await,
+            BrokerRequest::UciApply {
+                cookie,
+                csrf,
+                app_id,
+                rollback,
+            } => {
+                self.handle_uci_apply(&cookie, &csrf, &app_id, rollback)
+                    .await
+            }
+            BrokerRequest::UciConfirm { cookie, csrf } => {
+                self.handle_uci_confirm(&cookie, &csrf).await
+            }
+            BrokerRequest::UciRevert {
+                cookie,
+                csrf,
+                app_id,
+            } => self.handle_uci_revert(&cookie, &csrf, &app_id).await,
             BrokerRequest::CgiExec {
                 cookie,
                 csrf,
@@ -1248,6 +1284,191 @@ impl<T: UbusTransport> BrokerEngine<T> {
             "changes": changes,
             "staged_by_app": sess.staged_by_app,
         }))
+    }
+
+    /// Names of the configs with staged changes in the rpcd session.
+    async fn staged_configs(&self, rpcd_sid: &str) -> Result<Vec<String>, BrokerResponse> {
+        let mut args = Map::new();
+        args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(rpcd_sid.to_owned()),
+        );
+        match self
+            .ubus
+            .call("uci", "changes", args, Duration::from_secs(5))
+            .await
+        {
+            Ok(map) => Ok(map
+                .get("changes")
+                .and_then(Value::as_object)
+                .map(|c| c.keys().cloned().collect())
+                .unwrap_or_default()),
+            Err(e) => Err(BrokerResponse::err(502, e.to_string())),
+        }
+    }
+
+    /// Policy and rpcd check for a config-less `uci.<method>` of `app_id`.
+    async fn authorize_uci_op(
+        &self,
+        rpcd_sid: &str,
+        app_id: &str,
+        method: &str,
+    ) -> Result<(), BrokerResponse> {
+        let check = RpcCheck::Ubus {
+            object: "uci".to_owned(),
+            method: method.to_owned(),
+        };
+        {
+            let fw = self.firewall.read().await;
+            if let Decision::Deny(v) = fw.evaluate(app_id, &check) {
+                return Err(BrokerResponse::denied_policy(v));
+            }
+        }
+        match rpcd_access(&self.ubus, rpcd_sid, "ubus", "uci", method).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(BrokerResponse::err(
+                403,
+                format!("rpcd denied ubus:uci.{method}"),
+            )),
+            Err(_) => Err(BrokerResponse::err(503, "rpcd authorization check failed")),
+        }
+    }
+
+    /// Applies the staged changes of the session the way LuCI's
+    /// `admin/uci/apply_rollback` and `admin/uci/apply_unchecked` do.
+    ///
+    /// With `rollback`, rpcd keeps a snapshot and restores it unless
+    /// `uci confirm` arrives within `UCI_ROLLBACK_SECS`. The caller has to
+    /// confirm (`UciConfirm`) once it reached the device again.
+    async fn handle_uci_apply(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        app_id: &str,
+        rollback: bool,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        if let Err(resp) = self.authorize_uci_op(&sess.rpcd_sid, app_id, "apply").await {
+            return resp;
+        }
+        let configs = match self.staged_configs(&sess.rpcd_sid).await {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        if configs.is_empty() {
+            return BrokerResponse::ok(json!({ "applied": false, "configs": [] }));
+        }
+
+        let sid = Value::String(sess.rpcd_sid.clone());
+        if !rollback {
+            for config in &configs {
+                let mut args = Map::new();
+                args.insert("ubus_rpc_session".into(), sid.clone());
+                args.insert("config".into(), Value::String(config.clone()));
+                if let Err(e) = self
+                    .ubus
+                    .call("uci", "commit", args, Duration::from_secs(15))
+                    .await
+                {
+                    return ubus_failure("uci commit", &e);
+                }
+            }
+        }
+        let mut args = Map::new();
+        args.insert("ubus_rpc_session".into(), sid);
+        args.insert("rollback".into(), Value::Bool(rollback));
+        if rollback {
+            args.insert("timeout".into(), Value::from(UCI_ROLLBACK_SECS));
+        }
+        if let Err(e) = self
+            .ubus
+            .call("uci", "apply", args, Duration::from_secs(35))
+            .await
+        {
+            return ubus_failure("uci apply", &e);
+        }
+        {
+            let mut store = self.sessions.lock().await;
+            store.clear_staged(cookie, None);
+        }
+        info!(
+            user = %sess.username,
+            app = %app_id,
+            rollback,
+            configs = ?configs,
+            "UCI changes applied"
+        );
+        BrokerResponse::ok(json!({
+            "applied": true,
+            "rollback": rollback,
+            "rollback_secs": if rollback { UCI_ROLLBACK_SECS } else { 0 },
+            "configs": configs,
+        }))
+    }
+
+    /// Confirms the apply-with-rollback of the session. `confirmed: false`
+    /// means rpcd has nothing to confirm: there was no such apply, or the
+    /// rollback time is over and the previous configuration is back.
+    async fn handle_uci_confirm(&self, cookie: &str, csrf: &str) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let mut args = Map::new();
+        args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+        match self
+            .ubus
+            .call("uci", "confirm", args, Duration::from_secs(10))
+            .await
+        {
+            Ok(_) => {
+                info!(user = %sess.username, "UCI apply confirmed");
+                BrokerResponse::ok(json!({ "confirmed": true }))
+            }
+            Err(luci_rs_ubus::UbusError::Status(se)) if se.code == UBUS_STATUS_NO_DATA => {
+                BrokerResponse::ok(json!({ "confirmed": false }))
+            }
+            Err(e) => ubus_failure("uci confirm", &e),
+        }
+    }
+
+    /// Discards every staged change of the session (`admin/uci/revert`).
+    async fn handle_uci_revert(&self, cookie: &str, csrf: &str, app_id: &str) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        if let Err(resp) = self
+            .authorize_uci_op(&sess.rpcd_sid, app_id, "revert")
+            .await
+        {
+            return resp;
+        }
+        let configs = match self.staged_configs(&sess.rpcd_sid).await {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        for config in &configs {
+            let mut args = Map::new();
+            args.insert(
+                "ubus_rpc_session".into(),
+                Value::String(sess.rpcd_sid.clone()),
+            );
+            args.insert("config".into(), Value::String(config.clone()));
+            if let Err(e) = self
+                .ubus
+                .call("uci", "revert", args, Duration::from_secs(10))
+                .await
+            {
+                return ubus_failure("uci revert", &e);
+            }
+            let mut store = self.sessions.lock().await;
+            store.clear_staged(cookie, Some(config));
+        }
+        BrokerResponse::ok(json!({ "reverted": configs }))
     }
 
     async fn handle_cgi_exec(

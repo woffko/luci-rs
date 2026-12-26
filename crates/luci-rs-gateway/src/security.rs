@@ -308,6 +308,12 @@ pub fn shell_csp() -> &'static str {
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 }
 
+/// Sandbox flags of app documents: scripts, forms and downloads as before;
+/// `allow-modals` for the `confirm()` / `alert()` dialogs some LuCI pages use
+/// (firmware reset, file browser, key regeneration), which the browser labels
+/// as coming from an embedded page.
+pub const SANDBOX_FLAGS: &str = "allow-scripts allow-forms allow-downloads allow-modals";
+
 /// Strict per-app Content-Security-Policy for a `null`-origin sandboxed iframe
 /// (NO `'unsafe-eval'`, NO inline scripts; narrow `connect-src`/`frame-src` per `CspProfile`).
 pub fn sandbox_csp(app_id: &str) -> String {
@@ -322,8 +328,12 @@ pub fn sandbox_csp(app_id: &str) -> String {
     } else {
         profile.frame_src.join(" ")
     };
+    // The `sandbox` directive gives the document an opaque origin even when
+    // it is opened outside the shell's sandboxed iframe (a direct link, a new
+    // tab). Its flags must stay equal to the iframe's `sandbox` attribute and
+    // must never contain `allow-same-origin`.
     format!(
-        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src {connect}; frame-src {frame}; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
+        "sandbox {SANDBOX_FLAGS}; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src {connect}; frame-src {frame}; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
     )
 }
 
@@ -607,8 +617,17 @@ mod tests {
     }
 
     #[test]
+    fn iframe_sandbox_attribute_equals_the_csp_sandbox_flags() {
+        let attr = format!("sandbox=\"{SANDBOX_FLAGS}\"");
+        assert!(crate::assets::SHELL_HTML.contains(&attr));
+    }
+
+    #[test]
     fn per_app_sandbox_csp_never_allows_unsafe_eval_and_scopes_connect_src() {
         let kea = sandbox_csp("luci-app-kea");
+        // The document is sandboxed by its own policy, without an origin.
+        assert!(kea.starts_with("sandbox allow-scripts "));
+        assert!(!kea.contains("allow-same-origin"));
         assert!(!kea.contains("unsafe-eval"));
         assert!(kea.contains("connect-src 'none'"));
         assert!(kea.contains("frame-src 'none'"));

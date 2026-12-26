@@ -857,6 +857,39 @@ a.btn-primary { text-decoration: none; }
   font-size: 12px;
 }
 
+.drawer-status {
+  padding: 12px 20px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.drawer-status.ok { color: var(--success-color, #16a34a); }
+.drawer-status.warn { color: var(--warning-color, #d97706); }
+.drawer-status.err { color: var(--danger-color, #dc2626); }
+.pending-config {
+  margin: 0 0 14px;
+}
+.pending-config h4 {
+  margin: 0 0 6px;
+  font-family: var(--font-sans, inherit);
+  font-size: 13px;
+  font-weight: 600;
+}
+.pending-config .pending-apps {
+  font-weight: 400;
+  color: var(--text-muted);
+  margin-left: 6px;
+}
+.pending-line {
+  display: block;
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid var(--border-subtle);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pending-line.op-set, .pending-line.op-add, .pending-line.op-list-add { border-left-color: var(--success-color, #16a34a); }
+.pending-line.op-remove, .pending-line.op-list-del { border-left-color: var(--danger-color, #dc2626); }
+
 /* Modals (Ctrl+K and Shell Confirm) */
 .modal-backdrop {
   position: fixed;

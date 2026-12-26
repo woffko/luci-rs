@@ -63,6 +63,27 @@ pub enum BrokerRequest {
     UciPending {
         cookie: String,
     },
+    /// Applies the staged UCI changes of the session. With `rollback`, rpcd
+    /// restores the previous configuration unless `UciConfirm` arrives before
+    /// the rollback time is over.
+    UciApply {
+        cookie: String,
+        csrf: String,
+        app_id: String,
+        #[serde(default)]
+        rollback: bool,
+    },
+    /// Confirms the pending apply-with-rollback of the session.
+    UciConfirm {
+        cookie: String,
+        csrf: String,
+    },
+    /// Discards the staged UCI changes of the session, config by config.
+    UciRevert {
+        cookie: String,
+        csrf: String,
+        app_id: String,
+    },
     CgiExec {
         cookie: String,
         csrf: String,
