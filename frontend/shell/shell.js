@@ -1403,6 +1403,9 @@
     }
   }
 
+  // Largest file a page may read into memory with `fs.read_direct()`.
+  const READ_DIRECT_LIMIT = 16 * 1024 * 1024;
+
   function storageKey(appId, k) {
     return `luci-rs:${appId}:${k}`;
   }
@@ -1418,11 +1421,12 @@
     // The identity the sandbox document was mounted with. It never follows
     // later navigation: opening another view unloads the document first.
     const appId = state.channelAppId;
-    const reply = (payload) => {
+    const reply = (payload, transfer) => {
       if (frame.contentWindow) {
         frame.contentWindow.postMessage(
           { type: "reply", id: msg.id, nonce: state.channelNonce, ...payload },
-          "*"
+          "*",
+          transfer || []
         );
       }
     };
@@ -1589,6 +1593,42 @@
         } else {
           reply({ ok: false, error: (res.json && res.json.error) || "Download denied" });
         }
+        return;
+      }
+
+      // `fs.read_direct()`: the content of a file for the page itself. The
+      // authorisation is the one of a download (a ticket from the broker for
+      // this app and path); the bytes go back to the sandbox instead of into
+      // a browser download.
+      if (msg.type === "cgi.read") {
+        const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/download-ticket`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path: String(msg.path || ""), filename: "" }),
+        });
+        const ticket = res.json && res.json.ok && res.json.result && res.json.result.ticket;
+        if (!ticket) {
+          const status = (res.json && res.json.status) || (res.status === 200 ? 403 : res.status);
+          reply({ ok: false, status, error: (res.json && res.json.error) || "Read denied" });
+          return;
+        }
+        const resp = await fetch(`/api/download/${encodeURIComponent(ticket)}`, {
+          credentials: "same-origin",
+        });
+        if (!resp.ok) {
+          reply({ ok: false, status: resp.status, error: "Read failed" });
+          return;
+        }
+        if (Number(resp.headers.get("content-length") || 0) > READ_DIRECT_LIMIT) {
+          reply({ ok: false, status: 413, error: "File too large to read into a page" });
+          return;
+        }
+        const buffer = await resp.arrayBuffer();
+        if (buffer.byteLength > READ_DIRECT_LIMIT) {
+          reply({ ok: false, status: 413, error: "File too large to read into a page" });
+          return;
+        }
+        reply({ ok: true, status: 200, buffer }, [buffer]);
         return;
       }
 

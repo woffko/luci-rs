@@ -58,6 +58,43 @@ fn ubus_failure(what: &str, e: &luci_rs_ubus::UbusError) -> BrokerResponse {
     }
 }
 
+/// The answer for a call that ended with a ubus status code. That code is
+/// the result of the call, not a transport failure: the page gets it as
+/// LuCI's rpc layer expects it, e.g. 4 for a missing file.
+fn ubus_status_response(code: i32) -> BrokerResponse {
+    let mut resp = BrokerResponse::err(200, format!("ubus status {code}"));
+    resp.result = Some(json!({ "ubus_status": code }));
+    resp
+}
+
+const UBUS_STATUS_NOT_FOUND: i32 = 4;
+
+/// Where `rpcd` looks for a `file.exec` command that is given without a
+/// path: the `PATH` procd gives its services.
+const RPCD_EXEC_PATH: &[&str] = &["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+
+/// What `rpcd` would run for the `command` of `file.exec`
+/// (`rpc_file_exec_lookup`): the string itself when it is the absolute path
+/// of an executable regular file, else the first such file of that name in
+/// the search path. `None` is rpcd's "not found".
+fn resolve_executable(command: &str, search: &[&str]) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let is_executable_file = |path: &str| {
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o100 != 0)
+    };
+    if command.is_empty() || command.len() >= 4096 || command.contains('\0') {
+        return None;
+    }
+    if command.starts_with('/') {
+        return is_executable_file(command).then(|| command.to_owned());
+    }
+    search
+        .iter()
+        .map(|dir| format!("{dir}/{command}"))
+        .find(|candidate| is_executable_file(candidate))
+}
+
 /// Deadline for one IPC request including its handling. Must exceed
 /// `MAX_EXEC_TIMEOUT_SECS`; the gateway waits a little longer still.
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(130);
@@ -1203,8 +1240,27 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::ok(json!({"access": rpcd_ok}));
         }
 
+        // `rpcd` resolves the executable of `file.exec` before it looks at
+        // the ACL. A command that names no executable file is "not found"
+        // there, not a permission problem (views probe optional tools this
+        // way), and a bare name is checked under its full path.
+        let mut resolved_params = None;
+        if object == "file" && method == "exec" {
+            if let Some(cmd) = params.get("command").and_then(Value::as_str) {
+                let Some(resolved) = resolve_executable(cmd, RPCD_EXEC_PATH) else {
+                    return ubus_status_response(UBUS_STATUS_NOT_FOUND);
+                };
+                if resolved != cmd {
+                    let mut p = params.clone();
+                    p.insert("command".into(), Value::String(resolved));
+                    resolved_params = Some(p);
+                }
+            }
+        }
+
         // 1. Evaluate Per-App Capability Firewall on all extracted checks.
-        let checks = extract_rpc_checks(object, method, &params);
+        let checks =
+            extract_rpc_checks(object, method, resolved_params.as_ref().unwrap_or(&params));
         let mut audit_violation: Option<Violation> = None;
         {
             let fw = self.firewall.read().await;
@@ -1294,9 +1350,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED {
                     return BrokerResponse::err(403, se.to_string());
                 }
-                let mut resp = BrokerResponse::err(200, format!("ubus status {}", se.code));
-                resp.result = Some(json!({ "ubus_status": se.code }));
-                return resp;
+                return ubus_status_response(se.code);
             }
             Err(e) => {
                 return BrokerResponse::err(502, e.to_string());
@@ -1611,11 +1665,16 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Duration::from_secs(timeout_secs.unwrap_or(30).clamp(1, MAX_EXEC_TIMEOUT_SECS));
         match run_bounded_command(command, args, timeout, DEFAULT_MAX_EXEC_OUTPUT).await {
             Ok(out) => {
-                let res = json!({
+                let mut res = json!({
                     "code": out.code,
                     "stdout": String::from_utf8_lossy(&out.stdout),
                     "stderr": String::from_utf8_lossy(&out.stderr),
                 });
+                // Output that is not text (an image from rrdtool, an archive)
+                // also travels unchanged, for `fs.exec_direct(…, 'blob')`.
+                if std::str::from_utf8(&out.stdout).is_err() {
+                    res["stdout_b64"] = Value::String(BASE64.encode(&out.stdout));
+                }
                 match audit {
                     Some(v) => BrokerResponse::ok_with_audit(res, v),
                     None => BrokerResponse::ok(res),
@@ -2469,6 +2528,51 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use crate::ubus_bridge::BoxFuture;
+
+    #[test]
+    fn executable_lookup_follows_rpcd() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("luci-rs-exec-lookup-{}", std::process::id()));
+        let (sbin, bin) = (dir.join("sbin"), dir.join("bin"));
+        std::fs::create_dir_all(&sbin).expect("sbin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let make = |path: &std::path::Path, mode: u32| {
+            std::fs::write(path, "#!/bin/sh\n").expect("write");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        make(&sbin.join("logread"), 0o755);
+        make(&bin.join("logread"), 0o755);
+        make(&bin.join("data"), 0o644);
+        std::fs::create_dir_all(bin.join("subdir")).expect("subdir");
+
+        let (sbin_s, bin_s) = (sbin.to_str().expect("utf8"), bin.to_str().expect("utf8"));
+        let search = [sbin_s, bin_s];
+
+        // A bare name is the first executable file of that name in the path.
+        assert_eq!(
+            resolve_executable("logread", &search),
+            Some(format!("{sbin_s}/logread"))
+        );
+        assert_eq!(
+            resolve_executable("logread", &[bin_s]),
+            Some(format!("{bin_s}/logread"))
+        );
+        // An absolute path stands for itself.
+        let abs = format!("{bin_s}/logread");
+        assert_eq!(resolve_executable(&abs, &search), Some(abs.clone()));
+        // A whole command line in `command` names no file: not found.
+        assert_eq!(resolve_executable("logread -e 'x'", &search), None);
+        assert_eq!(resolve_executable(&format!("{abs} -e x"), &search), None);
+        // Not executable, a directory, missing, empty, NUL.
+        assert_eq!(resolve_executable("data", &search), None);
+        assert_eq!(resolve_executable("subdir", &search), None);
+        assert_eq!(resolve_executable("nothing", &search), None);
+        assert_eq!(resolve_executable("", &search), None);
+        assert_eq!(resolve_executable("log\0read", &search), None);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
     use luci_rs_policy::{AclSet, MenuIndex, PolicyMode};
     use luci_rs_ubus::UbusError;
     use std::sync::Mutex as StdMutex;

@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE_NAME: &str = "luci_rs_sid";
 const DOWNLOAD_TICKET_TTL: Duration = Duration::from_secs(30);
-const MAX_ACTIVE_TICKETS: usize = 64;
+const MAX_ACTIVE_TICKETS: usize = 512;
 /// Unredeemed tickets one session may hold at a time. Well below
 /// [`MAX_ACTIVE_TICKETS`], so one session cannot use up the whole table and
-/// block downloads for everybody else.
-pub const MAX_TICKETS_PER_SESSION: usize = 8;
+/// block downloads for everybody else, and above what one page asks for at
+/// once: the statistics pages read some fifty plugin definitions in parallel
+/// with `fs.read_direct()`.
+pub const MAX_TICKETS_PER_SESSION: usize = 128;
 
 /// Generates 256 bits of CSPRNG hex via `getrandom`.
 pub fn random_hex_256() -> Result<String, getrandom::Error> {

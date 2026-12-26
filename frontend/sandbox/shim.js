@@ -292,6 +292,34 @@
     return out;
   }
 
+  // One parameter of an `application/x-www-form-urlencoded` body. In its
+  // Latin-1 mode `fs.exec_direct()` encodes the command with `escape()`,
+  // which `URLSearchParams` (UTF-8 only) would garble.
+  function formParam(body, name) {
+    if (body instanceof FormData || body instanceof URLSearchParams) {
+      return String(body.get(name) || "");
+    }
+    if (typeof body !== "string") return "";
+    for (const pair of body.split("&")) {
+      const eq = pair.indexOf("=");
+      if ((eq < 0 ? pair : pair.slice(0, eq)) !== name) continue;
+      const raw = (eq < 0 ? "" : pair.slice(eq + 1)).replace(/\+/g, " ");
+      try {
+        return decodeURIComponent(raw);
+      } catch (_) {
+        return unescape(raw);
+      }
+    }
+    return "";
+  }
+
+  function bytesFromBase64(b64) {
+    const bin = atob(String(b64));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
   // LuCI's dispatcher actions behind "Save & Apply" and "Reset"
   // (`ui.changes`): `admin/uci/{apply_rollback,apply_unchecked,confirm,revert}`.
   // Status codes follow the stock controller.
@@ -355,36 +383,41 @@
       return handleJsonRpcPayload(body);
     }
 
+    // `fs.exec_direct()`: the output of a command, as text or as a blob.
     if (cleanUrl.includes("/cgi-bin/cgi-exec")) {
-      let cmd = "";
-      if (body instanceof FormData || body instanceof URLSearchParams) {
-        cmd = String(body.get("command") || "").trim();
-      } else if (typeof body === "string") {
-        const sp = new URLSearchParams(body);
-        cmd = String(sp.get("command") || "").trim();
-      }
-      const parts = splitCommandLine(cmd);
+      const parts = splitCommandLine(formParam(body, "command").trim());
       const res = await postBridge({ type: "cgi.exec", command: parts[0] || "", args: parts.slice(1) });
+      if (!res.ok) {
+        return {
+          status: res.status || 500,
+          contentType: "text/plain; charset=utf-8",
+          text: String(res.error || ""),
+        };
+      }
+      const out = res.result || {};
+      let text = String(out.stdout || "");
+      if (formParam(body, "stderr") === "1" && out.stderr) text += String(out.stderr);
       return {
-        status: res.ok ? 200 : (res.status || 500),
-        contentType: "text/plain; charset=utf-8",
-        text: res.ok && res.result ? String(res.result.stdout || "") : String(res.error || ""),
+        status: 200,
+        contentType: out.stdout_b64 ? "application/octet-stream" : "text/plain; charset=utf-8",
+        text,
+        bytes: out.stdout_b64 ? bytesFromBase64(out.stdout_b64) : null,
       };
     }
 
+    // `fs.read_direct()`: the content of a file for the page. (A download
+    // into the browser is a form submission, see below.)
     if (cleanUrl.includes("/cgi-bin/cgi-download")) {
-      let path = "";
-      let filename = "";
-      if (body instanceof FormData || body instanceof URLSearchParams) {
-        path = String(body.get("path") || "");
-        filename = String(body.get("filename") || "");
-      } else if (typeof body === "string") {
-        const sp = new URLSearchParams(body);
-        path = sp.get("path") || "";
-        filename = sp.get("filename") || "";
+      const res = await postBridge({ type: "cgi.read", path: formParam(body, "path") });
+      if (!res.ok) {
+        return { status: res.status || 403, contentType: "text/plain", text: String(res.error || "") };
       }
-      const res = await postBridge({ type: "cgi.download", path, filename });
-      return { status: res.ok ? 200 : 403, contentType: "text/plain", text: "" };
+      return {
+        status: 200,
+        contentType: "application/octet-stream",
+        text: null,
+        bytes: new Uint8Array(res.buffer instanceof ArrayBuffer ? res.buffer : new ArrayBuffer(0)),
+      };
     }
 
     if (cleanUrl.includes("/cgi-bin/cgi-upload") && body instanceof FormData) {
@@ -439,6 +472,9 @@
             status: 0,
             statusText: "",
             responseText: "",
+            responseType: "",
+            bytes: null,
+            blob: null,
             contentType: "application/json",
             listeners: {},
           };
@@ -469,7 +505,30 @@
       get status() { return this.__lrs ? this.__lrs.status : super.status; }
       get statusText() { return this.__lrs ? this.__lrs.statusText : super.statusText; }
       get responseText() { return this.__lrs ? this.__lrs.responseText : super.responseText; }
-      get response() { return this.__lrs ? this.__lrs.responseText : super.response; }
+      get responseType() { return this.__lrs ? this.__lrs.responseType : super.responseType; }
+      set responseType(v) {
+        if (this.__lrs) this.__lrs.responseType = String(v || "");
+        else super.responseType = v;
+      }
+      get response() {
+        const st = this.__lrs;
+        if (!st) return super.response;
+        if (st.responseType === "" || st.responseType === "text") return st.responseText;
+        if (st.readyState !== 4) return null;
+        if (st.responseType === "json") {
+          try {
+            return JSON.parse(st.responseText);
+          } catch (_) {
+            return null;
+          }
+        }
+        const bytes = st.bytes || new TextEncoder().encode(st.responseText);
+        if (st.responseType === "arraybuffer") {
+          return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        }
+        if (!st.blob) st.blob = new Blob([bytes], { type: st.contentType });
+        return st.blob;
+      }
       get responseURL() { return this.__lrs ? this.__lrs.url : super.responseURL; }
       abort() {
         if (this.__lrs) {
@@ -488,7 +547,9 @@
             st.status = res.status;
             st.statusText = res.status === 200 ? "OK" : "Error";
             st.contentType = res.contentType || "application/json";
-            st.responseText = res.text || "";
+            st.bytes = res.bytes || null;
+            st.responseText =
+              res.text != null ? res.text : res.bytes ? new TextDecoder().decode(res.bytes) : "";
             st.readyState = 4;
             const ev = new Event("readystatechange");
             if (typeof this.onreadystatechange === "function") this.onreadystatechange(ev);
@@ -518,7 +579,7 @@
       if (isInterceptedUrl(url)) {
         const res = await handleBridgeHttp((init && init.method) || "POST", url, init && init.body);
         if (res) {
-          return new Response(res.text || "", {
+          return new Response(res.bytes || res.text || "", {
             status: res.status,
             headers: { "Content-Type": res.contentType || "application/json" },
           });

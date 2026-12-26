@@ -11,6 +11,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::sync::Semaphore;
 
 /// Longer than the broker's own request deadline (130 s), which in turn is
 /// longer than the longest command it runs (120 s).
@@ -18,6 +19,12 @@ const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(140);
 /// Maximum NDJSON response line accepted from the broker. The broker caps
 /// command output at 16 MiB; JSON escaping adds to that.
 const MAX_BROKER_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+
+/// Requests the gateway sends to the broker at the same time. The broker
+/// drops connections beyond its own limit (32), which would turn a burst of
+/// one page (several dozen parallel reads) into random failures; requests
+/// above this number wait for a free place instead.
+const MAX_CONCURRENT_BROKER_REQUESTS: usize = 24;
 
 #[derive(Debug, Error)]
 pub enum BrokerClientError {
@@ -45,18 +52,27 @@ pub trait BrokerClient: Send + Sync + std::fmt::Debug + 'static {
 #[derive(Debug, Clone)]
 pub struct UnixBrokerClient {
     socket_path: PathBuf,
+    /// Places for requests in flight; shared by every clone.
+    in_flight: Arc<Semaphore>,
 }
 
 impl UnixBrokerClient {
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
+            in_flight: Arc::new(Semaphore::new(MAX_CONCURRENT_BROKER_REQUESTS)),
         }
     }
 
     async fn exchange(&self, req: BrokerRequest) -> Result<BrokerResponse, BrokerClientError> {
         let mut line = serde_json::to_vec(&req)?;
         line.push(b'\n');
+
+        // Held until the answer is read. The wait counts against the
+        // caller's deadline. The semaphore is never closed.
+        let _place = self.in_flight.acquire().await.map_err(|_| {
+            BrokerClientError::Io(std::io::Error::other("broker client is shut down"))
+        })?;
 
         let mut stream = UnixStream::connect(&self.socket_path).await?;
         stream.write_all(&line).await?;

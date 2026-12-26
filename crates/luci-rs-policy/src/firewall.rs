@@ -273,6 +273,27 @@ impl CapabilityFirewall {
             }
         }
 
+        // 2d. A `cgi-io` function is a transport. What it reads, runs or
+        // writes is checked separately, as a `File` grant on the concrete path
+        // or command line, by every handler that uses it. Many packages
+        // declare only that file grant (`luci-app-chrony`: `chronyd -v`) or
+        // name a function cgi-io does not know (`luci-app-statistics`:
+        // `read`): stock LuCI merges the ACL groups of all packages into one
+        // session, so another package's `cgi-io` grant covers them there. An
+        // app that holds a file grant of the matching kind may therefore use
+        // the transport. `backup` names no file and stays explicit.
+        if let RpcCheck::CgiIo { op } = check {
+            let perm = match op.as_str() {
+                "exec" => Some(FilePerm::Exec),
+                "download" => Some(FilePerm::Read),
+                "upload" => Some(FilePerm::Write),
+                _ => None,
+            };
+            if perm.is_some_and(|perm| self.has_any_file_grant(app_id, perm)) {
+                return Decision::Allow;
+            }
+        }
+
         // 3. Check app's declared ACL groups from `/usr/share/rpcd/acl.d/*.json`.
         if self.matches_app_acls(app_id, check) {
             return Decision::Allow;
@@ -358,6 +379,21 @@ impl CapabilityFirewall {
             .iter()
             .filter_map(|name| self.acls.group(name))
             .any(|group| group_allows(group, check))
+    }
+
+    /// `true` when one of `app_id`'s ACL groups grants `perm` on any file
+    /// pattern (write grants count only from the `write` section).
+    fn has_any_file_grant(&self, app_id: &str, perm: FilePerm) -> bool {
+        let Some(group_names) = self.app_groups.get(app_id) else {
+            return false;
+        };
+        let holds = |scope: &ScopeGrants| scope.file.values().any(|perms| perms.contains(&perm));
+        group_names
+            .iter()
+            .filter_map(|name| self.acls.group(name))
+            .any(|group| {
+                holds(&group.write) || (!matches!(perm, FilePerm::Write) && holds(&group.read))
+            })
     }
 
     fn has_any_uci_write(&self, app_id: &str) -> bool {
@@ -628,12 +664,17 @@ fn scope_allows_file(scope: &ScopeGrants, raw_path: &str, perm: FilePerm) -> boo
     };
 
     if perm == FilePerm::Exec {
-        if !raw_path.starts_with('/') || raw_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return false;
-        }
-        // Reject path traversal in the executable path (first whitespace token).
-        let exe = raw_path.split_whitespace().next().unwrap_or("");
-        if canonical_clean_path(exe).as_deref() != Some(exe) {
+        // rpcd and cgi-io join the command and its arguments with single
+        // spaces, so the executable is everything up to the first space. It
+        // must be a clean absolute path without control characters.
+        // Arguments may hold any byte but NUL: they reach the program as an
+        // argument vector, never through a shell (rrdtool legends use tabs).
+        let exe = raw_path.split(' ').next().unwrap_or("");
+        if !exe.starts_with('/')
+            || exe.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || raw_path.contains('\0')
+            || canonical_clean_path(exe).as_deref() != Some(exe)
+        {
             return false;
         }
         // Like rpcd `file.exec` and cgi-io: an `exec` grant on the executable
@@ -762,6 +803,139 @@ mod tests {
                 }
             )
             .is_allowed());
+    }
+
+    /// Real packages: chrony declares only the command, statistics names a
+    /// cgi-io function that does not exist, wol declares no file at all.
+    fn transport_firewall() -> CapabilityFirewall {
+        let mut acls = AclSet::default();
+        let mut menu = MenuIndex::default();
+        for (app, acl) in [
+            (
+                "luci-app-chrony",
+                r#"{ "luci-app-chrony": { "read": {
+                    "file": { "/usr/sbin/chronyd -v": ["exec"] }, "uci": ["chrony"] } } }"#,
+            ),
+            (
+                "luci-app-statistics",
+                r#"{ "luci-app-statistics": { "read": {
+                    "cgi-io": ["read", "exec"],
+                    "file": { "/usr/share/luci/statistics/plugins/*.json": ["read"] } } } }"#,
+            ),
+            (
+                "luci-app-wol",
+                r#"{ "luci-app-wol": { "read": { "uci": ["luci-wol"] } } }"#,
+            ),
+        ] {
+            acls.merge_file(AclSet::parse_str(app, acl).expect("acl"));
+            let entry = format!(
+                r#"{{ "admin/services/{app}": {{ "title": "x",
+                    "action": {{ "type": "view", "path": "x" }},
+                    "depends": {{ "acl": ["{app}"] }} }} }}"#
+            );
+            for e in MenuIndex::parse_str(app, &entry).expect("menu") {
+                menu.insert(e);
+            }
+        }
+        CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing)
+    }
+
+    #[test]
+    fn cgi_io_transport_follows_the_file_grants_of_the_app() {
+        let fw = transport_firewall();
+        let cgi = |op: &str| RpcCheck::CgiIo { op: op.into() };
+        let file = |path: &str, perm| RpcCheck::File {
+            path: path.into(),
+            perm,
+        };
+
+        // chrony: `fs.exec_direct('/usr/sbin/chronyd', ['-v'])`.
+        assert!(fw.evaluate("luci-app-chrony", &cgi("exec")).is_allowed());
+        assert!(fw
+            .evaluate(
+                "luci-app-chrony",
+                &file("/usr/sbin/chronyd -v", FilePerm::Exec)
+            )
+            .is_allowed());
+        // The transport alone opens nothing: the command is still checked.
+        assert!(!fw
+            .evaluate(
+                "luci-app-chrony",
+                &file("/usr/sbin/chronyd -q", FilePerm::Exec)
+            )
+            .is_allowed());
+        assert!(!fw
+            .evaluate("luci-app-chrony", &file("/bin/sh", FilePerm::Exec))
+            .is_allowed());
+        // An exec grant does not open the other transports.
+        assert!(!fw
+            .evaluate("luci-app-chrony", &cgi("download"))
+            .is_allowed());
+        assert!(!fw.evaluate("luci-app-chrony", &cgi("backup")).is_allowed());
+
+        // statistics: `fs.read_direct()` of its plugin definitions.
+        assert!(fw
+            .evaluate("luci-app-statistics", &cgi("download"))
+            .is_allowed());
+        assert!(fw
+            .evaluate(
+                "luci-app-statistics",
+                &file(
+                    "/usr/share/luci/statistics/plugins/cpu.json",
+                    FilePerm::Read
+                )
+            )
+            .is_allowed());
+        assert!(!fw
+            .evaluate("luci-app-statistics", &file("/etc/shadow", FilePerm::Read))
+            .is_allowed());
+        assert!(!fw
+            .evaluate("luci-app-statistics", &cgi("backup"))
+            .is_allowed());
+
+        // Arguments may contain control characters (rrdtool legends use
+        // tabs); the executable may not.
+        let fw2 = {
+            let mut acls = AclSet::default();
+            acls.merge_file(
+                AclSet::parse_str(
+                    "luci-app-statistics",
+                    r#"{ "luci-app-statistics": { "read": { "file": {
+                        "/usr/bin/rrdtool graph - -a PNG -s *": ["exec"] } } } }"#,
+                )
+                .expect("acl"),
+            );
+            let mut menu = MenuIndex::default();
+            for e in MenuIndex::parse_str(
+                "luci-app-statistics",
+                r#"{ "admin/statistics": { "title": "x",
+                    "action": { "type": "view", "path": "x" },
+                    "depends": { "acl": ["luci-app-statistics"] } } }"#,
+            )
+            .expect("menu")
+            {
+                menu.insert(e);
+            }
+            CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing)
+        };
+        let exec = |line: &str| {
+            fw2.evaluate("luci-app-statistics", &file(line, FilePerm::Exec))
+                .is_allowed()
+        };
+        assert!(exec(
+            "/usr/bin/rrdtool graph - -a PNG -s NOW-2hour -t Load GPRINT:a:LAST:\tLast\\: %5.1lf%%\\l"
+        ));
+        assert!(!exec("/usr/bin/rrdtool fetch - -a PNG -s NOW"));
+        assert!(!exec("/usr/bin/rrdtool\tgraph - -a PNG -s NOW"));
+        assert!(!exec("/usr/bin/rrdtool\ngraph - -a PNG -s NOW"));
+        assert!(!exec("/usr/bin/../bin/rrdtool graph - -a PNG -s NOW"));
+        assert!(!exec("/usr/bin/rrdtool graph - -a PNG -s NOW\0x"));
+        assert!(!exec("rrdtool graph - -a PNG -s NOW"));
+
+        // An app without file grants gets no transport.
+        for op in ["exec", "download", "backup"] {
+            assert!(!fw.evaluate("luci-app-wol", &cgi(op)).is_allowed(), "{op}");
+        }
     }
 
     #[test]
