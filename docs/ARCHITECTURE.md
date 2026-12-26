@@ -16,13 +16,12 @@
 4. **Stay compact on embedded routers** (including `mt7621` / `mipsel_24kc` with 16–32 MB flash): `opt-level = "z"`, LTO, stripped static musl binaries, single-threaded Tokio runtime, low idle RAM (~5–10 MB).
 5. **Enable incremental migration to native modules** via a declarative JSON & Unix-socket Plugin SDK (`luci-rs-plugin-sdk`) with `replaces` route shadowing.
 
-### Empirical Foundation (OpenWrt 25.12 Ecosystem Scan)
+### Design Rationale (OpenWrt 25.12 Ecosystem)
 
-Before implementation, **130 real LuCI packages** were statically audited (details in [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)):
-- **15 / 15 (100%)** custom and forked `luci-app-*` packages are pure client-side JS `view` modules (`0` Lua, `0` `.ut`, `0` CGI scripts, `0` browser WebSockets).
-- **104 / 107 (97.2%)** official `openwrt-25.12` `luci-app-*` packages are pure JS `view` modules (only `luci-app-openvpn` uses Lua CBI; only `luci-app-commands` and `luci-app-bmx7` use `.ut` templates).
-- **31 packages** (3 custom, 24 official `luci-app-*`, 4 `luci-mod-*`) write to `innerHTML` — directly justifying the `null`-origin sandbox iframe and Per-App Capability Firewall.
-- All backends operate over standard `ubusd` (`rpcd-mod-ucode`, `rpcd-mod-file`, `rpcd-mod-rc`, native Rust daemons), and all `cgi-io` usage reduces to exactly 4 operations: `cgi-upload`, `cgi-download`, `cgi-exec`, and `cgi-backup`.
+The architecture is shaped by how modern OpenWrt 25.12 LuCI applications work in practice (see [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md)):
+- Nearly all OpenWrt 25.12 `luci-app-*` packages are pure client-side JS `view` modules backed by `ubusd` (`rpcd-mod-ucode`, `rpcd-mod-file`, `rpcd-mod-rc`, or native daemons). The rare non-JS exceptions (`luci-app-openvpn` Lua CBI, `luci-app-commands` `.ut` dashboard) are covered by built-in native replacements.
+- Many third-party and official LuCI views write directly to `innerHTML`, which justifies running each app inside a `null`-origin sandbox iframe behind a Per-App Capability Firewall.
+- Legacy `cgi-io` usage across the ecosystem reduces to four operations: `cgi-upload`, `cgi-download`, `cgi-exec`, and `cgi-backup`.
 
 ---
 

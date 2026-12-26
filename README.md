@@ -4,7 +4,7 @@ A modern, compact, privilege-separated Rust WebUI engine, sandbox runtime, and `
 
 ## Key Goals
 
-- **Drop-in `luci-app-*` compatibility:** Runs unmodified OpenWrt 25.12 JavaScript LuCI apps (`menu.d`, `acl.d`, `view/**/*.js`, `.lmo`, `rpcd-mod-ucode`, `status/include/*.js`) — verified against **15/15 (100%)** custom/forked packages and **104/107 (97.2%)** official `openwrt-25.12` `luci-app-*` packages (plus built-in native replacements for `luci-app-commands` and `luci-app-openvpn`), without `uhttpd`, `uhttpd-mod-ubus`, or `cgi-io`.
+- **Drop-in `luci-app-*` compatibility:** Runs unmodified OpenWrt 25.12 JavaScript LuCI apps (`menu.d`, `acl.d`, `view/**/*.js`, `.lmo`, `rpcd-mod-ucode`, `status/include/*.js`), plus built-in native replacements for `luci-app-commands` and `luci-app-openvpn`, without requiring `uhttpd`, `uhttpd-mod-ubus`, or `cgi-io`.
 - **Security by construction:**
   - Two-process privilege separation: unprivileged `luci-rs` gateway (HTTPS/HTTP2/WS, `#![forbid(unsafe_code)]`, `procd` `ujail`, **zero access to `ubusd`**) ↔ privileged `luci-rs-broker` (`root:root`, `SO_PEERCRED`).
   - Real `rpcd` session IDs (`ubus_rpc_session`) **never leave `luci-rs-broker`** and are never exposed to the browser or web gateway memory.
@@ -17,7 +17,7 @@ A modern, compact, privilege-separated Rust WebUI engine, sandbox runtime, and `
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — full architecture, privilege-separation boundary, Capability Firewall, zero-eval JS runtime, theming system, native Plugin SDK, and packaging design.
-- [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — empirical compatibility matrix from static scanning of **15 custom/forked**, **33 targeted official**, and all **107 official `luci-app-*` + 8 `luci-mod-*`** packages on `openwrt-25.12`.
+- [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — compatibility tiers, required `luci-base` JS SDK surface, and package notes for OpenWrt 25.12.
 - [docs/AUDIT_BRIEF.md](docs/AUDIT_BRIEF.md) — independent external security & architecture audit brief.
 - [docker/README.md](docker/README.md) — unprivileged OpenWrt 25.12 container lab instructions.
 

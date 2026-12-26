@@ -48,6 +48,7 @@ jobs:
           python3 -c 'import glob, json; [json.load(open(p)) for p in glob.glob("examples/plugins/*.json")]'
       - name: Cross-check musl targets (ring + pure-Rust rustcrypto for MIPS/ARM64/RISC-V)
         run: |
-          cargo check --workspace --target x86_64-unknown-linux-musl
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo check --workspace --target x86_64-unknown-linux-musl
           cargo check -p luci-rs-gateway --no-default-features --features tls-rustcrypto --target aarch64-unknown-linux-musl
           cargo check -p luci-rs-gateway --no-default-features --features tls-rustcrypto --target riscv64gc-unknown-linux-musl
