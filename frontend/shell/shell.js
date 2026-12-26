@@ -86,7 +86,14 @@
     },
     activeAppId: null,
     activeRoute: null,
+    // Sandbox channel: the nonce handed to the iframe document and the app
+    // identity that document was opened for. Both are set together when a
+    // sandbox document is mounted and cleared when it is unloaded, so a
+    // document can never speak for another app.
     channelNonce: null,
+    channelAppId: null,
+    // route -> { node, trail: [ancestor nodes..., node] }
+    routeIndex: new Map(),
     serverMode: {
       coexist: true,
       httpsPort: 8443,
@@ -212,24 +219,38 @@
     $("app-shell").classList.remove("hidden");
   }
 
+  function isPage(node) {
+    return Boolean(
+      node && node.title && node.action && (node.action.type === "view" || node.action.type === "native")
+    );
+  }
+
   function flattenNav(nodes, trail = []) {
     for (const n of nodes) {
-      const nextTrail = [...trail, n.title || n.segment];
-      if (n.title && n.action && (n.action.type === "view" || n.action.type === "native")) {
+      const nodeTrail = [...trail, n];
+      state.routeIndex.set(n.route, { node: n, trail: nodeTrail });
+      if (isPage(n)) {
         state.flatRoutes.push({
           route: n.route,
           appId: n.app_id,
           title: n.title,
-          trail: nextTrail.join(" / "),
+          trail: nodeTrail.map((t) => t.title || t.segment).join(" / "),
           action: n.action,
         });
       }
       if (n.children && n.children.length) {
-        flattenNav(n.children, nextTrail);
+        flattenNav(n.children, nodeTrail);
       }
     }
   }
 
+  // Children the menu lists: titled entries that lead to a page.
+  function menuChildren(node) {
+    return ((node && node.children) || []).filter((c) => c.title && c.target);
+  }
+
+  // The sidebar lists sections and their direct entries, as the stock LuCI
+  // menu does. Deeper levels are tabs of the opened page (`renderRouteTabs`).
   function renderNavTree() {
     const container = $("nav-tree");
     container.textContent = "";
@@ -247,15 +268,8 @@
 
     for (const section of state.navTree) {
       if (!section.title) continue;
-      const leaves = [];
-      const collect = (node) => {
-        if (node.title && node.action && (node.action.type === "view" || node.action.type === "native")) {
-          leaves.push(node);
-        }
-        if (node.children) node.children.forEach(collect);
-      };
-      collect(section);
-      if (!leaves.length) continue;
+      const items = menuChildren(section);
+      if (!items.length) continue;
 
       const list = el("div", { class: "nav-children" });
       const iconKey = String(section.segment || section.title || "").toLowerCase();
@@ -277,31 +291,103 @@
           makeSvgIcon("chevron", "nav-chevron"),
         ]
       );
-      for (const leaf of leaves) {
-        const item = el(
-          "button",
-          {
-            type: "button",
-            class: "nav-item" + (state.activeRoute === leaf.route ? " active" : ""),
-            "data-route": leaf.route,
-            onclick: () => {
-              $("sidebar").classList.remove("open");
-              openRoute(leaf.route);
+      for (const item of items) {
+        list.appendChild(
+          el(
+            "button",
+            {
+              type: "button",
+              class: "nav-item",
+              "data-route": item.route,
+              "data-target": item.target,
+              onclick: () => {
+                $("sidebar").classList.remove("open");
+                openRoute(item.target);
+              },
             },
-          },
-          leaf.title || leaf.segment
+            item.title
+          )
         );
-        list.appendChild(item);
       }
       container.appendChild(el("div", { class: "nav-section" }, [header, list]));
     }
+    highlightActiveNav();
+  }
+
+  function routeWithin(route, base) {
+    return route === base || route.startsWith(base + "/");
   }
 
   function highlightActiveNav() {
-    document.querySelectorAll(".nav-item").forEach((item) => {
-      const r = item.dataset.route || "overview";
-      item.classList.toggle("active", r === state.activeRoute);
-    });
+    const active = state.activeRoute || "overview";
+    const items = Array.from(document.querySelectorAll(".nav-item"));
+    // Prefer the entry the page lives under; an alias entry pointing at a page
+    // elsewhere in the tree is marked only when no entry contains the page.
+    let hit = items.find((i) => (i.dataset.route || "overview") === active);
+    if (!hit) hit = items.find((i) => i.dataset.route && routeWithin(active, i.dataset.route));
+    if (!hit) hit = items.find((i) => i.dataset.target === active);
+    items.forEach((item) => item.classList.toggle("active", item === hit));
+  }
+
+  // Tabs for the menu levels below a sidebar entry (admin/<section>/<entry>/...),
+  // one row per level, like the tab menu of the stock themes.
+  function renderRouteTabs(route) {
+    const box = $("route-tabs");
+    box.textContent = "";
+    const segs = String(route || "").split("/");
+    let rows = 0;
+    if (segs.length >= 3) {
+      let node = (state.routeIndex.get(segs.slice(0, 3).join("/")) || {}).node;
+      for (let depth = 3; node && rows < 3; depth++) {
+        const tabs = menuChildren(node);
+        if (!tabs.length) break;
+        const row = el("div", { class: "route-tab-row", role: "tablist" });
+        let activeTab = null;
+        for (const tab of tabs) {
+          const isActive = routeWithin(route, tab.route) || (!activeTab && tab.target === route);
+          if (isActive && !activeTab) activeTab = tab;
+          row.appendChild(
+            el(
+              "button",
+              {
+                type: "button",
+                role: "tab",
+                class: "route-tab" + (activeTab === tab ? " active" : ""),
+                "aria-selected": activeTab === tab ? "true" : "false",
+                onclick: () => openRoute(tab.target),
+              },
+              tab.title
+            )
+          );
+        }
+        box.appendChild(row);
+        rows++;
+        node = activeTab;
+      }
+    }
+    box.classList.toggle("hidden", rows === 0);
+  }
+
+  // Loads a sandbox document for `appId` and binds the message channel to it.
+  function mountSandbox(appId, params) {
+    const frame = $("sandbox-frame");
+    state.channelNonce = randomNonce();
+    state.channelAppId = appId;
+    params.set("nonce", state.channelNonce);
+    $("overview-host").classList.add("hidden");
+    frame.classList.remove("hidden");
+    frame.src = `/sandbox/app/${encodeURIComponent(appId)}?${params.toString()}`;
+  }
+
+  // Unloads the sandbox document and closes its channel. Every view that is
+  // not a sandbox page calls this: a merely hidden iframe would keep running
+  // and keep a valid channel.
+  function unmountSandbox() {
+    const frame = $("sandbox-frame");
+    state.channelNonce = null;
+    state.channelAppId = null;
+    frame.classList.add("hidden");
+    if (frame.getAttribute("src") !== "about:blank") frame.src = "about:blank";
   }
 
   // -------------------------------------------------------------------------
@@ -312,26 +398,27 @@
     state.activeAppId = "luci-mod-status-index";
     showPolicyBanner(null);
     renderBreadcrumb(["Dashboard", "Overview"]);
+    renderRouteTabs(null);
+    if (window.location.hash && window.location.hash !== "#/") {
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
     highlightActiveNav();
 
     if (state.statusCards.length > 0) {
       // Mount real OpenWrt `status/include/*.js` cards (10_system.js, 40_dhcp.js, etc.) in sandbox!
-      $("overview-host").classList.add("hidden");
-      state.channelNonce = randomNonce();
-      const frame = $("sandbox-frame");
-      frame.classList.remove("hidden");
-      const params = new URLSearchParams({
-        route: "admin/status/overview",
-        view: "__overview__",
-        cards: state.statusCards.join(","),
-        nonce: state.channelNonce,
-        lang: state.lang,
-      });
-      frame.src = `/sandbox/app/luci-mod-status-index?${params.toString()}`;
+      mountSandbox(
+        "luci-mod-status-index",
+        new URLSearchParams({
+          route: "admin/status/overview",
+          view: "__overview__",
+          cards: state.statusCards.join(","),
+          lang: state.lang,
+        })
+      );
       return;
     }
 
-    $("sandbox-frame").classList.add("hidden");
+    unmountSandbox();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
@@ -351,7 +438,7 @@
   // Native Module 2: Custom Commands Dashboard (`replaces` legacy commands.ut)
   // -------------------------------------------------------------------------
   async function openNativeCommands() {
-    $("sandbox-frame").classList.add("hidden");
+    unmountSandbox();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
@@ -431,7 +518,7 @@
   // Native Module 3: OpenVPN Manager (`replaces` Lua CBI luci-app-openvpn)
   // -------------------------------------------------------------------------
   async function openNativeOpenVpn() {
-    $("sandbox-frame").classList.add("hidden");
+    unmountSandbox();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
@@ -615,7 +702,7 @@
   // Native Module 4: Declarative Native Plugin Renderer (`luci-rs-plugin-sdk`)
   // -------------------------------------------------------------------------
   async function openDeclarativePlugin(pluginId) {
-    $("sandbox-frame").classList.add("hidden");
+    unmountSandbox();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
@@ -750,8 +837,19 @@
     }
   }
 
+  // Resolves a menu route to the page behind it (`firstchild` / `alias`
+  // entries carry the resolved `target`).
+  function resolveRouteEntry(route) {
+    const clean = String(route || "").replace(/^\/+|\/+$/g, "");
+    const find = (r) => state.flatRoutes.find((e) => e.route === r);
+    const direct = find(clean);
+    if (direct) return direct;
+    const indexed = state.routeIndex.get(clean);
+    return indexed && indexed.node.target ? find(indexed.node.target) : undefined;
+  }
+
   function openRoute(route, highlightTerm) {
-    const entry = state.flatRoutes.find((r) => r.route === route);
+    const entry = resolveRouteEntry(route);
     if (!entry) {
       openOverview();
       return;
@@ -760,7 +858,10 @@
     state.activeAppId = entry.appId;
     showPolicyBanner(null);
     renderBreadcrumb(entry.trail);
-    window.location.hash = `#/${entry.route}`;
+    renderRouteTabs(entry.route);
+    if (window.location.hash !== `#/${entry.route}`) {
+      window.location.hash = `#/${entry.route}`;
+    }
     highlightActiveNav();
 
     // Dispatch built-in native replacements (`replaces` for commands.ut, openvpn.lua, and declarative SDK plugins)
@@ -779,18 +880,13 @@
       }
     }
 
-    state.channelNonce = randomNonce();
-    $("overview-host").classList.add("hidden");
-    const frame = $("sandbox-frame");
-    frame.classList.remove("hidden");
     const params = new URLSearchParams({
       route: entry.route,
       view: (entry.action && entry.action.path) || "",
-      nonce: state.channelNonce,
       lang: state.lang,
     });
     if (highlightTerm) params.set("highlight", highlightTerm);
-    frame.src = `/sandbox/app/${encodeURIComponent(entry.appId)}?${params.toString()}`;
+    mountSandbox(entry.appId, params);
   }
 
   // Out-of-iframe confirmation modal for HTTP 428 `requires_confirm`
@@ -1026,9 +1122,12 @@
     const frame = $("sandbox-frame");
     if (!frame || ev.source !== frame.contentWindow) return;
     const msg = ev.data;
-    if (!msg || typeof msg !== "object" || msg.nonce !== state.channelNonce) return;
+    if (!msg || typeof msg !== "object") return;
+    if (!state.channelNonce || !state.channelAppId || msg.nonce !== state.channelNonce) return;
 
-    const appId = state.activeAppId;
+    // The identity the sandbox document was mounted with. It never follows
+    // later navigation: opening another view unloads the document first.
+    const appId = state.channelAppId;
     const reply = (payload) => {
       if (frame.contentWindow) {
         frame.contentWindow.postMessage(
@@ -1441,6 +1540,7 @@
       const data = boot.json.result;
       state.navTree = data.menu || [];
       state.flatRoutes = [];
+      state.routeIndex = new Map();
       flattenNav(state.navTree);
       state.statusCards = data.status_cards || [];
       state.lang = data.lang || "en";
@@ -1472,12 +1572,23 @@
     refreshServerMode();
 
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
-    if (hashRoute && state.flatRoutes.some((r) => r.route === hashRoute)) {
+    if (hashRoute && resolveRouteEntry(hashRoute)) {
       openRoute(hashRoute);
     } else {
       openOverview();
     }
   }
+
+  // Back / forward buttons and hand-edited links.
+  window.addEventListener("hashchange", () => {
+    if (!state.csrf) return;
+    const hashRoute = window.location.hash.replace(/^#\/?/, "");
+    if (!hashRoute) {
+      if (state.activeRoute !== "overview") openOverview();
+    } else if (hashRoute !== state.activeRoute) {
+      openRoute(hashRoute);
+    }
+  });
 
   // Event wiring
   $("login-form").addEventListener("submit", async (e) => {
@@ -1504,7 +1615,7 @@
   $("logout-btn").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST" });
     state.csrf = null;
-    $("sandbox-frame").src = "about:blank";
+    unmountSandbox();
     showLogin(null);
   });
 
