@@ -1448,43 +1448,143 @@ async fn api_app_upload<B: BrokerClient>(
         return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
     };
 
+    // Everything that can fail while the body is being received goes through
+    // `receive_upload`; one place below then either commits the complete file
+    // or aborts the staged upload. A broken or malformed body is never committed.
+    let mut upload_id: Option<String> = None;
+    let received = receive_upload(
+        &state,
+        &app_id,
+        &cookie,
+        &csrf,
+        &mut multipart,
+        &mut upload_id,
+    )
+    .await;
+
+    let failure = match (received, upload_id.clone()) {
+        (Ok(()), Some(uid)) => {
+            return match state
+                .broker
+                .send(BrokerRequest::UploadFinish {
+                    cookie,
+                    upload_id: uid,
+                })
+                .await
+            {
+                Ok(r) => broker_json_response(r),
+                Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+            };
+        }
+        (Ok(()), None) => api_error(StatusCode::BAD_REQUEST, "no `filedata` field received"),
+        (Err(resp), _) => resp,
+    };
+    if let Some(uid) = upload_id {
+        let _ = state
+            .broker
+            .send(BrokerRequest::UploadAbort {
+                cookie,
+                upload_id: uid,
+            })
+            .await;
+    }
+    failure
+}
+
+/// Largest accepted text field (`filename`, `mode`, `confirm_id`) of an upload form.
+const MAX_UPLOAD_TEXT_FIELD_BYTES: usize = 4096;
+
+/// Maps a multipart/body failure to a client error response.
+fn multipart_error(e: &axum::extract::multipart::MultipartError) -> Response {
+    let status = e.status();
+    let status = if status.is_client_error() {
+        status
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    api_error(status, format!("upload body rejected: {}", e.body_text()))
+}
+
+async fn read_upload_text_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+) -> Result<String, Response> {
+    let mut data: Vec<u8> = Vec::new();
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                if data.len() + chunk.len() > MAX_UPLOAD_TEXT_FIELD_BYTES {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "upload form field is too long",
+                    ));
+                }
+                data.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => return Err(multipart_error(&e)),
+        }
+    }
+    String::from_utf8(data)
+        .map(|t| t.trim().to_owned())
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "upload form field is not UTF-8"))
+}
+
+/// Receives the multipart body of an upload and streams the single file part
+/// to the broker. `upload_id` is set as soon as the broker has staged a file,
+/// so the caller can abort it whenever this returns an error.
+async fn receive_upload<B: BrokerClient>(
+    state: &AppState<B>,
+    app_id: &str,
+    cookie: &str,
+    csrf: &str,
+    multipart: &mut Multipart,
+    upload_id: &mut Option<String>,
+) -> Result<(), Response> {
     let mut dest_path: Option<String> = None;
     let mut mode: Option<u32> = None;
     let mut confirm_id: Option<String> = None;
-    let mut upload_id: Option<String> = None;
 
-    while let Ok(Some(mut field)) = multipart.next_field().await {
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(multipart_error(&e)),
+        };
         let name = field.name().unwrap_or("").to_owned();
         match name.as_str() {
-            "filename" | "path" => {
-                if let Ok(txt) = field.text().await {
-                    dest_path = Some(txt.trim().to_owned());
+            "filename" | "path" | "chmod" | "mode" | "confirm_id" => {
+                if upload_id.is_some() {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "upload form fields must precede `filedata`",
+                    ));
                 }
-            }
-            "chmod" | "mode" => {
-                if let Ok(txt) = field.text().await {
-                    let t = txt.trim();
-                    mode = u32::from_str_radix(t.trim_start_matches("0o"), 8).ok();
-                }
-            }
-            "confirm_id" => {
-                if let Ok(txt) = field.text().await {
-                    confirm_id = Some(txt.trim().to_owned());
+                let txt = read_upload_text_field(&mut field).await?;
+                match name.as_str() {
+                    "filename" | "path" => dest_path = Some(txt),
+                    "confirm_id" => confirm_id = Some(txt),
+                    _ => mode = u32::from_str_radix(txt.trim_start_matches("0o"), 8).ok(),
                 }
             }
             "filedata" | "file" => {
+                if upload_id.is_some() {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "exactly one `filedata` part is allowed",
+                    ));
+                }
                 let Some(dest) = dest_path.clone() else {
-                    return api_error(
+                    return Err(api_error(
                         StatusCode::BAD_REQUEST,
                         "multipart form must provide `filename`/`path` before `filedata`",
-                    );
+                    ));
                 };
                 let begin = match state
                     .broker
                     .send(BrokerRequest::UploadBegin {
-                        cookie: cookie.clone(),
-                        csrf: csrf.clone(),
-                        app_id: app_id.clone(),
+                        cookie: cookie.to_owned(),
+                        csrf: csrf.to_owned(),
+                        app_id: app_id.to_owned(),
                         dest_path: dest,
                         mode,
                         confirm_id: confirm_id.clone(),
@@ -1492,10 +1592,10 @@ async fn api_app_upload<B: BrokerClient>(
                     .await
                 {
                     Ok(r) => r,
-                    Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+                    Err(e) => return Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())),
                 };
                 if !begin.ok {
-                    return broker_json_response(begin);
+                    return Err(broker_json_response(begin));
                 }
                 let Some(uid) = begin
                     .result
@@ -1504,13 +1604,19 @@ async fn api_app_upload<B: BrokerClient>(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                 else {
-                    return api_error(StatusCode::BAD_GATEWAY, "missing upload_id");
+                    return Err(api_error(StatusCode::BAD_GATEWAY, "missing upload_id"));
                 };
-                upload_id = Some(uid.clone());
+                *upload_id = Some(uid.clone());
 
                 // Stream chunks directly to broker without buffering the full file in RAM.
                 let mut buf = Vec::with_capacity(UPLOAD_CHUNK_BYTES);
-                while let Ok(Some(chunk)) = field.chunk().await {
+                loop {
+                    let chunk = match field.chunk().await {
+                        Ok(Some(chunk)) => chunk,
+                        Ok(None) => break,
+                        // The client went away or sent a malformed body mid-file.
+                        Err(e) => return Err(multipart_error(&e)),
+                    };
                     let mut slice = chunk.as_ref();
                     while !slice.is_empty() {
                         let room = UPLOAD_CHUNK_BYTES - buf.len();
@@ -1518,92 +1624,38 @@ async fn api_app_upload<B: BrokerClient>(
                         buf.extend_from_slice(&slice[..take]);
                         slice = &slice[take..];
                         if buf.len() == UPLOAD_CHUNK_BYTES {
-                            let res = state
-                                .broker
-                                .send(BrokerRequest::UploadChunk {
-                                    cookie: cookie.clone(),
-                                    upload_id: uid.clone(),
-                                    data_b64: BASE64.encode(&buf),
-                                })
-                                .await;
+                            send_upload_chunk(state, cookie, &uid, &buf).await?;
                             buf.clear();
-                            match res {
-                                Ok(r) if r.ok => {}
-                                Ok(r) => {
-                                    let _ = state
-                                        .broker
-                                        .send(BrokerRequest::UploadAbort {
-                                            cookie,
-                                            upload_id: uid,
-                                        })
-                                        .await;
-                                    return broker_json_response(r);
-                                }
-                                Err(e) => {
-                                    let _ = state
-                                        .broker
-                                        .send(BrokerRequest::UploadAbort {
-                                            cookie,
-                                            upload_id: uid,
-                                        })
-                                        .await;
-                                    return api_error(StatusCode::BAD_GATEWAY, e.to_string());
-                                }
-                            }
                         }
                     }
                 }
                 if !buf.is_empty() {
-                    match state
-                        .broker
-                        .send(BrokerRequest::UploadChunk {
-                            cookie: cookie.clone(),
-                            upload_id: uid.clone(),
-                            data_b64: BASE64.encode(&buf),
-                        })
-                        .await
-                    {
-                        Ok(r) if r.ok => {}
-                        Ok(r) => {
-                            let _ = state
-                                .broker
-                                .send(BrokerRequest::UploadAbort {
-                                    cookie,
-                                    upload_id: uid,
-                                })
-                                .await;
-                            return broker_json_response(r);
-                        }
-                        Err(e) => {
-                            let _ = state
-                                .broker
-                                .send(BrokerRequest::UploadAbort {
-                                    cookie,
-                                    upload_id: uid,
-                                })
-                                .await;
-                            return api_error(StatusCode::BAD_GATEWAY, e.to_string());
-                        }
-                    }
+                    send_upload_chunk(state, cookie, &uid, &buf).await?;
                 }
             }
             _ => {}
         }
     }
+}
 
-    let Some(uid) = upload_id else {
-        return api_error(StatusCode::BAD_REQUEST, "no `filedata` field received");
-    };
+async fn send_upload_chunk<B: BrokerClient>(
+    state: &AppState<B>,
+    cookie: &str,
+    upload_id: &str,
+    data: &[u8],
+) -> Result<(), Response> {
     match state
         .broker
-        .send(BrokerRequest::UploadFinish {
-            cookie,
-            upload_id: uid,
+        .send(BrokerRequest::UploadChunk {
+            cookie: cookie.to_owned(),
+            upload_id: upload_id.to_owned(),
+            data_b64: BASE64.encode(data),
         })
         .await
     {
-        Ok(r) => broker_json_response(r),
-        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+        Ok(r) if r.ok => Ok(()),
+        Ok(r) => Err(broker_json_response(r)),
+        Err(e) => Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())),
     }
 }
 

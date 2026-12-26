@@ -290,9 +290,13 @@ pub fn create_staging_file(
     Ok(path)
 }
 
-/// Commits a staged file to `dest_path`, stripping SUID/SGID/exec bits (`mode & 0o666`),
-/// rejecting symlinks at `dest_path`, and handling cross-filesystem moves safely
-/// (e.g. `/var/run` tmpfs -> `/etc` overlayfs).
+/// Commits a staged file to `dest_path`, stripping SUID/SGID/exec bits (`mode & 0o666`)
+/// and rejecting symlinks, FIFOs and devices at `dest_path`.
+///
+/// The destination is always replaced atomically by a `rename()`: it holds
+/// either the previous content or the complete new content, never a partial
+/// file. Across file systems (e.g. `/var/run` tmpfs -> `/etc` overlayfs) the
+/// data is first copied into a new temporary file next to the destination.
 pub fn commit_staged_file(
     staged_path: &Path,
     dest_path: &Path,
@@ -309,29 +313,89 @@ pub fn commit_staged_file(
         }
     }
 
-    // Try fast atomic rename on same filesystem first.
-    if fs::rename(staged_path, dest_path).is_ok() {
-        let _ = fs::set_permissions(dest_path, fs::Permissions::from_mode(safe_mode));
-        return Ok(size);
-    }
+    // Final mode goes onto the staged inode through its descriptor before the
+    // name changes, so the destination never appears with another mode.
+    src.set_permissions(fs::Permissions::from_mode(safe_mode))?;
 
-    // Cross-filesystem fallback: open dest strictly with O_NOFOLLOW and copy.
-    let mut dst = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(safe_mode)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dest_path)?;
-    let dst_meta = dst.metadata()?;
-    if !dst_meta.file_type().is_file() {
-        return Err(SafeFsError::NotRegularFile);
+    match fs::rename(staged_path, dest_path) {
+        Ok(()) => {
+            sync_parent_dir(dest_path);
+            Ok(size)
+        }
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            copy_into_place(&mut src, dest_path, safe_mode)?;
+            let _ = fs::remove_file(staged_path);
+            Ok(size)
+        }
+        Err(e) => Err(e.into()),
     }
-    io::copy(&mut src, &mut dst)?;
-    dst.sync_data()?;
-    let _ = fs::set_permissions(dest_path, fs::Permissions::from_mode(safe_mode));
-    let _ = fs::remove_file(staged_path);
-    Ok(size)
+}
+
+/// Copies `src` into a new temporary file in the directory of `dest_path` and
+/// renames it over `dest_path`. The temporary file is created exclusively
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW`) with mode `0600`; the final mode is set on
+/// its descriptor after the copy. On any failure the temporary file is removed
+/// and `dest_path` is left untouched.
+pub fn copy_into_place(
+    src: &mut File,
+    dest_path: &Path,
+    safe_mode: u32,
+) -> Result<(), SafeFsError> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid destination path");
+    let dir = dest_path.parent().ok_or_else(invalid)?;
+    let name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(invalid)?;
+
+    let mut created: Option<(std::path::PathBuf, File)> = None;
+    for _ in 0..4 {
+        let mut suffix = crate::session::random_hex_256()?;
+        suffix.truncate(16);
+        let tmp_path = dir.join(format!(".{name}.{suffix}.luci-rs-tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                created = Some((tmp_path, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let Some((tmp_path, mut dst)) = created else {
+        return Err(
+            io::Error::new(io::ErrorKind::AlreadyExists, "temporary name collision").into(),
+        );
+    };
+
+    let result = (|| -> io::Result<()> {
+        src.seek(SeekFrom::Start(0))?;
+        io::copy(src, &mut dst)?;
+        dst.set_permissions(fs::Permissions::from_mode(safe_mode & 0o666))?;
+        dst.sync_all()?;
+        fs::rename(&tmp_path, dest_path)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    sync_parent_dir(dest_path);
+    Ok(())
+}
+
+/// Best-effort `fsync` of the directory that holds `path`, making a rename durable.
+fn sync_parent_dir(path: &Path) {
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -416,5 +480,129 @@ mod tests {
         )
         .await;
         assert!(matches!(res, Err(SafeFsError::Timeout)));
+    }
+
+    fn commit_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("luci-rs-commit-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("staging")).expect("mkdir");
+        fs::create_dir_all(dir.join("dest")).expect("mkdir");
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn commit_replaces_atomically_and_strips_unsafe_mode_bits() {
+        let dir = commit_dir("rename");
+        let staged = create_staging_file(&dir.join("staging"), "up.part").expect("stage");
+        fs::write(&staged, b"new content").expect("write");
+        let dest = dir.join("dest/file.conf");
+        fs::write(&dest, b"old").expect("old");
+
+        let size = commit_staged_file(&staged, &dest, Some(0o4755)).expect("commit");
+        assert_eq!(size, 11);
+        assert_eq!(fs::read(&dest).expect("read"), b"new content");
+        assert_eq!(
+            fs::metadata(&dest).expect("meta").permissions().mode() & 0o7777,
+            0o644
+        );
+        assert!(!staged.exists());
+        assert_eq!(names(&dir.join("dest")), vec!["file.conf"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_refuses_symlink_destination_and_keeps_target() {
+        let dir = commit_dir("symlink");
+        let staged = create_staging_file(&dir.join("staging"), "up.part").expect("stage");
+        fs::write(&staged, b"evil").expect("write");
+        let target = dir.join("dest/target");
+        fs::write(&target, b"keep").expect("target");
+        let link = dir.join("dest/link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+
+        assert!(matches!(
+            commit_staged_file(&staged, &link, None),
+            Err(SafeFsError::NotRegularFile)
+        ));
+        assert_eq!(fs::read(&target).expect("read"), b"keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_into_place_never_truncates_the_destination_in_place() {
+        let dir = commit_dir("copy");
+        let staged = create_staging_file(&dir.join("staging"), "up.part").expect("stage");
+        fs::write(&staged, b"complete new content").expect("write");
+        let dest = dir.join("dest/file.conf");
+        fs::write(&dest, b"old").expect("old");
+        let old_ino = fs::metadata(&dest).expect("meta").ino();
+
+        let mut src = open_regular_nofollow(&staged, None).expect("open");
+        copy_into_place(&mut src, &dest, 0o644).expect("copy");
+        assert_eq!(fs::read(&dest).expect("read"), b"complete new content");
+        // A new inode took the name: the old file was replaced, not rewritten.
+        assert_ne!(fs::metadata(&dest).expect("meta").ino(), old_ino);
+        assert_eq!(
+            fs::metadata(&dest).expect("meta").permissions().mode() & 0o7777,
+            0o644
+        );
+        assert_eq!(names(&dir.join("dest")), vec!["file.conf"]);
+
+        // A failing copy leaves the previous content and no temporary file.
+        let ro = dir.join("readonly");
+        fs::create_dir_all(&ro).expect("mkdir");
+        let ro_dest = ro.join("file.conf");
+        fs::write(&ro_dest, b"previous").expect("old");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).expect("chmod");
+        let failed = copy_into_place(&mut src, &ro_dest, 0o644);
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).expect("chmod");
+        // Root ignores directory permissions; the assertion applies to other users.
+        if failed.is_err() {
+            assert_eq!(fs::read(&ro_dest).expect("read"), b"previous");
+        }
+        assert_eq!(names(&ro), vec!["file.conf"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_across_file_systems_goes_through_a_temporary_file() {
+        // Needs two file systems; `/dev/shm` is a tmpfs on Linux hosts.
+        let shm = Path::new("/dev/shm");
+        let base = std::env::temp_dir();
+        let (Ok(a), Ok(b)) = (fs::metadata(shm), fs::metadata(&base)) else {
+            return;
+        };
+        if a.dev() == b.dev() {
+            return;
+        }
+        let dir = commit_dir("xdev");
+        let staging = shm.join(format!("luci-rs-commit-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&staging);
+        let staged = create_staging_file(&staging, "up.part").expect("stage");
+        fs::write(&staged, b"across devices").expect("write");
+        let dest = dir.join("dest/file.conf");
+        fs::write(&dest, b"old").expect("old");
+
+        let size = commit_staged_file(&staged, &dest, Some(0o640)).expect("commit");
+        assert_eq!(size, 14);
+        assert_eq!(fs::read(&dest).expect("read"), b"across devices");
+        assert_eq!(
+            fs::metadata(&dest).expect("meta").permissions().mode() & 0o7777,
+            0o640
+        );
+        assert!(!staged.exists());
+        assert_eq!(names(&dir.join("dest")), vec!["file.conf"]);
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

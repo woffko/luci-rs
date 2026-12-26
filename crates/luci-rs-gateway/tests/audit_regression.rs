@@ -385,3 +385,144 @@ async fn med03_origin_check_includes_scheme_and_port() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(env.count("luci.demo.status"), 1);
 }
+
+const BOUNDARY: &str = "XBOUNDARY";
+
+fn text_part(name: &str, value: &str) -> String {
+    format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+}
+
+fn file_part_head() -> String {
+    format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"filedata\"; \
+         filename=\"f.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+}
+
+fn upload_request(cookie: &str, csrf: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/app/luci-app-demo/upload")
+        .header(header::HOST, "router.lan")
+        .header(header::ORIGIN, "https://router.lan")
+        .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+        .header("X-CSRF-Token", csrf)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(body)
+        .unwrap()
+}
+
+fn staged_files(env: &Env) -> Vec<String> {
+    fs::read_dir(env.dir.join("staging"))
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// MED-05: an upload is committed only when its body arrived completely and
+/// well-formed; anything else is aborted and answered with a client error.
+#[tokio::test]
+async fn med05_broken_or_malformed_uploads_are_never_committed() {
+    const ORIGINAL: &[u8] = b"ORIGINAL-COMPLETE-CONTENT-0123456789";
+    let env = setup("m05");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    fs::write(&env.dest, ORIGINAL).unwrap();
+    let dest = env.dest.display().to_string();
+
+    // 1. The connection breaks in the middle of the file part.
+    let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = vec![
+        Ok(bytes::Bytes::from(
+            text_part("filename", &dest) + &file_part_head(),
+        )),
+        Ok(bytes::Bytes::from(vec![b'A'; 1000])),
+        Err(std::io::Error::other("client connection lost")),
+    ];
+    let body = Body::from_stream(futures_util::stream::unfold(
+        chunks.into_iter(),
+        |mut it| async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            it.next().map(|item| (item, it))
+        },
+    ));
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, body))
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+    assert!(staged_files(&env).is_empty(), "{:?}", staged_files(&env));
+
+    // 2. The body ends without the closing boundary.
+    let truncated = text_part("filename", &dest) + &file_part_head() + "BBBBBBBB";
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(truncated)))
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+    assert!(staged_files(&env).is_empty());
+
+    // 3. A second file part.
+    let twice = text_part("filename", &dest)
+        + &file_part_head()
+        + "FIRST\r\n"
+        + &file_part_head()
+        + "SECOND\r\n"
+        + &format!("--{BOUNDARY}--\r\n");
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(twice)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+    assert!(staged_files(&env).is_empty());
+
+    // 4. A destination named after the file part cannot redirect the upload.
+    let late = text_part("filename", &dest)
+        + &file_part_head()
+        + "DATA\r\n"
+        + &text_part("filename", "/etc/shadow")
+        + &format!("--{BOUNDARY}--\r\n");
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(late)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+    assert!(staged_files(&env).is_empty());
+
+    // 5. No file part at all.
+    let none = text_part("filename", &dest) + &format!("--{BOUNDARY}--\r\n");
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(none)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+
+    // 6. A complete, well-formed upload replaces the file.
+    let good = text_part("filename", &dest)
+        + &file_part_head()
+        + "NEW-CONTENT\r\n"
+        + &format!("--{BOUNDARY}--\r\n");
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(good)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(fs::read(&env.dest).unwrap(), b"NEW-CONTENT");
+    assert!(staged_files(&env).is_empty());
+}
