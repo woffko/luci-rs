@@ -60,6 +60,14 @@ pub enum BrokerRequest {
         csrf: String,
         confirm_id: String,
     },
+    /// Authorizes a socket-plugin action for the caller's session: every
+    /// listed ACL group must be held (rpcd `access-group` scope). Answers with
+    /// a failure status when denied, never with a successful "no".
+    AuthorizePlugin {
+        cookie: String,
+        csrf: String,
+        required_acl: Vec<String>,
+    },
     UciPending {
         cookie: String,
     },

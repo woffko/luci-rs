@@ -112,6 +112,20 @@ fn setup(tag: &str) -> Env {
         fs::create_dir_all(d).unwrap();
     }
     let dest = dir.join("uploaded.bin");
+    // Kept short: Unix socket paths are limited to about 100 bytes.
+    let sock_root = dir.join("s");
+    fs::create_dir_all(&sock_root).unwrap();
+    fs::write(
+        plug_dir.join("native-demo.json"),
+        format!(
+            r#"{{ "id": "native-demo", "title": "Demo plugin",
+                 "route": "admin/services/demo-plugin", "app_id": "luci-app-demo",
+                 "required_acl": ["luci-app-demo", "luci-app-extra"],
+                 "kind": {{ "type": "socket", "socket_path": "{}" }} }}"#,
+            sock_root.join("d.sock").display()
+        ),
+    )
+    .unwrap();
     fs::write(
         menu_dir.join("luci-app-demo.json"),
         r#"{ "admin/services/demo": { "title": "Demo",
@@ -152,6 +166,7 @@ fn setup(tag: &str) -> Env {
         acl_dir,
         lmo_dir,
         plugins_dir: plug_dir,
+        plugin_socket_root: sock_root,
         allowed_hosts: vec!["router.lan".into(), "127.0.0.1".into()],
         secure_cookies: true,
         redirect_http_to_https: false,
@@ -384,4 +399,310 @@ async fn med03_origin_check_includes_scheme_and_port() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(env.count("luci.demo.status"), 1);
+}
+
+const BOUNDARY: &str = "XBOUNDARY";
+
+fn text_part(name: &str, value: &str) -> String {
+    format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+}
+
+fn file_part_head() -> String {
+    format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"filedata\"; \
+         filename=\"f.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    )
+}
+
+fn upload_request(cookie: &str, csrf: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/app/luci-app-demo/upload")
+        .header(header::HOST, "router.lan")
+        .header(header::ORIGIN, "https://router.lan")
+        .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+        .header("X-CSRF-Token", csrf)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(body)
+        .unwrap()
+}
+
+fn staged_files(env: &Env) -> Vec<String> {
+    fs::read_dir(env.dir.join("staging"))
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// MED-05: an upload is committed only when its body arrived completely and
+/// well-formed; anything else is aborted and answered with a client error.
+#[tokio::test]
+async fn med05_broken_or_malformed_uploads_are_never_committed() {
+    const ORIGINAL: &[u8] = b"ORIGINAL-COMPLETE-CONTENT-0123456789";
+    let env = setup("m05");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    fs::write(&env.dest, ORIGINAL).unwrap();
+    let dest = env.dest.display().to_string();
+
+    // 1. The connection breaks in the middle of the file part.
+    let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = vec![
+        Ok(bytes::Bytes::from(
+            text_part("filename", &dest) + &file_part_head(),
+        )),
+        Ok(bytes::Bytes::from(vec![b'A'; 1000])),
+        Err(std::io::Error::other("client connection lost")),
+    ];
+    let body = Body::from_stream(futures_util::stream::unfold(
+        chunks.into_iter(),
+        |mut it| async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            it.next().map(|item| (item, it))
+        },
+    ));
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, body))
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+    assert!(staged_files(&env).is_empty(), "{:?}", staged_files(&env));
+
+    // 2. The body ends without the closing boundary.
+    let truncated = text_part("filename", &dest) + &file_part_head() + "BBBBBBBB";
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(truncated)))
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+    assert!(staged_files(&env).is_empty());
+
+    // 3. A second file part.
+    let twice = text_part("filename", &dest)
+        + &file_part_head()
+        + "FIRST\r\n"
+        + &file_part_head()
+        + "SECOND\r\n"
+        + &format!("--{BOUNDARY}--\r\n");
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(twice)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+    assert!(staged_files(&env).is_empty());
+
+    // 4. A destination named after the file part cannot redirect the upload.
+    let late = text_part("filename", &dest)
+        + &file_part_head()
+        + "DATA\r\n"
+        + &text_part("filename", "/etc/shadow")
+        + &format!("--{BOUNDARY}--\r\n");
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(late)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+    assert!(staged_files(&env).is_empty());
+
+    // 5. No file part at all.
+    let none = text_part("filename", &dest) + &format!("--{BOUNDARY}--\r\n");
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(none)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fs::read(&env.dest).unwrap(), ORIGINAL);
+
+    // 6. A complete, well-formed upload replaces the file.
+    let good = text_part("filename", &dest)
+        + &file_part_head()
+        + "NEW-CONTENT\r\n"
+        + &format!("--{BOUNDARY}--\r\n");
+    let resp = app
+        .clone()
+        .oneshot(upload_request(&cookie, &csrf, Body::from(good)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(fs::read(&env.dest).unwrap(), b"NEW-CONTENT");
+    assert!(staged_files(&env).is_empty());
+}
+
+/// MED-04: a socket-plugin action is authorized by the broker against every
+/// ACL group the plugin requires, and a denial is a failure status. The plugin
+/// socket is not contacted for a denied session.
+#[tokio::test]
+async fn med04_plugin_action_requires_every_acl_group() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let env = setup("m04");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+
+    // A plugin that echoes what the gateway sent.
+    let listener = tokio::net::UnixListener::bind(env.dir.join("s").join("d.sock")).unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&connections);
+    let plugin = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.is_err() {
+                continue;
+            }
+            let req: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            let resp = json!({"ok": true, "result": {"seen": req}}).to_string() + "\n";
+            let _ = reader.get_mut().write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let action = || {
+        post(
+            "/api/plugins/native-demo/action",
+            &cookie,
+            &csrf,
+            json!({"action": "status", "payload": {"x": 1}}),
+        )
+    };
+    let set_access = |f: AccessFn| *env.access.lock().unwrap() = f;
+
+    // rpcd denies everything.
+    fn deny_all(_: &str, _: &str, _: &str) -> bool {
+        false
+    }
+    set_access(deny_all);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // The grant the old probe asked for is not an authorization.
+    fn only_uci_luci_read(scope: &str, object: &str, func: &str) -> bool {
+        scope == "uci" && object == "luci" && func == "read"
+    }
+    set_access(only_uci_luci_read);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // One of the two required groups is not enough.
+    fn only_demo_group(scope: &str, object: &str, _: &str) -> bool {
+        scope == "access-group" && object == "luci-app-demo"
+    }
+    set_access(only_demo_group);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // A wrong CSRF token fails even with full access.
+    set_access(allow_all);
+    let resp = app
+        .clone()
+        .oneshot(post(
+            "/api/plugins/native-demo/action",
+            &cookie,
+            "wrong",
+            json!({"action": "status"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "plugin was contacted"
+    );
+
+    // Both groups held for reading only: allowed, flagged read-only.
+    fn both_groups_read(scope: &str, object: &str, func: &str) -> bool {
+        scope == "access-group"
+            && matches!(object, "luci-app-demo" | "luci-app-extra")
+            && func == "read"
+    }
+    set_access(both_groups_read);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = body_json(resp).await["result"]["seen"].clone();
+    assert_eq!(seen["plugin_id"], json!("native-demo"));
+    assert_eq!(seen["action"], json!("status"));
+    assert_eq!(seen["username"], json!("root"));
+    assert_eq!(seen["readonly"], json!(true));
+    assert_eq!(seen["payload"], json!({"x": 1}));
+
+    // Both groups held for writing.
+    set_access(allow_all);
+    let resp = app.clone().oneshot(action()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        body_json(resp).await["result"]["seen"]["readonly"],
+        json!(false)
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+    plugin.abort();
+}
+
+/// MED-12: only installed languages are served and cached; the cache is bounded.
+#[tokio::test]
+async fn med12_i18n_serves_installed_languages_only_and_bounds_the_cache() {
+    use luci_rs_gateway::routes::MAX_CACHED_CATALOGS;
+
+    let env = setup("m12");
+    // Twenty installed languages (the files need no valid content for this).
+    let lmo_dir = env.dir.join("i18n");
+    fs::write(lmo_dir.join("base.zh_Hans.lmo"), b"").unwrap();
+    for i in 0..19 {
+        fs::write(lmo_dir.join(format!("base.l{i:02}.lmo")), b"").unwrap();
+    }
+    env.state.reload_metadata(None);
+    let app = build_router(Arc::clone(&env.state));
+    let cached = || env.state.catalogs.read().unwrap().len();
+    let get = |lang: String| {
+        Request::builder()
+            .uri(format!("/api/i18n/{lang}"))
+            .header(header::HOST, "router.lan")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Unknown codes: 404, and nothing is cached however many are asked for.
+    for i in 0..200 {
+        let resp = app.clone().oneshot(get(format!("x{i}"))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(cached(), 0);
+    let resp = app.clone().oneshot(get("..%2f..".into())).await.unwrap();
+    assert!(resp.status().is_client_error());
+
+    // English needs no catalog; installed languages are served (any letter case).
+    let resp = app.clone().oneshot(get("en".into())).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    for lang in ["zh_hans", "zh_Hans", "ZH_HANS"] {
+        let resp = app.clone().oneshot(get(lang.into())).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{lang}");
+        assert_eq!(body_json(resp).await["lang"], json!("zh_hans"));
+    }
+    assert_eq!(cached(), 1);
+
+    // Every installed language asked for in turn: the cache stays bounded.
+    for i in 0..19 {
+        let resp = app.clone().oneshot(get(format!("l{i:02}"))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(cached() <= MAX_CACHED_CATALOGS, "{}", cached());
+    }
+    assert_eq!(cached(), MAX_CACHED_CATALOGS);
 }

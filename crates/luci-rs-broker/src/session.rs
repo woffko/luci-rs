@@ -2,7 +2,7 @@
 //! and concurrency-safe login/verify rate limiter with IPv6 `/64` bucketing.
 
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
@@ -17,6 +17,11 @@ const LOCKOUT_DURATION: Duration = Duration::from_secs(60);
 const RETENTION_DURATION: Duration = Duration::from_secs(15 * 60);
 const MAX_INFLIGHT_PER_IP: u32 = 2;
 const MAX_TRACKED_IPS: usize = 1024;
+/// Wrong-password attempts accepted from all clients together within
+/// [`GLOBAL_FAILURE_WINDOW`]; beyond that every attempt is refused until the
+/// window has moved on. Bounds guessing spread over many source addresses.
+const GLOBAL_MAX_FAILURES: usize = 40;
+const GLOBAL_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Non-secret session summary safe to display in `System -> Access`.
 #[derive(Debug, Clone, Serialize)]
@@ -211,6 +216,11 @@ impl SessionStore {
         self.sessions.retain(|_, s| s.rpcd_sid != rpcd_sid);
     }
 
+    /// `true` while `cookie` names a session in the store.
+    pub fn contains(&self, cookie: &str) -> bool {
+        self.sessions.contains_key(cookie)
+    }
+
     pub fn sweep_expired(&mut self, now: Instant) -> Vec<String> {
         let expired_keys: Vec<String> = self
             .sessions
@@ -285,19 +295,39 @@ struct Bucket {
     last_activity: Instant,
 }
 
+/// Result of an authentication attempt, as far as the limiter is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptOutcome {
+    /// The credentials were accepted.
+    Success,
+    /// The backend answered and rejected the credentials.
+    BadCredentials,
+    /// The backend could not be asked (rpcd down, timeout). Says nothing
+    /// about the credentials and is not held against the client.
+    BackendError,
+}
+
 /// Login & password-verify rate limiter:
 /// - Tracks in-flight concurrent attempts per key (prevents parallel burst bypass).
 /// - Buckets IPv6 addresses to `/64` (prevents SLAAC `/128` rotation bypass).
-/// - Strictly caps tracked keys (`MAX_TRACKED_IPS`) to prevent memory exhaustion.
+/// - Strictly caps tracked keys (`MAX_TRACKED_IPS`) to prevent memory exhaustion;
+///   a locked-out key is never dropped to make room.
+/// - Caps wrong-password attempts over all keys together.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     buckets: HashMap<String, Bucket>,
+    /// Times of recent wrong-password attempts from any key.
+    recent_failures: VecDeque<Instant>,
 }
 
 impl RateLimiter {
     pub fn try_acquire(&mut self, raw_ip: &str, now: Instant) -> bool {
         let key = normalize_client_key(raw_ip);
         self.prune(now);
+
+        if self.recent_failures.len() >= GLOBAL_MAX_FAILURES {
+            return false;
+        }
 
         if let Some(b) = self.buckets.get_mut(&key) {
             if b.locked_until.is_some_and(|until| now < until) {
@@ -316,14 +346,21 @@ impl RateLimiter {
         }
 
         if self.buckets.len() >= MAX_TRACKED_IPS {
-            if let Some(oldest) = self
+            // Make room by forgetting an idle key that is not locked out,
+            // preferring the one with the fewest failures, then the oldest.
+            // A locked-out key is never forgotten: that would lift its lockout.
+            let victim = self
                 .buckets
                 .iter()
-                .filter(|(_, b)| b.inflight == 0)
-                .min_by_key(|(_, b)| b.last_activity)
-                .map(|(k, _)| k.clone())
-            {
-                self.buckets.remove(&oldest);
+                .filter(|(_, b)| b.inflight == 0 && b.locked_until.is_none_or(|until| now >= until))
+                .min_by_key(|(_, b)| (b.failures, b.last_activity))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    self.buckets.remove(&k);
+                }
+                // Everything tracked is locked out or busy: refuse new keys.
+                None => return false,
             }
         }
         self.buckets.insert(
@@ -338,21 +375,35 @@ impl RateLimiter {
         true
     }
 
-    pub fn release(&mut self, raw_ip: &str, succeeded: bool, now: Instant) {
+    pub fn release(&mut self, raw_ip: &str, outcome: AttemptOutcome, now: Instant) {
         let key = normalize_client_key(raw_ip);
+        if outcome == AttemptOutcome::BadCredentials {
+            self.recent_failures.push_back(now);
+            while self.recent_failures.len() > GLOBAL_MAX_FAILURES {
+                self.recent_failures.pop_front();
+            }
+        }
         if let Some(b) = self.buckets.get_mut(&key) {
             b.inflight = b.inflight.saturating_sub(1);
             b.last_activity = now;
-            if succeeded {
-                b.failures = 0;
-                b.locked_until = None;
-                if b.inflight == 0 {
-                    self.buckets.remove(&key);
+            match outcome {
+                AttemptOutcome::Success => {
+                    b.failures = 0;
+                    b.locked_until = None;
+                    if b.inflight == 0 {
+                        self.buckets.remove(&key);
+                    }
                 }
-            } else {
-                b.failures = b.failures.saturating_add(1);
-                if b.failures >= MAX_FAILURES_PER_WINDOW {
-                    b.locked_until = Some(now + LOCKOUT_DURATION);
+                AttemptOutcome::BadCredentials => {
+                    b.failures = b.failures.saturating_add(1);
+                    if b.failures >= MAX_FAILURES_PER_WINDOW {
+                        b.locked_until = Some(now + LOCKOUT_DURATION);
+                    }
+                }
+                AttemptOutcome::BackendError => {
+                    if b.inflight == 0 && b.failures == 0 && b.locked_until.is_none() {
+                        self.buckets.remove(&key);
+                    }
                 }
             }
         }
@@ -360,8 +411,22 @@ impl RateLimiter {
 
     fn prune(&mut self, now: Instant) {
         self.buckets.retain(|_, b| {
-            b.inflight > 0 || now.saturating_duration_since(b.last_activity) < RETENTION_DURATION
+            b.inflight > 0
+                || b.locked_until.is_some_and(|until| now < until)
+                || now.saturating_duration_since(b.last_activity) < RETENTION_DURATION
         });
+        while self
+            .recent_failures
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= GLOBAL_FAILURE_WINDOW)
+        {
+            self.recent_failures.pop_front();
+        }
+    }
+
+    #[cfg(test)]
+    fn tracks(&self, raw_ip: &str) -> bool {
+        self.buckets.contains_key(&normalize_client_key(raw_ip))
     }
 }
 
@@ -398,11 +463,11 @@ mod tests {
         // 3rd parallel in-flight attempt is blocked immediately (anti-burst)
         assert!(!rl.try_acquire("2001:db8:1:2::3", now));
 
-        rl.release("2001:db8:1:2::1", false, now);
-        rl.release("2001:db8:1:2::2", false, now);
+        rl.release("2001:db8:1:2::1", AttemptOutcome::BadCredentials, now);
+        rl.release("2001:db8:1:2::2", AttemptOutcome::BadCredentials, now);
         for _ in 0..3 {
             assert!(rl.try_acquire("2001:db8:1:2::9", now));
-            rl.release("2001:db8:1:2::9", false, now);
+            rl.release("2001:db8:1:2::9", AttemptOutcome::BadCredentials, now);
         }
         // Locked out after 5 failures
         assert!(!rl.try_acquire("2001:db8:1:2::99", now));
@@ -411,6 +476,105 @@ mod tests {
             "2001:db8:1:2::99",
             now + LOCKOUT_DURATION + Duration::from_secs(1)
         ));
+    }
+
+    #[test]
+    fn backend_errors_are_not_counted_as_failed_logins() {
+        let mut rl = RateLimiter::default();
+        let now = Instant::now();
+        for _ in 0..50 {
+            assert!(rl.try_acquire("192.0.2.1", now));
+            rl.release("192.0.2.1", AttemptOutcome::BackendError, now);
+        }
+        assert!(!rl.tracks("192.0.2.1"), "no state is kept for it either");
+
+        // Failures recorded before stay; an outage neither adds to nor clears them.
+        for _ in 0..4 {
+            assert!(rl.try_acquire("192.0.2.2", now));
+            rl.release("192.0.2.2", AttemptOutcome::BadCredentials, now);
+        }
+        for _ in 0..10 {
+            assert!(rl.try_acquire("192.0.2.2", now));
+            rl.release("192.0.2.2", AttemptOutcome::BackendError, now);
+        }
+        assert!(rl.try_acquire("192.0.2.2", now));
+        rl.release("192.0.2.2", AttemptOutcome::BadCredentials, now);
+        assert!(
+            !rl.try_acquire("192.0.2.2", now),
+            "fifth wrong password locks"
+        );
+    }
+
+    #[test]
+    fn a_locked_out_key_is_never_evicted_to_make_room() {
+        let mut rl = RateLimiter::default();
+        let now = Instant::now();
+        let ip = |n: usize| format!("10.{}.{}.{}", n / 65536, (n / 256) % 256, n % 256);
+
+        // Key 0 gets locked out, key 1 has one failure and is idle.
+        for _ in 0..MAX_FAILURES_PER_WINDOW {
+            assert!(rl.try_acquire(&ip(0), now));
+            rl.release(&ip(0), AttemptOutcome::BadCredentials, now);
+        }
+        assert!(rl.try_acquire(&ip(1), now));
+        rl.release(&ip(1), AttemptOutcome::BadCredentials, now);
+        // The rest of the table is busy (attempts in flight).
+        for n in 2..MAX_TRACKED_IPS {
+            assert!(rl.try_acquire(&ip(n), now), "{n}");
+        }
+        assert_eq!(rl.buckets.len(), MAX_TRACKED_IPS);
+
+        // A new key takes the place of the idle, unlocked one...
+        assert!(rl.try_acquire(&ip(5000), now));
+        assert!(!rl.tracks(&ip(1)));
+        assert!(rl.tracks(&ip(0)));
+        // ...and when only locked or busy keys are left, new keys are refused.
+        assert!(!rl.try_acquire(&ip(5001), now));
+        assert!(rl.tracks(&ip(0)));
+        assert!(!rl.try_acquire(&ip(0), now), "still locked out");
+
+        // A long lockout survives the idle-retention sweep as well.
+        let mut rl = RateLimiter::default();
+        assert!(rl.try_acquire("192.0.2.9", now));
+        rl.release("192.0.2.9", AttemptOutcome::BadCredentials, now);
+        if let Some(b) = rl.buckets.get_mut("192.0.2.9") {
+            b.locked_until = Some(now + RETENTION_DURATION * 3);
+        }
+        let later = now + RETENTION_DURATION * 2;
+        assert!(rl.try_acquire("192.0.2.10", later));
+        assert!(!rl.try_acquire("192.0.2.9", later));
+    }
+
+    #[test]
+    fn wrong_passwords_from_many_addresses_share_a_global_budget() {
+        let mut rl = RateLimiter::default();
+        let now = Instant::now();
+        for n in 0..GLOBAL_MAX_FAILURES {
+            let ip = format!("198.51.100.{n}");
+            assert!(rl.try_acquire(&ip, now), "{n}");
+            rl.release(&ip, AttemptOutcome::BadCredentials, now);
+        }
+        // The budget is used up: a client that never failed is refused too.
+        assert!(!rl.try_acquire("203.0.113.1", now));
+        assert!(!rl.try_acquire("203.0.113.1", now + GLOBAL_FAILURE_WINDOW / 2));
+        // Once the window has moved on, attempts are accepted again.
+        let later = now + GLOBAL_FAILURE_WINDOW + Duration::from_secs(1);
+        assert!(rl.try_acquire("203.0.113.1", later));
+        rl.release("203.0.113.1", AttemptOutcome::Success, later);
+
+        // Successful logins and backend errors do not use the budget.
+        let mut rl = RateLimiter::default();
+        for n in 0..(GLOBAL_MAX_FAILURES * 3) {
+            let ip = format!("198.51.100.{}", n % 200);
+            assert!(rl.try_acquire(&ip, now));
+            let outcome = if n % 2 == 0 {
+                AttemptOutcome::Success
+            } else {
+                AttemptOutcome::BackendError
+            };
+            rl.release(&ip, outcome, now);
+        }
+        assert!(rl.try_acquire("203.0.113.2", now));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! `luci-rs-broker` privileged companion daemon entrypoint.
 
+use luci_rs_broker::cutover::{CutoverTimings, SystemHost};
+use luci_rs_broker::fs_safe::run_bounded_command;
 use luci_rs_broker::peercred::lookup_account;
 use luci_rs_broker::server::{serve, BrokerEngine};
 use luci_rs_broker::ubus_bridge::NativeUbus;
@@ -7,6 +9,7 @@ use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::DEFAULT_SOCKET as DEFAULT_UBUS_SOCKET;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 const DEFAULT_BROKER_SOCKET: &str = "/var/run/luci-rs-broker/broker.sock";
@@ -39,6 +42,55 @@ impl Default for Config {
     }
 }
 
+fn parse_policy_mode(raw: &str) -> Option<PolicyMode> {
+    match raw {
+        "enforcing" => Some(PolicyMode::Enforcing),
+        "learning" => Some(PolicyMode::Learning),
+        "admin-unrestricted" => Some(PolicyMode::AdminUnrestricted),
+        _ => None,
+    }
+}
+
+/// What a look-up of `luci-rs.main.policy_mode` found.
+#[derive(Debug, PartialEq, Eq)]
+enum UciPolicyMode {
+    Value(String),
+    /// UCI answered: the option is not set.
+    Unset,
+    /// UCI could not be asked (no `uci` program, time-out).
+    Unavailable,
+}
+
+/// Policy mode to use after a reload. The init script starts the daemon with
+/// the UCI value (default `enforcing`); a reload follows the same source, so a
+/// changed setting applies without a restart. When UCI cannot be asked or
+/// holds an unknown value, the running mode is kept.
+fn policy_mode_after_reload(current: PolicyMode, found: &UciPolicyMode) -> PolicyMode {
+    match found {
+        UciPolicyMode::Value(raw) => parse_policy_mode(raw.trim()).unwrap_or_else(|| {
+            warn!(value = %raw.trim(), "unknown policy_mode in UCI; keeping the current mode");
+            current
+        }),
+        UciPolicyMode::Unset => PolicyMode::Enforcing,
+        UciPolicyMode::Unavailable => current,
+    }
+}
+
+async fn read_uci_policy_mode() -> UciPolicyMode {
+    let args = [
+        "-q".to_owned(),
+        "get".to_owned(),
+        "luci-rs.main.policy_mode".to_owned(),
+    ];
+    match run_bounded_command("/sbin/uci", &args, Duration::from_secs(3), 256).await {
+        Ok(out) if out.code == Some(0) => {
+            UciPolicyMode::Value(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+        Ok(out) if out.code == Some(1) => UciPolicyMode::Unset,
+        _ => UciPolicyMode::Unavailable,
+    }
+}
+
 fn parse_args() -> Result<Config, String> {
     let mut cfg = Config::default();
     let mut args = std::env::args().skip(1);
@@ -55,16 +107,12 @@ fn parse_args() -> Result<Config, String> {
             "--staging-dir" => cfg.staging_dir = PathBuf::from(next_val("--staging-dir")?),
             "--gateway-user" => cfg.gateway_user = next_val("--gateway-user")?,
             "--policy-mode" => {
-                cfg.policy_mode = match next_val("--policy-mode")?.as_str() {
-                    "enforcing" => PolicyMode::Enforcing,
-                    "learning" => PolicyMode::Learning,
-                    "admin-unrestricted" => PolicyMode::AdminUnrestricted,
-                    other => {
-                        return Err(format!(
-                            "unknown --policy-mode {other:?} (use enforcing|learning|admin-unrestricted)"
-                        ));
-                    }
-                };
+                let raw = next_val("--policy-mode")?;
+                cfg.policy_mode = parse_policy_mode(&raw).ok_or_else(|| {
+                    format!(
+                        "unknown --policy-mode {raw:?} (use enforcing|learning|admin-unrestricted)"
+                    )
+                })?;
             }
             "--help" | "-h" => {
                 return Err(
@@ -115,10 +163,12 @@ async fn main() {
 
     let mut allowed_uids = vec![0u32];
     let mut socket_gid = None;
+    let mut gateway_uid = None;
     match lookup_account(Path::new("/etc/passwd"), &cfg.gateway_user) {
         Ok(Some((uid, gid))) => {
             allowed_uids.push(uid);
             socket_gid = Some(gid);
+            gateway_uid = Some(uid);
             info!(user = %cfg.gateway_user, uid, gid, "resolved gateway peer account");
         }
         Ok(None) => {
@@ -134,12 +184,19 @@ async fn main() {
     }
 
     let firewall = CapabilityFirewall::new(acls, &menu, cfg.policy_mode);
-    let engine = Arc::new(BrokerEngine::new(
-        NativeUbus::new(cfg.ubus_socket),
-        firewall,
-        cfg.staging_dir,
-        Some(0),
-    ));
+    let engine = Arc::new(
+        BrokerEngine::new(
+            NativeUbus::new(cfg.ubus_socket),
+            firewall,
+            cfg.staging_dir,
+            Some(0),
+        )
+        // The daemon acts on the real system for the server-mode cutover.
+        .with_cutover_host(
+            Arc::new(SystemHost::new(gateway_uid)),
+            CutoverTimings::default(),
+        ),
+    );
 
     // Handle SIGHUP gracefully (e.g. `uci commit luci-rs` procd reload trigger) by
     // hot-reloading menu.d and acl.d in-place without dropping active user sessions!
@@ -147,7 +204,7 @@ async fn main() {
         let eng_reload = Arc::clone(&engine);
         let menu_dir = cfg.menu_dir.clone();
         let acl_dir = cfg.acl_dir.clone();
-        let mode = cfg.policy_mode;
+        let mut mode = cfg.policy_mode;
         tokio::spawn(async move {
             let Ok(mut sighup) =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -155,12 +212,18 @@ async fn main() {
                 return;
             };
             while sighup.recv().await.is_some() {
+                let next_mode = policy_mode_after_reload(mode, &read_uci_policy_mode().await);
+                if next_mode != mode {
+                    info!(from = ?mode, to = ?next_mode, "policy mode changed on reload");
+                    mode = next_mode;
+                }
                 let (next_menu, _) = MenuIndex::load_dir(&menu_dir);
                 let (next_acls, _) = AclSet::load_dir(&acl_dir);
                 let next_fw = CapabilityFirewall::new(next_acls, &next_menu, mode);
                 eng_reload.reload_firewall(next_fw).await;
                 info!(
                     routes = next_menu.entries.len(),
+                    mode = ?mode,
                     "reloaded OpenWrt menu.d and acl.d on SIGHUP (sessions preserved)"
                 );
             }
@@ -170,5 +233,44 @@ async fn main() {
     if let Err(e) = serve(&cfg.socket, allowed_uids, socket_gid, engine).await {
         error!("broker server exited with error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_follows_the_uci_policy_mode() {
+        use PolicyMode::{AdminUnrestricted, Enforcing, Learning};
+        let value = |v: &str| UciPolicyMode::Value(v.to_owned());
+
+        assert_eq!(
+            policy_mode_after_reload(Learning, &value("enforcing\n")),
+            Enforcing
+        );
+        assert_eq!(
+            policy_mode_after_reload(Enforcing, &value("learning\n")),
+            Learning
+        );
+        assert_eq!(
+            policy_mode_after_reload(Enforcing, &value("admin-unrestricted")),
+            AdminUnrestricted
+        );
+        // Not set: the init script's default.
+        assert_eq!(
+            policy_mode_after_reload(Learning, &UciPolicyMode::Unset),
+            Enforcing
+        );
+        // Unknown value or no answer: nothing changes.
+        assert_eq!(
+            policy_mode_after_reload(Learning, &value("permissive")),
+            Learning
+        );
+        assert_eq!(policy_mode_after_reload(Enforcing, &value("")), Enforcing);
+        assert_eq!(
+            policy_mode_after_reload(Learning, &UciPolicyMode::Unavailable),
+            Learning
+        );
     }
 }

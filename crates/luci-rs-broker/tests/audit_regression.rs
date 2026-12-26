@@ -60,6 +60,17 @@ impl UbusTransport for FakeUbus {
                     ".type": "command", "name": "Fixed", "command": self.command_template
                 }}))
             }
+            // Stock behaviour: the call completes and reports the outcome.
+            ("luci", "setPassword") => obj(json!({ "result": s("password") == "good" })),
+            // Stock behaviour: no data; a failure is a ubus status.
+            ("rpc-sys", "password_set") if s("password") != "good" => {
+                let err = UbusError::Status(luci_rs_ubus::client::StatusError {
+                    code: 9,
+                    phase: luci_rs_ubus::client::Phase::Invoke,
+                    call: "rpc-sys.password_set".into(),
+                });
+                return Box::pin(async move { Err(err) });
+            }
             _ => Map::new(),
         };
         Box::pin(async move { Ok(out) })
@@ -343,5 +354,517 @@ async fn high03_confirmation_is_broker_held_bound_and_single_use() {
         401
     );
     assert_eq!(reboots(&calls), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// MED-04: plugin authorization is a dedicated request that fails with a
+/// real status when the session lacks a required ACL group.
+#[tokio::test]
+async fn med04_authorize_plugin_fails_closed() {
+    fn demo_read_only(scope: &str, object: &str, func: &str) -> bool {
+        scope == "access-group" && object == "luci-app-demo" && func == "read"
+    }
+    let (eng, _, dir) = engine("m04", demo_read_only, "true");
+    let (cookie, csrf) = login(&eng).await;
+    let authorize = |groups: &[&str], csrf: &str| BrokerRequest::AuthorizePlugin {
+        cookie: cookie.clone(),
+        csrf: csrf.to_owned(),
+        required_acl: groups.iter().map(|g| (*g).to_owned()).collect(),
+    };
+
+    let ok = eng.handle(authorize(&["luci-app-demo"], &csrf)).await;
+    assert!(ok.ok, "{ok:?}");
+    let res = ok.result.unwrap();
+    assert_eq!(res["username"], json!("operator"));
+    assert_eq!(res["write"], json!(false));
+
+    for (groups, status) in [
+        (&["luci-app-demo", "luci-app-other"][..], 403),
+        (&["luci-app-other"][..], 403),
+        (&[][..], 403),
+        (&["../etc"][..], 400),
+    ] {
+        let r = eng.handle(authorize(groups, &csrf)).await;
+        assert!(!r.ok);
+        assert_eq!(r.status, status, "{groups:?}: {r:?}");
+    }
+    assert_eq!(
+        eng.handle(authorize(&["luci-app-demo"], "bad"))
+            .await
+            .status,
+        403
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+mod server_mode {
+    use super::*;
+    use luci_rs_broker::cutover::{CutoverHost, CutoverTimings, PortOwner, ServerMode};
+    use std::collections::HashMap;
+
+    /// Stands in for the router: records what the cutover does instead of
+    /// running init scripts.
+    #[derive(Debug, Default)]
+    pub struct RecordingHost {
+        pub ports: Mutex<HashMap<u16, PortOwner>>,
+        pub log: Mutex<Vec<String>>,
+    }
+
+    impl CutoverHost for RecordingHost {
+        fn has_service(&self, _service: &str) -> bool {
+            true
+        }
+        fn service_action<'a>(
+            &'a self,
+            service: &'a str,
+            action: &'a str,
+        ) -> BoxFuture<'a, Option<i32>> {
+            Box::pin(async move {
+                self.log.lock().unwrap().push(format!("{service} {action}"));
+                let mut ports = self.ports.lock().unwrap();
+                match (service, action) {
+                    ("uhttpd", "stop") => ports.retain(|_, o| *o != PortOwner::Uhttpd),
+                    ("luci-rs", "restart") => {
+                        ports.retain(|_, o| *o != PortOwner::Gateway);
+                        for p in [443, 80] {
+                            ports.entry(p).or_insert(PortOwner::Gateway);
+                        }
+                    }
+                    _ => {}
+                }
+                Some(0)
+            })
+        }
+        fn port_owner(&self, port: u16) -> BoxFuture<'_, PortOwner> {
+            Box::pin(async move {
+                self.ports
+                    .lock()
+                    .unwrap()
+                    .get(&port)
+                    .cloned()
+                    .unwrap_or(PortOwner::Free)
+            })
+        }
+        fn restore_mode(&self, _mode: ServerMode) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.log.lock().unwrap().push("uci restore".into());
+            })
+        }
+    }
+
+    pub fn fast() -> CutoverTimings {
+        CutoverTimings {
+            settle: Duration::ZERO,
+            poll_interval: Duration::from_millis(1),
+            release_polls: 3,
+            bind_polls: 3,
+        }
+    }
+}
+
+/// MED-10: ports are restricted, a port held by another program stops the
+/// switch before anything changes, and the switch itself runs against the
+/// injected host (never the real init scripts in tests).
+#[tokio::test]
+async fn med10_server_mode_checks_ports_before_and_after() {
+    use luci_rs_broker::cutover::PortOwner;
+    use server_mode::{fast, RecordingHost};
+
+    let (eng, calls, dir) = engine("m10", allow_all, "true");
+    let host = Arc::new(RecordingHost::default());
+    let eng = eng.with_cutover_host(Arc::clone(&host) as Arc<_>, fast());
+    let (cookie, csrf) = login(&eng).await;
+    let uci_sets = |calls: &Calls| {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == "uci" && c.1 == "set")
+            .count()
+    };
+    let set_mode =
+        |https: u16, http: u16, confirm_id: Option<String>| BrokerRequest::SetServerMode {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            replace_luci: true,
+            https_port: Some(https),
+            http_port: Some(http),
+            redirect_https: Some(true),
+            confirm_id,
+        };
+
+    // Privileged ports other than the web ports are refused outright.
+    for (https, http) in [(22, 80), (443, 53), (80, 8080), (8080, 8080)] {
+        let r = eng.handle(set_mode(https, http, None)).await;
+        assert_eq!(r.status, 400, "{https}/{http}: {r:?}");
+    }
+
+    // Port 443 belongs to another program: refused before any change and
+    // before a confirmation is created.
+    host.ports
+        .lock()
+        .unwrap()
+        .insert(443, PortOwner::Other("nginx".into()));
+    let r = eng.handle(set_mode(443, 80, None)).await;
+    assert_eq!(r.status, 409, "{r:?}");
+    assert!(r.error.unwrap().contains("nginx"));
+    assert_eq!(uci_sets(&calls), 0);
+    assert!(host.log.lock().unwrap().is_empty());
+
+    // uhttpd holds the web ports: allowed, after confirmation.
+    {
+        let mut ports = host.ports.lock().unwrap();
+        ports.insert(443, PortOwner::Uhttpd);
+        ports.insert(80, PortOwner::Uhttpd);
+        ports.insert(8443, PortOwner::Gateway);
+    }
+    let first = eng.handle(set_mode(443, 80, None)).await;
+    assert_eq!(first.status, 428, "{first:?}");
+    let id = first.confirm_id.unwrap();
+    assert!(approve(&eng, &cookie, &csrf, &id).await);
+    let done = eng.handle(set_mode(443, 80, Some(id))).await;
+    assert!(done.ok, "{done:?}");
+    assert_eq!(uci_sets(&calls), 1);
+
+    // Wait for the detached cutover to finish.
+    for _ in 0..200 {
+        let st = eng
+            .handle(BrokerRequest::GetServerMode {
+                cookie: cookie.clone(),
+            })
+            .await;
+        if st.result.unwrap()["cutover_in_progress"] == json!(false) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let log = host.log.lock().unwrap().clone();
+    let pos = |what: &str| {
+        log.iter()
+            .position(|l| l == what)
+            .unwrap_or_else(|| panic!("{what} missing in {log:?}"))
+    };
+    assert!(pos("uhttpd stop") < pos("luci-rs restart"), "{log:?}");
+    assert!(!log.contains(&"uci restore".to_owned()), "{log:?}");
+    assert_eq!(
+        host.ports.lock().unwrap().get(&443),
+        Some(&PortOwner::Gateway)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// LOW-02: staged uploads do not outlive their session or a daemon restart.
+#[tokio::test]
+async fn low02_staged_uploads_are_swept() {
+    fn staged(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.join("staging"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+    let (eng, _, dir) = engine("l02", allow_all, "true");
+    let dest = dir.join("upload-target.bin");
+    let acl = format!(
+        r#"{{ "luci-app-demo": {{ "write": {{ "cgi-io": ["upload"],
+              "file": {{ "{}": ["write"] }} }} }} }}"#,
+        dest.display()
+    );
+    let mut acls = AclSet::default();
+    acls.merge_file(AclSet::parse_str("luci-app-demo", &acl).unwrap());
+    let mut menu = MenuIndex::default();
+    for e in MenuIndex::parse_str(
+        "luci-app-demo",
+        r#"{ "admin/services/demo": { "title": "Demo",
+              "action": { "type": "view", "path": "demo/overview" },
+              "depends": { "acl": ["luci-app-demo"] } } }"#,
+    )
+    .unwrap()
+    {
+        menu.insert(e);
+    }
+    eng.reload_firewall(CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing))
+        .await;
+
+    let begin = |cookie: &str, csrf: &str| BrokerRequest::UploadBegin {
+        cookie: cookie.to_owned(),
+        csrf: csrf.to_owned(),
+        app_id: "luci-app-demo".into(),
+        dest_path: dest.display().to_string(),
+        mode: None,
+        confirm_id: None,
+    };
+
+    // Left over from an earlier run, plus files that are not staged uploads.
+    let staging = dir.join("staging");
+    let stale = format!("upload-{}.part", "ab".repeat(32));
+    std::fs::write(staging.join(&stale), b"old").unwrap();
+    std::fs::write(staging.join("upload-short.part"), b"keep").unwrap();
+    std::fs::write(staging.join("backup.tar.gz"), b"keep").unwrap();
+    assert_eq!(eng.purge_stale_staging(), 1);
+    assert_eq!(staged(&dir), vec!["backup.tar.gz", "upload-short.part"]);
+
+    // Logout discards the session's staged upload at once.
+    let (cookie, csrf) = login(&eng).await;
+    let r = eng.handle(begin(&cookie, &csrf)).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(staged(&dir).len(), 3);
+    eng.handle(BrokerRequest::Logout {
+        cookie: cookie.clone(),
+    })
+    .await;
+    assert_eq!(staged(&dir).len(), 2, "{:?}", staged(&dir));
+
+    // A session that disappears otherwise (here: revoked from another
+    // session) loses its staged upload at the next periodic sweep.
+    let (cookie_a, csrf_a) = login(&eng).await;
+    let (cookie_b, csrf_b) = login(&eng).await;
+    let r = eng.handle(begin(&cookie_a, &csrf_a)).await;
+    assert!(r.ok, "{r:?}");
+    let sessions = eng
+        .handle(BrokerRequest::ListSessions {
+            cookie: cookie_b.clone(),
+        })
+        .await
+        .result
+        .unwrap();
+    let other = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["current"] == json!(false))
+        .unwrap()["mgmt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let revoked = eng
+        .handle(BrokerRequest::RevokeSession {
+            cookie: cookie_b.clone(),
+            csrf: csrf_b.clone(),
+            mgmt_id: other,
+        })
+        .await;
+    assert!(revoked.ok, "{revoked:?}");
+    assert_eq!(staged(&dir).len(), 3);
+    eng.sweep_session_state().await;
+    assert_eq!(staged(&dir).len(), 2, "{:?}", staged(&dir));
+
+    // A live session's upload is left alone by the sweep.
+    let r = eng.handle(begin(&cookie_b, &csrf_b)).await;
+    assert!(r.ok, "{r:?}");
+    eng.sweep_session_state().await;
+    assert_eq!(staged(&dir).len(), 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// LOW-04 (item 3): backup inspection asks rpcd for the grant that real ACLs
+/// carry, `cgi-io upload` in the write section.
+#[tokio::test]
+async fn low04_inspect_backup_checks_the_write_grant() {
+    fn upload_write(scope: &str, object: &str, func: &str) -> bool {
+        scope == "cgi-io" && object == "upload" && func == "write"
+    }
+    fn upload_read(scope: &str, object: &str, func: &str) -> bool {
+        scope == "cgi-io" && object == "upload" && func == "read"
+    }
+    for (access, expected) in [
+        (upload_write as AccessFn, 422),
+        (upload_read as AccessFn, 403),
+    ] {
+        let (eng, _, dir) = engine("l04", access, "true");
+        let mut acls = AclSet::default();
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-app-demo",
+                r#"{ "luci-app-demo": { "write": { "cgi-io": ["upload"] } } }"#,
+            )
+            .unwrap(),
+        );
+        let mut menu = MenuIndex::default();
+        for e in MenuIndex::parse_str(
+            "luci-app-demo",
+            r#"{ "admin/services/demo": { "title": "Demo",
+                  "action": { "type": "view", "path": "demo/overview" },
+                  "depends": { "acl": ["luci-app-demo"] } } }"#,
+        )
+        .unwrap()
+        {
+            menu.insert(e);
+        }
+        eng.reload_firewall(CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing))
+            .await;
+        let (cookie, csrf) = login(&eng).await;
+        let staged = dir.join("staging").join("backup.tar.gz");
+        std::fs::write(&staged, b"not an archive").unwrap();
+        let r = eng
+            .handle(BrokerRequest::InspectBackup {
+                cookie,
+                csrf,
+                app_id: "luci-app-demo".into(),
+                staged_path: staged.display().to_string(),
+            })
+            .await;
+        assert_eq!(r.status, expected, "{r:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// LOW-10: other sessions of an account end when its password really changed,
+/// through either stock call, and not when the change failed.
+#[tokio::test]
+async fn low10_sessions_end_only_after_a_successful_password_change() {
+    let (eng, _, dir) = engine("l10", allow_all, "true");
+    let mut acls = AclSet::default();
+    acls.merge_file(
+        AclSet::parse_str(
+            "luci-app-demo",
+            r#"{ "luci-app-demo": { "write": { "ubus": {
+                  "luci": ["setPassword"], "rpc-sys": ["password_set"] } } } }"#,
+        )
+        .unwrap(),
+    );
+    let mut menu = MenuIndex::default();
+    for e in MenuIndex::parse_str(
+        "luci-app-demo",
+        r#"{ "admin/services/demo": { "title": "Demo",
+              "action": { "type": "view", "path": "demo/overview" },
+              "depends": { "acl": ["luci-app-demo"] } } }"#,
+    )
+    .unwrap()
+    {
+        menu.insert(e);
+    }
+    eng.reload_firewall(CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing))
+        .await;
+
+    async fn login_as(eng: &BrokerEngine<FakeUbus>, user: &str) -> (String, String) {
+        let r = eng
+            .handle(BrokerRequest::Login {
+                username: user.into(),
+                password: "pw".into(),
+                client_ip: "192.0.2.10".into(),
+                user_agent: "regression".into(),
+            })
+            .await;
+        assert!(r.ok, "{r:?}");
+        let res = r.result.unwrap();
+        (
+            res["cookie"].as_str().unwrap().to_owned(),
+            res["csrf"].as_str().unwrap().to_owned(),
+        )
+    }
+    async fn alive(eng: &BrokerEngine<FakeUbus>, cookie: &str) -> bool {
+        eng.handle(BrokerRequest::ListSessions {
+            cookie: cookie.to_owned(),
+        })
+        .await
+        .ok
+    }
+    /// Sends the call through the confirmation flow; returns the final
+    /// status, or 0 when the call itself failed with a ubus status code
+    /// (that is a result of the call, not a transport error).
+    async fn call(
+        eng: &BrokerEngine<FakeUbus>,
+        cookie: &str,
+        csrf: &str,
+        object: &str,
+        method: &str,
+        params: Value,
+    ) -> u16 {
+        let rpc = |confirm_id: Option<String>| BrokerRequest::AppRpc {
+            cookie: cookie.to_owned(),
+            csrf: csrf.to_owned(),
+            app_id: "luci-app-demo".into(),
+            object: object.into(),
+            method: method.into(),
+            params: obj(params.clone()),
+            confirm_id,
+        };
+        let first = eng.handle(rpc(None)).await;
+        assert_eq!(first.status, 428, "{first:?}");
+        let id = first.confirm_id.unwrap();
+        assert!(approve(eng, cookie, csrf, &id).await);
+        let last = eng.handle(rpc(Some(id))).await;
+        if !last.ok
+            && last
+                .result
+                .as_ref()
+                .is_some_and(|r| r.get("ubus_status").is_some())
+        {
+            return 0;
+        }
+        last.status
+    }
+
+    let (me, csrf) = login_as(&eng, "operator").await;
+    let (mine_too, _) = login_as(&eng, "operator").await;
+    let (guest, _) = login_as(&eng, "guest").await;
+
+    // A rejected change ends nothing, whichever call was used.
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "luci",
+        "setPassword",
+        json!({"username": "operator", "password": "bad"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "rpc-sys",
+        "password_set",
+        json!({"user": "operator", "password": "bad"}),
+    )
+    .await;
+    assert_eq!(st, 0);
+    assert!(alive(&eng, &mine_too).await && alive(&eng, &guest).await);
+
+    // rpc-sys password_set for another account ends that account's sessions.
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "rpc-sys",
+        "password_set",
+        json!({"user": "guest", "password": "good"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(!alive(&eng, &guest).await);
+    assert!(alive(&eng, &mine_too).await && alive(&eng, &me).await);
+
+    // luci setPassword for the own account ends the other session, not this one.
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "luci",
+        "setPassword",
+        json!({"username": "operator", "password": "good"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(!alive(&eng, &mine_too).await);
+    assert!(alive(&eng, &me).await);
+
+    // The same through rpc-sys password_set.
+    let (third, _) = login_as(&eng, "operator").await;
+    let st = call(
+        &eng,
+        &me,
+        &csrf,
+        "rpc-sys",
+        "password_set",
+        json!({"user": "operator", "password": "good"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(!alive(&eng, &third).await);
+    assert!(alive(&eng, &me).await);
     let _ = std::fs::remove_dir_all(dir);
 }

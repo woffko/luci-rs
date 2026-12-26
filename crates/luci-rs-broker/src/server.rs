@@ -2,6 +2,9 @@
 
 use crate::cmdline::{display_command_line, is_pipe_operator, split_command_line};
 use crate::confirm::{request_digest, ConfirmOutcome, ConfirmStore};
+use crate::cutover::{
+    precheck, run_cutover, CutoverHost, CutoverOutcome, CutoverTimings, InertHost, ServerMode,
+};
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, open_regular_nofollow,
     read_regular_chunk_locked, run_bounded_command, SafeFsError, DEFAULT_MAX_BACKUP_ENTRIES,
@@ -9,7 +12,7 @@ use crate::fs_safe::{
 };
 use crate::peercred::{lchown_path, peer_credentials};
 use crate::protocol::{BrokerRequest, BrokerResponse, MAX_IPC_REQUEST_BYTES};
-use crate::session::{ct_eq, random_hex_256, RateLimiter, SessionStore};
+use crate::session::{ct_eq, random_hex_256, AttemptOutcome, RateLimiter, SessionStore};
 use crate::ubus_bridge::{
     extract_rpc_checks, rpcd_access, rpcd_access_triple, rpcd_destroy, rpcd_login, rpcd_renew,
     scrub_sids, LoginError, UbusTransport,
@@ -31,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{error, info, warn};
 
@@ -67,6 +70,39 @@ const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
 /// ACL group that stock LuCI requires for the Custom Commands pages.
 const COMMANDS_ACL_GROUP: &str = "luci-app-commands";
 const MAX_COMMAND_ARGS: usize = 256;
+const MAX_PLUGIN_ACL_GROUPS: usize = 16;
+
+/// The account whose password a completed ubus call has changed, if any.
+///
+/// - `luci setPassword {username, password}` always completes and reports the
+///   outcome in `result`; only `true` is a change.
+/// - `rpc-sys password_set {user, password}` returns no data and fails with a
+///   ubus status, so reaching this point at all means it succeeded.
+fn changed_password_account<'a>(
+    object: &str,
+    method: &str,
+    params: &'a Map<String, Value>,
+    result: &Value,
+    caller: &'a str,
+) -> Option<&'a str> {
+    let user_from = |key: &str| params.get(key).and_then(Value::as_str);
+    match (object, method) {
+        ("luci", "setPassword") => (result.get("result") == Some(&Value::Bool(true)))
+            .then(|| user_from("username").unwrap_or(caller)),
+        ("rpc-sys", "password_set") => user_from("user"),
+        _ => None,
+    }
+}
+
+/// What a login attempt means for the rate limiter: only a rejection by the
+/// backend counts against the client, an unreachable backend does not.
+fn attempt_outcome<T>(res: &Result<T, LoginError>) -> AttemptOutcome {
+    match res {
+        Ok(_) => AttemptOutcome::Success,
+        Err(LoginError::InvalidCredentials) => AttemptOutcome::BadCredentials,
+        Err(LoginError::BackendUnavailable) => AttemptOutcome::BackendError,
+    }
+}
 
 #[derive(Debug)]
 struct StagedUpload {
@@ -112,6 +148,8 @@ pub struct BrokerEngine<T: UbusTransport> {
     staging_dir: PathBuf,
     staging_expected_uid: Option<u32>,
     cutover_in_progress: Arc<AtomicBool>,
+    cutover_host: Arc<dyn CutoverHost>,
+    cutover_timings: CutoverTimings,
 }
 
 impl<T: UbusTransport> BrokerEngine<T> {
@@ -131,7 +169,23 @@ impl<T: UbusTransport> BrokerEngine<T> {
             staging_dir: staging_dir.into(),
             staging_expected_uid,
             cutover_in_progress: Arc::new(AtomicBool::new(false)),
+            cutover_host: Arc::new(InertHost),
+            cutover_timings: CutoverTimings::default(),
         }
+    }
+
+    /// Installs the host that the server-mode cutover acts on. Without this
+    /// call the engine uses an inert host: no init script is run and nothing
+    /// outside the process is touched (the state of unit tests).
+    #[must_use]
+    pub fn with_cutover_host(
+        mut self,
+        host: Arc<dyn CutoverHost>,
+        timings: CutoverTimings,
+    ) -> Self {
+        self.cutover_host = host;
+        self.cutover_timings = timings;
+        self
     }
 
     pub async fn reload_firewall(&self, next: CapabilityFirewall) {
@@ -153,6 +207,78 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 store.evict_by_rpcd_sid(&sid);
             }
         }
+        self.sweep_session_state().await;
+    }
+
+    /// Discards staged uploads and pending confirmations that timed out or
+    /// whose session no longer exists (expired, revoked, evicted). Runs from
+    /// the periodic tick, so an abandoned upload does not stay on disk until
+    /// some later upload request happens to prune it.
+    pub async fn sweep_session_state(&self) {
+        let now = Instant::now();
+        // Locks are taken one at a time. A session cookie is random and never
+        // reused, so one that is gone when checked stays gone.
+        let mut owners: Vec<String> = {
+            let mut reg = self.uploads.lock().await;
+            reg.prune(now);
+            reg.uploads
+                .values()
+                .map(|u| u.owner_cookie.clone())
+                .collect()
+        };
+        {
+            let mut confirms = self.confirms.lock().await;
+            confirms.prune(now);
+            owners.extend(confirms.session_cookies());
+        }
+        let gone: std::collections::HashSet<String> = {
+            let sessions = self.sessions.lock().await;
+            owners
+                .into_iter()
+                .filter(|cookie| !sessions.contains(cookie))
+                .collect()
+        };
+        if gone.is_empty() {
+            return;
+        }
+        self.uploads
+            .lock()
+            .await
+            .uploads
+            .retain(|_, u| !gone.contains(&u.owner_cookie));
+        self.confirms
+            .lock()
+            .await
+            .retain_sessions(|cookie| !gone.contains(cookie));
+    }
+
+    /// Removes staged upload files left behind by an earlier run of the
+    /// daemon (a crash or a kill mid-upload). Only files with the name
+    /// pattern of staged uploads are touched; returns how many were removed.
+    pub fn purge_stale_staging(&self) -> usize {
+        let Ok(entries) = fs::read_dir(&self.staging_dir) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let is_staged_upload = name
+                .strip_prefix("upload-")
+                .and_then(|rest| rest.strip_suffix(".part"))
+                .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            // `symlink_metadata` does not follow links; only regular files go.
+            let is_file = entry
+                .path()
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_file());
+            if is_staged_upload && is_file && fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub async fn handle(&self, req: BrokerRequest) -> BrokerResponse {
@@ -205,6 +331,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     confirm_id.as_deref(),
                 )
                 .await
+            }
+            BrokerRequest::AuthorizePlugin {
+                cookie,
+                csrf,
+                required_acl,
+            } => {
+                self.handle_authorize_plugin(&cookie, &csrf, &required_acl)
+                    .await
             }
             BrokerRequest::ApproveConfirm {
                 cookie,
@@ -435,6 +569,58 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
     }
 
+    /// Authorizes a socket-plugin action: the session must hold every ACL
+    /// group the plugin requires (membership as rpcd reports it through the
+    /// `access-group` scope). Fails closed: an empty list, a denied group or
+    /// an rpcd error is a failure status.
+    ///
+    /// The result tells whether all groups are also held for writing, so the
+    /// plugin can refuse state-changing actions to read-only operators.
+    async fn handle_authorize_plugin(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        required_acl: &[String],
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        if required_acl.is_empty() {
+            return BrokerResponse::err(403, "plugin declares no ACL group");
+        }
+        if required_acl.len() > MAX_PLUGIN_ACL_GROUPS {
+            return BrokerResponse::err(400, "too many ACL groups");
+        }
+        let mut write = true;
+        for group in required_acl {
+            let valid = !group.is_empty()
+                && group.len() <= 64
+                && group
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            if !valid {
+                return BrokerResponse::err(400, "invalid ACL group name");
+            }
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, "access-group", group, "read").await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return BrokerResponse::err(403, format!("rpcd denied ACL group {group}"));
+                }
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, "access-group", group, "write").await {
+                Ok(true) => {}
+                Ok(false) => write = false,
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+        BrokerResponse::ok(json!({
+            "username": sess.username,
+            "write": write,
+        }))
+    }
+
     async fn read_server_mode_uci(&self, rpcd_sid: &str) -> (bool, u16, u16, bool) {
         let mut coexist = true;
         let mut https_port: u16 = 8443;
@@ -543,15 +729,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        let target_coexist = !replace_luci;
-        let target_https_port = https_port_opt.unwrap_or(if replace_luci { 443 } else { 8443 });
-        let target_http_port = http_port_opt.unwrap_or(80);
-        let target_redirect = redirect_https_opt.unwrap_or(true);
-        if target_https_port == 0 || target_http_port == 0 {
-            return BrokerResponse::err(400, "port must be between 1 and 65535");
+        let target = ServerMode {
+            coexist: !replace_luci,
+            https_port: https_port_opt.unwrap_or(if replace_luci { 443 } else { 8443 }),
+            http_port: http_port_opt.unwrap_or(80),
+            redirect_https: redirect_https_opt.unwrap_or(true),
+        };
+        if let Err(msg) = target.validate() {
+            return BrokerResponse::err(400, msg);
         }
-        if !target_coexist && target_redirect && target_https_port == target_http_port {
-            return BrokerResponse::err(400, "https_port and http_port must differ");
+        // Refuse before anything is changed (and before the operator is asked
+        // to confirm) when a port luci-rs is to listen on belongs to another
+        // program.
+        if let Err(msg) = precheck(self.cutover_host.as_ref(), &target).await {
+            return BrokerResponse::err(409, msg);
         }
 
         if let Some(resp) = self
@@ -580,7 +771,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::err(409, "port cutover is already in progress");
         }
 
-        let prev = self.read_server_mode_uci(&sess.rpcd_sid).await;
+        let (prev_coexist, prev_https, prev_http, prev_redirect) =
+            self.read_server_mode_uci(&sess.rpcd_sid).await;
+        let prev = ServerMode {
+            coexist: prev_coexist,
+            https_port: prev_https,
+            http_port: prev_http,
+            redirect_https: prev_redirect,
+        };
 
         let mut set_args = Map::new();
         set_args.insert(
@@ -592,10 +790,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
         set_args.insert(
             "values".into(),
             json!({
-                "coexist": if target_coexist { "1" } else { "0" },
-                "https_port": target_https_port.to_string(),
-                "http_port": target_http_port.to_string(),
-                "redirect_https": if target_redirect { "1" } else { "0" },
+                "coexist": if target.coexist { "1" } else { "0" },
+                "https_port": target.https_port.to_string(),
+                "http_port": target.http_port.to_string(),
+                "redirect_https": if target.redirect_https { "1" } else { "0" },
             }),
         );
         if let Err(e) = self
@@ -621,8 +819,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
         // Perform the actual service restart & rollback check in a detached task AFTER
         // returning 200 OK so the browser receives the redirect instructions cleanly.
-        if Path::new("/etc/init.d/luci-rs").is_file() {
+        if self.cutover_host.has_service("luci-rs") {
             let flag = Arc::clone(&self.cutover_in_progress);
+            let host = Arc::clone(&self.cutover_host);
+            let timings = self.cutover_timings;
             tokio::spawn(async move {
                 struct FlagGuard(Arc<AtomicBool>);
                 impl Drop for FlagGuard {
@@ -631,150 +831,16 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     }
                 }
                 let _guard = FlagGuard(flag);
-
-                // Allow the HTTPS response over the current port to flush cleanly.
-                tokio::time::sleep(Duration::from_millis(600)).await;
-
-                let uhttpd_exists = Path::new("/etc/init.d/uhttpd").is_file();
-                let uhttpd_was_running = if uhttpd_exists {
-                    run_bounded_command(
-                        "/etc/init.d/uhttpd",
-                        &["running".to_owned()],
-                        Duration::from_secs(3),
-                        4096,
-                    )
-                    .await
-                    .is_ok_and(|o| o.code == Some(0))
-                } else {
-                    false
-                };
-
-                if replace_luci {
-                    if uhttpd_exists {
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["stop".to_owned()],
-                            Duration::from_secs(10),
-                            4096,
-                        )
-                        .await;
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["disable".to_owned()],
-                            Duration::from_secs(5),
-                            4096,
-                        )
-                        .await;
-                    }
-                    let _ = run_bounded_command(
-                        "/etc/init.d/luci-rs",
-                        &["restart".to_owned()],
-                        Duration::from_secs(15),
-                        4096,
-                    )
-                    .await;
-                } else {
-                    // Restart luci-rs first to immediately release :80/:443 before starting uhttpd.
-                    let _ = run_bounded_command(
-                        "/etc/init.d/luci-rs",
-                        &["restart".to_owned()],
-                        Duration::from_secs(15),
-                        4096,
-                    )
-                    .await;
-                    if uhttpd_exists {
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["enable".to_owned()],
-                            Duration::from_secs(5),
-                            4096,
-                        )
-                        .await;
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["start".to_owned()],
-                            Duration::from_secs(10),
-                            4096,
-                        )
-                        .await;
-                    }
-                }
-
-                // Verify the new HTTPS port actually accepts TCP connections; roll back if not!
-                let mut bound = false;
-                for _ in 0..24 {
-                    if tokio::time::timeout(
-                        Duration::from_millis(200),
-                        TcpStream::connect(("127.0.0.1", target_https_port)),
-                    )
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-                    {
-                        bound = true;
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-
-                if bound {
-                    info!(
-                        coexist = target_coexist,
-                        https_port = target_https_port,
+                match run_cutover(host.as_ref(), prev, target, timings).await {
+                    CutoverOutcome::Switched => info!(
+                        coexist = target.coexist,
+                        https_port = target.https_port,
                         "luci-rs port cutover succeeded"
-                    );
-                } else {
-                    error!(
-                        https_port = target_https_port,
-                        "luci-rs failed to bind target port after cutover; rolling back"
-                    );
-                    let (prev_coexist, prev_https, prev_http, prev_redir) = prev;
-                    for arg in [
-                        format!("luci-rs.main.coexist={}", if prev_coexist { 1 } else { 0 }),
-                        format!("luci-rs.main.https_port={prev_https}"),
-                        format!("luci-rs.main.http_port={prev_http}"),
-                        format!(
-                            "luci-rs.main.redirect_https={}",
-                            if prev_redir { 1 } else { 0 }
-                        ),
-                    ] {
-                        let _ = run_bounded_command(
-                            "/sbin/uci",
-                            &["set".to_owned(), arg],
-                            Duration::from_secs(3),
-                            4096,
-                        )
-                        .await;
-                    }
-                    let _ = run_bounded_command(
-                        "/sbin/uci",
-                        &["commit".to_owned(), "luci-rs".to_owned()],
-                        Duration::from_secs(3),
-                        4096,
-                    )
-                    .await;
-                    let _ = run_bounded_command(
-                        "/etc/init.d/luci-rs",
-                        &["restart".to_owned()],
-                        Duration::from_secs(15),
-                        4096,
-                    )
-                    .await;
-                    if uhttpd_was_running && uhttpd_exists {
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["enable".to_owned()],
-                            Duration::from_secs(5),
-                            4096,
-                        )
-                        .await;
-                        let _ = run_bounded_command(
-                            "/etc/init.d/uhttpd",
-                            &["start".to_owned()],
-                            Duration::from_secs(10),
-                            4096,
-                        )
-                        .await;
-                    }
+                    ),
+                    CutoverOutcome::RolledBack(reason) => warn!(
+                        https_port = target.https_port,
+                        "luci-rs port cutover rolled back: {reason}"
+                    ),
                 }
             });
         } else {
@@ -782,10 +848,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
 
         BrokerResponse::ok(json!({
-            "coexist": target_coexist,
-            "https_port": target_https_port,
-            "http_port": target_http_port,
-            "redirect_https": target_redirect,
+            "coexist": target.coexist,
+            "https_port": target.https_port,
+            "http_port": target.http_port,
+            "redirect_https": target.redirect_https,
             "redirect_delay_ms": 2200,
         }))
     }
@@ -882,7 +948,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let login_res = rpcd_login(&self.ubus, username, password).await;
         {
             let mut limiter = self.limiter.lock().await;
-            limiter.release(client_ip, login_res.is_ok(), Instant::now());
+            limiter.release(client_ip, attempt_outcome(&login_res), Instant::now());
         }
 
         let rpcd_sid = match login_res {
@@ -932,6 +998,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
             rpcd_destroy(&self.ubus, &sid).await;
         }
         self.confirms.lock().await.drop_session(cookie);
+        // Staged uploads of this session are discarded with it.
+        self.uploads
+            .lock()
+            .await
+            .uploads
+            .retain(|_, u| !ct_eq(u.owner_cookie.as_bytes(), cookie.as_bytes()));
         BrokerResponse::ok(json!({"logged_out": true}))
     }
 
@@ -1066,7 +1138,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let res = rpcd_login(&self.ubus, &sess.username, password).await;
         {
             let mut limiter = self.limiter.lock().await;
-            limiter.release(client_ip, res.is_ok(), Instant::now());
+            limiter.release(client_ip, attempt_outcome(&res), Instant::now());
         }
         match res {
             Ok(probe_sid) => {
@@ -1243,11 +1315,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 let mut store = self.sessions.lock().await;
                 store.clear_staged(cookie, cfg);
             }
-        } else if object == "luci" && method == "setPassword" {
-            let target_user = params
-                .get("username")
-                .and_then(Value::as_str)
-                .unwrap_or(&sess.username);
+        } else if let Some(target_user) =
+            changed_password_account(object, method, &params, &raw, &sess.username)
+        {
+            // The password really changed: end every other session of that
+            // account. The caller's own session stays.
             let evicted = {
                 let mut store = self.sessions.lock().await;
                 store.destroy_account_except(target_user, &sess.mgmt_id)
@@ -1287,7 +1359,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
     }
 
     /// Names of the configs with staged changes in the rpcd session.
-    async fn staged_configs(&self, rpcd_sid: &str) -> Result<Vec<String>, BrokerResponse> {
+    async fn staged_configs(&self, rpcd_sid: &str) -> Result<Vec<String>, Box<BrokerResponse>> {
         let mut args = Map::new();
         args.insert(
             "ubus_rpc_session".into(),
@@ -1303,7 +1375,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 .and_then(Value::as_object)
                 .map(|c| c.keys().cloned().collect())
                 .unwrap_or_default()),
-            Err(e) => Err(BrokerResponse::err(502, e.to_string())),
+            Err(e) => Err(Box::new(BrokerResponse::err(502, e.to_string()))),
         }
     }
 
@@ -1313,7 +1385,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         rpcd_sid: &str,
         app_id: &str,
         method: &str,
-    ) -> Result<(), BrokerResponse> {
+    ) -> Result<(), Box<BrokerResponse>> {
         let check = RpcCheck::Ubus {
             object: "uci".to_owned(),
             method: method.to_owned(),
@@ -1321,16 +1393,19 @@ impl<T: UbusTransport> BrokerEngine<T> {
         {
             let fw = self.firewall.read().await;
             if let Decision::Deny(v) = fw.evaluate(app_id, &check) {
-                return Err(BrokerResponse::denied_policy(v));
+                return Err(Box::new(BrokerResponse::denied_policy(v)));
             }
         }
         match rpcd_access(&self.ubus, rpcd_sid, "ubus", "uci", method).await {
             Ok(true) => Ok(()),
-            Ok(false) => Err(BrokerResponse::err(
+            Ok(false) => Err(Box::new(BrokerResponse::err(
                 403,
                 format!("rpcd denied ubus:uci.{method}"),
-            )),
-            Err(_) => Err(BrokerResponse::err(503, "rpcd authorization check failed")),
+            ))),
+            Err(_) => Err(Box::new(BrokerResponse::err(
+                503,
+                "rpcd authorization check failed",
+            ))),
         }
     }
 
@@ -1352,11 +1427,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Err(resp) => return *resp,
         };
         if let Err(resp) = self.authorize_uci_op(&sess.rpcd_sid, app_id, "apply").await {
-            return resp;
+            return *resp;
         }
         let configs = match self.staged_configs(&sess.rpcd_sid).await {
             Ok(c) => c,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
         if configs.is_empty() {
             return BrokerResponse::ok(json!({ "applied": false, "configs": [] }));
@@ -1445,11 +1520,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             .authorize_uci_op(&sess.rpcd_sid, app_id, "revert")
             .await
         {
-            return resp;
+            return *resp;
         }
         let configs = match self.staged_configs(&sess.rpcd_sid).await {
             Ok(c) => c,
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         };
         for config in &configs {
             let mut args = Map::new();
@@ -1564,7 +1639,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 return BrokerResponse::denied_policy(v);
             }
         }
-        match rpcd_access(&self.ubus, &sess.rpcd_sid, "cgi-io", "upload", "read").await {
+        // Real ACLs grant `cgi-io: ["upload"]` in their `write` section, so
+        // that is the function rpcd knows for it.
+        match rpcd_access(&self.ubus, &sess.rpcd_sid, "cgi-io", "upload", "write").await {
             Ok(true) => {}
             Ok(false) => return BrokerResponse::err(403, "rpcd denied backup upload inspection"),
             Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
@@ -2252,6 +2329,11 @@ pub async fn serve<T: UbusTransport>(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
+    }
+
+    let stale = engine.purge_stale_staging();
+    if stale > 0 {
+        info!(stale, "removed staged uploads left by an earlier run");
     }
 
     let listener = UnixListener::bind(socket_path)?;
