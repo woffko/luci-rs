@@ -5,9 +5,9 @@
 
 use crate::peercred::kill_process_group;
 use flate2::read::GzDecoder;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
@@ -40,6 +40,8 @@ pub enum SafeFsError {
     UnsafeEntry(String),
     #[error("archive is empty")]
     EmptyArchive,
+    #[error("file changed between authorization and read (TOCTOU rejected)")]
+    FileChanged,
     #[error("command timed out")]
     Timeout,
     #[error("command output exceeded cap ({0} bytes)")]
@@ -231,6 +233,105 @@ pub async fn run_bounded_command(
             Err(SafeFsError::Timeout)
         }
     }
+}
+
+/// Reads up to `max_len` bytes starting at `offset` from an existing regular file
+/// opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifying `(dev, ino)` to
+/// prevent symlink/rename TOCTOU across chunks. Returns `(bytes, eof)`.
+pub fn read_regular_chunk_locked(
+    path: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+    offset: u64,
+    max_len: usize,
+) -> Result<(Vec<u8>, bool), SafeFsError> {
+    let mut file = open_regular_nofollow(path, None)?;
+    let meta = file.metadata()?;
+    if meta.dev() != expected_dev || meta.ino() != expected_ino {
+        return Err(SafeFsError::FileChanged);
+    }
+    let file_len = meta.len();
+    if offset >= file_len {
+        return Ok((Vec::new(), true));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let to_read = (file_len - offset).min(max_len as u64) as usize;
+    let mut buf = vec![0u8; to_read];
+    let mut filled = 0usize;
+    while filled < to_read {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    buf.truncate(filled);
+    let eof = offset.saturating_add(filled as u64) >= file_len || filled == 0;
+    Ok((buf, eof))
+}
+
+/// Creates a brand-new `0600` regular staging file inside `staging_dir` using
+/// `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
+pub fn create_staging_file(
+    staging_dir: &Path,
+    name: &str,
+) -> Result<std::path::PathBuf, SafeFsError> {
+    if !staging_dir.exists() {
+        fs::create_dir_all(staging_dir)?;
+        let _ = fs::set_permissions(staging_dir, fs::Permissions::from_mode(0o700));
+    }
+    let path = staging_dir.join(name);
+    let _file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)?;
+    Ok(path)
+}
+
+/// Commits a staged file to `dest_path`, stripping SUID/SGID/exec bits (`mode & 0o666`),
+/// rejecting symlinks at `dest_path`, and handling cross-filesystem moves safely
+/// (e.g. `/var/run` tmpfs -> `/etc` overlayfs).
+pub fn commit_staged_file(
+    staged_path: &Path,
+    dest_path: &Path,
+    mode: Option<u32>,
+) -> Result<u64, SafeFsError> {
+    let safe_mode = mode.unwrap_or(0o600) & 0o666;
+    let mut src = open_regular_nofollow(staged_path, None)?;
+    let size = src.metadata()?.len();
+
+    // Refuse to overwrite an existing symlink, FIFO, or device at `dest_path`.
+    if let Ok(dest_meta) = fs::symlink_metadata(dest_path) {
+        if !dest_meta.file_type().is_file() {
+            return Err(SafeFsError::NotRegularFile);
+        }
+    }
+
+    // Try fast atomic rename on same filesystem first.
+    if fs::rename(staged_path, dest_path).is_ok() {
+        let _ = fs::set_permissions(dest_path, fs::Permissions::from_mode(safe_mode));
+        return Ok(size);
+    }
+
+    // Cross-filesystem fallback: open dest strictly with O_NOFOLLOW and copy.
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(safe_mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dest_path)?;
+    let dst_meta = dst.metadata()?;
+    if !dst_meta.file_type().is_file() {
+        return Err(SafeFsError::NotRegularFile);
+    }
+    io::copy(&mut src, &mut dst)?;
+    dst.sync_data()?;
+    let _ = fs::set_permissions(dest_path, fs::Permissions::from_mode(safe_mode));
+    let _ = fs::remove_file(staged_path);
+    Ok(size)
 }
 
 #[cfg(test)]

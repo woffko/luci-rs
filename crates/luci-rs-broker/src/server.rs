@@ -1,23 +1,30 @@
 //! Async Unix-socket broker server and request dispatcher.
 
 use crate::fs_safe::{
-    inspect_backup_tar_gz, run_bounded_command, DEFAULT_MAX_BACKUP_ENTRIES,
+    commit_staged_file, create_staging_file, inspect_backup_tar_gz, open_regular_nofollow,
+    read_regular_chunk_locked, run_bounded_command, SafeFsError, DEFAULT_MAX_BACKUP_ENTRIES,
     DEFAULT_MAX_BACKUP_UNCOMPRESSED, DEFAULT_MAX_EXEC_OUTPUT,
 };
 use crate::peercred::{lchown_path, peer_credentials};
 use crate::protocol::{BrokerRequest, BrokerResponse, MAX_IPC_REQUEST_BYTES};
-use crate::session::{ct_eq, RateLimiter, SessionStore};
+use crate::session::{ct_eq, random_hex_256, RateLimiter, SessionStore};
 use crate::ubus_bridge::{
     extract_rpc_checks, rpcd_access, rpcd_access_triple, rpcd_destroy, rpcd_login, rpcd_renew,
     scrub_sids, LoginError, UbusTransport,
 };
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use luci_rs_policy::accent::{Accent, HaRole, Surface, ThemeConfig, ThemeMode};
+use luci_rs_policy::acl::canonical_clean_path;
 use luci_rs_policy::{
-    requires_shell_confirm, CapabilityFirewall, Decision, FilePerm, RpcCheck, Violation,
+    requires_shell_confirm, CapabilityFirewall, CspProfile, Decision, FilePerm, RpcCheck, Violation,
 };
 use serde_json::{json, Map, Value};
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -29,6 +36,41 @@ const MAX_INFLIGHT_CONNS: usize = 32;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(95);
 const RENEW_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_EXEC_TIMEOUT_SECS: u64 = 120;
+const MAX_CHUNK_BYTES: usize = 128 * 1024;
+const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CONCURRENT_UPLOADS: usize = 8;
+const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug)]
+struct StagedUpload {
+    owner_cookie: String,
+    dest_path: PathBuf,
+    staged_path: PathBuf,
+    mode: Option<u32>,
+    written: u64,
+    last_activity: Instant,
+    committed: bool,
+}
+
+impl Drop for StagedUpload {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.staged_path);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct UploadRegistry {
+    uploads: HashMap<String, StagedUpload>,
+}
+
+impl UploadRegistry {
+    fn prune(&mut self, now: Instant) {
+        self.uploads
+            .retain(|_, u| now.saturating_duration_since(u.last_activity) < UPLOAD_TTL);
+    }
+}
 
 /// Core stateful broker engine, decoupled from Unix sockets for clean testing.
 #[derive(Debug)]
@@ -36,9 +78,10 @@ pub struct BrokerEngine<T: UbusTransport> {
     ubus: T,
     sessions: Mutex<SessionStore>,
     limiter: Mutex<RateLimiter>,
+    uploads: Mutex<UploadRegistry>,
     firewall: RwLock<CapabilityFirewall>,
-    /// Allowed root-owned staging directory for `InspectBackup`.
-    staging_dir: std::path::PathBuf,
+    /// Allowed root-owned staging directory for uploads and `InspectBackup`.
+    staging_dir: PathBuf,
     staging_expected_uid: Option<u32>,
 }
 
@@ -46,13 +89,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
     pub fn new(
         ubus: T,
         firewall: CapabilityFirewall,
-        staging_dir: impl Into<std::path::PathBuf>,
+        staging_dir: impl Into<PathBuf>,
         staging_expected_uid: Option<u32>,
     ) -> Self {
         Self {
             ubus,
             sessions: Mutex::new(SessionStore::default()),
             limiter: Mutex::new(RateLimiter::default()),
+            uploads: Mutex::new(UploadRegistry::default()),
             firewall: RwLock::new(firewall),
             staging_dir: staging_dir.into(),
             staging_expected_uid,
@@ -150,6 +194,75 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 staged_path,
             } => {
                 self.handle_inspect_backup(&cookie, &csrf, &app_id, &staged_path)
+                    .await
+            }
+            BrokerRequest::AuthorizeWs { cookie, app_id } => {
+                self.handle_authorize_ws(&cookie, &app_id).await
+            }
+            BrokerRequest::AuthorizeDownload {
+                cookie,
+                csrf,
+                app_id,
+                path,
+            } => {
+                self.handle_authorize_download(&cookie, &csrf, &app_id, &path)
+                    .await
+            }
+            BrokerRequest::ReadDownloadChunk {
+                cookie,
+                app_id,
+                path,
+                expected_dev,
+                expected_ino,
+                offset,
+                max_len,
+            } => {
+                self.handle_read_download_chunk(
+                    &cookie,
+                    &app_id,
+                    &path,
+                    expected_dev,
+                    expected_ino,
+                    offset,
+                    max_len,
+                )
+                .await
+            }
+            BrokerRequest::UploadBegin {
+                cookie,
+                csrf,
+                app_id,
+                dest_path,
+                mode,
+                shell_confirmed,
+            } => {
+                self.handle_upload_begin(&cookie, &csrf, &app_id, &dest_path, mode, shell_confirmed)
+                    .await
+            }
+            BrokerRequest::UploadChunk {
+                cookie,
+                upload_id,
+                data_b64,
+            } => {
+                self.handle_upload_chunk(&cookie, &upload_id, &data_b64)
+                    .await
+            }
+            BrokerRequest::UploadFinish { cookie, upload_id } => {
+                self.handle_upload_finish(&cookie, &upload_id).await
+            }
+            BrokerRequest::UploadAbort { cookie, upload_id } => {
+                self.handle_upload_abort(&cookie, &upload_id).await
+            }
+            BrokerRequest::GetTheme { cookie } => self.handle_get_theme(&cookie).await,
+            BrokerRequest::SetTheme {
+                cookie,
+                csrf,
+                mode,
+                surface,
+                accent,
+                ha_role_accent,
+            } => {
+                self.handle_set_theme(&cookie, &csrf, &mode, &surface, &accent, ha_role_accent)
                     .await
             }
         }
@@ -670,6 +783,521 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Err(e) => BrokerResponse::err(422, e.to_string()),
         }
     }
+
+    async fn handle_authorize_ws(&self, cookie: &str, app_id: &str) -> BrokerResponse {
+        let sess = match self.lookup_session(cookie, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        if !CspProfile::for_app(app_id).ws_proxy {
+            return BrokerResponse::err(403, format!("app '{app_id}' is not allowed WS proxy"));
+        }
+        // Require write-level ACL on `ttyd` (interactive terminal must not open for read-only accounts).
+        let (scope, obj, func) = match app_id {
+            "luci-app-ttyd" => ("uci", "ttyd", "write"),
+            _ => return BrokerResponse::err(403, "unsupported WS proxy app"),
+        };
+        match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, obj, func).await {
+            Ok(true) => BrokerResponse::ok(json!({
+                "authorized": true,
+                "username": sess.username,
+                "app_id": app_id,
+            })),
+            Ok(false) => BrokerResponse::err(403, "rpcd denied WebSocket access"),
+            Err(_) => BrokerResponse::err(503, "rpcd authorization check failed"),
+        }
+    }
+
+    async fn handle_authorize_download(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        app_id: &str,
+        raw_path: &str,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let Some(canonical) = canonical_clean_path(raw_path) else {
+            return BrokerResponse::err(400, "invalid download path");
+        };
+        let checks = [
+            RpcCheck::CgiIo {
+                op: "download".into(),
+            },
+            RpcCheck::File {
+                path: canonical.clone(),
+                perm: FilePerm::Read,
+            },
+        ];
+        {
+            let fw = self.firewall.read().await;
+            for check in &checks {
+                if let Decision::Deny(v) = fw.evaluate(app_id, check) {
+                    return BrokerResponse::denied_policy(v);
+                }
+            }
+        }
+        for (scope, obj, func) in [
+            ("cgi-io", "download", "read"),
+            ("file", canonical.as_str(), "read"),
+        ] {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, obj, func).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return BrokerResponse::err(403, format!("rpcd denied {scope}:{obj}.{func}"));
+                }
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+        let file = match open_regular_nofollow(Path::new(&canonical), None) {
+            Ok(f) => f,
+            Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return BrokerResponse::err(404, "file not found");
+            }
+            Err(e) => return BrokerResponse::err(403, e.to_string()),
+        };
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => return BrokerResponse::err(500, e.to_string()),
+        };
+        BrokerResponse::ok(json!({
+            "path": canonical,
+            "size": meta.len(),
+            "dev": meta.dev(),
+            "ino": meta.ino(),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_read_download_chunk(
+        &self,
+        cookie: &str,
+        app_id: &str,
+        raw_path: &str,
+        expected_dev: u64,
+        expected_ino: u64,
+        offset: u64,
+        max_len: usize,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_session(cookie, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let Some(canonical) = canonical_clean_path(raw_path) else {
+            return BrokerResponse::err(400, "invalid download path");
+        };
+        // Re-verify policy and rpcd access on every chunk (defense in depth).
+        {
+            let fw = self.firewall.read().await;
+            for check in [
+                RpcCheck::CgiIo {
+                    op: "download".into(),
+                },
+                RpcCheck::File {
+                    path: canonical.clone(),
+                    perm: FilePerm::Read,
+                },
+            ] {
+                if let Decision::Deny(v) = fw.evaluate(app_id, &check) {
+                    return BrokerResponse::denied_policy(v);
+                }
+            }
+        }
+        match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &canonical, "read").await {
+            Ok(true) => {}
+            Ok(false) => return BrokerResponse::err(403, "rpcd denied file read"),
+            Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+        }
+
+        let capped = max_len.clamp(1, MAX_CHUNK_BYTES);
+        match read_regular_chunk_locked(
+            Path::new(&canonical),
+            expected_dev,
+            expected_ino,
+            offset,
+            capped,
+        ) {
+            Ok((bytes, eof)) => BrokerResponse::ok(json!({
+                "data_b64": BASE64.encode(&bytes),
+                "read": bytes.len(),
+                "eof": eof,
+            })),
+            Err(SafeFsError::FileChanged) => {
+                BrokerResponse::err(409, "file changed during download")
+            }
+            Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                BrokerResponse::err(404, "file not found")
+            }
+            Err(e) => BrokerResponse::err(500, e.to_string()),
+        }
+    }
+
+    async fn handle_upload_begin(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        app_id: &str,
+        raw_dest: &str,
+        mode: Option<u32>,
+        shell_confirmed: bool,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let Some(canonical) = canonical_clean_path(raw_dest) else {
+            return BrokerResponse::err(400, "invalid upload destination path");
+        };
+        let checks = [
+            RpcCheck::CgiIo {
+                op: "upload".into(),
+            },
+            RpcCheck::File {
+                path: canonical.clone(),
+                perm: FilePerm::Write,
+            },
+        ];
+        {
+            let fw = self.firewall.read().await;
+            for check in &checks {
+                if let Decision::Deny(v) = fw.evaluate(app_id, check) {
+                    return BrokerResponse::denied_policy(v);
+                }
+            }
+        }
+        if !shell_confirmed && checks.iter().any(requires_shell_confirm) {
+            return BrokerResponse::confirm_required(
+                "overwriting this sensitive file requires confirmation in the main shell",
+            );
+        }
+        for (scope, obj, func) in [
+            ("cgi-io", "upload", "write"),
+            ("file", canonical.as_str(), "write"),
+        ] {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, obj, func).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return BrokerResponse::err(403, format!("rpcd denied {scope}:{obj}.{func}"));
+                }
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+
+        let upload_id = match random_hex_256() {
+            Ok(id) => id,
+            Err(e) => return BrokerResponse::err(500, format!("random id failed: {e}")),
+        };
+        let staged_name = format!("upload-{upload_id}.part");
+
+        let mut reg = self.uploads.lock().await;
+        reg.prune(Instant::now());
+        if reg.uploads.len() >= MAX_CONCURRENT_UPLOADS {
+            return BrokerResponse::err(429, "too many concurrent uploads");
+        }
+        let staged_path = match create_staging_file(&self.staging_dir, &staged_name) {
+            Ok(p) => p,
+            Err(e) => return BrokerResponse::err(500, format!("staging failed: {e}")),
+        };
+        reg.uploads.insert(
+            upload_id.clone(),
+            StagedUpload {
+                owner_cookie: cookie.to_owned(),
+                dest_path: PathBuf::from(&canonical),
+                staged_path,
+                mode,
+                written: 0,
+                last_activity: Instant::now(),
+                committed: false,
+            },
+        );
+        BrokerResponse::ok(json!({
+            "upload_id": upload_id,
+            "max_bytes": MAX_UPLOAD_BYTES,
+        }))
+    }
+
+    async fn handle_upload_chunk(
+        &self,
+        cookie: &str,
+        upload_id: &str,
+        data_b64: &str,
+    ) -> BrokerResponse {
+        if let Err(resp) = self.lookup_session(cookie, true).await {
+            return *resp;
+        }
+        let decoded = match BASE64.decode(data_b64.as_bytes()) {
+            Ok(b) => b,
+            Err(_) => return BrokerResponse::err(400, "invalid base64 chunk"),
+        };
+        if decoded.len() > MAX_CHUNK_BYTES {
+            return BrokerResponse::err(413, "chunk exceeds maximum size");
+        }
+
+        let mut reg = self.uploads.lock().await;
+        reg.prune(Instant::now());
+        let Some(entry) = reg.uploads.get_mut(upload_id) else {
+            return BrokerResponse::err(404, "upload session not found or expired");
+        };
+        if !ct_eq(entry.owner_cookie.as_bytes(), cookie.as_bytes()) {
+            return BrokerResponse::err(403, "upload belongs to another session");
+        }
+        let next_total = entry.written.saturating_add(decoded.len() as u64);
+        if next_total > MAX_UPLOAD_BYTES {
+            // Drop removes the staged file immediately.
+            reg.uploads.remove(upload_id);
+            return BrokerResponse::err(413, "upload exceeded maximum allowed size");
+        }
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&entry.staged_path)?;
+            f.write_all(&decoded)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            reg.uploads.remove(upload_id);
+            return BrokerResponse::err(500, format!("upload write failed: {e}"));
+        }
+        entry.written = next_total;
+        entry.last_activity = Instant::now();
+        BrokerResponse::ok(json!({"written": entry.written}))
+    }
+
+    async fn handle_upload_finish(&self, cookie: &str, upload_id: &str) -> BrokerResponse {
+        if let Err(resp) = self.lookup_session(cookie, true).await {
+            return *resp;
+        }
+        let mut entry = {
+            let mut reg = self.uploads.lock().await;
+            let Some(existing) = reg.uploads.get(upload_id) else {
+                return BrokerResponse::err(404, "upload session not found or expired");
+            };
+            if !ct_eq(existing.owner_cookie.as_bytes(), cookie.as_bytes()) {
+                return BrokerResponse::err(403, "upload belongs to another session");
+            }
+            match reg.uploads.remove(upload_id) {
+                Some(e) => e,
+                None => return BrokerResponse::err(404, "upload session not found"),
+            }
+        };
+        match commit_staged_file(&entry.staged_path, &entry.dest_path, entry.mode) {
+            Ok(size) => {
+                entry.committed = true;
+                BrokerResponse::ok(json!({
+                    "path": entry.dest_path.display().to_string(),
+                    "size": size,
+                }))
+            }
+            Err(e) => BrokerResponse::err(500, format!("upload commit failed: {e}")),
+        }
+    }
+
+    async fn handle_upload_abort(&self, cookie: &str, upload_id: &str) -> BrokerResponse {
+        if let Err(resp) = self.lookup_session(cookie, false).await {
+            return *resp;
+        }
+        let mut reg = self.uploads.lock().await;
+        if let Some(existing) = reg.uploads.get(upload_id) {
+            if !ct_eq(existing.owner_cookie.as_bytes(), cookie.as_bytes()) {
+                return BrokerResponse::err(403, "upload belongs to another session");
+            }
+            reg.uploads.remove(upload_id);
+        }
+        BrokerResponse::ok(json!({"aborted": true}))
+    }
+
+    async fn handle_get_theme(&self, cookie: &str) -> BrokerResponse {
+        let sess = match self.lookup_session(cookie, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let mut cfg = ThemeConfig::default();
+
+        // 1. Read `luci.main.accent` (100% compatible with `luci-color-patch`).
+        let mut luci_args = Map::new();
+        luci_args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
+        luci_args.insert("config".into(), Value::String("luci".into()));
+        luci_args.insert("section".into(), Value::String("main".into()));
+        if let Ok(map) = self
+            .ubus
+            .call("uci", "get", luci_args, Duration::from_secs(2))
+            .await
+        {
+            if let Some(accent_raw) = map
+                .get("values")
+                .and_then(|v| v.get("accent"))
+                .and_then(Value::as_str)
+            {
+                cfg.accent = Accent::parse_or_default(accent_raw);
+            }
+        }
+
+        // 2. Read `luci-rs.ui.{mode,surface,accent,ha_role_accent}` if present.
+        let mut ui_args = Map::new();
+        ui_args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
+        ui_args.insert("config".into(), Value::String("luci-rs".into()));
+        ui_args.insert("section".into(), Value::String("ui".into()));
+        if let Ok(map) = self
+            .ubus
+            .call("uci", "get", ui_args, Duration::from_secs(2))
+            .await
+        {
+            if let Some(vals) = map.get("values").and_then(Value::as_object) {
+                if let Some(m) = vals.get("mode").and_then(Value::as_str) {
+                    cfg.mode = ThemeMode::parse(m);
+                }
+                if let Some(s) = vals.get("surface").and_then(Value::as_str) {
+                    cfg.surface = Surface::parse(s);
+                }
+                if let Some(a) = vals.get("accent").and_then(Value::as_str) {
+                    if let Some(parsed) = Accent::parse(a) {
+                        cfg.accent = parsed;
+                    }
+                }
+                if let Some(ha) = vals.get("ha_role_accent").and_then(Value::as_str) {
+                    cfg.ha_role_accent = matches!(ha, "1" | "true" | "yes" | "on");
+                }
+            }
+        }
+
+        // 3. Optionally probe `ha-cluster` role (`MASTER`/`BACKUP`/`MAINTENANCE`).
+        let mut ha_args = Map::new();
+        ha_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+        let ha_role = match self
+            .ubus
+            .call("ha-cluster", "status", ha_args, Duration::from_secs(1))
+            .await
+        {
+            Ok(map) => map
+                .get("role")
+                .or_else(|| map.get("state"))
+                .and_then(Value::as_str)
+                .and_then(|r| match r.to_ascii_lowercase().as_str() {
+                    "master" | "primary" | "active" => Some(HaRole::Master),
+                    "backup" | "standby" | "secondary" => Some(HaRole::Backup),
+                    "maintenance" | "fault" | "degraded" => Some(HaRole::Maintenance),
+                    _ => None,
+                }),
+            Err(_) => None,
+        };
+
+        let effective = cfg.effective_accent(ha_role);
+        BrokerResponse::ok(json!({
+            "config": cfg,
+            "accent_token": cfg.accent.as_token(),
+            "effective_accent": effective.as_token(),
+            "palette": effective.palette(),
+            "ha_role": ha_role,
+        }))
+    }
+
+    async fn handle_set_theme(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        mode_raw: &str,
+        surface_raw: &str,
+        accent_raw: &str,
+        ha_role_accent: bool,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let Some(accent) = Accent::parse(accent_raw) else {
+            return BrokerResponse::err(
+                400,
+                "invalid accent (must be a supported preset or #RRGGBB hex)",
+            );
+        };
+        let mode = ThemeMode::parse(mode_raw);
+        let surface = Surface::parse(surface_raw);
+
+        match rpcd_access(&self.ubus, &sess.rpcd_sid, "uci", "luci", "write").await {
+            Ok(true) => {}
+            Ok(false) => return BrokerResponse::err(403, "rpcd denied theme write"),
+            Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+        }
+
+        // Persist `luci.main.accent` for full compatibility with `luci-color-patch`.
+        let mut set_luci = Map::new();
+        set_luci.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
+        set_luci.insert("config".into(), Value::String("luci".into()));
+        set_luci.insert("section".into(), Value::String("main".into()));
+        set_luci.insert("values".into(), json!({"accent": accent.as_token()}));
+        let _ = self
+            .ubus
+            .call("uci", "set", set_luci, Duration::from_secs(3))
+            .await;
+
+        let mut commit_luci = Map::new();
+        commit_luci.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
+        commit_luci.insert("config".into(), Value::String("luci".into()));
+        let _ = self
+            .ubus
+            .call("uci", "commit", commit_luci, Duration::from_secs(3))
+            .await;
+
+        // Best-effort persist extended preferences into `luci-rs.ui` if config exists.
+        let mut set_ui = Map::new();
+        set_ui.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
+        set_ui.insert("config".into(), Value::String("luci-rs".into()));
+        set_ui.insert("section".into(), Value::String("ui".into()));
+        set_ui.insert(
+            "values".into(),
+            json!({
+                "mode": mode.as_str(),
+                "surface": surface.as_str(),
+                "accent": accent.as_token(),
+                "ha_role_accent": if ha_role_accent { "1" } else { "0" },
+            }),
+        );
+        if self
+            .ubus
+            .call("uci", "set", set_ui, Duration::from_secs(3))
+            .await
+            .is_ok()
+        {
+            let mut commit_ui = Map::new();
+            commit_ui.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+            commit_ui.insert("config".into(), Value::String("luci-rs".into()));
+            let _ = self
+                .ubus
+                .call("uci", "commit", commit_ui, Duration::from_secs(3))
+                .await;
+        }
+
+        let cfg = ThemeConfig {
+            mode,
+            surface,
+            accent: accent.clone(),
+            ha_role_accent,
+        };
+        BrokerResponse::ok(json!({
+            "config": cfg,
+            "accent_token": accent.as_token(),
+            "effective_accent": accent.as_token(),
+            "palette": accent.palette(),
+        }))
+    }
 }
 
 /// Runs the Unix-socket broker daemon with `SO_PEERCRED` verification, bounded
@@ -976,5 +1604,228 @@ mod tests {
                 && m == "destroy"
                 && p.get("ubus_rpc_session").and_then(Value::as_str) == Some("rpcd-secret-sid-42")
         }));
+    }
+
+    #[tokio::test]
+    async fn streaming_download_upload_ws_auth_and_theme_validation() {
+        let dir = std::env::temp_dir().join(format!("luci-rs-broker-io-{}", std::process::id()));
+        let staging = dir.join("staging");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&staging).expect("mkdir");
+
+        let sample_file = dir.join("capture.pcap");
+        fs::write(&sample_file, b"pcap-header-0123456789").expect("write");
+        let upload_dest = dir.join("uploaded.conf");
+
+        let log = Arc::new(StdMutex::new(Vec::new()));
+        let mut acls = AclSet::default();
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-app-tcpdump",
+                &format!(
+                    r#"{{
+                        "luci-app-tcpdump": {{
+                            "read": {{
+                                "cgi-io": ["download"],
+                                "file": {{ "{}": ["read"] }}
+                            }},
+                            "write": {{
+                                "cgi-io": ["upload"],
+                                "file": {{ "{}": ["write"], "/etc/shadow": ["write"] }}
+                            }}
+                        }}
+                    }}"#,
+                    sample_file.display(),
+                    upload_dest.display()
+                ),
+            )
+            .expect("acl"),
+        );
+        let mut menu = MenuIndex::default();
+        for e in MenuIndex::parse_str(
+            "luci-app-tcpdump",
+            r#"{
+                "admin/network/tcpdump": {
+                    "title": "Tcpdump",
+                    "action": { "type": "view", "path": "tcpdump/capture" },
+                    "depends": { "acl": ["luci-app-tcpdump"] }
+                }
+            }"#,
+        )
+        .expect("menu")
+        {
+            menu.insert(e);
+        }
+        let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
+        let eng = BrokerEngine::new(FakeUbus { log }, fw, &staging, None);
+
+        let login = eng
+            .handle(BrokerRequest::Login {
+                username: "root".into(),
+                password: "routerpass".into(),
+                client_ip: "127.0.0.1".into(),
+                user_agent: "Test".into(),
+            })
+            .await
+            .result
+            .expect("login");
+        let cookie = login["cookie"].as_str().expect("cookie").to_owned();
+        let csrf = login["csrf"].as_str().expect("csrf").to_owned();
+
+        // 1. AuthorizeDownload + ReadDownloadChunk + TOCTOU mismatch
+        let dl = eng
+            .handle(BrokerRequest::AuthorizeDownload {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: "luci-app-tcpdump".into(),
+                path: sample_file.display().to_string(),
+            })
+            .await;
+        assert!(dl.ok, "{dl:?}");
+        let dl_res = dl.result.expect("dl");
+        let dev = dl_res["dev"].as_u64().expect("dev");
+        let ino = dl_res["ino"].as_u64().expect("ino");
+
+        let chunk = eng
+            .handle(BrokerRequest::ReadDownloadChunk {
+                cookie: cookie.clone(),
+                app_id: "luci-app-tcpdump".into(),
+                path: sample_file.display().to_string(),
+                expected_dev: dev,
+                expected_ino: ino,
+                offset: 0,
+                max_len: 1024,
+            })
+            .await;
+        assert!(chunk.ok, "{chunk:?}");
+        let ch_res = chunk.result.expect("chunk");
+        assert_eq!(ch_res["eof"], json!(true));
+        let decoded = BASE64
+            .decode(ch_res["data_b64"].as_str().expect("b64"))
+            .expect("decode");
+        assert_eq!(decoded, b"pcap-header-0123456789");
+
+        // Wrong inode triggers TOCTOU 409 conflict
+        let mismatch = eng
+            .handle(BrokerRequest::ReadDownloadChunk {
+                cookie: cookie.clone(),
+                app_id: "luci-app-tcpdump".into(),
+                path: sample_file.display().to_string(),
+                expected_dev: dev,
+                expected_ino: ino.wrapping_add(1),
+                offset: 0,
+                max_len: 1024,
+            })
+            .await;
+        assert!(!mismatch.ok);
+        assert_eq!(mismatch.status, 409);
+
+        // 2. UploadBegin -> UploadChunk -> UploadFinish
+        let begin = eng
+            .handle(BrokerRequest::UploadBegin {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: "luci-app-tcpdump".into(),
+                dest_path: upload_dest.display().to_string(),
+                mode: Some(0o4755), // SUID + exec must be stripped to 0o644!
+                shell_confirmed: false,
+            })
+            .await;
+        assert!(begin.ok, "{begin:?}");
+        let upload_id = begin.result.expect("begin")["upload_id"]
+            .as_str()
+            .expect("uid")
+            .to_owned();
+
+        let up_chunk = eng
+            .handle(BrokerRequest::UploadChunk {
+                cookie: cookie.clone(),
+                upload_id: upload_id.clone(),
+                data_b64: BASE64.encode(b"config uploaded '1'\n"),
+            })
+            .await;
+        assert!(up_chunk.ok, "{up_chunk:?}");
+
+        let fin = eng
+            .handle(BrokerRequest::UploadFinish {
+                cookie: cookie.clone(),
+                upload_id,
+            })
+            .await;
+        assert!(fin.ok, "{fin:?}");
+        assert_eq!(
+            fs::read(&upload_dest).expect("read"),
+            b"config uploaded '1'\n"
+        );
+        let perm_bits = fs::metadata(&upload_dest)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(perm_bits, 0o644);
+
+        // Upload to sensitive /etc/shadow without shell_confirmed requires confirmation (428)
+        let sensitive = eng
+            .handle(BrokerRequest::UploadBegin {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: "luci-app-tcpdump".into(),
+                dest_path: "/etc/shadow".into(),
+                mode: None,
+                shell_confirmed: false,
+            })
+            .await;
+        assert!(!sensitive.ok);
+        assert_eq!(sensitive.status, 428);
+        assert!(sensitive.requires_confirm);
+
+        // 3. AuthorizeWs allows luci-app-ttyd and blocks non-WS apps
+        let ws_ok = eng
+            .handle(BrokerRequest::AuthorizeWs {
+                cookie: cookie.clone(),
+                app_id: "luci-app-ttyd".into(),
+            })
+            .await;
+        assert!(ws_ok.ok, "{ws_ok:?}");
+        let ws_deny = eng
+            .handle(BrokerRequest::AuthorizeWs {
+                cookie: cookie.clone(),
+                app_id: "luci-app-kea".into(),
+            })
+            .await;
+        assert!(!ws_deny.ok);
+        assert_eq!(ws_deny.status, 403);
+
+        // 4. SetTheme accepts valid luci-color-patch accent and rejects CSS injection
+        let theme_ok = eng
+            .handle(BrokerRequest::SetTheme {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                mode: "dark".into(),
+                surface: "tokyo-night".into(),
+                accent: "orange".into(),
+                ha_role_accent: true,
+            })
+            .await;
+        assert!(theme_ok.ok, "{theme_ok:?}");
+        assert_eq!(
+            theme_ok.result.expect("theme")["accent_token"],
+            json!("orange")
+        );
+
+        let theme_bad = eng
+            .handle(BrokerRequest::SetTheme {
+                cookie,
+                csrf,
+                mode: "dark".into(),
+                surface: "neutral".into(),
+                accent: "red; background:url(evil)".into(),
+                ha_role_accent: false,
+            })
+            .await;
+        assert!(!theme_bad.ok);
+        assert_eq!(theme_bad.status, 400);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

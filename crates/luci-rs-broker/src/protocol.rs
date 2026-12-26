@@ -71,6 +71,59 @@ pub enum BrokerRequest {
         app_id: String,
         staged_path: String,
     },
+    AuthorizeWs {
+        cookie: String,
+        app_id: String,
+    },
+    AuthorizeDownload {
+        cookie: String,
+        csrf: String,
+        app_id: String,
+        path: String,
+    },
+    ReadDownloadChunk {
+        cookie: String,
+        app_id: String,
+        path: String,
+        expected_dev: u64,
+        expected_ino: u64,
+        offset: u64,
+        max_len: usize,
+    },
+    UploadBegin {
+        cookie: String,
+        csrf: String,
+        app_id: String,
+        dest_path: String,
+        #[serde(default)]
+        mode: Option<u32>,
+        #[serde(default)]
+        shell_confirmed: bool,
+    },
+    UploadChunk {
+        cookie: String,
+        upload_id: String,
+        data_b64: String,
+    },
+    UploadFinish {
+        cookie: String,
+        upload_id: String,
+    },
+    UploadAbort {
+        cookie: String,
+        upload_id: String,
+    },
+    GetTheme {
+        cookie: String,
+    },
+    SetTheme {
+        cookie: String,
+        csrf: String,
+        mode: String,
+        surface: String,
+        accent: String,
+        ha_role_accent: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

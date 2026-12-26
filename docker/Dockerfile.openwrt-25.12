@@ -1,0 +1,29 @@
+# OpenWrt 25.12 integration lab for luci-rs (NEVER requires --privileged!)
+#
+# Builds static musl binaries of `luci-rs` and `luci-rs-broker` and installs them
+# alongside OpenWrt's standard `ubusd`, `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-file`,
+# and `luci-base` for real-world package compatibility testing.
+
+FROM rust:1.85-alpine AS builder
+RUN apk add --no-cache musl-dev pkgconfig
+WORKDIR /src
+COPY Cargo.toml ./
+COPY crates ./crates
+COPY frontend ./frontend
+RUN cargo build --release --bin luci-rs --bin luci-rs-broker
+
+FROM openwrt/rootfs:x86_64-25.12.0-rc2 AS runtime
+# OpenWrt 25.12 uses `apk` by default.
+RUN mkdir -p /var/lock /var/run/ubus /var/run/luci-rs-broker /etc/luci-rs && \
+    apk update && \
+    apk add --no-cache \
+      ubus ubusd rpcd rpcd-mod-file rpcd-mod-luci rpcd-mod-ucode rpcd-mod-rrdns \
+      uci luci-base || true
+
+COPY --from=builder /src/target/release/luci-rs /usr/bin/luci-rs
+COPY --from=builder /src/target/release/luci-rs-broker /usr/sbin/luci-rs-broker
+COPY docker/entrypoint.sh /usr/local/bin/luci-rs-lab-entrypoint.sh
+RUN chmod +x /usr/local/bin/luci-rs-lab-entrypoint.sh
+
+EXPOSE 8443
+ENTRYPOINT ["/usr/local/bin/luci-rs-lab-entrypoint.sh"]

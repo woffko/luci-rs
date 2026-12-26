@@ -1,0 +1,214 @@
+//! TLS configuration (`rustls`, TLS 1.2/1.3, HTTP/2 ALPN), cached certificate
+//! metadata (zero per-request crypto), self-signed bootstrap, and SIGHUP reload.
+
+use crate::security::sha256_hex;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::ServerConfig;
+use serde::Serialize;
+use std::fs::File;
+use std::io::BufReader;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+use tokio_rustls::TlsAcceptor;
+use tracing::{info, warn};
+
+#[derive(Debug, Error)]
+pub enum TlsError {
+    #[error("TLS I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("no certificate found in PEM file")]
+    NoCertificate,
+    #[error("no private key found in PEM file")]
+    NoPrivateKey,
+    #[error("rustls configuration error: {0}")]
+    Rustls(String),
+    #[error("self-signed generation failed: {0}")]
+    CertGen(String),
+}
+
+/// Cached certificate metadata exposed to the UI without per-request parsing.
+#[derive(Debug, Clone, Serialize)]
+pub struct CertMeta {
+    pub sha256_fingerprint: String,
+    pub loaded_at_unix: u64,
+    pub self_signed: bool,
+    pub cert_count: usize,
+}
+
+#[derive(Clone)]
+pub struct TlsState {
+    pub acceptor: TlsAcceptor,
+    pub meta: CertMeta,
+}
+
+impl std::fmt::Debug for TlsState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TlsState")
+            .field("meta", &self.meta)
+            .finish()
+    }
+}
+
+/// Reloadable TLS handle (`SIGHUP` swaps the inner `TlsState` atomically).
+#[derive(Debug, Clone)]
+pub struct TlsManager {
+    inner: Arc<RwLock<TlsState>>,
+    cert_path: std::path::PathBuf,
+    key_path: std::path::PathBuf,
+}
+
+impl TlsManager {
+    pub fn load_or_generate(cert_path: &Path, key_path: &Path) -> Result<Self, TlsError> {
+        let state = build_tls_state(cert_path, key_path)?;
+        Ok(Self {
+            inner: Arc::new(RwLock::new(state)),
+            cert_path: cert_path.to_path_buf(),
+            key_path: key_path.to_path_buf(),
+        })
+    }
+
+    pub fn acceptor(&self) -> TlsAcceptor {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .acceptor
+            .clone()
+    }
+
+    pub fn meta(&self) -> CertMeta {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .meta
+            .clone()
+    }
+
+    /// Hot-reloads TLS cert/key from disk (e.g. on `SIGHUP` after `acme` renewal).
+    pub fn reload(&self) -> Result<CertMeta, TlsError> {
+        let next = build_tls_state(&self.cert_path, &self.key_path)?;
+        let meta = next.meta.clone();
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = next;
+        info!(fingerprint = %meta.sha256_fingerprint, "reloaded TLS certificate");
+        Ok(meta)
+    }
+}
+
+fn select_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(feature = "tls-ring")]
+    {
+        // `ring` is our deliberate compact TLS provider for embedded OpenWrt routers
+        // (aws-lc-rs requires CMake/heavy build tooling; mips/mipsel can enable `tls-rustcrypto`).
+        #[allow(deprecated)]
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
+    #[cfg(all(not(feature = "tls-ring"), feature = "tls-rustcrypto"))]
+    {
+        Arc::new(rustls_rustcrypto::provider())
+    }
+}
+
+fn build_tls_state(cert_path: &Path, key_path: &Path) -> Result<TlsState, TlsError> {
+    let (certs, key, self_signed) = if cert_path.exists() && key_path.exists() {
+        let (c, k) = load_pem_pair(cert_path, key_path)?;
+        (c, k, false)
+    } else {
+        warn!(
+            cert = %cert_path.display(),
+            key = %key_path.display(),
+            "TLS cert/key not found; generating ephemeral self-signed certificate"
+        );
+        let (c, k) = generate_ephemeral_self_signed()?;
+        (c, k, true)
+    };
+
+    let fingerprint = certs
+        .first()
+        .map(|c| sha256_hex(c.as_ref()))
+        .unwrap_or_default();
+    let cert_count = certs.len();
+
+    let mut cfg = ServerConfig::builder_with_provider(select_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TlsError::Rustls(e.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| TlsError::Rustls(e.to_string()))?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+    let loaded_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    Ok(TlsState {
+        acceptor: TlsAcceptor::from(Arc::new(cfg)),
+        meta: CertMeta {
+            sha256_fingerprint: fingerprint,
+            loaded_at_unix,
+            self_signed,
+            cert_count,
+        },
+    })
+}
+
+fn load_pem_pair(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
+    let cert_file = File::open(cert_path)?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?;
+    if certs.is_empty() {
+        return Err(TlsError::NoCertificate);
+    }
+
+    let key_file = File::open(key_path)?;
+    let mut key_reader = BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)?.ok_or(TlsError::NoPrivateKey)?;
+    Ok((certs, key))
+}
+
+#[cfg(feature = "tls-ring")]
+fn generate_ephemeral_self_signed(
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
+    let subject_alt_names = vec![
+        "localhost".to_owned(),
+        "openwrt.lan".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ];
+    let certified = rcgen::generate_simple_self_signed(subject_alt_names)
+        .map_err(|e| TlsError::CertGen(e.to_string()))?;
+    let cert_der = certified.cert.der().clone();
+    let key_der = PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
+    Ok((vec![cert_der], key_der))
+}
+
+#[cfg(not(feature = "tls-ring"))]
+fn generate_ephemeral_self_signed(
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
+    Err(TlsError::CertGen(
+        "self-signed generation requires the `tls-ring` feature; provide --tls-cert and --tls-key"
+            .into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "tls-ring")]
+    #[test]
+    fn generates_ephemeral_tls_state_and_caches_fingerprint() {
+        let missing_cert = Path::new("/nonexistent/luci-rs-test.crt");
+        let missing_key = Path::new("/nonexistent/luci-rs-test.key");
+        let mgr = TlsManager::load_or_generate(missing_cert, missing_key).expect("tls");
+        let meta = mgr.meta();
+        assert!(meta.self_signed);
+        assert_eq!(meta.cert_count, 1);
+        assert_eq!(meta.sha256_fingerprint.len(), 64);
+    }
+}

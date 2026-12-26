@@ -1,0 +1,111 @@
+//! Async client to the privileged `luci-rs-broker` Unix domain socket.
+
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
+use luci_rs_broker::server::BrokerEngine;
+use luci_rs_broker::ubus_bridge::UbusTransport;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(45);
+/// Maximum NDJSON response line accepted from broker (512 KiB).
+const MAX_BROKER_RESPONSE_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Error)]
+pub enum BrokerClientError {
+    #[error("broker I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("broker request timed out")]
+    Timeout,
+    #[error("broker JSON codec error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("broker response exceeded size limit")]
+    ResponseTooLarge,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Abstract transport to `luci-rs-broker` (Unix socket in production, in-process in tests).
+pub trait BrokerClient: Send + Sync + std::fmt::Debug + 'static {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>;
+}
+
+/// Production Unix-socket NDJSON client (`luci-rs` -> `luci-rs-broker`).
+#[derive(Debug, Clone)]
+pub struct UnixBrokerClient {
+    socket_path: PathBuf,
+}
+
+impl UnixBrokerClient {
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+        }
+    }
+
+    async fn exchange(&self, req: BrokerRequest) -> Result<BrokerResponse, BrokerClientError> {
+        let mut line = serde_json::to_vec(&req)?;
+        line.push(b'\n');
+
+        let mut stream = UnixStream::connect(&self.socket_path).await?;
+        stream.write_all(&line).await?;
+        stream.flush().await?;
+
+        let mut reader = BufReader::new(stream.take((MAX_BROKER_RESPONSE_BYTES + 1) as u64));
+        let mut resp_buf = Vec::new();
+        let n = reader.read_until(b'\n', &mut resp_buf).await?;
+        if n == 0 {
+            return Err(BrokerClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "broker closed connection without response",
+            )));
+        }
+        if resp_buf.len() > MAX_BROKER_RESPONSE_BYTES {
+            return Err(BrokerClientError::ResponseTooLarge);
+        }
+        let resp: BrokerResponse = serde_json::from_slice(&resp_buf)?;
+        Ok(resp)
+    }
+}
+
+impl BrokerClient for UnixBrokerClient {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> BoxFuture<'a, Result<BrokerResponse, BrokerClientError>> {
+        Box::pin(async move {
+            tokio::time::timeout(BROKER_IO_TIMEOUT, self.exchange(req))
+                .await
+                .map_err(|_| BrokerClientError::Timeout)?
+        })
+    }
+}
+
+/// In-process adapter around `BrokerEngine<T>` for fast, deterministic gateway tests.
+#[derive(Debug)]
+pub struct InProcessBrokerClient<T: UbusTransport> {
+    engine: Arc<BrokerEngine<T>>,
+}
+
+impl<T: UbusTransport> InProcessBrokerClient<T> {
+    pub fn new(engine: Arc<BrokerEngine<T>>) -> Self {
+        Self { engine }
+    }
+}
+
+impl<T: UbusTransport + std::fmt::Debug> BrokerClient for InProcessBrokerClient<T> {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> BoxFuture<'a, Result<BrokerResponse, BrokerClientError>> {
+        Box::pin(async move { Ok(self.engine.handle(req).await) })
+    }
+}

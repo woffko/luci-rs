@@ -1,0 +1,1181 @@
+//! HTTP/2 + HTTP/1.1 Axum router for `luci-rs` gateway:
+//! - Unified Host header validator & HTTP -> HTTPS redirector (zero open-redirect)
+//! - Trusted App Shell, embedded themes, and null-origin per-app Sandbox containers
+//! - Auth, Bootstrap, `.lmo` i18n, Theme (`luci.main.accent`), UCI Pending, App RPC
+//! - Streaming single-use Download Tickets, Streaming Upload, CGI Exec, Backup Inspect
+//! - Authenticated WebSocket proxy (`/ws/app/{app_id}`)
+
+use crate::assets::{
+    discover_status_cards, render_sandbox_html, serve_embedded_asset, serve_luci_static, SHELL_HTML,
+};
+use crate::broker_client::BrokerClient;
+use crate::config::GatewayConfig;
+use crate::js_wrap::{ModuleWrapper, WrapError};
+use crate::security::{
+    build_clear_cookie, build_session_cookie, extract_session_cookie, is_valid_app_id, sandbox_csp,
+    shell_csp, validate_host_header, validate_same_origin, DownloadTicketStore,
+};
+use crate::tls::CertMeta;
+use crate::ws_proxy::ws_app_handler;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use bytes::Bytes;
+use futures_util::stream;
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
+use luci_rs_lmo::negotiate::negotiate as negotiate_language;
+use luci_rs_lmo::{discover_languages, Catalog};
+use luci_rs_policy::MenuIndex;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+use tokio::sync::Mutex;
+
+const DOWNLOAD_CHUNK_BYTES: usize = 128 * 1024;
+const UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
+const MAX_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct AppState<B: BrokerClient> {
+    pub config: GatewayConfig,
+    pub broker: B,
+    pub menu: RwLock<MenuIndex>,
+    pub languages: RwLock<Vec<String>>,
+    pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
+    pub js_wrapper: ModuleWrapper,
+    pub tickets: Mutex<DownloadTicketStore>,
+    pub cert_meta: RwLock<Option<CertMeta>>,
+}
+
+impl<B: BrokerClient> AppState<B> {
+    pub fn new(config: GatewayConfig, broker: B, cert_meta: Option<CertMeta>) -> Self {
+        let (menu, _errs) = MenuIndex::load_dir(&config.menu_dir);
+        let languages = discover_languages(&config.lmo_dir);
+        let js_wrapper = ModuleWrapper::new(&config.www_root);
+        Self {
+            config,
+            broker,
+            menu: RwLock::new(menu),
+            languages: RwLock::new(languages),
+            catalogs: RwLock::new(HashMap::new()),
+            js_wrapper,
+            tickets: Mutex::new(DownloadTicketStore::default()),
+            cert_meta: RwLock::new(cert_meta),
+        }
+    }
+
+    /// Hot-reloads `menu.d` and `.lmo` catalogs (e.g. on `SIGHUP` after `apk add`).
+    pub fn reload_metadata(&self, next_cert_meta: Option<CertMeta>) {
+        let (menu, _errs) = MenuIndex::load_dir(&self.config.menu_dir);
+        let langs = discover_languages(&self.config.lmo_dir);
+        *self.menu.write().unwrap_or_else(|e| e.into_inner()) = menu;
+        *self.languages.write().unwrap_or_else(|e| e.into_inner()) = langs;
+        self.catalogs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Some(meta) = next_cert_meta {
+            *self.cert_meta.write().unwrap_or_else(|e| e.into_inner()) = Some(meta);
+        }
+    }
+
+    fn load_catalog(&self, lang: &str) -> Arc<Catalog> {
+        if lang == "en" {
+            return Arc::new(Catalog::new("en"));
+        }
+        if let Some(hit) = self
+            .catalogs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(lang)
+            .cloned()
+        {
+            return hit;
+        }
+        let cat = Arc::new(
+            Catalog::load_dir(&self.config.lmo_dir, lang).unwrap_or_else(|_| Catalog::new(lang)),
+        );
+        self.catalogs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(lang.to_owned(), Arc::clone(&cat));
+        cat
+    }
+}
+
+/// Builds the full `luci-rs` Axum router with Host validation middleware.
+pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
+    let upload_route = Router::new()
+        .route("/api/app/{app_id}/upload", post(api_app_upload::<B>))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES));
+
+    Router::new()
+        .route("/", get(shell_index))
+        .route("/assets/{*path}", get(embedded_asset))
+        .route("/luci-static/{*path}", get(luci_static_handler::<B>))
+        .route("/sandbox/app/{app_id}", get(sandbox_app_handler))
+        .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
+        .route("/api/health", get(api_health::<B>))
+        .route("/api/auth/login", post(api_login::<B>))
+        .route("/api/auth/logout", post(api_logout::<B>))
+        .route("/api/auth/session", get(api_session_info::<B>))
+        .route("/api/auth/sessions", get(api_list_sessions::<B>))
+        .route("/api/auth/sessions/revoke", post(api_revoke_session::<B>))
+        .route("/api/auth/verify", post(api_verify_password::<B>))
+        .route("/api/bootstrap", get(api_bootstrap::<B>))
+        .route("/api/i18n/{lang}", get(api_i18n::<B>))
+        .route(
+            "/api/theme",
+            get(api_get_theme::<B>).post(api_set_theme::<B>),
+        )
+        .route("/api/uci/pending", get(api_uci_pending::<B>))
+        .route("/api/app/{app_id}/rpc", post(api_app_rpc::<B>))
+        .route("/api/app/{app_id}/exec", post(api_app_exec::<B>))
+        .route(
+            "/api/app/{app_id}/download-ticket",
+            post(api_download_ticket::<B>),
+        )
+        .route(
+            "/api/app/{app_id}/inspect-backup",
+            post(api_inspect_backup::<B>),
+        )
+        .route("/api/download/{ticket}", get(api_download_stream::<B>))
+        .route("/ws/app/{app_id}", get(ws_app_handler::<B>))
+        .merge(upload_route)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            host_validation_middleware::<B>,
+        ))
+        .with_state(state)
+}
+
+/// Builds a hardened HTTP `:80` -> HTTPS redirector that validates `Host` BEFORE
+/// emitting a redirect (blocking open-redirect and host-header injection).
+pub fn build_redirect_router(https_port: u16, allowed_hosts: Vec<String>) -> Router {
+    let allowed = Arc::new(allowed_hosts);
+    Router::new().fallback(move |headers: HeaderMap, req: Request| {
+        let allowed = Arc::clone(&allowed);
+        async move {
+            let Some(raw_host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+                return (StatusCode::BAD_REQUEST, "missing Host header").into_response();
+            };
+            let Some(host) = validate_host_header(raw_host, &allowed) else {
+                return (StatusCode::BAD_REQUEST, "invalid Host header").into_response();
+            };
+            let path_and_query = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or("/");
+            // Ensure redirect target path always begins with single `/` (never `//evil.com`).
+            let safe_path = if path_and_query.starts_with('/') && !path_and_query.starts_with("//")
+            {
+                path_and_query
+            } else {
+                "/"
+            };
+            let location = if https_port == 443 {
+                format!("https://{host}{safe_path}")
+            } else {
+                format!("https://{host}:{https_port}{safe_path}")
+            };
+            let Ok(loc_val) = HeaderValue::from_str(&location) else {
+                return (StatusCode::BAD_REQUEST, "invalid redirect URI").into_response();
+            };
+            let mut resp = StatusCode::PERMANENT_REDIRECT.into_response();
+            resp.headers_mut().insert(header::LOCATION, loc_val);
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+    })
+}
+
+async fn host_validation_middleware<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host_ok = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| validate_host_header(h, &state.config.allowed_hosts))
+        .is_some();
+    if !host_ok {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "invalid or disallowed Host header"})),
+        )
+            .into_response();
+    }
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    h.entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    resp
+}
+
+fn broker_json_response(resp: BrokerResponse) -> Response {
+    let code = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut r = (code, Json(resp)).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    let mut r = (status, Json(json!({"ok": false, "error": msg.into()}))).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn extract_csrf(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .map(str::to_owned)
+}
+
+fn client_ip_from_ext(ext: &Extensions) -> String {
+    ext.get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Shell, Assets, and Sandbox routes
+// ---------------------------------------------------------------------------
+
+async fn shell_index() -> Response {
+    let mut resp = (StatusCode::OK, SHELL_HTML).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if let Ok(csp) = HeaderValue::from_str(shell_csp()) {
+        h.insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    resp
+}
+
+async fn embedded_asset(Path(path): Path<String>) -> Response {
+    serve_embedded_asset(&path)
+}
+
+async fn luci_static_handler<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(path): Path<String>,
+) -> Response {
+    serve_luci_static(&state.config.www_root, &path)
+}
+
+#[derive(Debug, Deserialize)]
+struct SandboxQuery {
+    #[serde(default)]
+    route: String,
+    #[serde(default)]
+    view: String,
+    #[serde(default)]
+    nonce: String,
+}
+
+async fn sandbox_app_handler(
+    Path(app_id): Path<String>,
+    Query(q): Query<SandboxQuery>,
+) -> Response {
+    if !is_valid_app_id(&app_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    let html = render_sandbox_html(&app_id, &q.route, &q.view, &q.nonce);
+    let mut resp = (StatusCode::OK, html).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    if let Ok(csp) = HeaderValue::from_str(&sandbox_csp(&app_id)) {
+        h.insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    resp
+}
+
+async fn sandbox_mod_handler<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(path): Path<String>,
+) -> Response {
+    match state.js_wrapper.load_wrapped(&path) {
+        Ok(js) => (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "application/javascript; charset=utf-8",
+                ),
+                (header::CACHE_CONTROL, "public, max-age=60"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            js,
+        )
+            .into_response(),
+        Err(WrapError::InvalidPath) => api_error(StatusCode::BAD_REQUEST, "invalid module path"),
+        Err(WrapError::NotFound) => api_error(StatusCode::NOT_FOUND, "module not found"),
+        Err(WrapError::TooLarge) => api_error(StatusCode::PAYLOAD_TOO_LARGE, "module too large"),
+        Err(WrapError::Io(e)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auth & Bootstrap API
+// ---------------------------------------------------------------------------
+
+async fn api_health<B: BrokerClient>(State(state): State<Arc<AppState<B>>>) -> Response {
+    let broker_ok = state
+        .broker
+        .send(BrokerRequest::Ping)
+        .await
+        .is_ok_and(|r| r.ok);
+    let cert = state
+        .cert_meta
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    (
+        if broker_ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(json!({
+            "ok": broker_ok,
+            "coexist": state.config.coexist,
+            "tls": cert,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginBody {
+    username: String,
+    password: String,
+}
+
+async fn api_login<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    ext: Extensions,
+    Json(body): Json<LoginBody>,
+) -> Response {
+    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin login blocked");
+    }
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let resp = match state
+        .broker
+        .send(BrokerRequest::Login {
+            username: body.username,
+            password: body.password,
+            client_ip: client_ip_from_ext(&ext),
+            user_agent: ua,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    if !resp.ok {
+        return broker_json_response(resp);
+    }
+
+    let Some(res) = resp.result else {
+        return api_error(StatusCode::BAD_GATEWAY, "malformed broker login response");
+    };
+    let Some(cookie_token) = res.get("cookie").and_then(Value::as_str) else {
+        return api_error(StatusCode::BAD_GATEWAY, "missing session handle");
+    };
+    let cookie_hdr = build_session_cookie(cookie_token, state.config.secure_cookies);
+
+    // Strip raw cookie token from JSON body; browser stores it strictly in HttpOnly cookie.
+    let safe_body = json!({
+        "ok": true,
+        "status": 200,
+        "result": {
+            "username": res.get("username"),
+            "mgmt_id": res.get("mgmt_id"),
+            "csrf": res.get("csrf"),
+        }
+    });
+    let mut http_resp = (StatusCode::OK, Json(safe_body)).into_response();
+    http_resp
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&cookie_hdr) {
+        http_resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    http_resp
+}
+
+async fn api_logout<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(cookie) = extract_session_cookie(&headers) {
+        let _ = state.broker.send(BrokerRequest::Logout { cookie }).await;
+    }
+    let mut http_resp = (StatusCode::OK, Json(json!({"ok": true}))).into_response();
+    http_resp
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&build_clear_cookie(state.config.secure_cookies)) {
+        http_resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    http_resp
+}
+
+async fn api_session_info<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::SessionInfo {
+            cookie,
+            touch: false,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_list_sessions<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::ListSessions { cookie })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RevokeBody {
+    mgmt_id: String,
+}
+
+async fn api_revoke_session<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    Json(body): Json<RevokeBody>,
+) -> Response {
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::RevokeSession {
+            cookie,
+            csrf,
+            mgmt_id: body.mgmt_id,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct VerifyBody {
+    password: String,
+}
+
+async fn api_verify_password<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    ext: Extensions,
+    Json(body): Json<VerifyBody>,
+) -> Response {
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::VerifyPassword {
+            cookie,
+            csrf,
+            password: body.password,
+            client_ip: client_ip_from_ext(&ext),
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_bootstrap<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    let theme_resp = match state
+        .broker
+        .send(BrokerRequest::GetTheme {
+            cookie: cookie.clone(),
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    if !theme_resp.ok {
+        return broker_json_response(theme_resp);
+    }
+
+    let menu_tree = state
+        .menu
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .build_tree("admin");
+    let available_langs = state
+        .languages
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let accept_lang = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("en");
+    let lang = negotiate_language(accept_lang, &available_langs).unwrap_or_else(|| "en".to_owned());
+    let i18n = state.load_catalog(&lang).to_client_map();
+    let status_cards = discover_status_cards(&state.config.www_root);
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "result": {
+                "menu": menu_tree,
+                "status_cards": status_cards,
+                "lang": lang,
+                "available_languages": available_langs,
+                "i18n": i18n,
+                "theme": theme_resp.result,
+            }
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn api_i18n<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(lang): Path<String>,
+) -> Response {
+    if lang.is_empty()
+        || lang.len() > 16
+        || !lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return api_error(StatusCode::BAD_REQUEST, "invalid language code");
+    }
+    let clean = lang.to_ascii_lowercase();
+    let map = state.load_catalog(&clean).to_client_map();
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "public, max-age=300")],
+        Json(json!({"ok": true, "lang": clean, "entries": map})),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Theme (`luci.main.accent`) & Pending UCI API
+// ---------------------------------------------------------------------------
+
+async fn api_get_theme<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    match state.broker.send(BrokerRequest::GetTheme { cookie }).await {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SetThemeBody {
+    mode: String,
+    surface: String,
+    accent: String,
+    #[serde(default)]
+    ha_role_accent: bool,
+}
+
+async fn api_set_theme<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    Json(body): Json<SetThemeBody>,
+) -> Response {
+    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin theme update blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::SetTheme {
+            cookie,
+            csrf,
+            mode: body.mode,
+            surface: body.surface,
+            accent: body.accent,
+            ha_role_accent: body.ha_role_accent,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_uci_pending<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::UciPending { cookie })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-App RPC, CGI-Exec, Single-use Download Ticket, Streaming Upload, Backup
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct AppRpcBody {
+    object: String,
+    method: String,
+    #[serde(default)]
+    params: Map<String, Value>,
+    #[serde(default)]
+    shell_confirmed: bool,
+}
+
+async fn api_app_rpc<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(app_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<AppRpcBody>,
+) -> Response {
+    if !is_valid_app_id(&app_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin RPC blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::AppRpc {
+            cookie,
+            csrf,
+            app_id,
+            object: body.object,
+            method: body.method,
+            params: body.params,
+            shell_confirmed: body.shell_confirmed,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CgiExecBody {
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+async fn api_app_exec<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(app_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CgiExecBody>,
+) -> Response {
+    if !is_valid_app_id(&app_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin exec blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::CgiExec {
+            cookie,
+            csrf,
+            app_id,
+            command: body.command,
+            args: body.args,
+            timeout_secs: body.timeout_secs,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadTicketBody {
+    path: String,
+    #[serde(default)]
+    filename: String,
+}
+
+async fn api_download_ticket<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(app_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<DownloadTicketBody>,
+) -> Response {
+    if !is_valid_app_id(&app_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin download blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+
+    let auth = match state
+        .broker
+        .send(BrokerRequest::AuthorizeDownload {
+            cookie: cookie.clone(),
+            csrf,
+            app_id: app_id.clone(),
+            path: body.path,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    if !auth.ok {
+        return broker_json_response(auth);
+    }
+    let Some(res) = auth.result else {
+        return api_error(StatusCode::BAD_GATEWAY, "malformed authorize response");
+    };
+    let (Some(path), Some(size), Some(dev), Some(ino)) = (
+        res.get("path").and_then(Value::as_str),
+        res.get("size").and_then(Value::as_u64),
+        res.get("dev").and_then(Value::as_u64),
+        res.get("ino").and_then(Value::as_u64),
+    ) else {
+        return api_error(StatusCode::BAD_GATEWAY, "incomplete download metadata");
+    };
+
+    let filename = if body.filename.is_empty() {
+        path.to_owned()
+    } else {
+        body.filename
+    };
+    let ticket = {
+        let mut store = state.tickets.lock().await;
+        match store.issue(
+            &cookie,
+            app_id,
+            path.to_owned(),
+            dev,
+            ino,
+            size,
+            filename,
+            Instant::now(),
+        ) {
+            Ok(id) => id,
+            Err(e) => return api_error(StatusCode::TOO_MANY_REQUESTS, e),
+        }
+    };
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "ok": true,
+            "result": { "ticket": ticket, "size": size }
+        })),
+    )
+        .into_response()
+}
+
+async fn api_download_stream<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(ticket_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    let ticket = {
+        let mut store = state.tickets.lock().await;
+        store.take(&ticket_id, &cookie, Instant::now())
+    };
+    let Some(ticket) = ticket else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "download ticket expired, invalid, or already consumed",
+        );
+    };
+
+    let filename = ticket.filename.clone();
+    let content_len = ticket.size;
+    let stream_state = (Arc::clone(&state), cookie, ticket, 0u64, false);
+
+    let body_stream = stream::unfold(stream_state, |(st, ck, tk, offset, done)| async move {
+        if done {
+            return None;
+        }
+        let resp = st
+            .broker
+            .send(BrokerRequest::ReadDownloadChunk {
+                cookie: ck.clone(),
+                app_id: tk.app_id.clone(),
+                path: tk.path.clone(),
+                expected_dev: tk.dev,
+                expected_ino: tk.ino,
+                offset,
+                max_len: DOWNLOAD_CHUNK_BYTES,
+            })
+            .await;
+
+        let Ok(br) = resp else {
+            return Some((
+                Err(std::io::Error::other("broker stream interrupted")),
+                (st, ck, tk, offset, true),
+            ));
+        };
+        if !br.ok {
+            return Some((
+                Err(std::io::Error::other(
+                    br.error.unwrap_or_else(|| "download chunk denied".into()),
+                )),
+                (st, ck, tk, offset, true),
+            ));
+        }
+        let res = br.result?;
+        let b64 = res.get("data_b64").and_then(Value::as_str).unwrap_or("");
+        let eof = res.get("eof").and_then(Value::as_bool).unwrap_or(true);
+        let bytes = match BASE64.decode(b64.as_bytes()) {
+            Ok(b) => b,
+            Err(_) => {
+                return Some((
+                    Err(std::io::Error::other("invalid chunk encoding")),
+                    (st, ck, tk, offset, true),
+                ));
+            }
+        };
+        let next_offset = offset.saturating_add(bytes.len() as u64);
+        if bytes.is_empty() && eof {
+            return None;
+        }
+        Some((Ok(Bytes::from(bytes)), (st, ck, tk, next_offset, eof)))
+    });
+
+    let mut resp = Response::new(Body::from_stream(body_stream));
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, cd);
+    }
+    if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {
+        h.insert(header::CONTENT_LENGTH, cl);
+    }
+    resp
+}
+
+async fn api_app_upload<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(app_id): Path<String>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    if !is_valid_app_id(&app_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin upload blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+
+    let mut dest_path: Option<String> = None;
+    let mut mode: Option<u32> = None;
+    let mut shell_confirmed = false;
+    let mut upload_id: Option<String> = None;
+
+    while let Ok(Some(mut field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_owned();
+        match name.as_str() {
+            "filename" | "path" => {
+                if let Ok(txt) = field.text().await {
+                    dest_path = Some(txt.trim().to_owned());
+                }
+            }
+            "chmod" | "mode" => {
+                if let Ok(txt) = field.text().await {
+                    let t = txt.trim();
+                    mode = u32::from_str_radix(t.trim_start_matches("0o"), 8).ok();
+                }
+            }
+            "shell_confirmed" => {
+                if let Ok(txt) = field.text().await {
+                    shell_confirmed = matches!(txt.trim(), "1" | "true");
+                }
+            }
+            "filedata" | "file" => {
+                let Some(dest) = dest_path.clone() else {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "multipart form must provide `filename`/`path` before `filedata`",
+                    );
+                };
+                let begin = match state
+                    .broker
+                    .send(BrokerRequest::UploadBegin {
+                        cookie: cookie.clone(),
+                        csrf: csrf.clone(),
+                        app_id: app_id.clone(),
+                        dest_path: dest,
+                        mode,
+                        shell_confirmed,
+                    })
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+                };
+                if !begin.ok {
+                    return broker_json_response(begin);
+                }
+                let Some(uid) = begin
+                    .result
+                    .as_ref()
+                    .and_then(|v| v.get("upload_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    return api_error(StatusCode::BAD_GATEWAY, "missing upload_id");
+                };
+                upload_id = Some(uid.clone());
+
+                // Stream chunks directly to broker without buffering the full file in RAM.
+                let mut buf = Vec::with_capacity(UPLOAD_CHUNK_BYTES);
+                while let Ok(Some(chunk)) = field.chunk().await {
+                    let mut slice = chunk.as_ref();
+                    while !slice.is_empty() {
+                        let room = UPLOAD_CHUNK_BYTES - buf.len();
+                        let take = room.min(slice.len());
+                        buf.extend_from_slice(&slice[..take]);
+                        slice = &slice[take..];
+                        if buf.len() == UPLOAD_CHUNK_BYTES {
+                            let res = state
+                                .broker
+                                .send(BrokerRequest::UploadChunk {
+                                    cookie: cookie.clone(),
+                                    upload_id: uid.clone(),
+                                    data_b64: BASE64.encode(&buf),
+                                })
+                                .await;
+                            buf.clear();
+                            match res {
+                                Ok(r) if r.ok => {}
+                                Ok(r) => {
+                                    let _ = state
+                                        .broker
+                                        .send(BrokerRequest::UploadAbort {
+                                            cookie,
+                                            upload_id: uid,
+                                        })
+                                        .await;
+                                    return broker_json_response(r);
+                                }
+                                Err(e) => {
+                                    let _ = state
+                                        .broker
+                                        .send(BrokerRequest::UploadAbort {
+                                            cookie,
+                                            upload_id: uid,
+                                        })
+                                        .await;
+                                    return api_error(StatusCode::BAD_GATEWAY, e.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if !buf.is_empty() {
+                    match state
+                        .broker
+                        .send(BrokerRequest::UploadChunk {
+                            cookie: cookie.clone(),
+                            upload_id: uid.clone(),
+                            data_b64: BASE64.encode(&buf),
+                        })
+                        .await
+                    {
+                        Ok(r) if r.ok => {}
+                        Ok(r) => {
+                            let _ = state
+                                .broker
+                                .send(BrokerRequest::UploadAbort {
+                                    cookie,
+                                    upload_id: uid,
+                                })
+                                .await;
+                            return broker_json_response(r);
+                        }
+                        Err(e) => {
+                            let _ = state
+                                .broker
+                                .send(BrokerRequest::UploadAbort {
+                                    cookie,
+                                    upload_id: uid,
+                                })
+                                .await;
+                            return api_error(StatusCode::BAD_GATEWAY, e.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(uid) = upload_id else {
+        return api_error(StatusCode::BAD_REQUEST, "no `filedata` field received");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::UploadFinish {
+            cookie,
+            upload_id: uid,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct InspectBackupBody {
+    staged_path: String,
+}
+
+async fn api_inspect_backup<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(app_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<InspectBackupBody>,
+) -> Response {
+    if !is_valid_app_id(&app_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::InspectBackup {
+            cookie,
+            csrf,
+            app_id,
+            staged_path: body.staged_path,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}

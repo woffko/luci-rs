@@ -1,0 +1,203 @@
+/* luci-rs design tokens: orthogonal mode (auto/light/dark), surface, and
+ * luci.main.accent color presets (100% compatible with luci-color-patch). */
+
+:root {
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+
+  /* Default Light / Neutral surface */
+  --bg-canvas: #f4f6f9;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #edf1f7;
+  --bg-sidebar: #f8fafc;
+  --border-subtle: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+  --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.16);
+
+  /* Semantic status tokens */
+  --ok-color: #16a34a;
+  --ok-soft: rgba(22, 163, 74, 0.12);
+  --warn-color: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.14);
+  --danger-color: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.12);
+
+  /* Default Accent: blue (exact luci-color-patch palette) */
+  --primary-color-high: #0069d6;
+  --primary-color-medium: #0059b8;
+  --primary-color-low: #004a99;
+  --on-primary-color: #ffffff;
+  --accent-soft: color-mix(in srgb, var(--primary-color-high) 14%, transparent);
+  --accent-ring: color-mix(in srgb, var(--primary-color-high) 35%, transparent);
+
+  /* Legacy LuCI / Bootstrap compatibility aliases */
+  --background-color-high: var(--bg-surface);
+  --background-color-medium: var(--bg-canvas);
+  --background-color-low: var(--bg-subtle);
+  --text-color-highest: var(--text-primary);
+  --text-color-high: var(--text-primary);
+  --text-color-medium: var(--text-secondary);
+  --text-color-low: var(--text-muted);
+  --border-color-high: var(--border-strong);
+  --border-color-medium: var(--border-subtle);
+  --border-color-low: var(--border-subtle);
+  --on-color: var(--on-primary-color);
+  --error-color-high: var(--danger-color);
+  --warning-color-high: var(--warn-color);
+  --success-color-high: var(--ok-color);
+}
+
+/* Dark mode (explicit or auto via OS preference) */
+:root[data-theme="dark"] {
+  --bg-canvas: #0b1120;
+  --bg-surface: #111827;
+  --bg-elevated: #1e293b;
+  --bg-subtle: #1f2937;
+  --bg-sidebar: #0f172a;
+  --border-subtle: #1f2937;
+  --border-strong: #334155;
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"],
+  :root:not([data-theme]) {
+    --bg-canvas: #0b1120;
+    --bg-surface: #111827;
+    --bg-elevated: #1e293b;
+    --bg-subtle: #1f2937;
+    --bg-sidebar: #0f172a;
+    --border-subtle: #1f2937;
+    --border-strong: #334155;
+    --text-primary: #f1f5f9;
+    --text-secondary: #cbd5e1;
+    --text-muted: #94a3b8;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
+    --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.65);
+  }
+}
+
+/* Surface palettes */
+:root[data-surface="sand"][data-theme="light"] {
+  --bg-canvas: #f5f2eb;
+  --bg-surface: #fdfbf7;
+  --bg-elevated: #ffffff;
+  --bg-subtle: #ebe5d9;
+  --bg-sidebar: #f2ede3;
+  --border-subtle: #e2dac9;
+  --border-strong: #ccc1aa;
+}
+
+:root[data-surface="sand"][data-theme="dark"] {
+  --bg-canvas: #191613;
+  --bg-surface: #221e1a;
+  --bg-elevated: #2c2722;
+  --bg-subtle: #302a24;
+  --bg-sidebar: #1d1915;
+  --border-subtle: #332d26;
+  --border-strong: #4a4238;
+}
+
+:root[data-surface="tokyo-night"] {
+  --bg-canvas: #1a1b26;
+  --bg-surface: #24283b;
+  --bg-elevated: #292e42;
+  --bg-subtle: #2f3549;
+  --bg-sidebar: #16161e;
+  --border-subtle: #2f3549;
+  --border-strong: #414868;
+  --text-primary: #c0caf5;
+  --text-secondary: #a9b1d6;
+  --text-muted: #7aa2f7;
+}
+
+:root[data-surface="catppuccin-mocha"] {
+  --bg-canvas: #1e1e2e;
+  --bg-surface: #242438;
+  --bg-elevated: #313244;
+  --bg-subtle: #313244;
+  --bg-sidebar: #181825;
+  --border-subtle: #313244;
+  --border-strong: #45475a;
+  --text-primary: #cdd6f4;
+  --text-secondary: #bac2de;
+  --text-muted: #a6adc8;
+}
+
+/* Canonical 6 luci-color-patch presets + 4 extended router accents */
+:root[data-accent="blue"] {
+  --primary-color-high: #0069d6;
+  --primary-color-medium: #0059b8;
+  --primary-color-low: #004a99;
+  --on-primary-color: #ffffff;
+}
+:root[data-accent="sky"] {
+  --primary-color-high: #23a8e0;
+  --primary-color-medium: #168ec1;
+  --primary-color-low: #0f739e;
+  --on-primary-color: #ffffff;
+}
+:root[data-accent="green"] {
+  --primary-color-high: #2f9f5a;
+  --primary-color-medium: #26884b;
+  --primary-color-low: #1d6b3a;
+  --on-primary-color: #ffffff;
+}
+:root[data-accent="red"] {
+  --primary-color-high: #d84b4b;
+  --primary-color-medium: #c53a3a;
+  --primary-color-low: #a92a2a;
+  --on-primary-color: #ffffff;
+}
+:root[data-accent="yellow"] {
+  --primary-color-high: #b08a00;
+  --primary-color-medium: #967500;
+  --primary-color-low: #7b5f00;
+  --on-primary-color: #ffffff;
+}
+:root[data-accent="orange"] {
+  --primary-color-high: #cf7a12;
+  --primary-color-medium: #b8670b;
+  --primary-color-low: #965106;
+  --on-primary-color: #ffffff;
+}
+:root[data-accent="purple"] {
+  --primary-color-high: #7c4dff;
+  --primary-color-medium: #6535e8;
+  --primary-color-low: #5025c4;
+  --on-primary-color: #ffffff;
+}
+:root[data-accent="teal"] {
+  --primary-color-high: #0d9488;
+  --primary-color-medium: #0f766e;
+  --primary-color-low: #115e59;
+  --on-primary-color: #ffffff;
+}
+:root[data-accent="rose"] {
+  --primary-color-high: #e11d48;
+  --primary-color-medium: #be123c;
+  --primary-color-low: #9f1239;
+  --on-primary-color: #ffffff;
+}
+:root[data-accent="slate"] {
+  --primary-color-high: #475569;
+  --primary-color-medium: #334155;
+  --primary-color-low: #1e293b;
+  --on-primary-color: #ffffff;
+}

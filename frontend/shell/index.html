@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="auto" data-surface="neutral" data-accent="blue">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>luci-rs — OpenWrt</title>
+  <link rel="stylesheet" href="/assets/themes/tokens.css">
+  <link rel="stylesheet" href="/assets/shell/shell.css">
+</head>
+<body>
+  <!-- Login View -->
+  <div id="login-view" class="login-screen hidden">
+    <form id="login-form" class="login-card" autocomplete="on">
+      <div class="login-brand">
+        <span class="brand-dot"></span>
+        <div>
+          <h1>luci-rs</h1>
+          <p class="muted">OpenWrt 25.12 Modern WebUI</p>
+        </div>
+      </div>
+      <div id="login-error" class="banner banner-danger hidden" role="alert"></div>
+      <label class="field">
+        <span>Username</span>
+        <input id="login-user" name="username" type="text" value="root" autocomplete="username" required>
+      </label>
+      <label class="field">
+        <span>Password</span>
+        <input id="login-pass" name="password" type="password" autocomplete="current-password">
+      </label>
+      <button id="login-submit" type="submit" class="btn-primary btn-full">Sign in</button>
+    </form>
+  </div>
+
+  <!-- Authenticated Trusted App Shell -->
+  <div id="app-shell" class="shell hidden">
+    <aside id="sidebar" class="sidebar" aria-label="Main navigation">
+      <div class="sidebar-header">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-name">luci-rs</span>
+        </div>
+        <span id="ha-badge" class="pill hidden"></span>
+      </div>
+      <button id="cmdk-open" class="search-trigger" type="button">
+        <span>Jump to page...</span>
+        <kbd>Ctrl+K</kbd>
+      </button>
+      <nav id="nav-tree" class="nav-tree"></nav>
+      <div class="sidebar-footer">
+        <span id="user-label" class="muted"></span>
+        <button id="logout-btn" class="btn-ghost btn-sm" type="button">Log out</button>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="mobile-menu-btn" class="btn-ghost btn-icon" type="button" aria-label="Menu">☰</button>
+          <div id="breadcrumb" class="breadcrumb">Overview</div>
+        </div>
+        <div class="topbar-right">
+          <button id="pending-btn" class="btn-pill hidden" type="button">
+            <span>Changes</span>
+            <span id="pending-count" class="badge">0</span>
+          </button>
+          <button id="theme-btn" class="btn-ghost btn-sm" type="button" title="Theme & Accent Colors">
+            <span class="swatch-dot"></span>
+            <span>Theme</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="policy-banner" class="banner banner-warn hidden" role="status"></div>
+
+      <main id="stage" class="stage">
+        <div id="overview-host" class="overview hidden"></div>
+        <iframe
+          id="sandbox-frame"
+          class="sandbox-frame hidden"
+          sandbox="allow-scripts allow-forms allow-downloads"
+          referrerpolicy="no-referrer"
+          title="Sandboxed LuCI Application"
+        ></iframe>
+      </main>
+    </div>
+  </div>
+
+  <!-- Theme & luci.main.accent Popover -->
+  <div id="theme-popover" class="popover hidden" role="dialog" aria-label="Theme and Accent">
+    <div class="popover-title">Appearance &amp; Color Accent</div>
+    <div class="popover-section">
+      <label class="popover-label">Mode</label>
+      <div class="seg-group" id="mode-group">
+        <button type="button" data-mode="auto">Auto</button>
+        <button type="button" data-mode="light">Light</button>
+        <button type="button" data-mode="dark">Dark</button>
+      </div>
+    </div>
+    <div class="popover-section">
+      <label class="popover-label">Surface</label>
+      <select id="surface-select" class="input-select">
+        <option value="neutral">Neutral Slate</option>
+        <option value="sand">Warm Sand</option>
+        <option value="tokyo-night">Tokyo Night</option>
+        <option value="catppuccin-mocha">Catppuccin Mocha</option>
+      </select>
+    </div>
+    <div class="popover-section">
+      <label class="popover-label">Accent (<code>luci.main.accent</code>)</label>
+      <div id="accent-swatches" class="swatches"></div>
+      <div class="custom-hex-row">
+        <input id="custom-hex-picker" type="color" value="#0069d6" aria-label="Custom accent color">
+        <input id="custom-hex-input" type="text" placeholder="#0069d6" maxlength="7">
+        <button id="custom-hex-apply" type="button" class="btn-sm btn-primary">Apply</button>
+      </div>
+    </div>
+    <div class="popover-section">
+      <label class="toggle-row">
+        <input id="ha-accent-toggle" type="checkbox">
+        <span>Tint header by HA cluster role</span>
+      </label>
+    </div>
+  </div>
+
+  <!-- Pending UCI Changes Drawer -->
+  <div id="pending-drawer" class="drawer hidden" role="dialog" aria-label="Pending UCI Changes">
+    <div class="drawer-head">
+      <strong>Pending UCI Changes</strong>
+      <button id="pending-close" class="btn-ghost btn-sm" type="button">✕</button>
+    </div>
+    <div id="pending-body" class="drawer-body"></div>
+    <div class="drawer-foot">
+      <button id="pending-revert" class="btn-ghost" type="button">Revert All</button>
+      <button id="pending-apply" class="btn-primary" type="button">Apply (30s rollback)</button>
+    </div>
+  </div>
+
+  <!-- Ctrl+K Command Palette -->
+  <div id="cmdk-backdrop" class="modal-backdrop hidden">
+    <div class="cmdk-dialog" role="dialog" aria-label="Quick jump">
+      <input id="cmdk-input" type="search" placeholder="Type route or app name (e.g. kea, firewall, mwan3)..." autocomplete="off">
+      <div id="cmdk-results" class="cmdk-results"></div>
+    </div>
+  </div>
+
+  <!-- Out-of-iframe Privileged Action Confirmation Modal -->
+  <div id="confirm-backdrop" class="modal-backdrop hidden">
+    <div class="confirm-dialog" role="alertdialog" aria-modal="true">
+      <h3 id="confirm-title">Confirm Privileged Action</h3>
+      <p id="confirm-message" class="muted"></p>
+      <pre id="confirm-detail" class="confirm-detail"></pre>
+      <div class="confirm-actions">
+        <button id="confirm-cancel" class="btn-ghost" type="button">Cancel</button>
+        <button id="confirm-ok" class="btn-danger" type="button">Confirm Action</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/shell/shell.js"></script>
+</body>
+</html>

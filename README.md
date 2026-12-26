@@ -18,6 +18,16 @@
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — полная архитектура, протоколы, модель безопасности, цветовые темы, нативный SDK, упаковка `apk` и план разработки.
 - [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — эмпирическая матрица совместимости по результатам статического сканирования **15 кастомных/форкнутых**, **33 целевых официальных**, а также **всех 107 `luci-app-*` и 8 `luci-mod-*`** ветки `openwrt-25.12`.
 
+## Быстрый старт (разработка и тесты)
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+
+# OpenWrt 25.12 Docker-стенд (без --privileged)
+cd docker && docker compose up --build
+```
+
 ## Лицензия
 
-TBD (рекомендуется `GPL-2.0-only` или `Apache-2.0` для совместимости с OpenWrt).
+`GPL-2.0-only` (см. [Cargo.toml](Cargo.toml)).

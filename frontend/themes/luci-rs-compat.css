@@ -1,0 +1,349 @@
+/* Modern drop-in theme layer for unmodified OpenWrt LuCI apps inside the
+ * luci-rs sandbox iframe. Shares all design tokens with Trusted App Shell. */
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  padding: 20px 24px 80px;
+}
+
+a {
+  color: var(--primary-color-high);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+
+h1, h2, h3, h4 {
+  margin: 0 0 12px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+h2 { font-size: 20px; }
+h3 { font-size: 16px; }
+
+/* Sections & cards */
+.cbi-map {
+  max-width: 1320px;
+  margin: 0 auto;
+}
+
+.cbi-map-descr,
+.cbi-section-descr {
+  color: var(--text-secondary);
+  margin: -4px 0 16px;
+  font-size: 13.5px;
+}
+
+.cbi-section {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: 18px 20px;
+  margin-bottom: 16px;
+  box-shadow: var(--shadow-sm);
+}
+
+.cbi-section > legend,
+.cbi-section > h3 {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  width: 100%;
+}
+
+/* Form rows */
+.cbi-value {
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) 1fr;
+  gap: 8px 20px;
+  align-items: start;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.cbi-value:last-child {
+  border-bottom: none;
+}
+
+.cbi-value-title {
+  font-weight: 500;
+  color: var(--text-primary);
+  padding-top: 6px;
+}
+
+.cbi-value-field {
+  min-width: 0;
+}
+
+.cbi-value-description {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+/* Inputs & controls */
+input[type="text"],
+input[type="password"],
+input[type="number"],
+input[type="url"],
+input[type="search"],
+select,
+textarea,
+.cbi-input-text,
+.cbi-input-password,
+.cbi-input-select,
+.cbi-dropdown {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 7px 11px;
+  font: inherit;
+  min-height: 36px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+input:focus,
+select:focus,
+textarea:focus {
+  outline: none;
+  border-color: var(--primary-color-high);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--primary-color-high);
+  width: 16px;
+  height: 16px;
+  vertical-align: middle;
+}
+
+/* Tabs */
+.cbi-tabmenu {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 4px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-md);
+}
+
+.cbi-tabmenu > li {
+  margin: 0;
+}
+
+.cbi-tabmenu > li > a {
+  display: inline-flex;
+  align-items: center;
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-weight: 500;
+  font-size: 13px;
+  text-decoration: none;
+  transition: background 0.15s, color 0.15s;
+}
+
+.cbi-tabmenu > li.cbi-tab > a {
+  background: var(--primary-color-high);
+  color: var(--on-primary-color);
+  box-shadow: var(--shadow-sm);
+}
+
+/* LuCI div-tables & HTML tables */
+.table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+}
+.tr {
+  display: table-row;
+}
+.th, .td {
+  display: table-cell;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+}
+.th,
+.tr.table-titles > .th,
+.tr.table-titles > .td {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+}
+.tr:not(.table-titles):hover > .td {
+  background: var(--accent-soft);
+}
+
+/* Buttons */
+.btn,
+.cbi-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 500;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, transform 0.05s;
+}
+
+.btn:hover,
+.cbi-button:hover {
+  background: var(--bg-subtle);
+}
+.btn:active,
+.cbi-button:active {
+  transform: translateY(1px);
+}
+
+.cbi-button-action,
+.cbi-button-apply,
+.cbi-button-save,
+.cbi-button-positive,
+.btn.primary {
+  background: var(--primary-color-high);
+  border-color: var(--primary-color-high);
+  color: var(--on-primary-color);
+}
+.cbi-button-action:hover,
+.cbi-button-apply:hover,
+.cbi-button-save:hover,
+.cbi-button-positive:hover,
+.btn.primary:hover {
+  background: var(--primary-color-medium);
+  border-color: var(--primary-color-medium);
+}
+
+.cbi-button-remove,
+.cbi-button-negative,
+.btn.danger {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger-color) 40%, transparent);
+  color: var(--danger-color);
+}
+
+/* Sticky Save & Apply footer */
+.cbi-page-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+/* Alerts & badges */
+.alert-message {
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  margin-bottom: 14px;
+}
+.alert-message.warning {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn-color) 40%, transparent);
+}
+.alert-message.error,
+.alert-message.danger {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger-color) 40%, transparent);
+}
+
+.ifacebadge,
+.zonebadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+/* Modals inside sandbox */
+#modal_overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 900;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s;
+}
+body.modal-overlay-active #modal_overlay {
+  opacity: 1;
+  pointer-events: auto;
+}
+.modal {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  padding: 20px 24px;
+  max-width: min(92vw, 720px);
+  max-height: 85vh;
+  overflow: auto;
+  box-shadow: var(--shadow-lg);
+}
+
+/* Progress bars */
+.cbi-progressbar {
+  position: relative;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+}
+.cbi-progressbar > div {
+  height: 100%;
+  background: var(--primary-color-high);
+  transition: width 0.25s ease;
+}
+
+pre, code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+@media (max-width: 720px) {
+  body { padding: 12px 12px 64px; }
+  .cbi-value { grid-template-columns: 1fr; }
+}

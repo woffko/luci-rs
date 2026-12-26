@@ -1,0 +1,48 @@
+[package]
+name = "luci-rs-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "luci-rs"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["tls-ring"]
+tls-ring = ["rustls/ring", "dep:rcgen"]
+tls-rustcrypto = ["dep:rustls-rustcrypto"]
+
+[dependencies]
+axum = { version = "0.8", features = ["http1", "http2", "json", "multipart", "ws", "query", "tokio"] }
+base64 = { workspace = true }
+bytes = "1.10"
+futures-util = "0.3"
+getrandom = "0.2"
+http-body-util = "0.1"
+hyper = { version = "1.6", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+luci-rs-broker = { path = "../luci-rs-broker" }
+luci-rs-lmo = { path = "../luci-rs-lmo" }
+luci-rs-policy = { path = "../luci-rs-policy" }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-pemfile = "2.2"
+rustls-rustcrypto = { version = "0.1.0-pre.0", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+luci-rs-ubus = { path = "../luci-rs-ubus" }

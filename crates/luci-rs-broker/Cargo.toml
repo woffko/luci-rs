@@ -9,6 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 flate2 = { workspace = true }
 libc = { workspace = true }
 luci-rs-policy = { path = "../luci-rs-policy" }
