@@ -865,7 +865,10 @@ async fn authenticated_websocket_proxy_blocks_cswsh_and_proxies_ttyd() {
 
     // 2. Launch real gateway HTTP server on ephemeral port
     let env = setup_env("ws", format!("ws://{ttyd_addr}/ws"));
-    let router = build_router(Arc::clone(&env.state));
+    // The listener marks its requests as plain HTTP, as the daemon does.
+    let router = build_router(Arc::clone(&env.state)).layer(axum::Extension(
+        luci_rs_gateway::security::RequestScheme::Http,
+    ));
     let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gw_addr = gw_listener.local_addr().unwrap();
     let gw_task = tokio::spawn(async move {
@@ -902,6 +905,30 @@ async fn authenticated_websocket_proxy_blocks_cswsh_and_proxies_ttyd() {
         format!("luci_rs_sid={cookie_val}").parse().unwrap(),
     );
     assert!(tokio_tungstenite::connect_async(bad_req).await.is_err());
+
+    // 3a'. Same host on another port, or the TLS origin of the same host and
+    //      port, is a different origin and is rejected as well.
+    for other in [
+        format!(
+            "http://127.0.0.1:{}",
+            gw_addr.port().wrapping_add(1).max(1024)
+        ),
+        format!("https://{gw_addr}"),
+        "http://127.0.0.1".to_owned(),
+    ] {
+        let mut req = format!("ws://{gw_addr}/ws/app/luci-app-ttyd")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert("Origin", other.parse().unwrap());
+        req.headers_mut().insert(
+            "Cookie",
+            format!("luci_rs_sid={cookie_val}").parse().unwrap(),
+        );
+        assert!(
+            tokio_tungstenite::connect_async(req).await.is_err(),
+            "{other}"
+        );
+    }
 
     // 3b. Valid same-origin + HttpOnly cookie WS connection proxies frames to mock ttyd
     let mut ok_req = format!("ws://{gw_addr}/ws/app/luci-app-ttyd")

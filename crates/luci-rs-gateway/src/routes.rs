@@ -15,7 +15,7 @@ use crate::search::SearchIndex;
 use crate::security::{
     build_clear_cookie, build_session_cookie, extract_request_host, extract_session_cookie,
     is_valid_app_id, sandbox_csp, shell_csp, validate_host_header, validate_same_origin,
-    DownloadTicketStore,
+    DownloadTicketStore, RequestScheme,
 };
 use crate::tls::CertMeta;
 use crate::ws_proxy::ws_app_handler;
@@ -463,10 +463,11 @@ async fn api_login<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     ext: Extensions,
     Json(body): Json<LoginBody>,
 ) -> Response {
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin login blocked");
     }
     let ua = headers
@@ -889,9 +890,10 @@ async fn api_set_server_mode<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<SetServerModeBody>,
 ) -> Response {
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, true) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, true) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -929,9 +931,10 @@ async fn api_set_theme<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<SetThemeBody>,
 ) -> Response {
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin theme update blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -993,12 +996,13 @@ async fn api_app_rpc<B: BrokerClient>(
     Path(app_id): Path<String>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<AppRpcBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin RPC blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -1039,9 +1043,10 @@ async fn api_confirm<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<ConfirmBody>,
 ) -> Response {
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, true) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, true) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -1100,12 +1105,13 @@ async fn api_app_rpc_batch<B: BrokerClient>(
     Path(app_id): Path<String>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<AppRpcBatchBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin RPC batch blocked");
     }
     if body.calls.is_empty() || body.calls.len() > MAX_RPC_BATCH_SIZE {
@@ -1177,9 +1183,10 @@ async fn api_native_command_run<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<NativeCommandRunBody>,
 ) -> Response {
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin command blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -1216,12 +1223,13 @@ async fn api_app_exec<B: BrokerClient>(
     Path(app_id): Path<String>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<CgiExecBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin exec blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -1257,12 +1265,13 @@ async fn api_download_ticket<B: BrokerClient>(
     Path(app_id): Path<String>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<DownloadTicketBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin download blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -1425,12 +1434,13 @@ async fn api_app_upload<B: BrokerClient>(
     Path(app_id): Path<String>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     mut multipart: Multipart,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin upload blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -1722,12 +1732,13 @@ async fn api_plugin_action<B: BrokerClient>(
     Path(plugin_id): Path<String>,
     headers: HeaderMap,
     uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<PluginActionBody>,
 ) -> Response {
     if !is_valid_app_id(&plugin_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid plugin_id");
     }
-    if !validate_same_origin(&headers, &uri, &state.config.allowed_hosts, false) {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
         return api_error(StatusCode::FORBIDDEN, "cross-origin plugin action blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))

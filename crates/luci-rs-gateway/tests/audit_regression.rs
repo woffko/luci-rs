@@ -342,3 +342,46 @@ async fn high03_confirm_endpoint_and_one_time_confirm_id() {
     assert_eq!(env.count("system.reboot"), 1);
     let _ = (&env.dest, &env.access);
 }
+
+/// MED-03: the Origin check compares scheme, host and effective port.
+#[tokio::test]
+async fn med03_origin_check_includes_scheme_and_port() {
+    let env = setup("m03");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    let call = |origin: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/app/luci-app-demo/rpc")
+            .header(header::HOST, "router.lan:8443")
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .header("X-CSRF-Token", &csrf)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"object": "luci.demo", "method": "status", "params": {}}).to_string(),
+            ))
+            .unwrap()
+    };
+
+    for foreign in [
+        "https://router.lan",
+        "https://router.lan:4443",
+        "http://router.lan:8080",
+        "http://router.lan:8443",
+        "https://evil.example",
+        "null",
+    ] {
+        let resp = app.clone().oneshot(call(foreign)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{foreign}");
+    }
+    assert_eq!(env.count("luci.demo.status"), 0);
+
+    let resp = app
+        .clone()
+        .oneshot(call("https://router.lan:8443"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(env.count("luci.demo.status"), 1);
+}

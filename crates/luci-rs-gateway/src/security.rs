@@ -61,6 +61,11 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// (without port; IPv6 wrapped in `[...]`). Returns `None` on malformed hosts or
 /// hosts not present in `allowed_hosts` (when non-empty).
 pub fn validate_host_header(raw_host: &str, allowed_hosts: &[String]) -> Option<String> {
+    parse_host_port(raw_host, allowed_hosts).map(|(host, _)| host)
+}
+
+/// Like [`validate_host_header`], and also returns the explicit port, if any.
+pub fn parse_host_port(raw_host: &str, allowed_hosts: &[String]) -> Option<(String, Option<u16>)> {
     let trimmed = raw_host.trim();
     if trimmed.is_empty() || trimmed.len() > 255 {
         return None;
@@ -73,6 +78,7 @@ pub fn validate_host_header(raw_host: &str, allowed_hosts: &[String]) -> Option<
         return None;
     }
 
+    let mut explicit_port: Option<u16> = None;
     let (host_bare, is_ipv6) = if let Some(rest) = trimmed.strip_prefix('[') {
         let (ip_str, after) = rest.split_once(']')?;
         if !after.is_empty() {
@@ -81,6 +87,7 @@ pub fn validate_host_header(raw_host: &str, allowed_hosts: &[String]) -> Option<
             if port == 0 {
                 return None;
             }
+            explicit_port = Some(port);
         }
         let addr: IpAddr = ip_str.parse().ok()?;
         if !addr.is_ipv6() {
@@ -92,6 +99,7 @@ pub fn validate_host_header(raw_host: &str, allowed_hosts: &[String]) -> Option<
         if port == 0 {
             return None;
         }
+        explicit_port = Some(port);
         if !is_valid_host_or_ipv4(h) {
             return None;
         }
@@ -112,9 +120,9 @@ pub fn validate_host_header(raw_host: &str, allowed_hosts: &[String]) -> Option<
     }
 
     if is_ipv6 {
-        Some(format!("[{host_bare}]"))
+        Some((format!("[{host_bare}]"), explicit_port))
     } else {
-        Some(host_bare)
+        Some((host_bare, explicit_port))
     }
 }
 
@@ -151,35 +159,86 @@ pub fn extract_request_host<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<
         .or_else(|| uri.authority().map(|a| a.as_str()))
 }
 
-/// Validates `Origin` (and `Sec-Fetch-Site`) against the request's `Host` / HTTP/2 `:authority`.
+/// Transport a request arrived on. Each listener stores it as a request
+/// extension; it is the scheme half of the request's own origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestScheme {
+    Http,
+    Https,
+}
+
+impl RequestScheme {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for RequestScheme {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        // A request that no listener marked is judged as HTTPS: the stricter
+        // reading (a plain-HTTP origin is then rejected).
+        Ok(parts
+            .extensions
+            .get::<RequestScheme>()
+            .copied()
+            .unwrap_or(RequestScheme::Https))
+    }
+}
+
+/// Validates `Origin` (and `Sec-Fetch-Site`) against the request's own origin:
+/// the scheme of the listener it arrived on plus its `Host` / HTTP/2 `:authority`.
+///
+/// Scheme, host and effective port must all match (a missing port means the
+/// scheme's default). A page on another port of the same host, or a plain-HTTP
+/// page of the same host, is a different origin and is rejected.
 /// When `require_origin` is true (e.g. WebSocket upgrade), missing `Origin` is rejected.
 pub fn validate_same_origin(
     headers: &HeaderMap,
     uri: &Uri,
+    scheme: RequestScheme,
     allowed_hosts: &[String],
     require_origin: bool,
 ) -> bool {
     let Some(host_raw) = extract_request_host(headers, uri) else {
         return false;
     };
-    let Some(expected_host) = validate_host_header(host_raw, allowed_hosts) else {
+    let Some((expected_host, host_port)) = parse_host_port(host_raw, allowed_hosts) else {
         return false;
     };
+    let expected_port = host_port.unwrap_or(scheme.default_port());
 
-    if let Some(origin_val) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        let stripped = origin_val
-            .strip_prefix("https://")
-            .or_else(|| origin_val.strip_prefix("http://"));
-        let Some(origin_authority) = stripped else {
-            return false;
-        };
-        if origin_authority.contains('/') {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin_hdr) = origins.next() {
+        if origins.next().is_some() {
             return false;
         }
-        let Some(origin_host) = validate_host_header(origin_authority, allowed_hosts) else {
+        let Ok(origin_val) = origin_hdr.to_str() else {
             return false;
         };
-        return origin_host.eq_ignore_ascii_case(&expected_host);
+        let (origin_scheme, origin_authority) =
+            if let Some(rest) = origin_val.strip_prefix("https://") {
+                (RequestScheme::Https, rest)
+            } else if let Some(rest) = origin_val.strip_prefix("http://") {
+                (RequestScheme::Http, rest)
+            } else {
+                // Includes the opaque origin `null` of sandboxed frames.
+                return false;
+            };
+        let Some((origin_host, origin_port)) = parse_host_port(origin_authority, allowed_hosts)
+        else {
+            return false;
+        };
+        return origin_scheme == scheme
+            && origin_host.eq_ignore_ascii_case(&expected_host)
+            && origin_port.unwrap_or(origin_scheme.default_port()) == expected_port;
     }
 
     if require_origin {
@@ -396,6 +455,155 @@ mod tests {
                 "should reject {bad:?}"
             );
         }
+    }
+
+    fn origin_ok(scheme: RequestScheme, host: &str, origin: Option<&str>, require: bool) -> bool {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().expect("host"));
+        if let Some(o) = origin {
+            headers.insert(header::ORIGIN, o.parse().expect("origin"));
+        }
+        let uri: Uri = "/api/x".parse().expect("uri");
+        validate_same_origin(&headers, &uri, scheme, &["router.lan".into()], require)
+    }
+
+    #[test]
+    fn same_origin_compares_scheme_host_and_effective_port() {
+        use RequestScheme::{Http, Https};
+
+        // Same origin, with explicit and implied default ports.
+        assert!(origin_ok(
+            Https,
+            "router.lan:8443",
+            Some("https://router.lan:8443"),
+            true
+        ));
+        assert!(origin_ok(
+            Https,
+            "router.lan",
+            Some("https://router.lan"),
+            true
+        ));
+        assert!(origin_ok(
+            Https,
+            "router.lan:443",
+            Some("https://router.lan"),
+            true
+        ));
+        assert!(origin_ok(
+            Https,
+            "router.lan",
+            Some("https://router.lan:443"),
+            true
+        ));
+        assert!(origin_ok(
+            Https,
+            "ROUTER.lan:8443",
+            Some("https://router.LAN:8443"),
+            true
+        ));
+        assert!(origin_ok(
+            Http,
+            "router.lan:8080",
+            Some("http://router.lan:8080"),
+            true
+        ));
+        assert!(origin_ok(
+            Http,
+            "router.lan",
+            Some("http://router.lan:80"),
+            true
+        ));
+
+        // The four audit cases against a TLS listener reached as router.lan:8443.
+        let host = "router.lan:8443";
+        assert!(!origin_ok(Https, host, Some("https://router.lan"), true));
+        assert!(!origin_ok(
+            Https,
+            host,
+            Some("https://router.lan:4443"),
+            true
+        ));
+        assert!(!origin_ok(
+            Https,
+            host,
+            Some("http://router.lan:8080"),
+            true
+        ));
+        assert!(!origin_ok(Https, host, Some("https://evil.example"), true));
+
+        // Plain HTTP origin of the same host and port never matches a TLS listener,
+        // and the other way round.
+        assert!(!origin_ok(
+            Https,
+            host,
+            Some("http://router.lan:8443"),
+            true
+        ));
+        assert!(!origin_ok(
+            Http,
+            "router.lan:8080",
+            Some("https://router.lan:8080"),
+            true
+        ));
+        assert!(!origin_ok(
+            Https,
+            "router.lan",
+            Some("http://router.lan"),
+            true
+        ));
+
+        // Opaque, malformed and non-web origins.
+        for bad in [
+            "null",
+            "router.lan:8443",
+            "https://router.lan:8443/",
+            "https://router.lan:8443/path",
+            "https://user@router.lan:8443",
+            "https://router.lan:0",
+            "ftp://router.lan:8443",
+            "https://",
+        ] {
+            assert!(!origin_ok(Https, host, Some(bad), false), "{bad}");
+        }
+
+        // No Origin: rejected when required, otherwise decided by Sec-Fetch-Site.
+        assert!(!origin_ok(Https, host, None, true));
+        assert!(origin_ok(Https, host, None, false));
+        let uri: Uri = "/api/x".parse().expect("uri");
+        for (site, ok) in [
+            ("same-origin", true),
+            ("none", true),
+            ("same-site", false),
+            ("cross-site", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, "router.lan:8443".parse().expect("host"));
+            headers.insert("sec-fetch-site", site.parse().expect("sfs"));
+            assert_eq!(
+                validate_same_origin(&headers, &uri, Https, &[], false),
+                ok,
+                "{site}"
+            );
+        }
+
+        // Two Origin headers are never accepted.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "router.lan:8443".parse().expect("host"));
+        headers.append(
+            header::ORIGIN,
+            "https://router.lan:8443".parse().expect("o"),
+        );
+        headers.append(header::ORIGIN, "https://evil.example".parse().expect("o"));
+        assert!(!validate_same_origin(&headers, &uri, Https, &[], false));
+
+        // IPv6 literal with port.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "[fd00::1]:8443".parse().expect("host"));
+        headers.insert(header::ORIGIN, "https://[fd00::1]:8443".parse().expect("o"));
+        assert!(validate_same_origin(&headers, &uri, Https, &[], true));
+        headers.insert(header::ORIGIN, "https://[fd00::1]:9443".parse().expect("o"));
+        assert!(!validate_same_origin(&headers, &uri, Https, &[], true));
     }
 
     #[test]

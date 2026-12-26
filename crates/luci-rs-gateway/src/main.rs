@@ -10,6 +10,7 @@ use hyper_util::service::TowerToHyperService;
 use luci_rs_gateway::broker_client::UnixBrokerClient;
 use luci_rs_gateway::config::GatewayConfig;
 use luci_rs_gateway::routes::{build_redirect_router, build_router, AppState};
+use luci_rs_gateway::security::RequestScheme;
 use luci_rs_gateway::tls::TlsManager;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -97,7 +98,9 @@ async fn main() {
         } else {
             info!(%addr, "plain HTTP listener enabled");
             router.clone()
-        };
+        }
+        // Requests on this listener arrived without TLS.
+        .layer(axum::Extension(RequestScheme::Http));
 
         handles.push(tokio::spawn(async move {
             match TcpListener::bind(addr).await {
@@ -173,6 +176,7 @@ async fn serve_https(addr: SocketAddr, tls_mgr: TlsManager, router: Router) -> s
             let svc = TowerToHyperService::new(app.map_request(
                 move |mut req: axum::http::Request<hyper::body::Incoming>| {
                     req.extensions_mut().insert(ConnectInfo(peer));
+                    req.extensions_mut().insert(RequestScheme::Https);
                     req
                 },
             ));
