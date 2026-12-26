@@ -31,7 +31,7 @@ use futures_util::stream;
 use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
 use luci_rs_lmo::negotiate::negotiate as negotiate_language;
 use luci_rs_lmo::{discover_languages, Catalog};
-use luci_rs_policy::MenuIndex;
+use luci_rs_policy::{AclSet, MenuIndex};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -58,7 +58,9 @@ pub struct AppState<B: BrokerClient> {
 
 impl<B: BrokerClient> AppState<B> {
     pub fn new(config: GatewayConfig, broker: B, cert_meta: Option<CertMeta>) -> Self {
-        let (menu, _errs) = MenuIndex::load_dir(&config.menu_dir);
+        let (acls, _acl_errs) = AclSet::load_dir(&config.acl_dir);
+        let (mut menu, _errs) = MenuIndex::load_dir(&config.menu_dir);
+        menu.register_builtin_native_modules(&acls);
         let languages = discover_languages(&config.lmo_dir);
         let js_wrapper = ModuleWrapper::new(&config.www_root);
         Self {
@@ -73,9 +75,11 @@ impl<B: BrokerClient> AppState<B> {
         }
     }
 
-    /// Hot-reloads `menu.d` and `.lmo` catalogs (e.g. on `SIGHUP` after `apk add`).
+    /// Hot-reloads `menu.d`, `acl.d` native module bindings, and `.lmo` catalogs.
     pub fn reload_metadata(&self, next_cert_meta: Option<CertMeta>) {
-        let (menu, _errs) = MenuIndex::load_dir(&self.config.menu_dir);
+        let (acls, _acl_errs) = AclSet::load_dir(&self.config.acl_dir);
+        let (mut menu, _errs) = MenuIndex::load_dir(&self.config.menu_dir);
+        menu.register_builtin_native_modules(&acls);
         let langs = discover_languages(&self.config.lmo_dir);
         *self.menu.write().unwrap_or_else(|e| e.into_inner()) = menu;
         *self.languages.write().unwrap_or_else(|e| e.into_inner()) = langs;
@@ -122,7 +126,7 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
         .route("/", get(shell_index))
         .route("/assets/{*path}", get(embedded_asset))
         .route("/luci-static/{*path}", get(luci_static_handler::<B>))
-        .route("/sandbox/app/{app_id}", get(sandbox_app_handler))
+        .route("/sandbox/app/{app_id}", get(sandbox_app_handler::<B>))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
         .route("/api/health", get(api_health::<B>))
         .route("/api/auth/login", post(api_login::<B>))
@@ -139,7 +143,12 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
         )
         .route("/api/uci/pending", get(api_uci_pending::<B>))
         .route("/api/app/{app_id}/rpc", post(api_app_rpc::<B>))
+        .route("/api/app/{app_id}/rpc-batch", post(api_app_rpc_batch::<B>))
         .route("/api/app/{app_id}/exec", post(api_app_exec::<B>))
+        .route(
+            "/api/native/commands/run",
+            post(api_native_command_run::<B>),
+        )
         .route(
             "/api/app/{app_id}/download-ticket",
             post(api_download_ticket::<B>),
@@ -297,14 +306,22 @@ struct SandboxQuery {
     nonce: String,
 }
 
-async fn sandbox_app_handler(
+async fn sandbox_app_handler<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
     Query(q): Query<SandboxQuery>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }
-    let html = render_sandbox_html(&app_id, &q.route, &q.view, &q.nonce);
+    let has_luci_base = state
+        .config
+        .www_root
+        .join("luci-static")
+        .join("resources")
+        .join("luci.js")
+        .is_file();
+    let html = render_sandbox_html(&app_id, &q.route, &q.view, &q.nonce, has_luci_base);
     let mut resp = (StatusCode::OK, html).into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -746,6 +763,129 @@ async fn api_app_rpc<B: BrokerClient>(
             object: body.object,
             method: body.method,
             params: body.params,
+            shell_confirmed: body.shell_confirmed,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+const MAX_RPC_BATCH_SIZE: usize = 32;
+
+#[derive(Debug, Deserialize)]
+struct AppRpcBatchItem {
+    #[serde(default)]
+    id: Value,
+    object: String,
+    method: String,
+    #[serde(default)]
+    params: Map<String, Value>,
+    #[serde(default)]
+    shell_confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppRpcBatchBody {
+    calls: Vec<AppRpcBatchItem>,
+}
+
+/// Executes a LuCI JSON-RPC batch (`<= 32` calls) with independent Capability
+/// Firewall + `rpcd` enforcement on every item in the batch.
+async fn api_app_rpc_batch<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(app_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<AppRpcBatchBody>,
+) -> Response {
+    if !is_valid_app_id(&app_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin RPC batch blocked");
+    }
+    if body.calls.is_empty() || body.calls.len() > MAX_RPC_BATCH_SIZE {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "RPC batch must contain between 1 and 32 calls",
+        );
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+
+    let mut results = Vec::with_capacity(body.calls.len());
+    for item in body.calls {
+        let resp = match state
+            .broker
+            .send(BrokerRequest::AppRpc {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: app_id.clone(),
+                object: item.object,
+                method: item.method,
+                params: item.params,
+                shell_confirmed: item.shell_confirmed,
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => BrokerResponse::err(502, e.to_string()),
+        };
+        results.push(json!({
+            "id": item.id,
+            "ok": resp.ok,
+            "status": resp.status,
+            "result": resp.result,
+            "error": resp.error,
+            "requires_confirm": resp.requires_confirm,
+            "audit_violation": resp.audit_violation,
+        }));
+    }
+
+    let mut r = (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "results": results,
+        })),
+    )
+        .into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+#[derive(Debug, Deserialize)]
+struct NativeCommandRunBody {
+    section_id: String,
+    #[serde(default)]
+    extra_args: String,
+    #[serde(default)]
+    shell_confirmed: bool,
+}
+
+async fn api_native_command_run<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    Json(body): Json<NativeCommandRunBody>,
+) -> Response {
+    if !validate_same_origin(&headers, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin command blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::RunConfiguredCommand {
+            cookie,
+            csrf,
+            section_id: body.section_id,
+            extra_args: body.extra_args,
             shell_confirmed: body.shell_confirmed,
         })
         .await

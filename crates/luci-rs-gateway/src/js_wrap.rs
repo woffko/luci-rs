@@ -141,11 +141,14 @@ pub fn validate_module_rel_path(raw: &str) -> Result<String, WrapError> {
 }
 
 /// Parses LuCI `'require <dep> [as <alias>]';` directives and wraps `source` in
-/// `window.__luci_rs_define(...)` while keeping line numbers intact.
+/// `window.__luci_rs_define(id, deps, function(window, document, L, ...) { ... })`
+/// — exact `luci.js` factory signature without `eval` / `new Function` — while
+/// preserving line numbers.
 pub fn wrap_luci_module(module_id: &str, source: &str) -> String {
     let mut deps: Vec<String> = Vec::new();
     let mut params: Vec<String> = Vec::new();
-    let mut seen_params: HashSet<String> = HashSet::new();
+    let mut seen_params: HashSet<String> =
+        HashSet::from(["window".to_owned(), "document".to_owned(), "L".to_owned()]);
     let mut rewritten_lines: Vec<String> = Vec::new();
 
     for line in source.lines() {
@@ -164,16 +167,17 @@ pub fn wrap_luci_module(module_id: &str, source: &str) -> String {
 
     let id_json = serde_json::to_string(module_id).unwrap_or_else(|_| "\"\"".to_owned());
     let deps_json = serde_json::to_string(&deps).unwrap_or_else(|_| "[]".to_owned());
-    let params_str = params.join(", ");
 
-    let mut out = String::with_capacity(source.len() + 128);
-    // Keep wrapper header on line 1 prefix so line 1 of `source` stays close (or exact on line 2).
+    let mut out = String::with_capacity(source.len() + 144);
     out.push_str("window.__luci_rs_define(");
     out.push_str(&id_json);
     out.push_str(", ");
     out.push_str(&deps_json);
-    out.push_str(", function(");
-    out.push_str(&params_str);
+    out.push_str(", function(window, document, L");
+    for p in &params {
+        out.push_str(", ");
+        out.push_str(p);
+    }
     out.push_str(") {\n");
     out.push_str(&rewritten_lines.join("\n"));
     out.push_str("\n});\n");
@@ -259,7 +263,7 @@ return view.extend({
 });"#;
         let wrapped = wrap_luci_module("view/kea/overview", src);
         assert!(wrapped.starts_with(
-            r#"window.__luci_rs_define("view/kea/overview", ["view","rpc","tools.widgets","luci-app-kea.common"], function(view, rpc, widgets, kea) {"#
+            r#"window.__luci_rs_define("view/kea/overview", ["view","rpc","tools.widgets","luci-app-kea.common"], function(window, document, L, view, rpc, widgets, kea) {"#
         ));
         assert!(!wrapped.contains("'require view'"));
         assert!(wrapped.contains("return view.extend({"));
@@ -272,7 +276,7 @@ return view.extend({
         let src = "var msg = 'require this in text';\n'require form';\nreturn form;";
         let wrapped = wrap_luci_module("view/test", src);
         assert!(wrapped.contains("var msg = 'require this in text';"));
-        assert!(wrapped.contains("[\"form\"], function(form)"));
+        assert!(wrapped.contains("[\"form\"], function(window, document, L, form)"));
 
         assert!(validate_module_rel_path("../etc/passwd.js").is_err());
         assert!(validate_module_rel_path("view/a.css").is_err());

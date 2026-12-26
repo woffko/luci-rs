@@ -191,6 +191,52 @@ impl MenuIndex {
             .insert(clean, (plugin_id.to_owned(), native_path.to_owned()));
     }
 
+    /// Automatically activates built-in native replacements for the two non-JS
+    /// OpenWrt 25.12 legacy apps (`luci-app-commands` `.ut` dashboard and
+    /// `luci-app-openvpn` Lua CBI), eliminating any need for Lua or `.ut` CGI.
+    pub fn register_builtin_native_modules(&mut self, acls: &crate::AclSet) {
+        if self.entries.contains_key("admin/system/commands/dashboard") {
+            self.register_replacement(
+                "admin/system/commands/dashboard",
+                "builtin-commands",
+                "commands",
+            );
+        }
+
+        if acls.group("luci-app-openvpn").is_some()
+            || self.entries.contains_key("admin/vpn/openvpn")
+        {
+            if !self.entries.contains_key("admin/vpn") {
+                self.insert(MenuEntry {
+                    route: "admin/vpn".into(),
+                    app_id: "luci-rs-native".into(),
+                    title: "VPN".into(),
+                    order: 45,
+                    action: Some(MenuAction::FirstChild),
+                    depends: MenuDepends::default(),
+                });
+            }
+            if !self.entries.contains_key("admin/vpn/openvpn") {
+                self.insert(MenuEntry {
+                    route: "admin/vpn/openvpn".into(),
+                    app_id: "luci-app-openvpn".into(),
+                    title: "OpenVPN".into(),
+                    order: 10,
+                    action: Some(MenuAction::Native {
+                        plugin_id: "builtin-openvpn".into(),
+                        path: "openvpn".into(),
+                    }),
+                    depends: MenuDepends {
+                        acl: vec!["luci-app-openvpn".into()],
+                        ..Default::default()
+                    },
+                });
+            } else {
+                self.register_replacement("admin/vpn/openvpn", "builtin-openvpn", "openvpn");
+            }
+        }
+    }
+
     /// Looks up a route, applying native `replaces` shadowing if registered.
     pub fn resolve(&self, route: &str) -> Option<MenuEntry> {
         let clean = route.trim_matches('/');

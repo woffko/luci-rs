@@ -64,7 +64,20 @@ impl UbusTransport for MockUbus {
                 ("system", "reboot") => json!({"rebooting": true}).as_object().cloned().unwrap(),
                 ("uci", "get") => {
                     let cfg = args.get("config").and_then(Value::as_str).unwrap_or("");
-                    if cfg == "luci" {
+                    let sec = args.get("section").and_then(Value::as_str).unwrap_or("");
+                    if cfg == "luci" && sec == "cmd_echo" {
+                        json!({
+                            "values": {
+                                ".type": "command",
+                                "name": "Echo Test",
+                                "command": "echo hello-from-uci",
+                                "param": "1"
+                            }
+                        })
+                        .as_object()
+                        .cloned()
+                        .unwrap()
+                    } else if cfg == "luci" {
                         let cur = accent.lock().unwrap().clone();
                         json!({"values": {"accent": cur}})
                             .as_object()
@@ -145,6 +158,14 @@ fn setup_env(tag: &str, ttyd_upstream: String) -> TestEnv {
         "'use strict';\n'require view';\n'require rpc';\nreturn view.extend({});\n",
     )
     .expect("write js");
+    fs::write(
+        www_root
+            .join("luci-static")
+            .join("resources")
+            .join("luci.js"),
+        "// placeholder luci.js marker\n",
+    )
+    .expect("write luci.js");
     fs::write(status_inc.join("41_kea.js"), "'require view';\n").expect("write card");
 
     // Sample `.lmo` Russian catalog
@@ -184,6 +205,25 @@ fn setup_env(tag: &str, ttyd_upstream: String) -> TestEnv {
         }"#,
     )
     .expect("write tcpdump menu");
+    fs::write(
+        menu_dir.join("luci-app-commands.json"),
+        r#"{
+            "admin/system": { "title": "System", "order": 20, "action": { "type": "firstchild" } },
+            "admin/system/commands": { "title": "Custom Commands", "order": 80, "action": { "type": "firstchild" } },
+            "admin/system/commands/dashboard": { "title": "Dashboard", "order": 1, "action": { "type": "template", "path": "commands" } }
+        }"#,
+    )
+    .expect("write commands menu");
+    fs::write(
+        acl_dir.join("luci-app-openvpn.json"),
+        r#"{
+            "luci-app-openvpn": {
+                "read": { "uci": ["openvpn", "openvpn_recipes"] },
+                "write": { "uci": ["openvpn"], "cgi-io": ["upload"], "file": { "/etc/openvpn/*": ["write"] } }
+            }
+        }"#,
+    )
+    .expect("write openvpn acl");
 
     fs::write(
         acl_dir.join("luci-app-kea.json"),
@@ -494,7 +534,122 @@ async fn end_to_end_gateway_security_rpc_sandbox_download_upload_and_themes() {
             .to_vec(),
     )
     .unwrap();
-    assert!(js_text.contains(r#"window.__luci_rs_define("view/kea/overview", ["view","rpc"]"#));
+    assert!(js_text.contains(
+        r#"window.__luci_rs_define("view/kea/overview", ["view","rpc"], function(window, document, L, view, rpc)"#
+    ));
+
+    // 7b. Sandbox HTML loads `/luci-static/resources/luci.js` when present on disk
+    let sb_kea = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(
+                    "/sandbox/app/luci-app-kea?route=admin/services/kea&view=kea/overview&nonce=n1",
+                )
+                .header(header::HOST, "router.lan")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sb_html = String::from_utf8(
+        sb_kea
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sb_html.contains(r#"<script src="/luci-static/resources/luci.js"></script>"#));
+
+    // 7c. JSON-RPC batch enforces Capability Firewall per item (kea OK + uci.set(kea) OK + uci.set(firewall) 403)
+    let batch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/app/luci-app-kea/rpc-batch")
+                .header(header::HOST, "router.lan")
+                .header(header::ORIGIN, "https://router.lan")
+                .header(header::COOKIE, &cookie_pair)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "calls": [
+                            {"id": 1, "object": "luci.kea", "method": "getStatus", "params": {}},
+                            {"id": 2, "object": "uci", "method": "set", "params": {"config": "kea", "section": "main"}},
+                            {"id": 3, "object": "uci", "method": "set", "params": {"config": "firewall", "section": "lan"}}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_resp.status(), StatusCode::OK);
+    let batch_json = body_json(batch_resp).await;
+    let items = batch_json["results"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["ok"], json!(true));
+    assert_eq!(items[1]["ok"], json!(true));
+    assert_eq!(items[2]["ok"], json!(false));
+    assert_eq!(items[2]["status"], json!(403));
+
+    // 7d. Native built-in replacements (`commands` & `openvpn`) appear in bootstrap menu
+    let menu_str = boot_json["result"]["menu"].to_string();
+    assert!(menu_str.contains("builtin-commands"), "menu: {menu_str}");
+    assert!(menu_str.contains("builtin-openvpn"), "menu: {menu_str}");
+
+    // 7e. Native Custom Command execution requires confirmation (428) then executes UCI command safely
+    let cmd_no_confirm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/native/commands/run")
+                .header(header::HOST, "router.lan")
+                .header(header::ORIGIN, "https://router.lan")
+                .header(header::COOKIE, &cookie_pair)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"section_id":"cmd_echo","extra_args":"world"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_no_confirm.status(), StatusCode::PRECONDITION_REQUIRED);
+
+    let cmd_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/native/commands/run")
+                .header(header::HOST, "router.lan")
+                .header(header::ORIGIN, "https://router.lan")
+                .header(header::COOKIE, &cookie_pair)
+                .header("X-CSRF-Token", &csrf)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"section_id":"cmd_echo","extra_args":"world","shell_confirmed":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cmd_ok.status(), StatusCode::OK);
+    let cmd_json = body_json(cmd_ok).await;
+    assert_eq!(cmd_json["result"]["exitcode"], json!(0));
+    assert_eq!(
+        cmd_json["result"]["stdout"].as_str().unwrap().trim(),
+        "hello-from-uci world"
+    );
 
     // 8. Single-use Download Ticket (streams file once, rejects replay with 404)
     let ticket_resp = app
@@ -783,7 +938,7 @@ fn wraps_real_openwrt_js_corpus_with_valid_syntax_when_env_set() {
     let mut child = std::process::Command::new("node")
         .arg("-e")
         .arg(
-            r#"
+            r##"
             const vm = require("vm");
             let data = "";
             process.stdin.setEncoding("utf8");
@@ -801,7 +956,7 @@ fn wraps_real_openwrt_js_corpus_with_valid_syntax_when_env_set() {
               }
               console.log(`Wrapped & V8-parsed ${items.length} real LuCI JS files with 0 syntax errors`);
             });
-            "#,
+            "##,
         )
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -820,6 +975,224 @@ fn wraps_real_openwrt_js_corpus_with_valid_syntax_when_env_set() {
     assert!(
         output.status.success(),
         "V8 syntax check failed:\n{stderr}\n{stdout}"
+    );
+    eprintln!("{stdout}");
+}
+
+/// Optional real `luci-base` zero-eval runtime verification:
+/// set `LUCI_RS_LUCI_BASE_DIR=/path/to/modules/luci-base/htdocs/luci-static/resources`
+/// to execute REAL OpenWrt 25.12 `luci.js`, `rpc.js`, `uci.js`, and `fs.js` through
+/// our `shim.js` + `wrap_luci_module` inside V8 with `codeGeneration: { strings: false }`
+/// (physically forbidding `eval()` and `new Function()`, identical to `script-src 'self'`).
+#[test]
+fn executes_real_luci_base_under_v8_no_eval_when_env_set() {
+    let Ok(base_dir_str) = std::env::var("LUCI_RS_LUCI_BASE_DIR") else {
+        return;
+    };
+    let base_dir = std::path::Path::new(&base_dir_str);
+    let cbi_js = fs::read_to_string(base_dir.join("cbi.js")).expect("read cbi.js");
+    let luci_js = fs::read_to_string(base_dir.join("luci.js")).expect("read luci.js");
+    let rpc_js = luci_rs_gateway::js_wrap::wrap_luci_module(
+        "rpc",
+        &fs::read_to_string(base_dir.join("rpc.js")).expect("read rpc.js"),
+    );
+    let uci_js = luci_rs_gateway::js_wrap::wrap_luci_module(
+        "uci",
+        &fs::read_to_string(base_dir.join("uci.js")).expect("read uci.js"),
+    );
+    let fs_js = luci_rs_gateway::js_wrap::wrap_luci_module(
+        "fs",
+        &fs::read_to_string(base_dir.join("fs.js")).expect("read fs.js"),
+    );
+    let val_js = luci_rs_gateway::js_wrap::wrap_luci_module(
+        "validation",
+        &fs::read_to_string(base_dir.join("validation.js")).expect("read validation.js"),
+    );
+
+    let payload = serde_json::to_string(&json!({
+        "shim": luci_rs_gateway::assets::SANDBOX_SHIM_JS,
+        "cbi": cbi_js,
+        "luci": luci_js,
+        "modules": {
+            "/sandbox/mod/rpc.js": rpc_js,
+            "/sandbox/mod/uci.js": uci_js,
+            "/sandbox/mod/fs.js": fs_js,
+            "/sandbox/mod/validation.js": val_js,
+        }
+    }))
+    .expect("json");
+
+    let mut child = std::process::Command::new("node")
+        .arg("-e")
+        .arg(
+            r##"
+            const vm = require("vm");
+            let raw = "";
+            process.stdin.setEncoding("utf8");
+            process.stdin.on("data", (c) => raw += c);
+            process.stdin.on("end", async () => {
+              const bundle = JSON.parse(raw);
+              const posted = [];
+              const listeners = {};
+
+              // Minimal browser-like DOM/XHR/postMessage harness with `codeGeneration: { strings: false }`
+              // so ANY call to `eval()` or `new Function()` throws `EvalError` immediately!
+              class FakeEvent { constructor(type) { this.type = type; } }
+              class FakeForm { submit() {} getAttribute() { return ""; } }
+              class FakeElement {
+                constructor(tag) {
+                  this.tagName = tag.toUpperCase();
+                  this.dataset = {};
+                  this.style = { setProperty() {} };
+                  this.children = [];
+                  this.textContent = "";
+                  this.attrs = {};
+                }
+                setAttribute(k, v) { this.attrs[k] = v; }
+                removeAttribute(k) { delete this.attrs[k]; }
+                getAttribute(k) { return this.attrs[k] || null; }
+                appendChild(ch) {
+                  this.children.push(ch);
+                  if (ch.tagName === "SCRIPT" && ch.src && bundle.modules[ch.src]) {
+                    vm.runInContext(bundle.modules[ch.src], ctx, { filename: ch.src });
+                    if (typeof ch.onload === "function") ch.onload();
+                  }
+                  return ch;
+                }
+              }
+              class BaseXHR {
+                addEventListener(t, fn) { (this._l = this._l || {})[t] = fn; }
+                dispatchEvent(ev) { if (this._l && this._l[ev.type]) this._l[ev.type](ev); }
+                open() {} send() {} setRequestHeader() {} getResponseHeader() { return null; }
+              }
+
+              const docEl = new FakeElement("html");
+              const head = new FakeElement("head");
+              const body = new FakeElement("body");
+              body.dataset = { app: "luci-app-kea", route: "admin/services/kea", view: "", nonce: "test-nonce-1" };
+              const viewEl = new FakeElement("div");
+
+              const ctxObj = {
+                console, setTimeout, clearTimeout, setInterval, clearInterval,
+                Promise, URLSearchParams, TextEncoder, Uint8Array, ArrayBuffer, Blob,
+                Event: FakeEvent, ProgressEvent: FakeEvent, CustomEvent: FakeEvent,
+                Node: FakeElement,
+                Element: FakeElement,
+                DocumentFragment: FakeElement,
+                DOMParser: class { parseFromString() { return { body: new FakeElement("body") }; } },
+                HTMLFormElement: FakeForm,
+                XMLHttpRequest: BaseXHR,
+                FormData: class {},
+                navigator: { userAgent: "Test" },
+                location: { search: "?route=admin/services/kea&nonce=test-nonce-1&lang=en", protocol: "https:", host: "router.lan", pathname: "/sandbox/app/luci-app-kea" },
+                document: {
+                  readyState: "complete",
+                  documentElement: docEl,
+                  head,
+                  body,
+                  cookie: "",
+                  createElement: (t) => new FakeElement(t),
+                  createTextNode: (t) => new FakeElement("#text"),
+                  createDocumentFragment: () => new FakeElement("#frag"),
+                  getElementById: (id) => (id === "view" ? viewEl : null),
+                  querySelector: () => viewEl,
+                  querySelectorAll: () => [],
+                  addEventListener: () => {},
+                  dispatchEvent: () => {},
+                },
+                addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+                requestAnimationFrame: (fn) => setTimeout(fn, 0),
+                parent: {
+                  postMessage(msg) {
+                    posted.push(msg);
+                    let reply = { type: "reply", id: msg.id, nonce: msg.nonce, ok: true };
+                    if (msg.type === "sandbox.ready") {
+                      reply.i18n = {};
+                    } else if (msg.type === "rpc.call") {
+                      if (msg.object === "luci.kea" && msg.method === "getStatus") {
+                        reply.result = { running: true, leases: 42 };
+                      } else if (msg.object === "uci" && msg.method === "get") {
+                        reply.result = { values: { main: { ".type": "kea", enabled: "1" } } };
+                      } else {
+                        reply.result = {};
+                      }
+                    } else if (msg.type === "rpc.batch") {
+                      reply.results = msg.calls.map((c) => ({
+                        id: c.id, ok: true, status: 200,
+                        result: c.object === "luci.kea" ? { running: true, leases: 42 } : {},
+                      }));
+                    }
+                    setTimeout(() => {
+                      for (const fn of (listeners.message || [])) {
+                        fn({ source: ctxObj.parent, data: reply });
+                      }
+                    }, 0);
+                  },
+                },
+              };
+              ctxObj.window = ctxObj;
+              ctxObj.self = ctxObj;
+
+              // Strictly disable eval / new Function inside V8!
+              const ctx = vm.createContext(ctxObj, { codeGeneration: { strings: false, wasm: false } });
+
+              // Verify V8 truly blocks eval in this context
+              let evalBlocked = false;
+              try { vm.runInContext('eval("1+1")', ctx); } catch (e) { evalBlocked = e.name === "EvalError"; }
+              if (!evalBlocked) throw new Error("Expected V8 to block eval!");
+
+              // Load REAL cbi.js + luci.js + our shim.js (ALL with zero eval calls!)
+              vm.runInContext(bundle.cbi, ctx, { filename: "cbi.js" });
+              vm.runInContext(bundle.luci, ctx, { filename: "luci.js" });
+              vm.runInContext(bundle.shim, ctx, { filename: "shim.js" });
+
+              // Require REAL wrapped rpc.js, uci.js, fs.js, and validation.js via overridden `L.require`!
+              const result = await vm.runInContext(`(async () => {
+                const [rpc, uci, fsMod, valMod] = await Promise.all([
+                  L.require("rpc"),
+                  L.require("uci"),
+                  L.require("fs"),
+                  L.require("validation"),
+                ]);
+                const getStatus = rpc.declare({ object: "luci.kea", method: "getStatus" });
+                const status = await getStatus();
+                await uci.load("kea");
+                const enabled = uci.get("kea", "main", "enabled");
+                const ipv4Ok = Array.isArray(valMod.parseIPv4("192.168.1.1"));
+                return {
+                  hasRealLuCI: typeof window.LuCI === "function",
+                  hasFormat: "%s=%d".format("leases", status.leases),
+                  leases: status.leases,
+                  uciEnabled: enabled,
+                  hasFsRead: typeof fsMod.read === "function",
+                  ipv4Ok,
+                };
+              })()`, ctx);
+
+              if (!result.hasRealLuCI || result.leases !== 42 || result.uciEnabled !== "1" || !result.hasFsRead || !result.ipv4Ok || result.hasFormat !== "leases=42") {
+                throw new Error("Unexpected runtime result: " + JSON.stringify(result));
+              }
+              console.log("REAL luci-base (cbi.js + luci.js + rpc.js + uci.js + fs.js + validation.js) executed under V8 NO-EVAL:", JSON.stringify(result));
+            });
+            "##,
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin.write_all(payload.as_bytes()).expect("write");
+    }
+    let output = child.wait_with_output().expect("wait node");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "Real luci-base no-eval execution failed:\n{stderr}\n{stdout}"
     );
     eprintln!("{stdout}");
 }

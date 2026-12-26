@@ -189,6 +189,22 @@ impl CapabilityFirewall {
             return Decision::Allow;
         }
 
+        // 2b. Audited per-app compatibility overlay (48-package OpenWrt 25.12 matrix).
+        if app_compat_overlay(app_id, check) {
+            return Decision::Allow;
+        }
+
+        // 2c. Config-less `uci.{apply,commit,revert}` is permitted only for apps
+        // that already hold at least one `write.uci` grant in their own `acl.d`.
+        if let RpcCheck::Ubus { object, method } = check {
+            if object == "uci"
+                && matches!(method.as_str(), "apply" | "commit" | "revert")
+                && self.has_any_uci_write(app_id)
+            {
+                return Decision::Allow;
+            }
+        }
+
         // 3. Check app's declared ACL groups from `/usr/share/rpcd/acl.d/*.json`.
         if self.matches_app_acls(app_id, check) {
             return Decision::Allow;
@@ -217,6 +233,20 @@ impl CapabilityFirewall {
         for name in group_names {
             if let Some(group) = self.acls.group(name) {
                 if group_allows(group, check) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_any_uci_write(&self, app_id: &str) -> bool {
+        let Some(group_names) = self.app_groups.get(app_id) else {
+            return false;
+        };
+        for name in group_names {
+            if let Some(group) = self.acls.group(name) {
+                if !group.write.uci.is_empty() {
                     return true;
                 }
             }
@@ -276,12 +306,63 @@ fn is_minimal_base_read(check: &RpcCheck) -> bool {
     match check {
         RpcCheck::Ubus { object, method } => matches!(
             (object.as_str(), method.as_str()),
-            ("system", "info" | "board") | ("uci", "get" | "changes") | ("session", "access")
+            ("system", "info" | "board")
+                | ("uci", "changes" | "configs" | "confirm")
+                | ("session", "access")
+                | (
+                    "luci",
+                    "getFeatures" | "getInitList" | "getTimezones" | "getLocaltime" | "getVersion"
+                )
+                | (
+                    "luci-rpc",
+                    "getNetworkDevices" | "getHostHints" | "getBoardJSON"
+                )
+                | ("network.device", "status")
+                | ("network.interface", "dump")
+                | ("network", "get_proto_handlers")
         ),
         RpcCheck::Uci {
             config,
             write: false,
         } => config == "luci",
+        RpcCheck::File {
+            path,
+            perm: FilePerm::List,
+        } => canonical_clean_path(path).as_deref() == Some("/www/luci-static/resources/preload"),
+        _ => false,
+    }
+}
+
+/// Narrow, empirically audited compatibility grants discovered across the 48
+/// target OpenWrt 25.12 + custom packages (still intersected with operator `rpcd` ACL).
+fn app_compat_overlay(app_id: &str, check: &RpcCheck) -> bool {
+    match (app_id, check) {
+        ("luci-app-adblock" | "luci-app-banip", RpcCheck::Ubus { object, method }) => {
+            object == "log" && method == "read"
+        }
+        ("luci-app-clamav", RpcCheck::Ubus { object, method }) => {
+            object == "luci" && method == "setInitAction"
+        }
+        (
+            "luci-app-strongswan-swanctl",
+            RpcCheck::Uci {
+                config,
+                write: false,
+            },
+        ) => config == "network",
+        (
+            "luci-app-unbound",
+            RpcCheck::Uci {
+                config,
+                write: false,
+            },
+        ) => config == "dhcp",
+        ("luci-app-openvpn", RpcCheck::Ubus { object, method }) => {
+            (object == "rc" && method == "init") || (object == "service" && method == "list")
+        }
+        ("luci-rs-shell", RpcCheck::Ubus { object, method }) => {
+            object == "uci" && matches!(method.as_str(), "apply" | "revert" | "commit" | "confirm")
+        }
         _ => false,
     }
 }

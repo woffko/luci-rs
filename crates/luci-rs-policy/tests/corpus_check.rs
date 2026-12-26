@@ -304,12 +304,14 @@ fn parses_external_openwrt_corpus_when_env_set() {
     );
 
     let acl_group_count = acls.groups.len();
+    menus.register_builtin_native_modules(&acls);
     let tree = menus.build_tree("admin");
     assert!(!tree.is_empty(), "expected non-empty navigation tree");
 
     let fw = CapabilityFirewall::new(acls, &menus, PolicyMode::Enforcing);
-    // Sanity check across real parsed packages:
-    // 1. Every parsed app must still be denied session.login and session.destroy.
+    // Sanity checks across all real parsed packages:
+    // 1. Every parsed app MUST be denied session.login and session.destroy.
+    // 2. Every parsed app MUST be allowed `luci.getFeatures` and preload dir listing.
     for app_id in menus.app_acls.keys() {
         assert!(
             matches!(
@@ -337,7 +339,73 @@ fn parses_external_openwrt_corpus_when_env_set() {
             ),
             "app {app_id} was not denied session.destroy!"
         );
+        assert_eq!(
+            fw.evaluate(
+                app_id,
+                &RpcCheck::Ubus {
+                    object: "luci".into(),
+                    method: "getFeatures".into(),
+                }
+            ),
+            Decision::Allow,
+            "app {app_id} must be allowed luci.getFeatures"
+        );
+        assert_eq!(
+            fw.evaluate(
+                app_id,
+                &RpcCheck::File {
+                    path: "/www/luci-static/resources/preload".into(),
+                    perm: FilePerm::List,
+                }
+            ),
+            Decision::Allow,
+            "app {app_id} must be allowed preload directory list"
+        );
     }
+
+    // 3. Verify audited compatibility overlays across the 48-app OpenWrt 25.12 set:
+    assert_eq!(
+        fw.evaluate(
+            "luci-app-adblock",
+            &RpcCheck::Ubus {
+                object: "log".into(),
+                method: "read".into(),
+            }
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        fw.evaluate(
+            "luci-app-strongswan-swanctl",
+            &RpcCheck::Uci {
+                config: "network".into(),
+                write: false,
+            }
+        ),
+        Decision::Allow
+    );
+    // strongswan must NOT write network UCI
+    assert!(matches!(
+        fw.evaluate(
+            "luci-app-strongswan-swanctl",
+            &RpcCheck::Uci {
+                config: "network".into(),
+                write: true,
+            }
+        ),
+        Decision::Deny(_)
+    ));
+    // Built-in native replacements activated for commands & openvpn
+    assert!(matches!(
+        menus
+            .resolve("admin/system/commands/dashboard")
+            .and_then(|e| e.action),
+        Some(luci_rs_policy::MenuAction::Native { .. })
+    ));
+    assert!(matches!(
+        menus.resolve("admin/vpn/openvpn").and_then(|e| e.action),
+        Some(luci_rs_policy::MenuAction::Native { .. })
+    ));
 
     eprintln!(
         "Corpus OK: {} menu.d files ({} routes), {} acl.d files ({} ACL groups), {} top-level admin sections, {} apps checked",

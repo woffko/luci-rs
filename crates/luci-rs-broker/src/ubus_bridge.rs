@@ -187,16 +187,18 @@ pub async fn rpcd_access<T: UbusTransport>(
 }
 
 /// Extracts all Capability Firewall checks required by a `(object, method, params)` RPC.
+///
+/// Mirrors OpenWrt `rpcd` semantics:
+/// - `uci.*` with a `config` parameter is authorized strictly at the `uci` config scope
+///   (because real OpenWrt `acl.d/*.json` files grant `"uci": ["kea"]`, not `"ubus": {"uci": ["set"]}`).
+/// - `file.*` with a `path`/`command` parameter is authorized strictly at the `file` path scope.
+/// - Config-less `uci.{apply,commit,revert}` emits `ubus:uci.<method>`, which the firewall permits
+///   only if the app holds at least one `write.uci` grant.
 pub fn extract_rpc_checks(
     object: &str,
     method: &str,
     params: &Map<String, Value>,
 ) -> Vec<RpcCheck> {
-    let mut checks = vec![RpcCheck::Ubus {
-        object: object.to_owned(),
-        method: method.to_owned(),
-    }];
-
     match object {
         "uci" => {
             let write = matches!(
@@ -204,11 +206,15 @@ pub fn extract_rpc_checks(
                 "set" | "add" | "delete" | "order" | "rename" | "revert" | "commit" | "apply"
             );
             if let Some(cfg) = params.get("config").and_then(Value::as_str) {
-                checks.push(RpcCheck::Uci {
+                return vec![RpcCheck::Uci {
                     config: cfg.to_owned(),
                     write,
-                });
+                }];
             }
+            vec![RpcCheck::Ubus {
+                object: "uci".to_owned(),
+                method: method.to_owned(),
+            }]
         }
         "file" => {
             let perm = match method {
@@ -222,27 +228,34 @@ pub fn extract_rpc_checks(
             };
             if let Some(perm) = perm {
                 if perm == FilePerm::Exec {
-                    let cmd = params.get("command").and_then(Value::as_str).unwrap_or("");
-                    let mut full = cmd.to_owned();
-                    if let Some(arr) = params.get("params").and_then(Value::as_array) {
-                        for arg in arr.iter().filter_map(Value::as_str) {
-                            full.push(' ');
-                            full.push_str(arg);
+                    if let Some(cmd) = params.get("command").and_then(Value::as_str) {
+                        let mut full = cmd.to_owned();
+                        if let Some(arr) = params.get("params").and_then(Value::as_array) {
+                            for arg in arr.iter().filter_map(Value::as_str) {
+                                full.push(' ');
+                                full.push_str(arg);
+                            }
                         }
+                        return vec![RpcCheck::File { path: full, perm }];
                     }
-                    checks.push(RpcCheck::File { path: full, perm });
                 } else if let Some(path) = params.get("path").and_then(Value::as_str) {
-                    checks.push(RpcCheck::File {
+                    return vec![RpcCheck::File {
                         path: path.to_owned(),
                         perm,
-                    });
+                    }];
                 }
             }
+            // Fail-closed if required `path`/`command` is missing.
+            vec![RpcCheck::Ubus {
+                object: "file".to_owned(),
+                method: method.to_owned(),
+            }]
         }
-        _ => {}
+        _ => vec![RpcCheck::Ubus {
+            object: object.to_owned(),
+            method: method.to_owned(),
+        }],
     }
-
-    checks
 }
 
 /// Maps an [`RpcCheck`] to the `(scope, object, function)` triple for `rpcd session.access`.

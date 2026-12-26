@@ -124,6 +124,18 @@ pub enum BrokerRequest {
         accent: String,
         ha_role_accent: bool,
     },
+    /// Executes a UCI-configured custom command (`luci.@command[section_id]`)
+    /// directly on the broker after verifying `luci-app-commands` ACL and
+    /// Trusted Shell confirmation (replaces legacy `commands.ut` + `commands.uc`).
+    RunConfiguredCommand {
+        cookie: String,
+        csrf: String,
+        section_id: String,
+        #[serde(default)]
+        extra_args: String,
+        #[serde(default)]
+        shell_confirmed: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

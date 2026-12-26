@@ -38,7 +38,21 @@ pub fn serve_embedded_asset(path: &str) -> Response {
 }
 
 /// Renders the zero-inline-script HTML container for a `null`-origin sandboxed app.
-pub fn render_sandbox_html(app_id: &str, route: &str, view: &str, nonce: &str) -> String {
+/// When OpenWrt's `/www/luci-static/resources/luci.js` is installed, it is loaded
+/// strictly after `shim.js` (which installs XHR/storage interceptors and overrides
+/// `LuCI.prototype.require` to eliminate `eval` under `script-src 'self'`).
+pub fn render_sandbox_html(
+    app_id: &str,
+    route: &str,
+    view: &str,
+    nonce: &str,
+    has_luci_base: bool,
+) -> String {
+    let luci_tag = if has_luci_base {
+        "  <script src=\"/luci-static/resources/cbi.js\"></script>\n  <script src=\"/luci-static/resources/luci.js\"></script>\n"
+    } else {
+        ""
+    };
     format!(
         r#"<!DOCTYPE html>
 <html lang="en" data-theme="auto" data-surface="neutral" data-accent="blue">
@@ -50,17 +64,19 @@ pub fn render_sandbox_html(app_id: &str, route: &str, view: &str, nonce: &str) -
   <link rel="stylesheet" href="/assets/themes/tokens.css">
   <link rel="stylesheet" href="/assets/themes/luci-rs-compat.css">
 </head>
-<body data-app="{app}" data-route="{route}" data-view="{view}" data-nonce="{nonce}">
+<body data-app="{app}" data-route="{route}" data-view="{view}" data-nonce="{nonce}" data-luci-base="{has_base}">
   <div id="modal_overlay"></div>
-  <div id="view"><div class="alert-message">Loading {app}…</div></div>
+  <div id="maincontent"><div id="view"><div class="alert-message">Loading {app}…</div></div></div>
   <script src="/assets/sandbox/shim.js"></script>
-</body>
+{luci_tag}</body>
 </html>
 "#,
         app = html_escape_attr(app_id),
         route = html_escape_attr(route),
         view = html_escape_attr(view),
         nonce = html_escape_attr(nonce),
+        has_base = if has_luci_base { "1" } else { "0" },
+        luci_tag = luci_tag,
     )
 }
 

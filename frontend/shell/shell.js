@@ -1,10 +1,11 @@
-/* Trusted App Shell controller:
+/* Trusted App Shell controller v2:
  * - Auth session (HttpOnly cookie + in-memory CSRF token, zero rpcd_sid in browser)
- * - menu.d navigation + Ctrl+K palette
+ * - menu.d navigation + Ctrl+K palette + native `replaces` routing
  * - Theme & luci.main.accent switcher + live theme.sync to sandbox iframe
  * - Pending UCI Changes drawer (diff, apply with 30s rollback, revert)
- * - postMessage RPC / cgi-exec / download-ticket / upload / storage broker
- * - Out-of-iframe privileged confirmation modal (HTTP 428) */
+ * - postMessage RPC (single + batch) / cgi-exec / download-ticket / upload / storage broker
+ * - Out-of-iframe privileged confirmation modal (HTTP 428)
+ * - Built-in native modules: Overview (`status/include/*.js`), Custom Commands, OpenVPN */
 
 (() => {
   "use strict";
@@ -50,6 +51,29 @@
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
     return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined) continue;
+        if (k === "class") node.className = v;
+        else if (k.startsWith("on") && typeof v === "function") {
+          node.addEventListener(k.slice(2), v);
+        } else {
+          node.setAttribute(k, String(v));
+        }
+      }
+    }
+    const add = (c) => {
+      if (c === null || c === undefined || c === false) return;
+      if (Array.isArray(c)) c.forEach(add);
+      else if (c instanceof Node) node.appendChild(c);
+      else node.appendChild(document.createTextNode(String(c)));
+    };
+    add(children);
+    return node;
   }
 
   async function apiFetch(url, opts = {}) {
@@ -108,14 +132,14 @@
   }
 
   function showPolicyBanner(msg) {
-    const el = $("policy-banner");
+    const banner = $("policy-banner");
     if (!msg) {
-      el.classList.add("hidden");
-      el.textContent = "";
+      banner.classList.add("hidden");
+      banner.textContent = "";
       return;
     }
-    el.textContent = msg;
-    el.classList.remove("hidden");
+    banner.textContent = msg;
+    banner.classList.remove("hidden");
   }
 
   function showLogin(errorMsg) {
@@ -158,22 +182,18 @@
     const container = $("nav-tree");
     container.textContent = "";
 
-    const overviewBtn = document.createElement("button");
-    overviewBtn.type = "button";
-    overviewBtn.className = "nav-item" + (state.activeRoute === "overview" ? " active" : "");
-    overviewBtn.textContent = "Overview";
-    overviewBtn.addEventListener("click", () => openOverview());
+    const overviewBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "nav-item" + (state.activeRoute === "overview" ? " active" : ""),
+        onclick: () => openOverview(),
+      },
+      "Overview"
+    );
     container.appendChild(overviewBtn);
 
     for (const section of state.navTree) {
-      const groupWrap = document.createElement("div");
-      const header = document.createElement("button");
-      header.type = "button";
-      header.className = "nav-group-btn";
-      header.textContent = section.title || section.segment;
-
-      const list = document.createElement("div");
-      list.className = "nav-children";
       const leaves = [];
       const collect = (node) => {
         if (node.action && (node.action.type === "view" || node.action.type === "native")) {
@@ -184,66 +204,348 @@
       collect(section);
       if (!leaves.length) continue;
 
-      header.addEventListener("click", () => list.classList.toggle("hidden"));
+      const list = el("div", { class: "nav-children" });
+      const header = el(
+        "button",
+        {
+          type: "button",
+          class: "nav-group-btn",
+          onclick: () => list.classList.toggle("hidden"),
+        },
+        section.title || section.segment
+      );
       for (const leaf of leaves) {
-        const item = document.createElement("button");
-        item.type = "button";
-        item.className = "nav-item" + (state.activeRoute === leaf.route ? " active" : "");
-        item.dataset.route = leaf.route;
-        item.textContent = leaf.title || leaf.segment;
-        item.addEventListener("click", () => {
-          $("sidebar").classList.remove("open");
-          openRoute(leaf.route);
-        });
+        const item = el(
+          "button",
+          {
+            type: "button",
+            class: "nav-item" + (state.activeRoute === leaf.route ? " active" : ""),
+            "data-route": leaf.route,
+            onclick: () => {
+              $("sidebar").classList.remove("open");
+              openRoute(leaf.route);
+            },
+          },
+          leaf.title || leaf.segment
+        );
         list.appendChild(item);
       }
-      groupWrap.appendChild(header);
-      groupWrap.appendChild(list);
-      container.appendChild(groupWrap);
+      container.appendChild(el("div", {}, [header, list]));
     }
   }
 
   function highlightActiveNav() {
-    document.querySelectorAll(".nav-item").forEach((el) => {
-      const r = el.dataset.route || "overview";
-      el.classList.toggle("active", r === state.activeRoute);
+    document.querySelectorAll(".nav-item").forEach((item) => {
+      const r = item.dataset.route || "overview";
+      item.classList.toggle("active", r === state.activeRoute);
     });
   }
 
+  // -------------------------------------------------------------------------
+  // Native Module 1: Overview (embeds real `view/status/include/*.js` cards!)
+  // -------------------------------------------------------------------------
   function openOverview() {
     state.activeRoute = "overview";
     state.activeAppId = "luci-mod-status";
     showPolicyBanner(null);
     $("breadcrumb").textContent = "Overview";
+    highlightActiveNav();
+
+    if (state.statusCards.length > 0) {
+      // Mount real OpenWrt `status/include/*.js` cards (41_kea.js, 90_mwan3.js, etc.) in sandbox!
+      $("overview-host").classList.add("hidden");
+      state.channelNonce = randomNonce();
+      const frame = $("sandbox-frame");
+      frame.classList.remove("hidden");
+      const params = new URLSearchParams({
+        route: "admin/status/overview",
+        view: "__overview__",
+        cards: state.statusCards.join(","),
+        nonce: state.channelNonce,
+        lang: state.lang,
+      });
+      frame.src = `/sandbox/app/luci-mod-status?${params.toString()}`;
+      return;
+    }
+
+    $("sandbox-frame").classList.add("hidden");
+    const host = $("overview-host");
+    host.classList.remove("hidden");
+    host.textContent = "";
+    host.appendChild(
+      el("div", { class: "card" }, [
+        el("h3", {}, "System Overview"),
+        el(
+          "p",
+          { class: "muted" },
+          `Signed in as ${state.username || "root"} · ${state.flatRoutes.length} installed LuCI routes.`
+        ),
+      ])
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Native Module 2: Custom Commands Dashboard (`replaces` legacy commands.ut)
+  // -------------------------------------------------------------------------
+  async function openNativeCommands() {
     $("sandbox-frame").classList.add("hidden");
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
 
-    const summary = document.createElement("div");
-    summary.className = "card";
-    const h = document.createElement("h3");
-    h.textContent = "System Overview";
-    const p = document.createElement("p");
-    p.className = "muted";
-    p.textContent = `Signed in as ${state.username || "root"} · ${state.flatRoutes.length} installed LuCI routes · ${state.statusCards.length} status include cards detected.`;
-    summary.appendChild(h);
-    summary.appendChild(p);
-    host.appendChild(summary);
+    const outputPre = el("pre", { class: "confirm-detail hidden" }, "");
+    const statusBanner = el("div", { class: "banner banner-warn hidden" }, "");
 
-    if (state.statusCards.length > 0) {
-      const cardsBox = document.createElement("div");
-      cardsBox.className = "card";
-      const ch = document.createElement("h3");
-      ch.textContent = "Status Include Modules";
-      const ul = document.createElement("div");
-      ul.className = "muted";
-      ul.textContent = state.statusCards.join(", ");
-      cardsBox.appendChild(ch);
-      cardsBox.appendChild(ul);
-      host.appendChild(cardsBox);
+    const res = await apiFetch("/api/app/luci-app-commands/rpc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ object: "uci", method: "get", params: { config: "luci", type: "command" } }),
+    });
+    const values = (res.json && res.json.result && res.json.result.values) || {};
+    const cmds = Object.entries(values);
+
+    if (!cmds.length) {
+      host.appendChild(
+        el("div", { class: "card" }, [
+          el("h3", {}, "Custom Commands"),
+          el("p", { class: "muted" }, "No custom commands configured in UCI (`luci.@command[*]`)."),
+        ])
+      );
+      return;
     }
-    highlightActiveNav();
+
+    for (const [secId, spec] of cmds) {
+      const argInput = spec.param === "1"
+        ? el("input", { type: "text", placeholder: "Arguments...", class: "input-select" })
+        : null;
+      const runBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "btn-primary btn-sm",
+          onclick: async () => {
+            const extra = argInput ? argInput.value : "";
+            const confirmed = await requestShellConfirm(
+              `Run Custom Command: ${spec.name || secId}`,
+              "This executes the configured command on the router via luci-rs-broker.",
+              { section: secId, command: spec.command, args: extra }
+            );
+            if (!confirmed) return;
+            const out = await apiFetch("/api/native/commands/run", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ section_id: secId, extra_args: extra, shell_confirmed: true }),
+            });
+            if (out.ok && out.json && out.json.ok && out.json.result) {
+              const r = out.json.result;
+              statusBanner.textContent = `Exit code: ${r.exitcode} (${r.command})`;
+              statusBanner.classList.remove("hidden");
+              outputPre.textContent = (r.stdout || "") + (r.stderr ? `\n--- stderr ---\n${r.stderr}` : "");
+              outputPre.classList.remove("hidden");
+            } else {
+              statusBanner.textContent = (out.json && out.json.error) || "Command execution failed";
+              statusBanner.classList.remove("hidden");
+            }
+          },
+        },
+        "Run"
+      );
+
+      host.appendChild(
+        el("div", { class: "card" }, [
+          el("h3", {}, spec.name || secId),
+          el("p", { class: "muted" }, el("code", {}, spec.command || "")),
+          argInput ? el("div", { style: "margin-bottom:10px" }, argInput) : null,
+          runBtn,
+        ])
+      );
+    }
+
+    host.appendChild(el("div", { class: "card", style: "grid-column: 1 / -1" }, [statusBanner, outputPre]));
+  }
+
+  // -------------------------------------------------------------------------
+  // Native Module 3: OpenVPN Manager (`replaces` Lua CBI luci-app-openvpn)
+  // -------------------------------------------------------------------------
+  async function openNativeOpenVpn() {
+    $("sandbox-frame").classList.add("hidden");
+    const host = $("overview-host");
+    host.classList.remove("hidden");
+    host.textContent = "";
+
+    const [instRes, recRes] = await Promise.all([
+      apiFetch("/api/app/luci-app-openvpn/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ object: "uci", method: "get", params: { config: "openvpn" } }),
+      }),
+      apiFetch("/api/app/luci-app-openvpn/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ object: "uci", method: "get", params: { config: "openvpn_recipes" } }),
+      }),
+    ]);
+
+    const instances = (instRes.json && instRes.json.result && instRes.json.result.values) || {};
+    const recipes = (recRes.json && recRes.json.result && recRes.json.result.values) || {};
+
+    const listCard = el("div", { class: "card", style: "grid-column: 1 / -1" }, [
+      el("h3", {}, "OpenVPN Instances (Native luci-rs — zero Lua)"),
+    ]);
+
+    const entries = Object.entries(instances).filter(([, v]) => v && v[".type"] === "openvpn");
+    if (!entries.length) {
+      listCard.appendChild(el("p", { class: "muted" }, "No OpenVPN instances configured yet."));
+    } else {
+      for (const [name, cfg] of entries) {
+        const enabled = cfg.enabled === "1";
+        const toggleBtn = el(
+          "button",
+          {
+            type: "button",
+            class: enabled ? "btn-ghost btn-sm" : "btn-primary btn-sm",
+            onclick: async () => {
+              await apiFetch("/api/app/luci-app-openvpn/rpc", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  object: "uci",
+                  method: "set",
+                  params: { config: "openvpn", section: name, values: { enabled: enabled ? "0" : "1" } },
+                }),
+              });
+              refreshPending();
+              openNativeOpenVpn();
+            },
+          },
+          enabled ? "Disable" : "Enable"
+        );
+        const restartBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "btn-ghost btn-sm",
+            onclick: async () => {
+              await apiFetch("/api/app/luci-app-openvpn/rpc", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ object: "rc", method: "init", params: { name: "openvpn", action: "restart" } }),
+              });
+            },
+          },
+          "Restart Service"
+        );
+        listCard.appendChild(
+          el("div", { style: "display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border-subtle)" }, [
+            el("div", {}, [
+              el("strong", {}, name),
+              el("div", { class: "muted" }, cfg.config ? `Config: ${cfg.config}` : `Dev: ${cfg.dev || "tun"} · Port: ${cfg.port || "1194"}`),
+            ]),
+            el("div", { style: "display:flex;gap:8px" }, [toggleBtn, restartBtn]),
+          ])
+        );
+      }
+    }
+    host.appendChild(listCard);
+
+    // Upload `.ovpn` file card
+    const nameInput = el("input", { type: "text", placeholder: "instance_name (a-z, 0-9, _-)", class: "input-select" });
+    const fileInput = el("input", { type: "file", accept: ".ovpn,.conf" });
+    const uploadMsg = el("div", { class: "muted", style: "margin-top:8px" }, "");
+    const uploadCard = el("div", { class: "card" }, [
+      el("h3", {}, "Upload .ovpn Configuration"),
+      el("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
+        nameInput,
+        fileInput,
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn-primary btn-sm",
+            onclick: async () => {
+              const name = nameInput.value.trim();
+              const file = fileInput.files && fileInput.files[0];
+              if (!/^[a-zA-Z0-9_-]+$/.test(name) || !file) {
+                uploadMsg.textContent = "Provide a valid instance name and .ovpn file.";
+                return;
+              }
+              const dest = `/etc/openvpn/${name}.ovpn`;
+              const fd = new FormData();
+              fd.append("filename", dest);
+              fd.append("chmod", "0600");
+              fd.append("filedata", file);
+              const up = await apiFetch("/api/app/luci-app-openvpn/upload", { method: "POST", body: fd });
+              if (!up.ok) {
+                uploadMsg.textContent = (up.json && up.json.error) || "Upload failed";
+                return;
+              }
+              await apiFetch("/api/app/luci-app-openvpn/rpc", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  object: "uci",
+                  method: "add",
+                  params: { config: "openvpn", type: "openvpn", name, values: { config: dest, enabled: "0" } },
+                }),
+              });
+              uploadMsg.textContent = `Uploaded ${dest} and staged UCI instance '${name}'.`;
+              refreshPending();
+              openNativeOpenVpn();
+            },
+          },
+          "Upload & Create Instance"
+        ),
+        uploadMsg,
+      ]),
+    ]);
+    host.appendChild(uploadCard);
+
+    // Create from OpenWrt recipe card
+    const recipeNames = Object.entries(recipes);
+    if (recipeNames.length) {
+      const rNameInput = el("input", { type: "text", placeholder: "new_instance", class: "input-select" });
+      const rSel = el("select", { class: "input-select" });
+      for (const [rk, rv] of recipeNames) {
+        rSel.appendChild(el("option", { value: rk }, `${rk} — ${(rv && rv._description) || ""}`));
+      }
+      host.appendChild(
+        el("div", { class: "card" }, [
+          el("h3", {}, "Create from Recipe"),
+          el("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
+            rNameInput,
+            rSel,
+            el(
+              "button",
+              {
+                type: "button",
+                class: "btn-primary btn-sm",
+                onclick: async () => {
+                  const n = rNameInput.value.trim();
+                  if (!/^[a-zA-Z0-9_-]+$/.test(n)) return;
+                  const tpl = Object.assign({}, recipes[rSel.value] || {});
+                  for (const k of Object.keys(tpl)) {
+                    if (k.startsWith(".") || k.startsWith("_")) delete tpl[k];
+                  }
+                  tpl.enabled = "0";
+                  await apiFetch("/api/app/luci-app-openvpn/rpc", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      object: "uci",
+                      method: "add",
+                      params: { config: "openvpn", type: "openvpn", name: n, values: tpl },
+                    }),
+                  });
+                  refreshPending();
+                  openNativeOpenVpn();
+                },
+              },
+              "Create Instance"
+            ),
+          ]),
+        ])
+      );
+    }
   }
 
   function openRoute(route) {
@@ -254,22 +556,34 @@
     }
     state.activeRoute = entry.route;
     state.activeAppId = entry.appId;
-    state.channelNonce = randomNonce();
     showPolicyBanner(null);
     $("breadcrumb").textContent = entry.trail;
-    $("overview-host").classList.add("hidden");
+    window.location.hash = `#/${entry.route}`;
+    highlightActiveNav();
 
+    // Dispatch built-in native replacements (`replaces` for commands.ut & openvpn.lua)
+    if (entry.action && entry.action.type === "native") {
+      if (entry.action.path === "commands") {
+        openNativeCommands();
+        return;
+      }
+      if (entry.action.path === "openvpn") {
+        openNativeOpenVpn();
+        return;
+      }
+    }
+
+    state.channelNonce = randomNonce();
+    $("overview-host").classList.add("hidden");
     const frame = $("sandbox-frame");
     frame.classList.remove("hidden");
     const params = new URLSearchParams({
       route: entry.route,
-      view: entry.action.path || "",
+      view: (entry.action && entry.action.path) || "",
       nonce: state.channelNonce,
       lang: state.lang,
     });
     frame.src = `/sandbox/app/${encodeURIComponent(entry.appId)}?${params.toString()}`;
-    window.location.hash = `#/${entry.route}`;
-    highlightActiveNav();
   }
 
   // Out-of-iframe confirmation modal for HTTP 428 `requires_confirm`
@@ -344,12 +658,13 @@
     const swatchBox = $("accent-swatches");
     swatchBox.textContent = "";
     for (const [name, hex] of PRESET_SWATCHES) {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "swatch" + (state.theme.accent === name ? " active" : "");
+      const b = el("button", {
+        type: "button",
+        class: "swatch" + (state.theme.accent === name ? " active" : ""),
+        title: name,
+        onclick: () => persistTheme({ accent: name }),
+      });
       b.style.background = hex;
-      b.title = name;
-      b.addEventListener("click", () => persistTheme({ accent: name }));
       swatchBox.appendChild(b);
     }
     if (state.theme.accent && state.theme.accent.startsWith("#")) {
@@ -358,7 +673,6 @@
     }
   }
 
-  // Per-app isolated storage namespace in Shell sessionStorage
   function storageKey(appId, k) {
     return `luci-rs:${appId}:${k}`;
   }
@@ -419,9 +733,7 @@
           return;
         }
         if (res.status === 403 && res.json && res.json.audit_violation) {
-          showPolicyBanner(
-            `Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`
-          );
+          showPolicyBanner(`Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`);
         }
         if (msg.object === "uci" && msg.method !== "get" && msg.method !== "changes") {
           refreshPending();
@@ -432,6 +744,30 @@
           result: res.json ? res.json.result : null,
           error: res.json ? res.json.error : "RPC error",
         });
+        return;
+      }
+
+      if (msg.type === "rpc.batch" && Array.isArray(msg.calls)) {
+        const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ calls: msg.calls }),
+        });
+        if (res.status === 401) {
+          showLogin("Session expired. Please sign in again.");
+          return;
+        }
+        const results = (res.json && res.json.results) || [];
+        for (const item of results) {
+          if (item && item.status === 403 && item.audit_violation) {
+            showPolicyBanner(`Capability Firewall blocked ${appId}: ${item.audit_violation.reason}`);
+            break;
+          }
+        }
+        if (msg.calls.some((c) => c.object === "uci" && c.method !== "get" && c.method !== "changes")) {
+          refreshPending();
+        }
+        reply({ ok: Boolean(res.ok && res.json && res.json.ok), status: res.status, results });
         return;
       }
 
@@ -450,6 +786,41 @@
           status: res.status,
           result: res.json ? res.json.result : null,
           error: res.json ? res.json.error : "exec failed",
+        });
+        return;
+      }
+
+      if (msg.type === "cgi.upload" && msg.buffer instanceof ArrayBuffer) {
+        let confirmed = false;
+        const doUpload = async () => {
+          const fd = new FormData();
+          fd.append("filename", String(msg.filename || ""));
+          if (msg.chmod) fd.append("chmod", String(msg.chmod));
+          if (confirmed) fd.append("shell_confirmed", "true");
+          fd.append("filedata", new Blob([msg.buffer]), "upload.bin");
+          return apiFetch(`/api/app/${encodeURIComponent(appId)}/upload`, {
+            method: "POST",
+            body: fd,
+          });
+        };
+        let res = await doUpload();
+        if (res.status === 428 && res.json && res.json.requires_confirm) {
+          confirmed = await requestShellConfirm(
+            `Confirm sensitive file upload (${appId})`,
+            res.json.error,
+            { app: appId, path: msg.filename, bytes: msg.buffer.byteLength }
+          );
+          if (!confirmed) {
+            reply({ ok: false, status: 403, error: "Cancelled by operator" });
+            return;
+          }
+          res = await doUpload();
+        }
+        reply({
+          ok: Boolean(res.json && res.json.ok),
+          status: res.status,
+          result: res.json ? res.json.result : null,
+          error: res.json ? res.json.error : "upload failed",
         });
         return;
       }
@@ -522,21 +893,20 @@
       .filter((r) => !q || r.trail.toLowerCase().includes(q) || r.route.toLowerCase().includes(q))
       .slice(0, 20);
     for (const r of hits) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "cmdk-item";
-      const left = document.createElement("span");
-      left.textContent = r.trail;
-      const right = document.createElement("span");
-      right.className = "muted";
-      right.textContent = r.appId;
-      btn.appendChild(left);
-      btn.appendChild(right);
-      btn.addEventListener("click", () => {
-        $("cmdk-backdrop").classList.add("hidden");
-        openRoute(r.route);
-      });
-      box.appendChild(btn);
+      box.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "cmdk-item",
+            onclick: () => {
+              $("cmdk-backdrop").classList.add("hidden");
+              openRoute(r.route);
+            },
+          },
+          [el("span", {}, r.trail), el("span", { class: "muted" }, r.appId)]
+        )
+      );
     }
   }
 
@@ -651,7 +1021,7 @@
     $("pending-drawer").classList.add("hidden");
   });
   $("pending-revert").addEventListener("click", async () => {
-    await apiFetch("/api/app/luci-base/rpc", {
+    await apiFetch("/api/app/luci-rs-shell/rpc", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ object: "uci", method: "revert", params: {} }),
@@ -659,7 +1029,7 @@
     refreshPending();
   });
   $("pending-apply").addEventListener("click", async () => {
-    await apiFetch("/api/app/luci-base/rpc", {
+    await apiFetch("/api/app/luci-rs-shell/rpc", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({

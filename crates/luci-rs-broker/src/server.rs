@@ -265,6 +265,22 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 self.handle_set_theme(&cookie, &csrf, &mode, &surface, &accent, ha_role_accent)
                     .await
             }
+            BrokerRequest::RunConfiguredCommand {
+                cookie,
+                csrf,
+                section_id,
+                extra_args,
+                shell_confirmed,
+            } => {
+                self.handle_run_configured_command(
+                    &cookie,
+                    &csrf,
+                    &section_id,
+                    &extra_args,
+                    shell_confirmed,
+                )
+                .await
+            }
         }
     }
 
@@ -1297,6 +1313,99 @@ impl<T: UbusTransport> BrokerEngine<T> {
             "effective_accent": accent.as_token(),
             "palette": accent.palette(),
         }))
+    }
+
+    async fn handle_run_configured_command(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        section_id: &str,
+        extra_args: &str,
+        shell_confirmed: bool,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        if section_id.is_empty()
+            || section_id.len() > 64
+            || !section_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return BrokerResponse::err(400, "invalid command section_id");
+        }
+        if extra_args
+            .bytes()
+            .any(|b| b == 0 || b == b'\n' || b == b'\r')
+        {
+            return BrokerResponse::err(400, "invalid characters in command arguments");
+        }
+        if !shell_confirmed {
+            return BrokerResponse::confirm_required(
+                "executing a custom router command requires confirmation in the main shell",
+            );
+        }
+        // Require write-level ACL on `uci:luci` (matches `luci-app-commands` admin grant).
+        match rpcd_access(&self.ubus, &sess.rpcd_sid, "uci", "luci", "write").await {
+            Ok(true) => {}
+            Ok(false) => return BrokerResponse::err(403, "rpcd denied custom command execution"),
+            Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+        }
+
+        // Fetch the command definition directly from UCI on the broker (never trust client strings).
+        let mut get_args = Map::new();
+        get_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+        get_args.insert("config".into(), Value::String("luci".into()));
+        get_args.insert("section".into(), Value::String(section_id.to_owned()));
+        let sec = match self
+            .ubus
+            .call("uci", "get", get_args, Duration::from_secs(3))
+            .await
+        {
+            Ok(m) => m,
+            Err(e) => return BrokerResponse::err(404, format!("command not found: {e}")),
+        };
+        let Some(vals) = sec.get("values").and_then(Value::as_object) else {
+            return BrokerResponse::err(404, "command section not found");
+        };
+        if vals.get(".type").and_then(Value::as_str) != Some("command") {
+            return BrokerResponse::err(404, "UCI section is not a custom command");
+        }
+        let Some(cmd_template) = vals.get("command").and_then(Value::as_str) else {
+            return BrokerResponse::err(400, "command definition is empty");
+        };
+        let allow_params = vals
+            .get("param")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v == "1" || v == "true");
+        let extra = extra_args.trim();
+        if !extra.is_empty() && !allow_params {
+            return BrokerResponse::err(403, "custom arguments are disabled for this command");
+        }
+
+        let full_cmd = if extra.is_empty() {
+            cmd_template.to_owned()
+        } else {
+            format!("{cmd_template} {extra}")
+        };
+        let sh_args = vec!["-c".to_owned(), full_cmd.clone()];
+        match run_bounded_command(
+            "/bin/sh",
+            &sh_args,
+            Duration::from_secs(30),
+            DEFAULT_MAX_EXEC_OUTPUT,
+        )
+        .await
+        {
+            Ok(out) => BrokerResponse::ok(json!({
+                "command": full_cmd,
+                "exitcode": out.code.unwrap_or(-1),
+                "stdout": String::from_utf8_lossy(&out.stdout),
+                "stderr": String::from_utf8_lossy(&out.stderr),
+            })),
+            Err(e) => BrokerResponse::err(500, e.to_string()),
+        }
     }
 }
 
