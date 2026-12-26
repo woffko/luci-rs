@@ -44,6 +44,9 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 
 const DOWNLOAD_CHUNK_BYTES: usize = 128 * 1024;
+/// Translation catalogs kept in memory at once. Only installed languages are
+/// ever loaded, so this bounds memory on installs with many language packs.
+pub const MAX_CACHED_CATALOGS: usize = 8;
 const UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -115,9 +118,22 @@ impl<B: BrokerClient> AppState<B> {
         }
     }
 
+    /// `true` for a language whose catalog files exist in the catalog
+    /// directory (as found at start-up or at the last reload).
+    pub fn is_installed_language(&self, lang: &str) -> bool {
+        self.languages
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|l| l == lang)
+    }
+
+    /// Returns the catalog of an installed language, from the cache when
+    /// possible. For any other code (and for `en`) the result is an empty
+    /// catalog that is not cached: request input never grows the cache.
     fn load_catalog(&self, lang: &str) -> Arc<Catalog> {
-        if lang == "en" {
-            return Arc::new(Catalog::new("en"));
+        if lang == "en" || !self.is_installed_language(lang) {
+            return Arc::new(Catalog::new(lang));
         }
         if let Some(hit) = self
             .catalogs
@@ -131,10 +147,14 @@ impl<B: BrokerClient> AppState<B> {
         let cat = Arc::new(
             Catalog::load_dir(&self.config.lmo_dir, lang).unwrap_or_else(|_| Catalog::new(lang)),
         );
-        self.catalogs
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(lang.to_owned(), Arc::clone(&cat));
+        let mut cache = self.catalogs.write().unwrap_or_else(|e| e.into_inner());
+        while cache.len() >= MAX_CACHED_CATALOGS {
+            let Some(victim) = cache.keys().next().cloned() else {
+                break;
+            };
+            cache.remove(&victim);
+        }
+        cache.insert(lang.to_owned(), Arc::clone(&cat));
         cat
     }
 }
@@ -820,6 +840,9 @@ async fn api_i18n<B: BrokerClient>(
         return api_error(StatusCode::BAD_REQUEST, "invalid language code");
     }
     let clean = lang.to_ascii_lowercase();
+    if clean != "en" && !state.is_installed_language(&clean) {
+        return api_error(StatusCode::NOT_FOUND, "language is not installed");
+    }
     let map = state.load_catalog(&clean).to_client_map();
     (
         StatusCode::OK,

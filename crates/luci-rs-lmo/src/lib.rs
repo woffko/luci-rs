@@ -254,7 +254,9 @@ impl Catalog {
     /// Loads all `*.<lang>.lmo` files from `dir` (skipping corrupt files rather
     /// than failing the entire catalog load).
     pub fn load_dir(dir: &Path, lang: &str) -> Result<Self, LmoError> {
-        let suffix = format!(".{lang}.lmo");
+        // Language codes are handled in lower case (see `discover_languages`),
+        // file names may use mixed case (`base.zh_Hans.lmo`).
+        let suffix = format!(".{lang}.lmo").to_ascii_lowercase();
         let mut catalog = Self::new(lang);
         let rd = fs::read_dir(dir).map_err(|e| LmoError::Io(e.to_string()))?;
         let mut paths = Vec::new();
@@ -263,7 +265,7 @@ impl Catalog {
             if path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(&suffix))
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(&suffix))
             {
                 paths.push(path);
             }

@@ -655,3 +655,54 @@ async fn med04_plugin_action_requires_every_acl_group() {
     assert_eq!(connections.load(Ordering::SeqCst), 2);
     plugin.abort();
 }
+
+/// MED-12: only installed languages are served and cached; the cache is bounded.
+#[tokio::test]
+async fn med12_i18n_serves_installed_languages_only_and_bounds_the_cache() {
+    use luci_rs_gateway::routes::MAX_CACHED_CATALOGS;
+
+    let env = setup("m12");
+    // Twenty installed languages (the files need no valid content for this).
+    let lmo_dir = env.dir.join("i18n");
+    fs::write(lmo_dir.join("base.zh_Hans.lmo"), b"").unwrap();
+    for i in 0..19 {
+        fs::write(lmo_dir.join(format!("base.l{i:02}.lmo")), b"").unwrap();
+    }
+    env.state.reload_metadata(None);
+    let app = build_router(Arc::clone(&env.state));
+    let cached = || env.state.catalogs.read().unwrap().len();
+    let get = |lang: String| {
+        Request::builder()
+            .uri(format!("/api/i18n/{lang}"))
+            .header(header::HOST, "router.lan")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // Unknown codes: 404, and nothing is cached however many are asked for.
+    for i in 0..200 {
+        let resp = app.clone().oneshot(get(format!("x{i}"))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(cached(), 0);
+    let resp = app.clone().oneshot(get("..%2f..".into())).await.unwrap();
+    assert!(resp.status().is_client_error());
+
+    // English needs no catalog; installed languages are served (any letter case).
+    let resp = app.clone().oneshot(get("en".into())).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    for lang in ["zh_hans", "zh_Hans", "ZH_HANS"] {
+        let resp = app.clone().oneshot(get(lang.into())).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{lang}");
+        assert_eq!(body_json(resp).await["lang"], json!("zh_hans"));
+    }
+    assert_eq!(cached(), 1);
+
+    // Every installed language asked for in turn: the cache stays bounded.
+    for i in 0..19 {
+        let resp = app.clone().oneshot(get(format!("l{i:02}"))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(cached() <= MAX_CACHED_CATALOGS, "{}", cached());
+    }
+    assert_eq!(cached(), MAX_CACHED_CATALOGS);
+}
