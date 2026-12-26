@@ -1066,6 +1066,9 @@ button[disabled] {
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.16s;
+  /* LuCI focuses the overlay itself (tabindex -1) to trap the keyboard; the
+   * backdrop needs no focus ring. */
+  outline: none;
 }
 body.modal-overlay-active #modal_overlay {
   opacity: 1;

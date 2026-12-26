@@ -66,7 +66,7 @@ ensure_certificate() {
 }
 
 start_service() {
-	local enabled coexist https_port http_port redirect_https tls_cert tls_key ttyd_upstream
+	local enabled coexist https_port http_port redirect_https tls_cert tls_key ttyd_upstream listen_addr
 	config_load luci-rs
 	config_get_bool enabled main enabled 1
 	[ "$enabled" -eq 1 ] || return 0
@@ -78,6 +78,17 @@ start_service() {
 	config_get tls_cert main tls_cert "/etc/luci-rs/cert.pem"
 	config_get tls_key main tls_key "/etc/luci-rs/key.pem"
 	config_get ttyd_upstream main ttyd_upstream "ws://127.0.0.1:7681/ws"
+	config_get listen_addr main listen_addr "0.0.0.0"
+	case "$listen_addr" in
+		""|*[!0-9A-Fa-f:.]*)
+			logger -t luci-rs -p daemon.warn "ignoring listen_addr '$listen_addr': not an IP address"
+			listen_addr="0.0.0.0"
+			;;
+	esac
+	# An IPv6 literal needs brackets in front of the port.
+	case "$listen_addr" in
+		*:*) listen_addr="[$listen_addr]" ;;
+	esac
 
 	# Without a stored certificate the gateway would create a temporary one
 	# at every start (or, without the ring provider, not start at all).
@@ -91,10 +102,10 @@ start_service() {
 		--ttyd-upstream "$ttyd_upstream"
 
 	if [ "$coexist" -eq 1 ]; then
-		procd_append_param command --coexist --listen-https "0.0.0.0:${https_port}"
+		procd_append_param command --coexist --listen-https "${listen_addr}:${https_port}"
 	else
-		procd_append_param command --listen-https "0.0.0.0:${https_port}"
-		procd_append_param command --listen-http "0.0.0.0:${http_port}"
+		procd_append_param command --listen-https "${listen_addr}:${https_port}"
+		procd_append_param command --listen-http "${listen_addr}:${http_port}"
 		[ "$redirect_https" -eq 0 ] && procd_append_param command --no-redirect
 	fi
 
