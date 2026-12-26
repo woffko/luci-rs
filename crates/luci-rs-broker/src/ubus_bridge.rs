@@ -175,6 +175,25 @@ pub async fn rpcd_access<T: UbusTransport>(
     object: &str,
     function: &str,
 ) -> Result<bool, UbusError> {
+    // rpcd `file.exec` and cgi-io accept an `exec` grant on the executable
+    // alone (any arguments) before they look for one on the whole command line.
+    if scope == "file" && function == "exec" {
+        if let Some(exe) = object.split_whitespace().next().filter(|e| *e != object) {
+            if rpcd_access_one(ubus, sid, scope, exe, function).await? {
+                return Ok(true);
+            }
+        }
+    }
+    rpcd_access_one(ubus, sid, scope, object, function).await
+}
+
+async fn rpcd_access_one<T: UbusTransport>(
+    ubus: &T,
+    sid: &str,
+    scope: &str,
+    object: &str,
+    function: &str,
+) -> Result<bool, UbusError> {
     let mut args = Map::new();
     args.insert("ubus_rpc_session".into(), Value::String(sid.to_owned()));
     args.insert("scope".into(), Value::String(scope.to_owned()));
@@ -267,8 +286,21 @@ pub fn rpcd_access_triple(check: &RpcCheck) -> (&'static str, String, String) {
             config.clone(),
             if *write { "write" } else { "read" }.to_owned(),
         ),
-        RpcCheck::File { path, perm } => ("file", path.clone(), perm.as_str().to_owned()),
-        RpcCheck::CgiIo { op } => ("cgi-io", op.clone(), "read".to_owned()),
+        // rpcd checks `file.stat` against `list` and `file.remove` against `write`.
+        RpcCheck::File { path, perm } => {
+            let function = match perm {
+                FilePerm::Stat => "list",
+                FilePerm::Remove => "write",
+                other => other.as_str(),
+            };
+            ("file", path.clone(), function.to_owned())
+        }
+        // cgi-io asks for `write` on `upload` and for `read` on everything else.
+        RpcCheck::CgiIo { op } => (
+            "cgi-io",
+            op.clone(),
+            if op == "upload" { "write" } else { "read" }.to_owned(),
+        ),
     }
 }
 

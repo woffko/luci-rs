@@ -288,6 +288,7 @@ impl PluginRegistry {
                         acl: p.required_acl.clone(),
                         ..Default::default()
                     },
+                    firstchild_ineligible: false,
                 });
             } else {
                 menu.register_replacement(&route, &p.id, &native_path);

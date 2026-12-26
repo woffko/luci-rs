@@ -136,11 +136,13 @@ pub enum BrokerRequest {
         #[serde(default)]
         shell_confirmed: bool,
     },
-    /// Evaluates OpenWrt `menu.d` `depends.fs` clauses on the real root filesystem
-    /// (outside the gateway's `ujail`) and returns the list of unsatisfied routes.
+    /// Evaluates the `depends` of the broker's own `menu.d` index for a session:
+    /// `fs` on the real root filesystem (outside the gateway's `ujail`), `uci`
+    /// against the live configuration, `acl` against the session's rpcd ACL
+    /// groups. Returns `excluded` (unsatisfied for everyone) and `denied`
+    /// (not granted to this session) routes.
     FilterMenuRoutes {
         cookie: String,
-        routes: Vec<(String, Vec<std::collections::BTreeMap<String, String>>)>,
     },
     /// Reads `luci-rs.main` server port/coexistence configuration and `uhttpd` status.
     GetServerMode {

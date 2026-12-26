@@ -127,6 +127,45 @@ pub struct CapabilityFirewall {
     app_groups: BTreeMap<String, BTreeSet<String>>,
     default_mode: PolicyMode,
     mode_overrides: BTreeMap<String, PolicyMode>,
+    /// `depends` of the menu entries, evaluated by the broker for the menu
+    /// shown to a session.
+    menu_depends: BTreeMap<String, crate::menu::MenuDepends>,
+    /// Apps that install a status card (`view/status/include/NN_<name>.js`).
+    /// The dashboard document runs those cards, so it may use the read grants
+    /// of these apps.
+    status_include_apps: BTreeSet<String>,
+}
+
+/// ACL groups of the stock `luci-base` package that every LuCI page assumes.
+const BASE_GROUPS: [&str; 3] = ["unauthenticated", "luci-base", "luci-base-network-status"];
+
+/// Identity of the dashboard document (status overview cards).
+pub const DASHBOARD_APP_ID: &str = "luci-mod-status-index";
+
+/// Where packages install their status overview cards.
+pub const STATUS_INCLUDE_DIR: &str = "/www/luci-static/resources/view/status/include";
+
+/// Lists the card names (`NN_<name>.js` -> `<name>`) found in `dir`.
+pub fn discover_status_include_names(dir: &std::path::Path) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return names;
+    };
+    for entry in rd.flatten().take(256) {
+        let file = entry.file_name();
+        let Some(stem) = file.to_str().and_then(|n| n.strip_suffix(".js")) else {
+            continue;
+        };
+        let name = stem.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_');
+        if !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
 }
 
 impl CapabilityFirewall {
@@ -154,7 +193,33 @@ impl CapabilityFirewall {
             app_groups,
             default_mode,
             mode_overrides: BTreeMap::new(),
+            menu_depends: menu.depends_by_route(),
+            status_include_apps: BTreeSet::new(),
         }
+        .with_status_includes(discover_status_include_names(std::path::Path::new(
+            STATUS_INCLUDE_DIR,
+        )))
+    }
+
+    /// Binds status card names to the apps that ship them (`luci-app-<name>`,
+    /// `luci-mod-<name>`, `luci-proto-<name>`, `luci-<name>`), keeping only
+    /// apps known from `menu.d` or `acl.d`.
+    pub fn with_status_includes(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.status_include_apps.clear();
+        for name in names {
+            for prefix in ["luci-app-", "luci-mod-", "luci-proto-", "luci-"] {
+                let app = format!("{prefix}{name}");
+                if app != DASHBOARD_APP_ID && self.app_groups.contains_key(&app) {
+                    self.status_include_apps.insert(app);
+                }
+            }
+        }
+        self
+    }
+
+    /// `depends` of every menu entry that declares any, keyed by route.
+    pub fn menu_depends(&self) -> &BTreeMap<String, crate::menu::MenuDepends> {
+        &self.menu_depends
     }
 
     pub fn set_app_mode(&mut self, app_id: impl Into<String>, mode: PolicyMode) {
@@ -184,8 +249,10 @@ impl CapabilityFirewall {
             ));
         }
 
-        // 2. Minimal read-only base grants required by the LuCI JS runtime.
-        if is_minimal_base_read(check) {
+        // 2. Base grants every LuCI page relies on: the device's own
+        // `luci-base` ACL groups, or the built-in minimal list when the
+        // device has none.
+        if is_minimal_base_read(check) || self.base_groups_allow(check) {
             return Decision::Allow;
         }
 
@@ -194,11 +261,12 @@ impl CapabilityFirewall {
             return Decision::Allow;
         }
 
-        // 2c. Config-less `uci.{apply,commit,revert}` is permitted only for apps
-        // that already hold at least one `write.uci` grant in their own `acl.d`.
+        // 2c. Config-less `uci.{apply,confirm,commit,revert}` is permitted only
+        // for apps that already hold at least one `write.uci` grant in their
+        // own `acl.d`.
         if let RpcCheck::Ubus { object, method } = check {
             if object == "uci"
-                && matches!(method.as_str(), "apply" | "commit" | "revert")
+                && matches!(method.as_str(), "apply" | "confirm" | "commit" | "revert")
                 && self.has_any_uci_write(app_id)
             {
                 return Decision::Allow;
@@ -207,6 +275,17 @@ impl CapabilityFirewall {
 
         // 3. Check app's declared ACL groups from `/usr/share/rpcd/acl.d/*.json`.
         if self.matches_app_acls(app_id, check) {
+            return Decision::Allow;
+        }
+
+        // 3b. The dashboard document also runs the status cards other packages
+        // install. Those cards may read what their own package may read.
+        if app_id == DASHBOARD_APP_ID
+            && self
+                .status_include_apps
+                .iter()
+                .any(|app| self.matches_app_read_grants(app, check))
+        {
             return Decision::Allow;
         }
 
@@ -238,6 +317,47 @@ impl CapabilityFirewall {
             }
         }
         false
+    }
+
+    /// `true` when a read grant of one of `app_id`'s ACL groups covers `check`.
+    /// Checks that change the system never match.
+    fn matches_app_read_grants(&self, app_id: &str, check: &RpcCheck) -> bool {
+        let read_only = match check {
+            RpcCheck::Ubus { .. } => true,
+            RpcCheck::Uci { write, .. } => !write,
+            RpcCheck::File { perm, .. } => !matches!(perm, FilePerm::Write | FilePerm::Remove),
+            RpcCheck::CgiIo { .. } => false,
+        };
+        if !read_only {
+            return false;
+        }
+        let Some(group_names) = self.app_groups.get(app_id) else {
+            return false;
+        };
+        group_names
+            .iter()
+            .filter_map(|name| self.acls.group(name))
+            .any(|group| match check {
+                RpcCheck::Ubus { object, method } => scope_allows_ubus(&group.read, object, method),
+                RpcCheck::Uci { config, .. } => scope_allows_uci(&group.read, config, "read"),
+                RpcCheck::File { path, perm } => scope_allows_file(&group.read, path, *perm),
+                RpcCheck::CgiIo { .. } => false,
+            })
+    }
+
+    /// Evaluates the stock base ACL groups of the device (`luci-base.json`).
+    /// Staging and applying UCI changes is never granted here: that is decided
+    /// per config (`RpcCheck::Uci`) and by the config-less rule in `evaluate`.
+    fn base_groups_allow(&self, check: &RpcCheck) -> bool {
+        if let RpcCheck::Ubus { object, method } = check {
+            if object == "uci" && !matches!(method.as_str(), "changes" | "get" | "configs") {
+                return false;
+            }
+        }
+        BASE_GROUPS
+            .iter()
+            .filter_map(|name| self.acls.group(name))
+            .any(|group| group_allows(group, check))
     }
 
     fn has_any_uci_write(&self, app_id: &str) -> bool {
@@ -307,7 +427,7 @@ fn is_minimal_base_read(check: &RpcCheck) -> bool {
         RpcCheck::Ubus { object, method } => matches!(
             (object.as_str(), method.as_str()),
             ("system", "info" | "board")
-                | ("uci", "changes" | "configs" | "confirm")
+                | ("uci", "changes" | "configs")
                 | ("session", "access")
                 | (
                     "luci",
@@ -424,30 +544,38 @@ fn scope_allows_uci(scope: &ScopeGrants, config: &str, func: &str) -> bool {
 }
 
 fn scope_allows_file(scope: &ScopeGrants, raw_path: &str, perm: FilePerm) -> bool {
-    // For non-exec filesystem paths, enforce strict canonical path validation.
-    let candidate = if perm == FilePerm::Exec {
+    // rpcd authorizes `file.stat` with the `list` permission and `file.remove`
+    // with `write`; ACL files spell those two, not `stat` / `remove`.
+    let need = match perm {
+        FilePerm::Stat => FilePerm::List,
+        FilePerm::Remove => FilePerm::Write,
+        other => other,
+    };
+    let granted = |candidate: &str| {
+        scope.file.iter().any(|(pat, perms)| {
+            (perms.contains(&need) || perms.contains(&perm)) && glob_match(pat, candidate)
+        })
+    };
+
+    if perm == FilePerm::Exec {
         if !raw_path.starts_with('/') || raw_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return false;
         }
-        // Reject path traversal in the executable path segment (first whitespace token).
+        // Reject path traversal in the executable path (first whitespace token).
         let exe = raw_path.split_whitespace().next().unwrap_or("");
-        if canonical_clean_path(exe).is_none() {
+        if canonical_clean_path(exe).as_deref() != Some(exe) {
             return false;
         }
-        raw_path.to_owned()
-    } else {
-        match canonical_clean_path(raw_path) {
-            Some(clean) => clean,
-            None => return false,
-        }
-    };
-
-    for (pat, perms) in &scope.file {
-        if perms.contains(&perm) && glob_match(pat, &candidate) {
-            return true;
-        }
+        // Like rpcd `file.exec` and cgi-io: an `exec` grant on the executable
+        // alone covers any arguments; otherwise the grant must match the
+        // whole command line.
+        return granted(exe) || granted(raw_path);
     }
-    false
+
+    match canonical_clean_path(raw_path) {
+        Some(clean) => granted(&clean),
+        None => false,
+    }
 }
 
 fn make_violation(app_id: &str, check: &RpcCheck, reason: &str) -> Violation {

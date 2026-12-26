@@ -284,8 +284,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 )
                 .await
             }
-            BrokerRequest::FilterMenuRoutes { cookie, routes } => {
-                self.handle_filter_menu_routes(&cookie, &routes).await
+            BrokerRequest::FilterMenuRoutes { cookie } => {
+                self.handle_filter_menu_routes(&cookie).await
             }
             BrokerRequest::GetServerMode { cookie } => self.handle_get_server_mode(&cookie).await,
             BrokerRequest::SetServerMode {
@@ -653,21 +653,78 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }))
     }
 
-    async fn handle_filter_menu_routes(
-        &self,
-        cookie: &str,
-        routes: &[(String, Vec<std::collections::BTreeMap<String, String>>)],
-    ) -> BrokerResponse {
-        if let Err(resp) = self.lookup_session(cookie, false).await {
-            return *resp;
-        }
-        let mut excluded = Vec::new();
-        for (route, clauses) in routes.iter().take(512) {
-            if !luci_rs_policy::menu::fs_clauses_satisfied(clauses) {
-                excluded.push(route.clone());
+    /// Evaluates the `depends` of the menu entries the broker itself loaded
+    /// from `menu.d` (the gateway supplies no paths), like LuCI's dispatcher:
+    /// `fs` and `uci` with root's view of the system, `acl` against the ACL
+    /// groups rpcd granted to the session.
+    async fn handle_filter_menu_routes(&self, cookie: &str) -> BrokerResponse {
+        const MAX_UCI_CONFIGS: usize = 64;
+
+        let sess = match self.lookup_session(cookie, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let depends = self.firewall.read().await.menu_depends().clone();
+
+        // UCI configs named by any `depends.uci`, read once each.
+        let mut configs: std::collections::BTreeMap<String, Option<Map<String, Value>>> =
+            std::collections::BTreeMap::new();
+        for dep in depends.values() {
+            for name in dep.uci_configs() {
+                if configs.len() < MAX_UCI_CONFIGS && !configs.contains_key(name) {
+                    configs.insert(name.to_owned(), None);
+                }
             }
         }
-        BrokerResponse::ok(json!({ "excluded": excluded }))
+        for (name, slot) in &mut configs {
+            let mut args = Map::new();
+            args.insert("config".into(), Value::String(name.clone()));
+            if let Ok(mut reply) = self
+                .ubus
+                .call("uci", "get", args, Duration::from_secs(2))
+                .await
+            {
+                if let Some(Value::Object(sections)) = reply.remove("values") {
+                    *slot = Some(sections);
+                }
+            }
+        }
+
+        // ACL groups of the session, as rpcd reports them.
+        let mut args = Map::new();
+        args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
+        let granted = match self
+            .ubus
+            .call("session", "list", args, Duration::from_secs(2))
+            .await
+        {
+            Ok(mut reply) => match reply.remove("acls") {
+                Some(Value::Object(mut acls)) => match acls.remove("access-group") {
+                    Some(Value::Object(groups)) => groups,
+                    _ => Map::new(),
+                },
+                _ => Map::new(),
+            },
+            Err(_) => Map::new(),
+        };
+
+        let mut excluded = Vec::new();
+        let mut denied = Vec::new();
+        for (route, dep) in &depends {
+            let satisfied = luci_rs_policy::menu::fs_clauses_satisfied(&dep.fs)
+                && luci_rs_policy::menu::uci_alternatives_satisfied(&dep.uci, |name| {
+                    configs.get(name).and_then(Option::as_ref)
+                });
+            if !satisfied {
+                excluded.push(route.clone());
+            } else if !luci_rs_policy::menu::acl_groups_satisfied(&dep.acl, &granted) {
+                denied.push(route.clone());
+            }
+        }
+        BrokerResponse::ok(json!({ "excluded": excluded, "denied": denied }))
     }
 
     async fn handle_login(

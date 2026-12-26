@@ -42,7 +42,9 @@ pub enum MenuAction {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuDepends {
     pub acl: Vec<String>,
-    pub uci: BTreeMap<String, Value>,
+    /// OR-of-ANDs UCI predicates from OpenWrt `menu.d` `depends.uci` (an object
+    /// is one alternative, an array lists several). Empty means no constraint.
+    pub uci: Vec<BTreeMap<String, Value>>,
     /// OR-of-ANDs filesystem predicates from OpenWrt `menu.d` `depends.fs`.
     /// An empty outer vec means no filesystem constraint.
     pub fs: Vec<BTreeMap<String, String>>,
@@ -50,14 +52,24 @@ pub struct MenuDepends {
 
 impl MenuDepends {
     /// Evaluates whether OpenWrt `depends.fs` predicates are satisfied on the
-    /// local host filesystem (`executable`, `file`, `directory`, `absent`, `present`).
+    /// local host filesystem (`executable`, `file`, `directory`, `absent`).
     pub fn fs_satisfied(&self) -> bool {
         fs_clauses_satisfied(&self.fs)
+    }
+
+    /// Names of all UCI configs referenced by `depends.uci`.
+    pub fn uci_configs(&self) -> impl Iterator<Item = &str> {
+        self.uci
+            .iter()
+            .flat_map(|alt| alt.keys().map(String::as_str))
     }
 }
 
 /// Evaluates an OpenWrt `menu.d` `depends.fs` OR-of-ANDs predicate list against
-/// the local filesystem.
+/// the local filesystem with the semantics of LuCI's `check_fs_depends()`:
+/// `directory` needs a non-empty directory, `executable` a regular file with
+/// the owner execute bit, `file` a regular file, `absent` a missing path;
+/// other kinds are ignored.
 pub fn fs_clauses_satisfied(clauses: &[BTreeMap<String, String>]) -> bool {
     if clauses.is_empty() {
         return true;
@@ -68,17 +80,102 @@ pub fn fs_clauses_satisfied(clauses: &[BTreeMap<String, String>]) -> bool {
             let meta = fs::metadata(p);
             match cond.as_str() {
                 "absent" => meta.is_err(),
-                "present" | "readable" => meta.is_ok(),
                 "file" => meta.is_ok_and(|m| m.is_file()),
-                "directory" | "dir" => meta.is_ok_and(|m| m.is_dir()),
+                "directory" => fs::read_dir(p).is_ok_and(|mut rd| rd.next().is_some()),
                 "executable" => {
-                    meta.is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                    meta.is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o100) != 0)
                 }
-                _ => meta.is_ok(),
+                _ => true,
             }
         })
     })
 }
+
+/// Evaluates `depends.uci` with the semantics of LuCI's `check_uci_depends()`.
+///
+/// `sections_of(config)` returns the sections of a UCI config in the shape of
+/// rpcd's `uci get` reply (`{ "<name>": { ".type": "...", "<option>": ... } }`),
+/// or `None` when the config does not exist.
+pub fn uci_alternatives_satisfied<'a, F>(
+    alternatives: &[BTreeMap<String, Value>],
+    sections_of: F,
+) -> bool
+where
+    F: Fn(&str) -> Option<&'a serde_json::Map<String, Value>>,
+{
+    if alternatives.is_empty() {
+        return true;
+    }
+    alternatives.iter().any(|alt| {
+        alt.iter().all(|(config, spec)| {
+            let sections = sections_of(config);
+            match spec {
+                Value::Bool(true) => sections.is_some_and(|s| !s.is_empty()),
+                Value::Object(wanted) => wanted.iter().all(|(section, opts)| {
+                    let Some(sections) = sections else {
+                        return false;
+                    };
+                    if let Some(stype) = section.strip_prefix('@') {
+                        sections.values().any(|s| {
+                            s.get(".type").and_then(Value::as_str) == Some(stype)
+                                && uci_section_matches(s, opts)
+                        })
+                    } else {
+                        sections
+                            .get(section)
+                            .is_some_and(|s| uci_section_matches(s, opts))
+                    }
+                }),
+                _ => true,
+            }
+        })
+    })
+}
+
+fn uci_section_matches(section: &Value, opts: &Value) -> bool {
+    let Some(sec) = section.as_object() else {
+        return false;
+    };
+    match opts {
+        Value::String(stype) => sec.get(".type").and_then(Value::as_str) == Some(stype),
+        Value::Bool(true) => sec.keys().any(|k| !k.starts_with('.')),
+        Value::Object(wanted) => wanted.iter().all(|(option, value)| match sec.get(option) {
+            Some(Value::Array(list)) => list.iter().any(|item| uci_value_eq(item, value)),
+            Some(found) => matches!(value, Value::Bool(true)) || uci_value_eq(found, value),
+            None => false,
+        }),
+        _ => true,
+    }
+}
+
+fn uci_value_eq(found: &Value, wanted: &Value) -> bool {
+    match (found, wanted) {
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::String(a), Value::Number(b)) => *a == b.to_string(),
+        (Value::String(a), Value::Bool(b)) => (a == "1") == *b,
+        (a, b) => a == b,
+    }
+}
+
+/// Evaluates `depends.acl` with the semantics of LuCI's `check_acl_depends()`:
+/// every listed group must be granted to the session (read or write).
+/// `granted` is the `access-group` object of the rpcd session ACLs.
+pub fn acl_groups_satisfied(required: &[String], granted: &serde_json::Map<String, Value>) -> bool {
+    required.iter().all(|group| {
+        granted
+            .get(group)
+            .and_then(Value::as_array)
+            .is_some_and(|perms| {
+                perms
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|p| p == "read" || p == "write")
+            })
+    })
+}
+
+/// Order LuCI's menu code assumes for entries without an explicit `order`.
+pub const DEFAULT_MENU_ORDER: i32 = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuEntry {
@@ -88,6 +185,10 @@ pub struct MenuEntry {
     pub order: i32,
     pub action: Option<MenuAction>,
     pub depends: MenuDepends,
+    /// `firstchild_ineligible` of the menu spec: never chosen as the target of
+    /// a parent `firstchild` action.
+    #[serde(default)]
+    pub firstchild_ineligible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +199,11 @@ pub struct NavNode {
     pub title: String,
     pub order: i32,
     pub action: Option<MenuAction>,
+    /// Route the UI opens for this node: the node itself when it is a view or
+    /// a native module, otherwise the page its `firstchild` or `alias` action
+    /// leads to. `None` when nothing renderable is behind the node.
+    #[serde(default)]
+    pub target: Option<String>,
     pub depends_acl: Vec<String>,
     pub children: Vec<NavNode>,
 }
@@ -191,9 +297,13 @@ impl MenuIndex {
                 .to_owned();
             let order = obj
                 .get("order")
-                .and_then(Value::as_i64)
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                })
                 .and_then(|v| i32::try_from(v).ok())
-                .unwrap_or(100);
+                .filter(|&v| v != 0)
+                .unwrap_or(DEFAULT_MENU_ORDER);
             let action = obj.get("action").and_then(parse_action);
             let depends = obj.get("depends").map(parse_depends).unwrap_or_default();
 
@@ -204,17 +314,41 @@ impl MenuIndex {
                 order,
                 action,
                 depends,
+                firstchild_ineligible: obj
+                    .get("firstchild_ineligible")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             });
         }
         Ok(out)
     }
 
-    pub fn insert(&mut self, entry: MenuEntry) {
+    /// Adds a menu spec. When several `menu.d` files describe the same route,
+    /// a later spec overrides only the keys it defines, as LuCI's
+    /// `build_pagetree()` does; the entry stays bound to the app that
+    /// supplies its action.
+    pub fn insert(&mut self, mut entry: MenuEntry) {
         if !entry.depends.acl.is_empty() {
             self.app_acls
                 .entry(entry.app_id.clone())
                 .or_default()
                 .extend(entry.depends.acl.iter().cloned());
+        }
+        if let Some(prev) = self.entries.get(&entry.route) {
+            if entry.title.is_empty() {
+                entry.title.clone_from(&prev.title);
+            }
+            if entry.order == DEFAULT_MENU_ORDER {
+                entry.order = prev.order;
+            }
+            if entry.action.is_none() {
+                entry.action.clone_from(&prev.action);
+                entry.app_id.clone_from(&prev.app_id);
+            }
+            if entry.depends == MenuDepends::default() {
+                entry.depends = prev.depends.clone();
+            }
+            entry.firstchild_ineligible |= prev.firstchild_ineligible;
         }
         self.entries.insert(entry.route.clone(), entry);
     }
@@ -249,6 +383,7 @@ impl MenuIndex {
                     order: 45,
                     action: Some(MenuAction::FirstChild),
                     depends: MenuDepends::default(),
+                    firstchild_ineligible: false,
                 });
             }
             if !self.entries.contains_key("admin/vpn/openvpn") {
@@ -265,6 +400,7 @@ impl MenuIndex {
                         acl: vec!["luci-app-openvpn".into()],
                         ..Default::default()
                     },
+                    firstchild_ineligible: false,
                 });
             } else {
                 self.register_replacement("admin/vpn/openvpn", "builtin-openvpn", "openvpn");
@@ -291,88 +427,121 @@ impl MenuIndex {
     }
 
     /// Builds a sorted navigation tree while excluding routes in `excluded_routes`
-    /// (for example, routes whose `depends.fs` predicates are unsatisfied).
+    /// (routes whose `depends` are not satisfied, together with their subtrees).
+    ///
+    /// The tree follows LuCI's menu code: entries are ordered by `order`, then
+    /// by path segment; only titled entries are listed; every node carries the
+    /// route its action leads to (`target`).
     pub fn build_tree_excluding(
         &self,
         root_prefix: &str,
         excluded_routes: &HashSet<String>,
     ) -> Vec<NavNode> {
         let prefix = root_prefix.trim_matches('/');
-        let mut direct: Vec<&MenuEntry> = Vec::new();
-        for entry in self.entries.values() {
-            if excluded_routes.contains(&entry.route) {
-                continue;
-            }
-            if let Some(rest) = entry.route.strip_prefix(prefix) {
-                if let Some(rel) = rest.strip_prefix('/') {
-                    if !rel.is_empty() && !rel.contains('/') {
-                        direct.push(entry);
-                    }
-                }
-            }
-        }
-        direct.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
-        direct
+        self.sorted_children(prefix, excluded_routes)
             .into_iter()
+            .filter(|e| !e.title.is_empty())
             .map(|e| self.build_subtree(e, excluded_routes))
             .collect()
     }
 
-    /// Returns all routes that declare non-empty `depends.fs` predicates.
-    pub fn fs_constrained_routes(&self) -> Vec<(String, Vec<BTreeMap<String, String>>)> {
+    /// Returns the `depends` of every menu entry that declares any.
+    pub fn depends_by_route(&self) -> BTreeMap<String, MenuDepends> {
         self.entries
             .values()
-            .filter(|e| !e.depends.fs.is_empty())
-            .map(|e| (e.route.clone(), e.depends.fs.clone()))
+            .filter(|e| e.depends != MenuDepends::default())
+            .map(|e| (e.route.clone(), e.depends.clone()))
             .collect()
     }
 
-    fn build_subtree(&self, entry: &MenuEntry, excluded_routes: &HashSet<String>) -> NavNode {
-        let mut children_entries: Vec<&MenuEntry> = self
+    /// Direct children of `parent`, not excluded, in LuCI menu order.
+    fn sorted_children(&self, parent: &str, excluded_routes: &HashSet<String>) -> Vec<&MenuEntry> {
+        let mut children: Vec<&MenuEntry> = self
             .entries
             .values()
             .filter(|other| {
                 !excluded_routes.contains(&other.route)
                     && other
                         .route
-                        .strip_prefix(&entry.route)
+                        .strip_prefix(parent)
                         .and_then(|r| r.strip_prefix('/'))
                         .is_some_and(|rel| !rel.is_empty() && !rel.contains('/'))
             })
             .collect();
-        children_entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.title.cmp(&b.title)));
+        children.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| last_segment(&a.route).cmp(last_segment(&b.route)))
+        });
+        children
+    }
 
-        let action = if let Some((plugin_id, native_path)) = self.replaced_routes.get(&entry.route)
-        {
+    fn effective_action(&self, entry: &MenuEntry) -> Option<MenuAction> {
+        if let Some((plugin_id, native_path)) = self.replaced_routes.get(&entry.route) {
             Some(MenuAction::Native {
                 plugin_id: plugin_id.clone(),
                 path: native_path.clone(),
             })
         } else {
             entry.action.clone()
-        };
+        }
+    }
 
-        let segment = entry
-            .route
-            .rsplit('/')
-            .next()
-            .unwrap_or(&entry.route)
-            .to_owned();
+    /// Resolves the page a menu entry leads to, following `firstchild` and
+    /// `alias` actions like LuCI's dispatcher. `None` when the entry (or the
+    /// chain behind it) ends in nothing luci-rs can render.
+    pub fn resolve_target(&self, route: &str, excluded_routes: &HashSet<String>) -> Option<String> {
+        self.resolve_target_depth(route.trim_matches('/'), excluded_routes, 0)
+    }
 
+    fn resolve_target_depth(
+        &self,
+        route: &str,
+        excluded_routes: &HashSet<String>,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 8 || excluded_routes.contains(route) {
+            return None;
+        }
+        let entry = self.entries.get(route)?;
+        match self.effective_action(entry)? {
+            MenuAction::View { .. } | MenuAction::Native { .. } => Some(entry.route.clone()),
+            MenuAction::Alias { path } => {
+                self.resolve_target_depth(path.trim_matches('/'), excluded_routes, depth + 1)
+            }
+            MenuAction::FirstChild => self
+                .sorted_children(route, excluded_routes)
+                .into_iter()
+                .filter(|c| !c.title.is_empty() && !c.firstchild_ineligible)
+                .find_map(|c| self.resolve_target_depth(&c.route, excluded_routes, depth + 1)),
+            MenuAction::Template { .. } | MenuAction::Call { .. } | MenuAction::Function { .. } => {
+                None
+            }
+        }
+    }
+
+    fn build_subtree(&self, entry: &MenuEntry, excluded_routes: &HashSet<String>) -> NavNode {
         NavNode {
             route: entry.route.clone(),
-            segment,
+            segment: last_segment(&entry.route).to_owned(),
             app_id: entry.app_id.clone(),
             title: entry.title.clone(),
             order: entry.order,
-            action,
+            action: self.effective_action(entry),
+            target: self.resolve_target(&entry.route, excluded_routes),
             depends_acl: entry.depends.acl.clone(),
-            children: children_entries
+            children: self
+                .sorted_children(&entry.route, excluded_routes)
                 .into_iter()
+                .filter(|c| !c.title.is_empty())
                 .map(|c| self.build_subtree(c, excluded_routes))
                 .collect(),
         }
     }
+}
+
+fn last_segment(route: &str) -> &str {
+    route.rsplit('/').next().unwrap_or(route)
 }
 
 fn parse_action(v: &Value) -> Option<MenuAction> {
@@ -429,10 +598,18 @@ fn parse_depends(v: &Value) -> MenuDepends {
             .map(str::to_owned)
             .collect();
     }
-    if let Some(uci) = obj.get("uci").and_then(Value::as_object) {
-        for (k, val) in uci {
-            deps.uci.insert(k.clone(), val.clone());
+    match obj.get("uci") {
+        Some(Value::Object(uci)) => {
+            deps.uci
+                .push(uci.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         }
+        Some(Value::Array(alternatives)) => {
+            for alt in alternatives.iter().filter_map(Value::as_object) {
+                deps.uci
+                    .push(alt.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            }
+        }
+        _ => {}
     }
     if let Some(fs_val) = obj.get("fs") {
         if let Some(fs_map) = fs_val.as_object() {
@@ -549,5 +726,159 @@ mod tests {
             "/nonexistent-luci-rs-binary".to_owned(),
             "absent".to_owned(),
         )])]));
+    }
+    #[test]
+    fn tree_follows_luci_menu_semantics() {
+        let raw = r#"{
+            "admin/status": { "title": "Status", "order": 10, "action": { "type": "firstchild" } },
+            "admin/status/overview": { "title": "Overview", "order": 1,
+                "action": { "type": "template", "path": "admin_status/index" } },
+            "admin/status/routes": { "title": "Routing", "order": 2,
+                "action": { "type": "view", "path": "status/routes" } },
+            "admin/status/realtime": { "title": "Realtime Graphs", "order": 7,
+                "action": { "type": "alias", "path": "admin/status/realtime/load" } },
+            "admin/status/realtime/load": { "title": "Load", "order": 1,
+                "action": { "type": "view", "path": "status/load" } },
+            "admin/status/realtime/wireless": { "title": "Wireless", "order": 3,
+                "action": { "type": "view", "path": "status/wireless" },
+                "depends": { "uci": { "wireless": { "@wifi-device": true } } } },
+            "admin/status/realtime/bandwidth": { "title": "Bandwidth", "order": 2,
+                "action": { "type": "view", "path": "status/bandwidth" } },
+            "admin/status/hidden": { "action": { "type": "view", "path": "status/hidden" } },
+            "admin/status/zz": { "title": "Unordered Z", "action": { "type": "view", "path": "z" } },
+            "admin/status/aa": { "title": "Unordered A", "action": { "type": "view", "path": "a" } }
+        }"#;
+        let mut idx = MenuIndex::default();
+        for e in MenuIndex::parse_str("luci-mod-status", raw).expect("parse") {
+            idx.insert(e);
+        }
+        let excluded: HashSet<String> = ["admin/status/realtime/wireless".to_owned()].into();
+        let tree = idx.build_tree_excluding("admin", &excluded);
+        assert_eq!(tree.len(), 1);
+        let status = &tree[0];
+        // The section opens its first renderable child: the template page is skipped.
+        assert_eq!(status.target.as_deref(), Some("admin/status/routes"));
+        let titles: Vec<&str> = status.children.iter().map(|c| c.title.as_str()).collect();
+        // Untitled entries are not listed; entries without `order` sort last, by segment.
+        assert_eq!(
+            titles,
+            [
+                "Overview",
+                "Routing",
+                "Realtime Graphs",
+                "Unordered A",
+                "Unordered Z"
+            ]
+        );
+        assert_eq!(status.children[0].target, None);
+        let realtime = &status.children[2];
+        assert_eq!(
+            realtime.target.as_deref(),
+            Some("admin/status/realtime/load")
+        );
+        let tabs: Vec<&str> = realtime.children.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(tabs, ["Load", "Bandwidth"]);
+    }
+
+    #[test]
+    fn later_menu_spec_overrides_only_defined_keys() {
+        let mut idx = MenuIndex::default();
+        for e in MenuIndex::parse_str(
+            "luci-base",
+            r#"{ "admin/services": { "title": "Services", "order": 40,
+                 "action": { "type": "firstchild", "recurse": true } } }"#,
+        )
+        .expect("parse")
+        {
+            idx.insert(e);
+        }
+        for e in MenuIndex::parse_str(
+            "luci-app-extra",
+            r#"{ "admin/services": { "depends": { "acl": ["luci-app-extra"] } } }"#,
+        )
+        .expect("parse")
+        {
+            idx.insert(e);
+        }
+        let e = idx.entries.get("admin/services").expect("entry");
+        assert_eq!(e.title, "Services");
+        assert_eq!(e.order, 40);
+        assert_eq!(e.app_id, "luci-base");
+        assert_eq!(e.action, Some(MenuAction::FirstChild));
+        assert_eq!(e.depends.acl, ["luci-app-extra"]);
+    }
+
+    #[test]
+    fn uci_depends_match_luci_semantics() {
+        let wireless: Value = serde_json::from_str(
+            r#"{ "radio0": { ".type": "wifi-device", "band": "5g" },
+                 "cfg1": { ".type": "wifi-iface", "mode": "ap", "network": ["lan", "guest"] } }"#,
+        )
+        .expect("json");
+        let empty = serde_json::Map::new();
+        let lookup = |name: &str| match name {
+            "wireless" => wireless.as_object(),
+            "empty" => Some(&empty),
+            _ => None,
+        };
+        let dep =
+            |json: &str| parse_depends(&serde_json::from_str::<Value>(json).expect("json")).uci;
+        assert!(uci_alternatives_satisfied(
+            &dep(r#"{ "uci": { "wireless": { "@wifi-device": true } } }"#),
+            lookup
+        ));
+        assert!(!uci_alternatives_satisfied(
+            &dep(r#"{ "uci": { "wireless": { "@wifi-vlan": true } } }"#),
+            lookup
+        ));
+        assert!(uci_alternatives_satisfied(
+            &dep(r#"{ "uci": { "wireless": true } }"#),
+            lookup
+        ));
+        assert!(!uci_alternatives_satisfied(
+            &dep(r#"{ "uci": { "empty": true } }"#),
+            lookup
+        ));
+        assert!(!uci_alternatives_satisfied(
+            &dep(r#"{ "uci": { "missing": true } }"#),
+            lookup
+        ));
+        assert!(uci_alternatives_satisfied(
+            &dep(r#"{ "uci": { "wireless": { "cfg1": { "mode": "ap", "network": "guest" } } } }"#),
+            lookup
+        ));
+        assert!(!uci_alternatives_satisfied(
+            &dep(r#"{ "uci": { "wireless": { "cfg1": { "mode": "sta" } } } }"#),
+            lookup
+        ));
+        assert!(uci_alternatives_satisfied(
+            &dep(r#"{ "uci": { "wireless": { "radio0": "wifi-device" } } }"#),
+            lookup
+        ));
+        // An array lists alternatives: one satisfied alternative is enough.
+        assert!(uci_alternatives_satisfied(
+            &dep(r#"{ "uci": [ { "missing": true }, { "wireless": true } ] }"#),
+            lookup
+        ));
+    }
+
+    #[test]
+    fn acl_depends_need_every_group() {
+        let granted: Value = serde_json::from_str(
+            r#"{ "luci-app-a": ["read"], "luci-app-b": ["read", "write"], "luci-app-c": [] }"#,
+        )
+        .expect("json");
+        let granted = granted.as_object().expect("object");
+        assert!(acl_groups_satisfied(&[], granted));
+        assert!(acl_groups_satisfied(&["luci-app-a".into()], granted));
+        assert!(acl_groups_satisfied(
+            &["luci-app-a".into(), "luci-app-b".into()],
+            granted
+        ));
+        assert!(!acl_groups_satisfied(&["luci-app-c".into()], granted));
+        assert!(!acl_groups_satisfied(
+            &["luci-app-a".into(), "luci-app-x".into()],
+            granted
+        ));
     }
 }

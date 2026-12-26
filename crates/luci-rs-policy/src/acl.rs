@@ -323,35 +323,99 @@ pub fn canonical_clean_path(raw: &str) -> Option<String> {
     }
 }
 
-/// Linear-time wildcard matcher (`*` matches 0+ chars, `?` matches 1 char).
-/// Immune to exponential ReDoS backtracking on adversarial inputs.
+/// Wildcard matcher with the pattern syntax rpcd applies to ACL entries
+/// (`fnmatch(3)` with `FNM_NOESCAPE` and without `FNM_PATHNAME`): `*` matches
+/// any run of characters including `/`, `?` one character, `[...]` a set with
+/// ranges, `[!...]` / `[^...]` its complement. A backslash is a literal.
+///
+/// Uses single-star backtracking, so the cost is at most
+/// `pattern.len() * text.len()` steps: no exponential blow-up.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p = pattern.as_bytes();
     let t = text.as_bytes();
     let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
+    // (pattern index of the last `*`, text index it currently covers up to)
+    let mut star: Option<(usize, usize)> = None;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, ti));
             pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
+            continue;
+        }
+        if pi < p.len() {
+            if let Some(next) = match_one(p, pi, t[ti]) {
+                pi = next;
+                ti += 1;
+                continue;
+            }
+        }
+        match star {
+            Some((sp, st)) => {
+                pi = sp + 1;
+                ti = st + 1;
+                star = Some((sp, st + 1));
+            }
+            None => return false,
         }
     }
     while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Matches one text byte against the pattern element at `pi` (a literal, `?`
+/// or a bracket set). Returns the index after the element on a match.
+fn match_one(p: &[u8], pi: usize, c: u8) -> Option<usize> {
+    match p[pi] {
+        b'?' => Some(pi + 1),
+        b'[' => match bracket_set(p, pi) {
+            Some((end, negated)) => {
+                let mut hit = false;
+                let mut i = pi + 1 + usize::from(negated);
+                let first = i;
+                while i < end {
+                    if i + 2 < end && p[i + 1] == b'-' {
+                        if p[i] <= c && c <= p[i + 2] {
+                            hit = true;
+                        }
+                        i += 3;
+                    } else {
+                        if p[i] == c && (p[i] != b']' || i == first) {
+                            hit = true;
+                        }
+                        i += 1;
+                    }
+                }
+                (hit != negated).then_some(end + 1)
+            }
+            // No closing bracket: `[` is an ordinary character.
+            None => (c == b'[').then_some(pi + 1),
+        },
+        lit => (lit == c).then_some(pi + 1),
+    }
+}
+
+/// Locates the closing `]` of the bracket set opening at `start` and tells
+/// whether the set is negated. A `]` directly after the opening (or after the
+/// negation mark) is a member of the set.
+fn bracket_set(p: &[u8], start: usize) -> Option<(usize, bool)> {
+    let mut i = start + 1;
+    let negated = i < p.len() && (p[i] == b'!' || p[i] == b'^');
+    if negated {
+        i += 1;
+    }
+    if i < p.len() && p[i] == b']' {
+        i += 1;
+    }
+    while i < p.len() {
+        if p[i] == b']' {
+            return Some((i, negated));
+        }
+        i += 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -389,6 +453,42 @@ mod tests {
             .file
             .get("/etc/demo/*")
             .is_some_and(|p| p.contains(&FilePerm::Read)));
+    }
+
+    #[test]
+    fn glob_match_follows_fnmatch_as_rpcd_uses_it() {
+        // Bracket sets, as in the stock `luci-mod-status` ACL.
+        assert!(glob_match(
+            "/sbin/ip -[46] -j route show table all",
+            "/sbin/ip -4 -j route show table all"
+        ));
+        assert!(glob_match(
+            "/sbin/ip -[46] rule show",
+            "/sbin/ip -6 rule show"
+        ));
+        assert!(!glob_match(
+            "/sbin/ip -[46] rule show",
+            "/sbin/ip -5 rule show"
+        ));
+        assert!(glob_match("/dev/tty[A-Z]*", "/dev/ttyUSB0"));
+        assert!(!glob_match("/dev/tty[A-Z]*", "/dev/ttys0"));
+        assert!(glob_match("x[!a-c]z", "xdz"));
+        assert!(!glob_match("x[^a-c]z", "xbz"));
+        assert!(glob_match("x[]]z", "x]z"));
+        assert!(glob_match("x[a-]z", "x-z"));
+        // An unterminated set is literal text.
+        assert!(glob_match("/tmp/a[b", "/tmp/a[b"));
+        // `*` crosses `/` (no FNM_PATHNAME) and backtracks.
+        assert!(glob_match("/etc/*", "/etc/config/network"));
+        assert!(glob_match(
+            "/usr/sbin/iptables --line-numbers -w -nvxL -t *",
+            "/usr/sbin/iptables --line-numbers -w -nvxL -t nat"
+        ));
+        assert!(glob_match("a*b*c", "aXbXbXc"));
+        assert!(!glob_match("a*b*c", "aXbXbX"));
+        assert!(glob_match("a*", "a*b"));
+        assert!(glob_match("*", ""));
+        assert!(!glob_match("?", ""));
     }
 
     #[test]

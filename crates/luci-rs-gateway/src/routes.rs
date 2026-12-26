@@ -651,46 +651,48 @@ async fn api_bootstrap<B: BrokerClient>(
         return broker_json_response(theme_resp);
     }
 
-    let fs_routes = state
-        .menu
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .fs_constrained_routes();
+    // The broker evaluates the menu `depends` (fs, uci, acl). `excluded` holds
+    // for every session and also filters the search index; `denied` is what
+    // this session's ACL groups do not cover.
     let mut excluded_routes = std::collections::HashSet::new();
-    if !fs_routes.is_empty() {
-        if let Ok(resp) = state
-            .broker
-            .send(BrokerRequest::FilterMenuRoutes {
-                cookie: cookie.clone(),
-                routes: fs_routes,
-            })
-            .await
-        {
-            if resp.ok {
-                if let Some(arr) = resp
-                    .result
+    let mut hidden_routes = std::collections::HashSet::new();
+    if let Ok(resp) = state
+        .broker
+        .send(BrokerRequest::FilterMenuRoutes {
+            cookie: cookie.clone(),
+        })
+        .await
+    {
+        if resp.ok {
+            let list = |key: &str| -> Vec<String> {
+                resp.result
                     .as_ref()
-                    .and_then(|r| r.get("excluded"))
+                    .and_then(|r| r.get(key))
                     .and_then(Value::as_array)
-                {
-                    for r in arr.iter().filter_map(Value::as_str) {
-                        excluded_routes.insert(r.to_owned());
-                    }
-                }
-            }
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            excluded_routes.extend(list("excluded"));
+            hidden_routes.extend(list("denied"));
         }
     }
+    hidden_routes.extend(excluded_routes.iter().cloned());
 
     *state
         .excluded_routes
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = excluded_routes.clone();
+        .unwrap_or_else(|e| e.into_inner()) = excluded_routes;
 
     let menu_tree = state
         .menu
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .build_tree_excluding("admin", &excluded_routes);
+        .build_tree_excluding("admin", &hidden_routes);
     let available_langs = state
         .languages
         .read()
