@@ -1,5 +1,6 @@
 //! Async Unix-socket broker server and request dispatcher.
 
+use crate::cmdline::{display_command_line, is_pipe_operator, split_command_line};
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, open_regular_nofollow,
     read_regular_chunk_locked, run_bounded_command, SafeFsError, DEFAULT_MAX_BACKUP_ENTRIES,
@@ -41,6 +42,9 @@ const MAX_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS: usize = 8;
 const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
+/// ACL group that stock LuCI requires for the Custom Commands pages.
+const COMMANDS_ACL_GROUP: &str = "luci-app-commands";
+const MAX_COMMAND_ARGS: usize = 256;
 
 #[derive(Debug)]
 struct StagedUpload {
@@ -1733,8 +1737,19 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 "executing a custom router command requires confirmation in the main shell",
             );
         }
-        // Require write-level ACL on `uci:luci` (matches `luci-app-commands` admin grant).
-        match rpcd_access(&self.ubus, &sess.rpcd_sid, "uci", "luci", "write").await {
+        // Stock LuCI gates the Custom Commands pages on the `luci-app-commands`
+        // ACL group (menu `depends.acl`). rpcd exposes group membership through
+        // the `access-group` meta scope. A grant on UCI `luci` alone (which the
+        // language/theme settings group also carries) is not enough.
+        match rpcd_access(
+            &self.ubus,
+            &sess.rpcd_sid,
+            "access-group",
+            COMMANDS_ACL_GROUP,
+            "read",
+        )
+        .await
+        {
             Ok(true) => {}
             Ok(false) => return BrokerResponse::err(403, "rpcd denied custom command execution"),
             Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
@@ -1771,26 +1786,46 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::err(403, "custom arguments are disabled for this command");
         }
 
-        let full_cmd = if extra.is_empty() {
-            cmd_template.to_owned()
-        } else {
-            format!("{cmd_template} {extra}")
-        };
-        let sh_args = vec!["-c".to_owned(), full_cmd.clone()];
+        // No shell: split the template and the extra arguments into words with
+        // the quoting rules of the stock controller and execute the argument
+        // vector directly. Shell metacharacters are plain argument characters.
+        if cmd_template.bytes().any(|b| b == 0) {
+            return BrokerResponse::err(400, "command definition contains NUL");
+        }
+        let mut argv = split_command_line(cmd_template);
+        if argv.is_empty() {
+            return BrokerResponse::err(400, "command definition is empty");
+        }
+        if argv.iter().any(|w| is_pipe_operator(w)) {
+            return BrokerResponse::err(
+                400,
+                "shell pipelines are not supported in command definitions; \
+                 put the pipeline into a script and configure the script",
+            );
+        }
+        argv.extend(split_command_line(extra));
+        if argv.len() > MAX_COMMAND_ARGS {
+            return BrokerResponse::err(400, "too many command arguments");
+        }
+        let shown = display_command_line(&argv);
+        let program = argv.remove(0);
         match run_bounded_command(
-            "/bin/sh",
-            &sh_args,
+            &program,
+            &argv,
             Duration::from_secs(30),
             DEFAULT_MAX_EXEC_OUTPUT,
         )
         .await
         {
             Ok(out) => BrokerResponse::ok(json!({
-                "command": full_cmd,
+                "command": shown,
                 "exitcode": out.code.unwrap_or(-1),
                 "stdout": String::from_utf8_lossy(&out.stdout),
                 "stderr": String::from_utf8_lossy(&out.stderr),
             })),
+            Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                BrokerResponse::err(404, format!("command not found: {program}"))
+            }
             Err(e) => BrokerResponse::err(500, e.to_string()),
         }
     }
