@@ -15,5 +15,6 @@ pub mod js_wrap;
 pub mod routes;
 pub mod search;
 pub mod security;
+pub mod serve;
 pub mod tls;
 pub mod ws_proxy;

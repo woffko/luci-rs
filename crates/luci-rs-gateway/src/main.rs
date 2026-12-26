@@ -2,26 +2,18 @@
 
 #![forbid(unsafe_code)]
 
-use axum::extract::connect_info::ConnectInfo;
-use axum::Router;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
-use hyper_util::service::TowerToHyperService;
 use luci_rs_gateway::broker_client::UnixBrokerClient;
 use luci_rs_gateway::config::GatewayConfig;
 use luci_rs_gateway::routes::{build_redirect_router, build_router, AppState};
-use luci_rs_gateway::security::RequestScheme;
+use luci_rs_gateway::serve::{serve_listener, ConnLimits};
 use luci_rs_gateway::tls::TlsManager;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::Semaphore;
-use tower::ServiceExt;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-
-const MAX_CONCURRENT_TLS_CONNS: usize = 128;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -76,15 +68,20 @@ async fn main() {
         }
     });
 
-    let mut handles = Vec::new();
+    // Bind every listener before serving: a listener that cannot bind is a
+    // start-up failure, reported through the exit status so that the service
+    // manager (and the server-mode cutover check) sees it.
+    let limits = ConnLimits::default();
+    let mut listeners: JoinSet<&'static str> = JoinSet::new();
 
     if let (Some(addr), Some(mgr)) = (cfg.listen_https, tls_mgr) {
+        let listener = bind_or_exit(addr, "HTTPS").await;
+        info!(%addr, "luci-rs HTTPS (HTTP/2 + HTTP/1.1) listening");
         let r = router.clone();
-        handles.push(tokio::spawn(async move {
-            if let Err(e) = serve_https(addr, mgr, r).await {
-                error!(%addr, "HTTPS listener error: {e}");
-            }
-        }));
+        listeners.spawn(async move {
+            serve_listener(listener, Some(mgr), r, limits).await;
+            "HTTPS"
+        });
     }
 
     if let Some(addr) = cfg.listen_http {
@@ -98,33 +95,21 @@ async fn main() {
         } else {
             info!(%addr, "plain HTTP listener enabled");
             router.clone()
-        }
-        // Requests on this listener arrived without TLS.
-        .layer(axum::Extension(RequestScheme::Http));
-
-        handles.push(tokio::spawn(async move {
-            match TcpListener::bind(addr).await {
-                Ok(listener) => {
-                    if let Err(e) = axum::serve(
-                        listener,
-                        http_router.into_make_service_with_connect_info::<SocketAddr>(),
-                    )
-                    .await
-                    {
-                        error!(%addr, "HTTP server error: {e}");
-                    }
-                }
-                Err(e) => error!(%addr, "failed to bind HTTP listener: {e}"),
-            }
-        }));
+        };
+        let listener = bind_or_exit(addr, "HTTP").await;
+        listeners.spawn(async move {
+            serve_listener(listener, None, http_router, limits).await;
+            "HTTP"
+        });
     }
 
-    if handles.is_empty() {
+    if listeners.is_empty() {
         error!("both --no-https and --no-http were specified; nothing to listen on");
         std::process::exit(2);
     }
 
-    // Wait for Ctrl-C / SIGTERM cleanly.
+    // Wait for Ctrl-C / SIGTERM cleanly. A listener task never returns on its
+    // own; if one ends (panic), exit non-zero instead of running without it.
     let mut sigterm = signal(SignalKind::terminate()).ok();
     tokio::select! {
         _ = tokio::signal::ctrl_c() => { info!("shutting down on SIGINT"); }
@@ -135,59 +120,24 @@ async fn main() {
                 std::future::pending::<()>().await;
             }
         } => { info!("shutting down on SIGTERM"); }
+        ended = listeners.join_next() => {
+            match ended {
+                Some(Ok(name)) => error!("{name} listener stopped unexpectedly"),
+                Some(Err(e)) => error!("listener task failed: {e}"),
+                None => error!("no listener is running"),
+            }
+            std::process::exit(1);
+        }
     }
-    for h in handles {
-        h.abort();
-    }
+    listeners.abort_all();
 }
 
-async fn serve_https(addr: SocketAddr, tls_mgr: TlsManager, router: Router) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr).await?;
-    info!(%addr, "luci-rs HTTPS (HTTP/2 + HTTP/1.1) listening");
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_CONNS));
-
-    loop {
-        let (tcp, peer) = listener.accept().await?;
-        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-            break;
-        };
-        let acceptor = tls_mgr.acceptor();
-        let app = router.clone();
-
-        tokio::spawn(async move {
-            let _permit = permit;
-            let tls_stream = match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                acceptor.accept(tcp),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    warn!(%peer, "TLS handshake failed: {e}");
-                    return;
-                }
-                Err(_) => {
-                    warn!(%peer, "TLS handshake timed out");
-                    return;
-                }
-            };
-
-            let svc = TowerToHyperService::new(app.map_request(
-                move |mut req: axum::http::Request<hyper::body::Incoming>| {
-                    req.extensions_mut().insert(ConnectInfo(peer));
-                    req.extensions_mut().insert(RequestScheme::Https);
-                    req
-                },
-            ));
-            let io = TokioIo::new(tls_stream);
-            if let Err(e) = AutoHttpBuilder::new(TokioExecutor::new())
-                .serve_connection_with_upgrades(io, svc)
-                .await
-            {
-                warn!(%peer, "HTTPS connection error: {e}");
-            }
-        });
+async fn bind_or_exit(addr: SocketAddr, name: &str) -> TcpListener {
+    match TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            error!(%addr, "failed to bind {name} listener: {e}");
+            std::process::exit(1);
+        }
     }
-    Ok(())
 }
