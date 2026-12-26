@@ -11,7 +11,7 @@ cd docker
 docker compose up --build
 ```
 
-Once started, open `https://127.0.0.1:8443` (an ephemeral self-signed ECDSA certificate is generated automatically when `/etc/uhttpd.{crt,key}` are absent).
+Once started, open `https://127.0.0.1:8443`. The lab starts the gateway directly, without the init script, so no certificate is stored: a temporary self-signed ECDSA certificate is generated at every start unless `/etc/luci-rs/cert.pem` and `/etc/luci-rs/key.pem` exist.
 
 ## Testing Custom & Third-Party `luci-app-*` Packages
 
