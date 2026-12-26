@@ -992,7 +992,9 @@
 
   // One sandbox-originated RPC call, with the confirmation flow when the
   // broker demands it. The dialog shows exactly the fields that are sent.
-  function brokerRpcCall(appId, object, method, params) {
+  // `preApproved`: the operator has already accepted this exact call in a
+  // dialog that listed it (several calls of one batch share one dialog).
+  function brokerRpcCall(appId, object, method, params, preApproved) {
     const callParams = params && typeof params === "object" ? params : {};
     return withBrokerConfirm(
       (confirmId) =>
@@ -1005,7 +1007,8 @@
         title: `Confirm ${appId} action`,
         message: "This privileged action requires confirmation.",
         detail: { app: appId, object, method, params: callParams },
-      }
+      },
+      Boolean(preApproved)
     );
   }
 
@@ -1482,14 +1485,42 @@
           return;
         }
         const rawResults = (res.json && res.json.results) || [];
+        // Items that need the operator's confirmation. One save usually
+        // stages several calls: they are shown together in one dialog, each
+        // with exactly the fields that will be sent.
+        const needConfirm = [];
+        for (let i = 0; i < rawResults.length; i++) {
+          const item = rawResults[i] || {};
+          if (item.status === 428 && item.requires_confirm && calls[i]) needConfirm.push(i);
+        }
+        let batchAccepted = false;
+        if (needConfirm.length > 1) {
+          batchAccepted = await requestShellConfirm(
+            `Confirm ${appId} actions`,
+            `${needConfirm.length} privileged actions require confirmation.`,
+            {
+              app: appId,
+              calls: needConfirm.map((i) => ({
+                object: calls[i].object,
+                method: calls[i].method,
+                params: calls[i].params,
+              })),
+            }
+          );
+        }
         const results = [];
         for (let i = 0; i < rawResults.length; i++) {
           let item = rawResults[i] || {};
           const call = calls[i];
           if (item.status === 428 && item.requires_confirm && call) {
-            // The item needs the operator's confirmation: ask in the shell and
-            // repeat only this call through the single-call endpoint.
-            const single = await brokerRpcCall(appId, call.object, call.method, call.params);
+            // Repeat only this call through the single-call endpoint: with
+            // its own dialog when it is the only one, without when the
+            // operator has just accepted the list, not at all when they
+            // declined it.
+            const single =
+              needConfirm.length > 1 && !batchAccepted
+                ? { cancelled: true }
+                : await brokerRpcCall(appId, call.object, call.method, call.params, batchAccepted);
             if (single.cancelled) {
               item = { id: item.id, ok: false, status: 403, error: "Cancelled by operator" };
             } else {

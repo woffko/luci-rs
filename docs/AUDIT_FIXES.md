@@ -11,7 +11,7 @@ each finding, how the change was checked, and what is still open.
 | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` | development host | clean, all tests pass |
 | Package build with the OpenWrt SDK 25.12 (x86_64) from this checkout | SDK | `luci-rs-0.1.0-r2.apk` builds with `--locked` |
 | Walk of every menu page, luci-rs next to stock LuCI on the same system (policy banners, visible tooltips, overlapping blocks, horizontal overflow, page errors, failed requests) | QEMU, OpenWrt 25.12.7 x86_64 with 76 pages of 20 LuCI packages | no page flagged |
-| Save & Apply from a page, apply and revert from the pending-changes drawer, rollback when the confirmation does not arrive, confirmation dialog for a sensitive change | QEMU | 17 of 17 checks pass |
+| Save & Apply from a page, apply and revert from the pending-changes drawer, rollback when the confirmation does not arrive, one confirmation dialog for a save that changes `dropbear` (decline and accept) | QEMU | 25 of 25 checks pass |
 | A sandboxed page cannot act under another app's identity | QEMU | 9 of 9 checks pass |
 | Certificate created once and kept across restarts | QEMU | same fingerprint after restart |
 
@@ -92,8 +92,6 @@ Found by walking every page next to stock LuCI and fixed in this branch:
 
 ## Known gaps
 
-- A save that touches `dropbear`, `rpcd` or `luci-rs` asks for confirmation
-  once per staged call; one dialog per save would be better.
 - The Custom Commands page refuses command templates that need a shell
   (pipes, redirections).
 - MED-10 (port takeover) was not run on a device.
