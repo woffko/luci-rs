@@ -3,16 +3,18 @@
 # OpenWrt 25.12+ (apk) package Makefile for luci-rs (gateway + privileged broker).
 # Supports all 5 target architecture families: aarch64, x86_64, arm, mips/mipsel, riscv64.
 
+# This recipe lives in <repository>/openwrt/luci-rs and builds the sources of
+# the checkout it belongs to (also through a `src-link` feed, whose symbolic
+# link is resolved here). When the recipe directory is copied elsewhere, pass
+# the repository root: make package/luci-rs/compile LUCI_RS_REPO=/path/to/luci-rs
+LUCI_RS_RECIPE_DIR := $(dir $(realpath $(lastword $(MAKEFILE_LIST))))
+LUCI_RS_REPO ?= $(abspath $(LUCI_RS_RECIPE_DIR)/../..)
+
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-rs
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=1
-
-LUCI_RS_REPO ?= /home/w0w/luci-rs
-PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=file://$(LUCI_RS_REPO)
-PKG_SOURCE_VERSION:=HEAD
+PKG_RELEASE:=2
 
 PKG_MAINTAINER:=woffko <woffko@users.noreply.github.com>
 PKG_LICENSE:=GPL-2.0-only
@@ -31,9 +33,10 @@ else
   LUCI_RS_GW_CARGO_FLAGS:=--features tls-ring
 endif
 
-# Keep panic=unwind (from workspace Cargo.toml) so an unexpected panic in one
-# request task never crashes the entire daemon.
-CARGO_RUSTFLAGS += -Ctarget-feature=+crt-static
+# panic=unwind comes from the workspace Cargo.toml, so an unexpected panic in
+# one request task never takes the whole daemon down. The binaries link
+# dynamically against musl like every other Rust package of the feed
+# (rust-values.mk sets -crt-static; a static PIE does not link on x86_64).
 
 define Package/luci-rs
   SECTION:=luci
@@ -42,7 +45,7 @@ define Package/luci-rs
   TITLE:=Modern Rust WebUI gateway, sandbox runtime, and privileged broker for OpenWrt 25.12+
   URL:=https://github.com/woffko/luci-rs
   USERID:=luci-rs:luci-rs
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +rpcd +rpcd-mod-file +rpcd-mod-ucode +rpcd-mod-luci +procd-ujail +procd-seccomp
+  DEPENDS:=$(RUST_ARCH_DEPENDS) +luci-base +rpcd +rpcd-mod-file +rpcd-mod-ucode +rpcd-mod-luci +procd-ujail
 endef
 
 define Package/luci-rs/description
@@ -57,9 +60,22 @@ define Package/luci-rs/conffiles
 /etc/config/luci-rs
 endef
 
+# Cargo.lock is tracked, so the default --locked of rust-package.mk pins every
+# dependency version.
+define Build/Prepare
+	[ -f "$(LUCI_RS_REPO)/Cargo.lock" ] || { \
+		echo "luci-rs: no Cargo.lock in LUCI_RS_REPO=$(LUCI_RS_REPO)" >&2; exit 1; }
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	$(CP) $(LUCI_RS_REPO)/Cargo.toml $(LUCI_RS_REPO)/Cargo.lock \
+		$(LUCI_RS_REPO)/crates $(LUCI_RS_REPO)/frontend $(LUCI_RS_REPO)/examples \
+		$(PKG_BUILD_DIR)/
+endef
+
+# Build/Compile/Cargo takes the crate directory (relative to PKG_BUILD_DIR)
+# and extra `cargo install` arguments.
 define Build/Compile
-	$(call Build/Compile/Cargo,--manifest-path $(PKG_BUILD_DIR)/Cargo.toml --bin luci-rs-broker)
-	$(call Build/Compile/Cargo,--manifest-path $(PKG_BUILD_DIR)/Cargo.toml --bin luci-rs $(LUCI_RS_GW_CARGO_FLAGS))
+	$(call Build/Compile/Cargo,crates/luci-rs-broker,--bin luci-rs-broker)
+	$(call Build/Compile/Cargo,crates/luci-rs-gateway,--bin luci-rs $(LUCI_RS_GW_CARGO_FLAGS))
 endef
 
 define Package/luci-rs/install
