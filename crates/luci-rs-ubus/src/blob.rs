@@ -18,6 +18,7 @@ pub const ATTR_METHOD: u8 = 4;
 pub const ATTR_DATA: u8 = 7;
 
 /// `blobmsg_type` constants (`blobmsg.h`).
+pub const BM_UNSPEC: u8 = 0;
 pub const BM_ARRAY: u8 = 1;
 pub const BM_TABLE: u8 = 2;
 pub const BM_STRING: u8 = 3;
@@ -230,7 +231,12 @@ fn append_value(dst: &mut Vec<u8>, name: &str, val: &Value, depth: usize) -> Res
             encode_array_depth(&mut body, arr, depth)?;
             append_blobmsg_attr(dst, BM_ARRAY, name, &body)
         }
-        Value::Null => Err(BlobError::UnsupportedValue("null")),
+        // Like libubox `blobmsg_add_json_element()`: an empty attribute of
+        // type UNSPEC. A receiver that parses with a typed policy skips it,
+        // so a `null` argument counts as "not given". LuCI sends `null` for
+        // every optional argument a caller left out (e.g. `env` of
+        // `file.exec`).
+        Value::Null => append_blobmsg_attr(dst, BM_UNSPEC, name, &[]),
     }
 }
 
@@ -453,6 +459,30 @@ mod tests {
         let encoded = encode_table(&map).expect("encode");
         let decoded = decode_table(&encoded).expect("decode");
         assert_eq!(Value::Object(decoded), input);
+    }
+
+    #[test]
+    fn json_null_is_an_empty_unspec_attribute() {
+        let input = json!({ "command": "/sbin/ip", "env": null, "params": ["-4", null] });
+        let body = encode_table(input.as_object().expect("object")).expect("encode");
+
+        // The `env` attribute: extended, type UNSPEC, name only, no payload.
+        let attrs = split_attrs(&body).expect("split");
+        let env = attrs
+            .iter()
+            .find(|a| a.payload.len() >= 5 && &a.payload[2..5] == b"env")
+            .expect("env attribute");
+        assert!(env.extended);
+        assert_eq!(env.id, BM_UNSPEC);
+        assert_eq!(
+            env.payload.len(),
+            8,
+            "name header only: 2 + 3 + NUL, padded"
+        );
+
+        // Decodes back to null, in tables and in arrays.
+        let back = decode_table(&body).expect("decode");
+        assert_eq!(Value::Object(back), input);
     }
 
     #[test]
