@@ -599,8 +599,8 @@ html, body {
   color: var(--text-primary);
 }
 .route-tab.active {
-  color: var(--primary-color-high);
-  border-bottom-color: var(--primary-color-high);
+  color: var(--accent-text);
+  border-bottom-color: var(--accent-text);
   font-weight: 600;
 }
 .route-tab-row + .route-tab-row .route-tab {
@@ -706,7 +706,7 @@ html, body {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   background: var(--accent-soft-strong);
-  color: var(--primary-color-high);
+  color: var(--accent-text);
 }
 .swatch-dot {
   width: 11px;

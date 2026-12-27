@@ -70,7 +70,7 @@ body.modal-overlay-active {
 }
 
 a {
-  color: var(--primary-color-high);
+  color: var(--accent-text);
   text-decoration: none;
 }
 a:hover { text-decoration: underline; }
@@ -106,7 +106,7 @@ code, kbd {
   border-radius: var(--radius-xs);
   background: var(--bg-subtle);
 }
-var { font-style: normal; color: var(--primary-color-high); }
+var { font-style: normal; color: var(--accent-text); }
 pre {
   margin: 0 0 12px;
   padding: 12px 14px;
@@ -1310,7 +1310,7 @@ button[disabled] {
 .td .cbi-button-action:not(.important) {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--primary-color-high) 35%, transparent);
-  color: var(--primary-color-high);
+  color: var(--accent-text);
 }
 .td .cbi-button-action:not(.important):hover {
   background: var(--accent-soft-strong);
@@ -1473,7 +1473,7 @@ select + :is(.btn, .cbi-button),
 .label.notice {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--primary-color-high) 30%, transparent);
-  color: var(--primary-color-high);
+  color: var(--accent-text);
 }
 .label.success {
   background: var(--ok-soft);
@@ -1710,6 +1710,46 @@ body.modal-overlay-active #modal_overlay {
   border-color: var(--primary-color-high);
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
+
+/* System > System > Interface Color: the swatches luci-color-patch adds.
+   Their look comes with the patched bootstrap theme, which is not loaded. */
+.luci-color-palette-wrap { max-width: 430px; }
+.luci-color-palette {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 30px);
+  gap: 6px;
+}
+.luci-color-palette .luci-color-swatch {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: linear-gradient(135deg, var(--swatch-high) 0 50%, var(--swatch-medium) 50% 100%);
+  cursor: pointer;
+}
+.luci-color-palette .luci-color-swatch:is(:hover, :focus-visible) { border-color: var(--text-primary); }
+.luci-color-palette .luci-color-swatch.selected {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
+.luci-color-palette .luci-color-swatch.selected::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  top: 6px;
+  width: 7px;
+  height: 13px;
+  border: solid var(--swatch-text);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.luci-color-palette .luci-color-swatch:disabled { cursor: default; opacity: .55; }
+
+.luci-rs-design-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 
 .zonebadge {
   display: inline-flex;

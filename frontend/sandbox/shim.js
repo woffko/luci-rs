@@ -75,6 +75,7 @@
       const root = document.documentElement;
       root.setAttribute("data-theme", msg.theme.mode || "auto");
       root.setAttribute("data-surface", msg.theme.surface || "neutral");
+      root.setAttribute("data-accent-tone", msg.theme.tone || "");
       const acc = msg.theme.accent || "blue";
       if (acc.startsWith("#")) {
         root.removeAttribute("data-accent");
@@ -1205,6 +1206,27 @@
 
   // Helpers that LuCI's status overview page provides to its cards as
   // globals (`view/status/include/*.js` call them unqualified).
+  // System > System offers the designs of stock LuCI, which do not change
+  // this interface. Say so there, and lead to the setting that does. The form
+  // draws its fields anew after every "Save".
+  function explainDesignField(root) {
+    const explain = () => {
+      const field = root.querySelector('.cbi-value[data-name="_mediaurlbase"] > .cbi-value-field');
+      if (!field || field.querySelector(".luci-rs-design-note")) return;
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "btn cbi-button";
+      open.textContent = translate("Appearance of luci-rs…");
+      open.addEventListener("click", () => port.postMessage({ type: "theme.open" }));
+      const note = document.createElement("div");
+      note.className = "cbi-value-description luci-rs-design-note";
+      note.append(translate("Only for the classic LuCI interface."), " ", open);
+      field.appendChild(note);
+    };
+    explain();
+    new MutationObserver(explain).observe(root, { childList: true, subtree: true });
+  }
+
   function installStatusHelpers() {
     const E = window.E;
     const pairs = (args, from) =>
@@ -1295,6 +1317,7 @@
       if (VIEW_PATH === "status/index" && typeof window.LuCI === "function") {
         installStatusHelpers();
       }
+      if (VIEW_PATH === "system/system") explainDesignField(mount);
       await renderSingleView(mount, VIEW_PATH);
     } catch (err) {
       mount.textContent = "";

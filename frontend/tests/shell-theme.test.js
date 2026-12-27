@@ -1,0 +1,150 @@
+"use strict";
+/* The colour of the interface and the "Language and Style" tab of LuCI's
+ * System page, which sets the same colour. */
+const { PHONE, assert, browserTest } = require("./lib/harness");
+const fixtures = require("./lib/fixtures");
+
+const PAGE = "admin/system/system";
+const EMERALD = { high: "#10b981", medium: "#059669", low: "#047857", on_primary: "#ffffff" };
+const styled = (config, palette) => ({ ...fixtures.theme(config), palette });
+const primary = (where) => where.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--primary-color-high").trim());
+const panelOpen = (h) => h.visible("#theme-popover");
+
+/** The two fields of the tab, as the form of the patched page draws them. */
+const SYSTEM_PAGE = `'use strict';
+'require view';
+const swatch = (name, high, medium, on) => E('button', {
+  type: 'button', 'class': 'luci-color-swatch' + (on ? ' selected' : ''), title: name,
+  style: '--swatch-high:' + high + ';--swatch-medium:' + medium + ';--swatch-low:#000000;--swatch-text:#ffffff' });
+const field = (name, title, widget) => E('div', { 'class': 'cbi-value', 'data-name': name }, [
+  E('label', { 'class': 'cbi-value-title' }, title), E('div', { 'class': 'cbi-value-field' }, widget) ]);
+return view.extend({
+  form() {
+    return E('div', { id: 'form' }, [
+      field('_mediaurlbase', 'Design', E('select', {}, E('option', {}, 'BootstrapDark'))),
+      field('_accent', 'Interface Color', E('div', { 'class': 'luci-color-palette-wrap' }, E('div', { 'class': 'luci-color-palette' }, [
+        swatch('blue', '#1976d2', '#1564c0', true), swatch('emerald', '#10b981', '#059669', false) ])))
+    ]);
+  },
+  render() {
+    const root = E('div', {}, this.form());
+    window.drawAgain = () => { root.textContent = ''; root.appendChild(this.form()); };
+    return root;
+  }
+});
+`;
+async function openTab(h) {
+  h.gw.view("system/system", SYSTEM_PAGE);
+  const frame = await h.start(PAGE);
+  await h.until(() => frame.$(".luci-color-swatch"), "the form is there");
+  return frame;
+}
+
+for (const viewport of [undefined, PHONE]) {
+  browserTest(`the swatches of Interface Color can be seen${viewport ? " on a phone" : ""}`, { viewport }, async (h) => {
+    const frame = await openTab(h);
+    const seen = await frame.$$eval(".luci-color-swatch", (all) =>
+      all.map((b) => {
+        const s = getComputedStyle(b);
+        return { w: b.offsetWidth, h: b.offsetHeight, image: s.backgroundImage, ring: s.outlineStyle, tick: getComputedStyle(b, "::after").content };
+      })
+    );
+    assert.deepEqual(seen.map((s) => [s.w, s.h]), [[30, 30], [30, 30]]);
+    assert.match(seen[0].image, /rgb\(25, 118, 210\)/);
+    assert.match(seen[1].image, /rgb\(16, 185, 129\)/);
+    assert.deepEqual(seen.map((s) => s.ring), ["solid", "none"], "the chosen one is marked");
+    assert.deepEqual(seen.map((s) => s.tick), ['""', "none"]);
+  });
+}
+
+browserTest("the Design field says what it is for and leads to the theme panel", {}, async (h) => {
+  const frame = await openTab(h);
+  const note = '[data-name="_mediaurlbase"] .luci-rs-design-note';
+  assert.match(await frame.textContent(note), /^Only for the classic LuCI interface\./);
+  // The form draws itself anew after "Save".
+  await frame.evaluate(() => window.drawAgain());
+  await h.until(async () => (await frame.$$(note)).length === 1, "the note is back, once");
+
+  await frame.click(`${note} button`);
+  await h.until(() => panelOpen(h), "the panel opens");
+  assert.equal(await h.onTop("#theme-popover"), true);
+  // The focus was in the frame all the time: a click there must close it too.
+  await frame.click(".cbi-value-title");
+  await h.until(async () => !(await panelOpen(h)), "a click into the page closes it");
+});
+
+browserTest("no other page can open the theme panel", {}, async (h) => {
+  const frame = await h.start("admin/network/dhcp");
+  await h.bridge(frame, { type: "theme.open" }, { reply: false });
+  await h.page.waitForTimeout(150);
+  assert.equal(await panelOpen(h), false);
+});
+
+browserTest("a colour applied on the System page shows at once", {}, async (h) => {
+  const frame = await openTab(h);
+  const before = await primary(h.page);
+  h.gw.state.pending = { luci: [["set", "main", "accent", "emerald"]] };
+  h.gw.state.theme = styled({ accent: "emerald" }, EMERALD);
+  await h.bridge(frame, { type: "uci.apply", rollback: true }, { timeout: 15000 });
+  await h.until(async () => (await primary(h.page)) === EMERALD.high, `${before} gives way`, 5000);
+  await h.until(async () => (await primary(await h.current())) === EMERALD.high, "also in the page");
+  // The panel offers ten colours; this one joins them while it is chosen.
+  await h.page.click("#theme-btn");
+  assert.equal(await h.page.$eval("#accent-swatches .swatch.active", (b) => b.title), "emerald");
+  await h.page.click('#accent-swatches .swatch[title="blue"]');
+  await h.until(async () => !(await h.page.$('#accent-swatches .swatch[title="emerald"]')), "it leaves them again");
+});
+
+const contrast = (where, selector) =>
+  where.$eval(selector, (node) => {
+    // Any colour the browser computes, as the bytes a canvas shows for it.
+    const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    const luminance = (colour) => {
+      ctx.fillStyle = colour;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b] = [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map((v) => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const root = getComputedStyle(document.documentElement);
+    const [a, b] = [getComputedStyle(node).color, root.getPropertyValue("--bg-surface").trim()].map(luminance);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  });
+
+for (const [mode, high] of [
+  ["light", "#f8fafc"],
+  ["light", "#facc15"],
+  ["dark", "#18181b"],
+  ["dark", "#7f1d1d"],
+]) {
+  browserTest(`links stay readable with the accent ${high} in the ${mode} mode`, {
+    gateway: { theme: { mode } },
+  }, async (h) => {
+    h.gw.state.theme = styled({ mode, accent: high }, { high, medium: high, low: high, on_primary: "#808080" });
+    const frame = await h.start("admin/network/dhcp");
+    await h.setView(frame, '<a id="link" href="#">A link</a>');
+    const got = await contrast(frame, "#link");
+    assert.ok(got >= 4, `contrast ${got.toFixed(1)}`);
+  });
+}
+
+browserTest("the usual accents keep their exact shade as text", {}, async (h) => {
+  const frame = await h.start("admin/network/dhcp");
+  await h.setView(frame, '<a id="link" href="#">A link</a>');
+  for (const mode of ["light", "dark"]) {
+    await h.page.click("#theme-btn");
+    await h.page.click(`#mode-group [data-mode="${mode}"]`);
+    await h.until(() => frame.evaluate((m) => document.documentElement.dataset.theme === m, mode), mode);
+    const [text, accent] = await frame.evaluate(() => {
+      const probe = document.body.appendChild(document.createElement("i"));
+      probe.style.color = "var(--primary-color-high)";
+      const out = [getComputedStyle(document.querySelector("#link")).color, getComputedStyle(probe).color];
+      probe.remove();
+      return out;
+    });
+    assert.equal(text, accent, mode);
+    await h.page.click("#theme-btn");
+  }
+});

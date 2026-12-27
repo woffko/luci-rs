@@ -205,8 +205,10 @@ The visual layer is organized along two orthogonal axes plus optional cluster co
 
 1. **Mode & Surface:** `auto` / `light` / `dark` combined with `neutral`, `sand`, `tokyo-night`, or `catppuccin-mocha`.
 2. **Color Accent (`luci.main.accent`):**
-   - Full bidirectional compatibility with `luci-color-patch` (reads and writes `luci.main.accent`; first-boot `uci-defaults` migrates existing settings).
-   - 6 canonical presets (`blue`, `sky`, `green`, `red`, `yellow`, `orange`) with exact `--primary-color-{high,medium,low}` shades + 4 extended presets (`purple`, `teal`, `rose`, `slate`) + strictly validated `#RRGGBB` custom colors with automatic WCAG foreground contrast calculation.
+   - One colour for stock LuCI and `luci-rs`: the 48 names of the "Interface Color" field that `luci-color-patch` adds to System > System. The theme panel offers ten of them and any `#RRGGBB` value.
+   - Stock LuCI knows names only. For a value, `luci-rs` stores the nearest name in `luci.main.accent` and the value in `luci-rs.ui.accent`. The value counts as long as that name stands; another name was chosen later, on the System page, and counts instead. The shell reads the theme again after every apply.
+   - A change of the theme is stored in both configs or in neither. It is refused while the session has other staged changes of them, which the commit would store unseen, and while an apply waits for its confirmation.
+   - An accent with a contrast below 2 to the surfaces of the light or the dark mode is mixed with the text colour where it is the colour of text (`--accent-text`, `data-accent-tone`).
 3. **Optional HA Cluster Role Accent (`luci-rs.ui.ha_role_accent`):** Probes `ha-cluster:status` to dynamically tint `BACKUP` (`orange`) and `MAINTENANCE` (`red`) nodes.
 4. **Menu layout (`luci-rs.ui.menu`):** `sidebar` (the default: a rail at the side, an off-canvas drawer on narrow screens) or `classic` (a bar across the top whose sections open drop-down lists, as in the stock LuCI themes; on narrow screens the bar wraps and a list is a panel below it). The choice is made in the Themes panel and stored with the other theme options. Which sections of the side menu are folded is kept in the browser (`localStorage` key `luci-rs.nav.collapsed`), never on the device.
 5. **Live Sync & Anti-Injection:** Every accent is validated server-side against the preset allowlist or `^#[0-9a-fA-F]{6}$`, then synced live into the active sandbox iframe via `theme.sync`.

@@ -218,8 +218,37 @@
     return { status: resp.status, ok: resp.ok, json };
   }
 
+  /** The theme as the shell keeps it, from an answer of the broker. */
+  function themeFrom(answer) {
+    const cfg = answer.config || {};
+    return {
+      mode: cfg.mode || "auto",
+      surface: cfg.surface || "neutral",
+      accent: answer.accent_token || "blue",
+      effectiveAccent: answer.effective_accent || "blue",
+      palette: answer.palette || null,
+      haRoleAccent: Boolean(cfg.ha_role_accent),
+      haRole: answer.ha_role || null,
+      menu: cfg.menu === "classic" ? "classic" : "sidebar",
+    };
+  }
+
+  /** "light" or "dark" for an accent that has a contrast below 2 to the
+   * surfaces of that mode, or "": tokens.css then changes it for text. */
+  function accentTone(palette) {
+    const m = /^#(..)(..)(..)$/.exec((palette && palette.high) || "");
+    if (!m) return "";
+    const [r, g, b] = m.slice(1).map((part) => {
+      const c = parseInt(part, 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return luminance > 0.475 ? "light" : luminance < 0.072 ? "dark" : "";
+  }
+
   function applyThemeToDoc(docEl, theme) {
     docEl.setAttribute("data-theme", theme.mode || "auto");
+    docEl.setAttribute("data-accent-tone", accentTone(theme.palette));
     docEl.setAttribute("data-surface", theme.surface || "neutral");
     const acc = theme.effectiveAccent || theme.accent || "blue";
     if (acc.startsWith("#")) {
@@ -244,6 +273,7 @@
         surface: state.theme.surface,
         accent: state.theme.effectiveAccent || state.theme.accent,
         palette: state.theme.palette,
+        tone: accentTone(state.theme.palette),
       },
     });
   }
@@ -2609,6 +2639,7 @@
       if (outcome === "confirmed") {
         applyState.phase = "confirmed";
         setPendingStatus("ok", "Configuration changes applied.");
+        refreshTheme();
       } else if (unknown) {
         applyState.phase = "idle";
         setPendingStatus("err", unknown);
@@ -2674,6 +2705,7 @@
     } else {
       applyState.phase = "confirmed";
       setPendingStatus("ok", "Configuration changes applied (without rollback).");
+      refreshTheme();
     }
     refreshPending();
     return res;
@@ -2726,6 +2758,7 @@
   // what is chosen meanwhile waits and goes out as one request.
   let themeChange = null;
   let themeStoring = false;
+  let themeStores = 0; // changes sent so far
   async function persistTheme(partial) {
     themeChange = { ...themeChange, ...partial };
     if (themeStoring) return;
@@ -2742,7 +2775,26 @@
     }
   }
 
+  /** Reads the theme again after an apply: the System page of LuCI sets the
+   * same colour. */
+  async function refreshTheme() {
+    const before = state.theme;
+    const mine = themeStores;
+    const { ok, json } = await apiFetch("/api/theme");
+    if (!ok || !json || !json.ok || !json.result) return;
+    // A choice made in the panel meanwhile is the newer one.
+    if (themeStoring || mine !== themeStores) return;
+    const theme = themeFrom(json.result);
+    if (JSON.stringify(theme) === JSON.stringify(before)) return;
+    state.theme = theme;
+    applyThemeToDoc(document.documentElement, theme);
+    applyMenuLayout();
+    syncThemeToSandbox();
+    renderThemeControls();
+  }
+
   async function storeTheme(partial) {
+    themeStores += 1;
     const next = {
       mode: partial.mode ?? state.theme.mode,
       surface: partial.surface ?? state.theme.surface,
@@ -2832,7 +2884,14 @@
 
     const swatchBox = $("accent-swatches");
     swatchBox.textContent = "";
-    for (const [name, hex] of PRESET_SWATCHES) {
+    const swatches = [...PRESET_SWATCHES];
+    const { accent, effectiveAccent, palette } = state.theme;
+    if (accent && !accent.startsWith("#") && !swatches.some(([name]) => name === accent)) {
+      // One of the further colours of the System page. While the role of the
+      // device tints the interface, its shade is not known here.
+      swatches.push([accent, effectiveAccent === accent && palette ? palette.high : "transparent"]);
+    }
+    for (const [name, hex] of swatches) {
       const b = el("button", {
         type: "button",
         class: "swatch" + (state.theme.accent === name ? " active" : ""),
@@ -3387,6 +3446,13 @@
         openExternalLink(msg.url);
         return;
       }
+      if (msg.type === "theme.open" && state.activeRoute === "admin/system/system") {
+        openThemePopover();
+        // The panel closes when the focus goes to the page frame, so it must
+        // not be there now.
+        $("theme-popover").querySelector("button").focus();
+        return;
+      }
       if (msg.type === "uci.dirty") {
         refreshPending();
         return;
@@ -3689,17 +3755,7 @@
     state.lang = data.lang || "en";
     state.i18n = data.i18n || {};
     if (data.theme) {
-      const cfg = data.theme.config || {};
-      state.theme = {
-        mode: cfg.mode || "auto",
-        surface: cfg.surface || "neutral",
-        accent: data.theme.accent_token || "blue",
-        effectiveAccent: data.theme.effective_accent || "blue",
-        palette: data.theme.palette || null,
-        haRoleAccent: Boolean(cfg.ha_role_accent),
-        haRole: data.theme.ha_role || null,
-        menu: cfg.menu === "classic" ? "classic" : "sidebar",
-      };
+      state.theme = themeFrom(data.theme);
       applyThemeToDoc(document.documentElement, state.theme);
       if (state.theme.haRole) {
         const badge = $("ha-badge");
