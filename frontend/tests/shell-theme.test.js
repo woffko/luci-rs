@@ -105,6 +105,24 @@ for (const viewport of [undefined, PHONE]) {
   });
 }
 
+browserTest("a change does not store defaults over a theme that could not be read", {
+  gateway: { theme: { mode: "dark", surface: "sand", menu: "classic" }, state: { themeless: true } },
+}, async (h) => {
+  await h.start();
+  const mode = () => h.page.evaluate(() => document.documentElement.dataset.theme);
+  assert.equal(await mode(), "auto");
+  await h.page.click("#theme-btn");
+  // Still no answer: nothing is stored.
+  await h.page.click('#accent-swatches .swatch[title="teal"]');
+  await h.until(() => h.visible("#theme-error"), "the operator is told");
+  assert.equal(h.gw.state.theme.config.accent, "blue");
+  h.gw.state.themeless = false;
+  await h.page.click('#accent-swatches .swatch[title="teal"]');
+  await h.until(async () => (await mode()) === "dark", "the stored theme is back");
+  const { config } = h.gw.state.theme;
+  assert.deepEqual([config.accent, config.mode, config.surface, config.menu], ["teal", "dark", "sand", "classic"]);
+});
+
 const contrast = (where, selector) =>
   where.$eval(selector, (node) => {
     // Any colour the browser computes, as the bytes a canvas shows for it.

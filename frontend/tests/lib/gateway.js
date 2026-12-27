@@ -109,6 +109,8 @@ class MockGateway {
       stagedByApp: {},
       /** Result of `/api/uci/apply` for "nothing waits any more". */
       confirmed: true,
+      /** The stored theme cannot be read. */
+      themeless: false,
       /** path -> string or Buffer, for downloads and `fs.read_direct()`. */
       files: {},
       /** Hits of `/api/search`, or a function of the query. */
@@ -592,7 +594,7 @@ const ROUTES = Object.entries({
     const s = this.state;
     return new Reply(200, {
       ok: true,
-      result: { menu: s.menu, status_cards: s.statusCards, lang: s.lang, available_languages: [], i18n: s.i18n, theme: s.theme },
+      result: { menu: s.menu, status_cards: s.statusCards, lang: s.lang, available_languages: [], i18n: s.i18n, theme: s.themeless ? null : s.theme },
     });
   },
   "GET /api/search"(r) {
@@ -602,7 +604,8 @@ const ROUTES = Object.entries({
   },
   "GET /api/i18n/:lang": (r) => new Reply(200, { ok: true, lang: r.params.lang, entries: {} }),
   "GET /api/theme"(r) {
-    return this.session(r) ? reply.ok(this.state.theme) : reply.fail(401, "not authenticated");
+    if (!this.session(r)) return reply.fail(401, "not authenticated");
+    return this.state.themeless ? reply.fail(502, "rpcd did not answer with the settings") : reply.ok(this.state.theme);
   },
   "POST /api/theme"(r) {
     return this.guard(r) || reply.ok(this.storeTheme(r.json));

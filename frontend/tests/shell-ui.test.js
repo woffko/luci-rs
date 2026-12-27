@@ -427,3 +427,21 @@ browserTest("Ctrl+K opens no search under the notice of a port switch", async (h
   await h.page.keyboard.press("Control+k");
   assert.equal(await h.visible("#cmdk-backdrop"), false);
 });
+
+for (const [width, height] of [
+  [667, 375],
+  [568, 320],
+]) {
+  browserTest(`a long dialog can be answered at ${width}x${height}`, { viewport: { width, height } }, async (h) => {
+    const frame = await h.start("admin/system/startup");
+    h.gw.confirm("file.write");
+    const data = Array.from({ length: 60 }, (_, i) => `echo line ${i}`).join("\n");
+    h.bridge(frame, { type: "rpc.call", object: "file", method: "write", params: { path: "/etc/rc.local", data } }, { reply: false });
+    const dialog = await h.dialog();
+    for (const button of ["#confirm-ok", "#confirm-cancel"]) {
+      const box = await h.box(button);
+      assert.ok(box.top >= 0 && box.bottom <= height, `${button} ends at ${box.bottom}`);
+    }
+    await dialog.cancel();
+  });
+}

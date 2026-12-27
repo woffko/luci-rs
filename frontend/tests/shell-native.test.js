@@ -240,3 +240,29 @@ test("a command whose output was cut says so", async () => {
     assert.equal(/too long and is cut/.test(host(sh)), Boolean(truncated), host(sh));
   }
 });
+
+test("the settings that a second dialog shows are the ones that are sent", async () => {
+  // The first confirmation expires while its dialog is open.
+  let asked = 0;
+  const sent = [];
+  const sh = await open(SETTINGS, device((p, b) => {
+    if (p === "/api/confirm") return asked++ ? ok() : { status: 404, json: { ok: false, status: 404, error: "unknown or expired" } };
+    if (p !== "/api/server/config") return undefined;
+    sent.push(b);
+    if (b.confirm_id) return ok({ restarting_gateway: false });
+    return need(`c${sent.length}`, "changing the server settings requires confirmation");
+  }));
+  const terminal = sh.$("overview-host").all((e) => e.tagName === "INPUT" && /7681/.test(e.getAttribute("placeholder") || ""))[0];
+  terminal.value = "ws://127.0.0.1:7681/ws";
+  const saving = click(sh, "Save Server Settings");
+  await flush();
+  terminal.value = "ws://127.0.0.1:9999/other";
+  for (let i = 0; i < 2; i++) {
+    assert.match((await sh.waitDialog()).detail, /7681/);
+    sh.accept();
+    await flush();
+  }
+  await saving;
+  assert.deepEqual(sent.map((b) => b.ttyd_upstream), Array(sent.length).fill("ws://127.0.0.1:7681/ws"));
+  assert.ok(sent.at(-1).confirm_id);
+});

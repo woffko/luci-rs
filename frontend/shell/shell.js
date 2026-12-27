@@ -88,6 +88,7 @@
       haRole: null,
       menu: "sidebar",
     },
+    themeKnown: false, // `theme` is what the device has stored
     activeAppId: null,
     activeRoute: null,
     // Sandbox channel: the app identity, the address and the nonce of the
@@ -2264,29 +2265,26 @@
             return;
           }
           saveCfgBtn.disabled = true;
+          // Read once: the dialog shows what is sent, also when it comes a
+          // second time and the form has changed under it.
+          const settings = {
+            listen_addr: listenInput.value.trim(),
+            policy_mode: policySelect.value,
+            allowed_hosts: hosts,
+            ttyd_upstream: ttydInput.value.trim(),
+          };
           const { res, cancelled } = await withBrokerConfirm(
             (confirmId) =>
               apiFetch("/api/server/config", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  listen_addr: listenInput.value.trim(),
-                  policy_mode: policySelect.value,
-                  allowed_hosts: hosts,
-                  ttyd_upstream: ttydInput.value.trim(),
-                  confirm_id: confirmId,
-                }),
+                body: JSON.stringify({ ...settings, confirm_id: confirmId }),
               }),
             {
               title: "Save luci-rs Server Settings?",
               message:
                 "Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway.",
-              detail: {
-                listen_addr: listenInput.value.trim(),
-                policy_mode: policySelect.value,
-                allowed_hosts: hosts,
-                ttyd_upstream: ttydInput.value.trim(),
-              },
+              detail: settings,
             },
             null,
             alive
@@ -2515,12 +2513,13 @@
     }
   }
 
+  /** Shows the staged changes; the result is their number, if it is known. */
   async function refreshPending() {
     const csrf = state.csrf;
     const { ok, json } = await apiFetch("/api/uci/pending");
     // The changes belong to the session that asked: showLogin() has removed
     // them if it is over.
-    if (!ok || !json || !json.ok || csrf !== state.csrf) return;
+    if (!ok || !json || !json.ok || csrf !== state.csrf) return null;
     const changes = (json.result && json.result.changes && json.result.changes.changes) || {};
     const stagedBy = (json.result && json.result.staged_by_app) || {};
     const count = Object.values(changes).reduce(
@@ -2557,8 +2556,9 @@
       }
       body.appendChild(box);
     }
-    $("pending-apply").disabled = count === 0 || applyState.phase === "confirming";
-    $("pending-revert").disabled = count === 0 || applyState.phase === "confirming";
+    $("pending-apply").disabled = count === 0 || applyRuns();
+    $("pending-revert").disabled = count === 0 || applyRuns();
+    return count;
   }
 
   function openPendingDrawer() {
@@ -2579,7 +2579,9 @@
   // does not depend on that page staying open.
   // -------------------------------------------------------------------------
   const APPLY_HOLDOFF_MS = 4000; // time for services to pick up the new settings
-  const applyState = { phase: "idle", deadline: 0, promise: null };
+  // `starting`: the request that starts an apply has no answer yet.
+  const applyState = { phase: "idle", starting: false, deadline: 0, promise: null };
+  const applyRuns = () => applyState.starting || applyState.phase === "confirming";
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function setPendingStatus(kind, text) {
@@ -2609,9 +2611,10 @@
     }
   }
 
-  // `unknown`: the text for an apply whose answer was lost, when no
-  // confirmation goes through either.
-  function startConfirmLoop(rollbackSecs, unknown) {
+  // `sentAt`: when the apply was sent. `unknown`: the text for an apply whose
+  // answer was lost, when no confirmation goes through either.
+  function startConfirmLoop(rollbackSecs, sentAt, unknown) {
+    const session = state.csrf;
     applyState.phase = "confirming";
     applyState.deadline = Date.now() + rollbackSecs * 1000;
     const tick = setInterval(() => {
@@ -2629,6 +2632,16 @@
         await sleep(1000);
       }
       clearInterval(tick);
+      if (outcome === "nothing") {
+        // rpcd waits for no confirmation. Its timer started after the apply
+        // was sent, so before that time is over it has not restored anything:
+        // it has a confirmation whose answer was lost, or it was loaded again
+        // and forgot the timer. Later the list of the staged changes tells:
+        // rpcd puts them back there when it restores the old configuration.
+        const inTime = !unknown && Date.now() < sentAt + rollbackSecs * 1000;
+        const staged = inTime || state.csrf !== session ? null : await refreshPending();
+        if (inTime || staged === 0) outcome = "confirmed";
+      }
       if (outcome === "unauth") {
         applyState.phase = "idle";
         setPendingStatus("", "");
@@ -2645,8 +2658,7 @@
         setPendingStatus("err", unknown);
         openPendingDrawer();
       } else {
-        // Not confirmed in time, or rpcd no longer waits for a confirmation:
-        // rpcd has restored the previous configuration.
+        // Not confirmed in time: rpcd has restored the previous configuration.
         applyState.phase = "rolled-back";
         setPendingStatus(
           "warn",
@@ -2664,15 +2676,24 @@
 
   // Starts an apply on behalf of `appId`. Returns the API response.
   async function uciApply(appId, rollback) {
-    if (applyState.phase === "confirming") {
+    if (applyRuns()) {
       return { ok: false, status: 409, json: { ok: false, error: "an apply is already in progress" } };
     }
     setPendingStatus("", "Starting configuration apply…");
-    const res = await apiFetch("/api/uci/apply", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ app_id: appId, rollback }),
-    });
+    applyState.starting = true;
+    $("pending-apply").disabled = true;
+    $("pending-revert").disabled = true;
+    const sentAt = Date.now();
+    let res;
+    try {
+      res = await apiFetch("/api/uci/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app_id: appId, rollback }),
+      });
+    } finally {
+      applyState.starting = false;
+    }
     const result = res.ok && res.json && res.json.result;
     if (res.status === 401) {
       setPendingStatus("", "");
@@ -2684,7 +2705,7 @@
       const unknown =
         `It is not known whether the changes were applied: ${whyFailed(res)}. ` +
         "Changes that are still listed here are not in force: apply them again or revert them.";
-      if (rollback && (await startConfirmLoop(90, unknown))) {
+      if (rollback && (await startConfirmLoop(90, sentAt, unknown))) {
         return { ok: true, status: 200, json: { ok: true, result: { applied: true, rollback: true } } };
       }
       if (!rollback) {
@@ -2701,7 +2722,7 @@
       applyState.phase = "idle";
       setPendingStatus("", "There are no changes to apply.");
     } else if (result.rollback) {
-      startConfirmLoop(Number(result.rollback_secs) || 90);
+      startConfirmLoop(Number(result.rollback_secs) || 90, sentAt);
     } else {
       applyState.phase = "confirmed";
       setPendingStatus("ok", "Configuration changes applied (without rollback).");
@@ -2712,7 +2733,7 @@
   }
 
   async function uciRevert(appId) {
-    if (applyState.phase === "confirming") {
+    if (applyRuns()) {
       return {
         ok: false,
         status: 409,
@@ -2785,6 +2806,7 @@
     // A choice made in the panel meanwhile is the newer one.
     if (themeStoring || mine !== themeStores) return;
     const theme = themeFrom(json.result);
+    state.themeKnown = true;
     if (JSON.stringify(theme) === JSON.stringify(before)) return;
     state.theme = theme;
     applyThemeToDoc(document.documentElement, theme);
@@ -2795,6 +2817,15 @@
 
   async function storeTheme(partial) {
     themeStores += 1;
+    let res = null;
+    if (!state.themeKnown) {
+      // A request carries all options, and these are not the stored ones.
+      res = await apiFetch("/api/theme");
+      if (res.ok && res.json && res.json.ok && res.json.result) {
+        state.theme = themeFrom(res.json.result);
+        state.themeKnown = true;
+      }
+    }
     const next = {
       mode: partial.mode ?? state.theme.mode,
       surface: partial.surface ?? state.theme.surface,
@@ -2802,13 +2833,15 @@
       ha_role_accent: partial.haRoleAccent ?? state.theme.haRoleAccent,
       menu: partial.menu ?? state.theme.menu ?? "sidebar",
     };
-    const res = await apiFetch("/api/theme", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(next),
-    });
+    if (state.themeKnown) {
+      res = await apiFetch("/api/theme", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(next),
+      });
+    }
     const { ok, json } = res;
-    const stored = Boolean(ok && json && json.ok && json.result);
+    const stored = Boolean(state.themeKnown && ok && json && json.ok && json.result);
     if (stored) {
       state.theme.mode = next.mode;
       state.theme.surface = next.surface;
@@ -3330,7 +3363,7 @@
         } else {
           const why = (res.json && res.json.error) || `HTTP ${res.status}`;
           // A page that sent a form does not learn that nothing will come.
-          showPolicyBanner(`${msg.path} could not be downloaded: ${why}`);
+          showPolicyBanner(`${String(msg.path).slice(0, 200)} could not be downloaded: ${why}`);
           reply({ ok: false, error: why });
         }
         return;
@@ -3784,6 +3817,7 @@
     state.statusCards = data.status_cards || [];
     state.lang = data.lang || "en";
     state.i18n = data.i18n || {};
+    state.themeKnown = Boolean(data.theme);
     if (data.theme) {
       state.theme = themeFrom(data.theme);
       applyThemeToDoc(document.documentElement, state.theme);
@@ -3938,19 +3972,23 @@
     $("pending-drawer").classList.add("hidden");
   });
   // After an apply or a revert the open page shows stale values: load it again.
-  function reloadOpenPage() {
-    if (state.activeRoute) openRoute(activePath());
+  // `alive` belongs to the page that was open at the click. Another one has
+  // read its values later, and may hold input or wait for an answer.
+  function reloadOpenPage(alive) {
+    if (state.csrf && alive() && state.activeRoute) openRoute(activePath());
   }
   $("pending-revert").addEventListener("click", async () => {
+    const alive = viewAlive();
     const res = await uciRevert("luci-rs-shell");
-    if (res.ok) reloadOpenPage();
+    if (res.ok) reloadOpenPage(alive);
   });
   $("pending-apply").addEventListener("click", async () => {
+    const alive = viewAlive();
     const res = await uciApply("luci-rs-shell", true);
     if (res.ok && applyState.promise && applyState.phase === "confirming") {
       await applyState.promise;
     }
-    if (res.ok) reloadOpenPage();
+    if (res.ok) reloadOpenPage(alive);
   });
 
   $("cmdk-open").addEventListener("click", openCmdk);
