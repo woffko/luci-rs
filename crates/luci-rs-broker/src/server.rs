@@ -13,10 +13,10 @@ use crate::cutover::{
     precheck, run_cutover, CutoverHost, CutoverOutcome, CutoverTimings, InertHost, ServerMode,
 };
 use crate::fs_safe::{
-    commit_staged_file, create_staging_file, inspect_backup_tar_gz, open_regular_nofollow,
-    read_regular_chunk_locked, resolve_parent_realpath, resolve_write_target, run_bounded_command,
-    SafeFsError, WriteTarget, DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED,
-    DEFAULT_MAX_EXEC_OUTPUT,
+    commit_staged_file, create_staging_file, inspect_backup_tar_gz, is_replaceable,
+    open_regular_nofollow, read_regular_chunk_locked, resolve_parent_realpath,
+    resolve_write_target, run_bounded_command, SafeFsError, WriteTarget,
+    DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED, DEFAULT_MAX_EXEC_OUTPUT,
 };
 use crate::peercred::{lchown_path, peer_credentials};
 use crate::protocol::{BrokerRequest, BrokerResponse, MAX_IPC_REQUEST_BYTES};
@@ -369,6 +369,7 @@ const MAX_EXEC_TIMEOUT_SECS: u64 = 120;
 const MAX_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS: usize = 8;
+const UPLOAD_NOT_REGULAR: &str = "the destination is a link or not a regular file";
 const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
 /// ACL group that stock LuCI requires for the Custom Commands pages.
 const COMMANDS_ACL_GROUP: &str = "luci-app-commands";
@@ -3233,6 +3234,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
             }
         }
+        // `commit_staged_file` refuses such a destination as well, but only
+        // after the whole transfer and a possible confirmation.
+        let dest = PathBuf::from(&resolved);
+        match tokio::task::spawn_blocking(move || is_replaceable(&dest)).await {
+            Ok(true) => {}
+            Ok(false) => return BrokerResponse::err(400, UPLOAD_NOT_REGULAR),
+            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
+        }
         let resolved_confirm_check = RpcCheck::File {
             path: resolved.clone(),
             perm: FilePerm::Write,
@@ -3402,6 +3411,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     "size": size,
                 }))
             }
+            Ok(Err(SafeFsError::NotRegularFile)) => BrokerResponse::err(400, UPLOAD_NOT_REGULAR),
             Ok(Err(e)) => BrokerResponse::err(500, format!("upload commit failed: {e}")),
             Err(e) => BrokerResponse::err(500, format!("upload commit failed: {e}")),
         }

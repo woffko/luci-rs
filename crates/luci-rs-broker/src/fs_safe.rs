@@ -484,6 +484,12 @@ pub fn create_staging_file(
     Ok(path)
 }
 
+/// `true` when a staged file may take the place of `dest_path`: nothing is
+/// there, or a regular file. A symlink, directory, FIFO or device stays.
+pub fn is_replaceable(dest_path: &Path) -> bool {
+    fs::symlink_metadata(dest_path).map_or(true, |meta| meta.file_type().is_file())
+}
+
 /// Commits a staged file to `dest_path`, stripping SUID/SGID/exec bits (`mode & 0o666`)
 /// and rejecting symlinks, FIFOs and devices at `dest_path`.
 ///
@@ -500,11 +506,8 @@ pub fn commit_staged_file(
     let mut src = open_regular_nofollow(staged_path, None)?;
     let size = src.metadata()?.len();
 
-    // Refuse to overwrite an existing symlink, FIFO, or device at `dest_path`.
-    if let Ok(dest_meta) = fs::symlink_metadata(dest_path) {
-        if !dest_meta.file_type().is_file() {
-            return Err(SafeFsError::NotRegularFile);
-        }
+    if !is_replaceable(dest_path) {
+        return Err(SafeFsError::NotRegularFile);
     }
 
     // Final mode goes onto the staged inode through its descriptor before the

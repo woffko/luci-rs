@@ -2019,3 +2019,54 @@ async fn round3_ungranted_writes_do_not_reveal_what_exists() {
         assert_eq!(r.status, 400, "{rel}: {r:?}");
     }
 }
+
+/// An upload replaces a regular file or creates one. A link, a directory or a
+/// device is refused before anything is transferred or confirmed.
+#[tokio::test]
+async fn round3_upload_to_no_regular_file_is_refused_at_the_start() {
+    let t = Fixture::new("r3-upload", allow_all, |r| {
+        json!({ "luci-app-own": { "write": { "cgi-io": ["upload"],
+            "file": { format!("{r}/own/*"): ["write"] } } } })
+    })
+    .await;
+    t.file("own/file", "x");
+    t.file("own/dir/file", "x");
+    t.link("file", "own/link");
+    t.link("/nowhere/x", "own/dangling");
+    let begin = |app: &str, rel: &str| {
+        t.eng.handle(BrokerRequest::UploadBegin {
+            cookie: t.cookie.clone(),
+            csrf: t.csrf.clone(),
+            app_id: app.into(),
+            dest_path: t.p(rel),
+            mode: None,
+            confirm_id: None,
+        })
+    };
+    for rel in ["own/link", "own/dangling", "own/dir"] {
+        let r = begin("luci-app-own", rel).await;
+        assert_eq!(r.status, 400, "{rel}: {r:?}");
+        // No word about it to a page that may not write there.
+        let r = begin("luci-app-none", rel).await;
+        assert_eq!(r.status, 403, "{rel}: {r:?}");
+    }
+
+    // What takes the place of the file during the transfer stays too.
+    for rel in ["own/file", "own/new"] {
+        let r = begin("luci-app-own", rel).await;
+        assert_eq!(r.status, 200, "{rel}: {r:?}");
+        let upload_id = r.result.unwrap()["upload_id"].as_str().unwrap().to_owned();
+        let _ = std::fs::remove_file(t.root.join(rel));
+        t.link("dir/file", rel);
+        let r = t
+            .eng
+            .handle(BrokerRequest::UploadFinish {
+                cookie: t.cookie.clone(),
+                upload_id,
+            })
+            .await;
+        assert_eq!(r.status, 400, "{rel}: {r:?}");
+    }
+    let kept = std::fs::read(t.root.join("own/dir/file")).unwrap();
+    assert_eq!(kept, b"x");
+}
