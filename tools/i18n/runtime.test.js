@@ -8,6 +8,7 @@ const { execFileSync } = require("node:child_process");
 const { test } = require("node:test");
 const vm = require("node:vm");
 const formulas = require("./plurals.json");
+const { testCatalog } = require("./test-catalog");
 
 // Decoded po2lmo output for fixtures/keys.po. CI can run without an SDK.
 const keys = {
@@ -31,6 +32,18 @@ const context = vm.createContext({ TextEncoder, document: { documentElement: {} 
 const script = path.join(__dirname, "../../frontend/common/i18n.js");
 vm.runInContext(fs.readFileSync(script, "utf8"), context, { filename: script });
 const { _, N_, format, setCatalog, hash } = context.LuciI18n;
+
+test("the browser fixture matches po2lmo and stretches text without changing placeholders", () => {
+  const file = path.join(__dirname, "fixtures/keys.po");
+  assert.deepEqual(testCatalog(file), keys);
+  setCatalog("test", testCatalog(file, { pseudo: true, titles: ["Services"] }));
+  for (const id of ["Services", "Save & Apply", "Café"]) {
+    assert.equal(_(id).length, id.length + Math.ceil(id.length * 0.4));
+  }
+  assert.match(N_(2, "1 flag", "%d flags"), /^%d flags+s$/);
+  assert.equal(_("Open"), "Open");
+  assert.equal(_("Open", "action verb").length, 6);
+});
 
 test("po2lmo keys, UTF-8, whitespace, context and the reserved formula key", () => {
   setCatalog("pt-br", keys);
