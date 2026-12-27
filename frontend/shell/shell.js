@@ -1431,6 +1431,8 @@
   const confirmQueue = [];
   let confirmOpen = false;
   let activeConfirmCancel = null;
+  // What had the focus before the first of several dialogs in a row.
+  let confirmReturnFocus = null;
 
   function cancelAllShellConfirms() {
     if (typeof activeConfirmCancel === "function") {
@@ -1489,6 +1491,7 @@
       okBtn.disabled = false;
     }, CONFIRM_ARM_MS);
     // Enter and Space go to "Cancel" unless the operator moves the focus.
+    if (!confirmReturnFocus) confirmReturnFocus = document.activeElement;
     $("confirm-cancel").focus();
 
     let settled = false;
@@ -1505,6 +1508,7 @@
       setTimeout(() => {
         confirmOpen = false;
         showNextShellConfirm();
+        if (!confirmOpen) returnConfirmFocus();
       }, CONFIRM_NEXT_MS);
     };
     activeConfirmCancel = () => cleanup(false);
@@ -1514,6 +1518,17 @@
       cleanup(true);
     };
     $("confirm-cancel").onclick = () => cleanup(false);
+  }
+
+  // The keyboard goes back to where it was before the dialog, unless the
+  // operator or the answer has moved it meanwhile. Not under an open menu:
+  // the page taking the focus would close it.
+  function returnConfirmFocus() {
+    const back = confirmReturnFocus;
+    confirmReturnFocus = null;
+    const at = document.activeElement;
+    const free = !at || at === document.body || $("confirm-backdrop").contains(at);
+    if (back && back.isConnected && free && $("nav-catcher").classList.contains("hidden")) back.focus();
   }
 
   // Broker-held confirmation flow for high-risk requests.
@@ -3521,6 +3536,9 @@
   );
 
   function openCmdk() {
+    if ($("app-shell").classList.contains("hidden")) return;
+    // Nor under a dialog, which would lie over the field that is typed into.
+    if (confirmOpen || !$("redirect-backdrop").classList.contains("hidden")) return;
     closeThemePopover();
     $("sidebar-search-results").classList.add("hidden");
     $("cmdk-backdrop").classList.remove("hidden");
@@ -3785,12 +3803,21 @@
   });
 
   window.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      if (!$("app-shell").classList.contains("hidden")) openCmdk();
-    } else if (e.key === "Escape") {
-      closeOverlays();
+    const search = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k";
+    // The browser would open a search field of its own.
+    if (search) e.preventDefault();
+    if (confirmOpen) {
+      // The dialog has the keyboard: Escape says "no" and closes nothing below
+      // it. Between two dialogs, and while the key is held down, it says
+      // nothing: the next one has to be seen before it is answered.
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (activeConfirmCancel && !e.repeat) activeConfirmCancel();
+      }
+      return;
     }
+    if (search) openCmdk();
+    else if (e.key === "Escape") closeOverlays();
   });
 
   bootstrap();

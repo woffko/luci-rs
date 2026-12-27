@@ -226,3 +226,77 @@ for (const width of [390, 320]) {
     assert.equal(await h.visible("#nav-catcher"), false);
   });
 }
+
+// ---- the confirmation dialog -----------------------------------------------
+
+// A call of the page that brings up a dialog; the promise is its answer.
+function ask(h, frame, path) {
+  const answer = h.bridge(frame, { type: "rpc.call", object: "file", method: "write", params: { path, data: "" } }, { timeout: 10000 });
+  // A test that fails before it reads the answer reports its own reason.
+  answer.catch(() => {});
+  return answer;
+}
+
+browserTest("R3-S7 Escape says no to a dialog", async (h) => {
+  h.gw.confirm("file.write");
+  const frame = await h.start("admin/system/flash");
+  await frame.click("h2");
+  const answer = ask(h, frame, "/etc/rc.local");
+  await h.dialog();
+  await h.page.keyboard.press("Escape");
+  assert.equal(await h.visible("#confirm-backdrop"), false);
+  const { ok, status, error } = await answer;
+  assert.deepEqual({ ok, status, error }, { ok: false, status: 403, error: "Cancelled by operator" });
+  assert.equal(h.gw.calls("/api/confirm").length, 0);
+  await h.until(async () => (await focused(h)) === "sandbox-frame", "the keyboard is back in the page");
+});
+
+browserTest("R3-S7 Ctrl+K opens no search under a dialog", async (h) => {
+  h.gw.confirm("file.write");
+  const frame = await h.start("admin/system/flash");
+  const answer = ask(h, frame, "/etc/rc.local");
+  await h.dialog();
+  await h.page.keyboard.press("Control+k");
+  assert.equal(await h.visible("#cmdk-backdrop"), false);
+  assert.equal(await focused(h), "confirm-cancel");
+  await h.page.keyboard.press("Enter");
+  assert.equal((await answer).status, 403);
+});
+
+browserTest("R3-S7 Escape answers one dialog at a time and closes nothing below it", async (h) => {
+  h.gw.confirm("file.write");
+  const frame = await h.start("admin/system/flash");
+  await h.page.keyboard.press("Control+k");
+  assert.equal(await focused(h), "cmdk-input");
+  const answers = ["/etc/a", "/etc/b"].map((path) => ask(h, frame, path));
+  assert.match((await h.dialog()).detail, /"\/etc\/a"/);
+  await h.page.waitForTimeout(100);
+
+  // The key held down: only the press itself is an answer.
+  await h.page.keyboard.down("Escape");
+  assert.equal(await h.visible("#confirm-backdrop"), false);
+  assert.match((await h.dialog()).detail, /"\/etc\/b"/);
+  await h.page.keyboard.down("Escape");
+  await h.page.waitForTimeout(100);
+  assert.equal(await h.visible("#confirm-backdrop"), true);
+  await h.page.keyboard.up("Escape");
+  assert.equal(await h.visible("#cmdk-backdrop"), true);
+
+  await h.page.keyboard.press("Escape");
+  assert.deepEqual((await Promise.all(answers)).map((a) => a.status), [403, 403]);
+  assert.equal(await h.visible("#cmdk-backdrop"), true);
+  await h.until(async () => (await focused(h)) === "cmdk-input", "the keyboard is back in the search");
+  await h.page.keyboard.press("Escape");
+  assert.equal(await h.visible("#cmdk-backdrop"), false);
+});
+
+browserTest("Ctrl+K opens no search under the notice of a port switch", async (h) => {
+  await h.start("admin/services/luci-rs");
+  // The switch is stopped where it waits for the new address.
+  h.gw.on("GET /api/health", () => reply.fail(503, "restarting"));
+  await h.page.click("text=Replace LuCI on port 443");
+  await (await h.dialog()).accept();
+  await h.until(() => h.visible("#redirect-backdrop"), "the notice is shown");
+  await h.page.keyboard.press("Control+k");
+  assert.equal(await h.visible("#cmdk-backdrop"), false);
+});
