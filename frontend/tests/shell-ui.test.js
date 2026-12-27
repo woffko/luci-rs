@@ -296,6 +296,15 @@ for (const width of [390, 320]) {
     const drawer = await h.box("#sidebar");
     const hits = await h.box("#sidebar-search-results");
     assert.ok(hits.left >= drawer.left && hits.right <= drawer.right, JSON.stringify({ drawer, hits }));
+    // The name of the app goes below a long title instead of squeezing it.
+    const lines = await h.page.$$eval("#sidebar-search-results .search-hit-title", (titles) =>
+      titles.map((t) => {
+        const text = document.createRange();
+        text.selectNodeContents(t);
+        return new Set([...text.getClientRects()].map((r) => Math.round(r.top))).size;
+      })
+    );
+    assert.deepEqual(lines, [1, 1]);
     // The tap on this hit closes the drawer and opens the panel.
     await h.page.tap("#sidebar-search-results .search-hit");
     assert.equal(await h.visible("#theme-popover"), true);

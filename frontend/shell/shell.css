@@ -1202,6 +1202,10 @@ a.btn-primary { text-decoration: none; }
     max-width: none;
     max-height: min(440px, calc(100dvh - 130px));
   }
+  html:not([data-menu="classic"]) .sidebar-search-results .search-hit-top {
+    flex-wrap: wrap;
+    gap: 2px 10px;
+  }
 
   /* Narrow screens: the bar's parts shrink before anything is cut off. */
   .topbar { padding: 0 12px; gap: 8px; }

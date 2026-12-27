@@ -151,8 +151,8 @@ function feedCatalog(language, names) {
   const po = fs.readFileSync(path.join(PO, language, "base.po"), "utf8");
   const own = {};
   for (const name of names) {
-    const m = new RegExp(`\\nmsgid "${name}"\\nmsgstr "([^"]+)"`).exec(po);
-    if (m) own[name] = m[1];
+    const m = new RegExp(`\\nmsgid "${name}"\\nmsgstr ("(?:[^"\\\\]|\\\\.)+")`).exec(po);
+    if (m) own[name] = JSON.parse(m[1]);
   }
   return own;
 }
