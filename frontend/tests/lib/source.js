@@ -202,9 +202,17 @@ function unknownPage() {
   };
 }
 
-/** Policy of a static file that a browser shows as a document. */
-function activeDocumentCsp() {
-  return literalAfter(`${GATEWAY}/assets.rs`, /const ACTIVE_DOCUMENT_CSP: &str =/, "ACTIVE_DOCUMENT_CSP");
+/** Policy of a static file that a browser shows as a document, or null; `file`
+ * is its path below /luci-static/. The rules of static_document_csp(). */
+function staticDocumentCsp(type, file) {
+  const rel = `${GATEWAY}/assets.rs`;
+  const policy = (name) => literalAfter(rel, new RegExp(`const ${name}: &str =`), name);
+  if (type.startsWith("image/svg+xml")) return policy("SVG_DOCUMENT_CSP");
+  if (!type.startsWith("text/html")) return null;
+  const maps = /((?:\s*\|?\s*"[^"]+")+)\s*=>\s*MAP_DOCUMENT_CSP/.exec(rust(rel));
+  if (!maps) throw missing("the paths under MAP_DOCUMENT_CSP", rel);
+  const isMap = [...maps[1].matchAll(/"([^"]+)"/g)].some(([, name]) => name === file);
+  return policy(isMap ? "MAP_DOCUMENT_CSP" : "HTML_DOCUMENT_CSP");
 }
 
 /** A catalog as `/api/bootstrap` sends it (`i18n`), from { text: translation }.
@@ -271,7 +279,6 @@ function hookLuciRuntime(source) {
 
 module.exports = {
   ROOT,
-  activeDocumentCsp,
   catalog,
   cspProfile,
   embeddedAssets,
@@ -283,6 +290,7 @@ module.exports = {
   sandboxHtml,
   shellCsp,
   shellHtml,
+  staticDocumentCsp,
   unknownPage,
   wrapModule,
 };

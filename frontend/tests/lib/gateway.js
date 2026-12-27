@@ -497,7 +497,8 @@ const ROUTES = Object.entries({
     if (!file) return reply.raw(404, "file not found");
     const type = source.mimeOf(file);
     const headers = { "content-type": type, ...ASSET_CACHE };
-    if (/^(text\/html|image\/svg)/.test(type)) headers["content-security-policy"] = source.activeDocumentCsp();
+    const policy = source.staticDocumentCsp(type, `resources/${r.params.rest}`);
+    if (policy) headers["content-security-policy"] = policy;
     return reply.raw(200, fs.readFileSync(file), headers);
   },
   "GET /luci-static/*": () => reply.raw(404, "file not found"),

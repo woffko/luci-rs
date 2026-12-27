@@ -903,7 +903,8 @@
             if (cancelled) return;
             if (out.ok && out.json && out.json.ok && out.json.result) {
               const r = out.json.result;
-              statusBanner.textContent = `Exit code: ${r.exitcode} (${r.command})`;
+              statusBanner.textContent =
+                `Exit code: ${r.exitcode} (${r.command})` + (r.truncated ? " — the output was too long and is cut." : "");
               statusBanner.classList.remove("hidden");
               outputPre.textContent = (r.stdout || "") + (r.stderr ? `\n--- stderr ---\n${r.stderr}` : "");
               outputPre.classList.remove("hidden");
@@ -1651,9 +1652,11 @@
     );
   }
 
+  // Both return "" or, when there was no usable answer, the reason. What is
+  // shown on the Web Server page must come from the device, not from defaults.
   async function refreshServerMode() {
     const { ok, json } = await apiFetch("/api/server/mode");
-    if (!ok || !json || !json.ok || !json.result) return;
+    if (!ok || !json || !json.ok || !json.result) return (json && json.error) || "no answer";
     const r = json.result;
     const liveCoexist = typeof r.live_coexist === "boolean" ? r.live_coexist : Boolean(r.coexist);
     const livePort = Number(r.live_https_port || r.https_port || (liveCoexist ? 8443 : 443));
@@ -1669,14 +1672,14 @@
       uhttpdInstalled: Boolean(r.uhttpd_installed),
       uhttpdRunning: Boolean(r.uhttpd_running),
     };
+    return "";
   }
 
   async function refreshTlsStatus() {
     const { ok, json } = await apiFetch("/api/server/tls");
-    if (ok && json && json.ok && json.result) {
-      state.tlsStatus = json.result;
-    }
-    return state.tlsStatus;
+    const known = Boolean(ok && json && json.ok && json.result);
+    state.tlsStatus = known ? json.result : null;
+    return known ? "" : (json && json.error) || "no answer";
   }
 
   function buildTargetOriginUrl(targetPort) {
@@ -1853,15 +1856,30 @@
       )
     );
 
-    const [, tls, sessRes] = await Promise.all([
+    const [modeProblem, tlsProblem, sessRes] = await Promise.all([
       refreshServerMode(),
       refreshTlsStatus(),
       apiFetch("/api/auth/sessions"),
     ]);
     if (!alive()) return;
+    if (modeProblem) {
+      // The form would hold default values, and saving would store them.
+      host.textContent = "";
+      host.appendChild(
+        el("div", { class: "lrs-page" }, [
+          el("section", { class: "lrs-card" }, [
+            el("div", { class: "banner banner-danger", role: "alert" }, `The settings could not be read: ${modeProblem}`),
+            el("div", { class: "lrs-actions" }, [
+              el("button", { type: "button", class: "btn-primary", onclick: openNativeLuciRsSettings }, "Try again"),
+            ]),
+          ]),
+        ])
+      );
+      return;
+    }
 
     const s = state.serverMode;
-    const t = tls || {};
+    const t = state.tlsStatus || {};
     const sessions = (sessRes.ok && sessRes.json && sessRes.json.result && sessRes.json.result.sessions) || [];
 
     host.textContent = "";
@@ -1960,6 +1978,19 @@
       if (cancelled) return;
       if (!res.ok || !res.json || !res.json.ok) {
         tlsErr.textContent = (res.json && res.json.error) || "TLS update failed";
+        tlsErr.classList.remove("hidden");
+        return;
+      }
+      const r = res.json.result || {};
+      const loaded = r.reloaded !== false;
+      const problems = [];
+      if (!loaded) {
+        problems.push("The web server could not be told to load the certificate. It uses the one from before until it is restarted.");
+      }
+      if (r.warning) problems.push(String(r.warning));
+      if (problems.length) {
+        // Not followed by a new drawing of the page, which would remove it.
+        tlsErr.textContent = problems.join(" ");
         tlsErr.classList.remove("hidden");
         return;
       }
@@ -2132,7 +2163,18 @@
       );
     }
     tlsChildren.push(tlsErr, tlsOk, el("div", { class: "lrs-actions" }, tlsFooterBtns));
-    topGrid.appendChild(el("section", { class: "lrs-card" }, tlsChildren));
+    topGrid.appendChild(
+      el(
+        "section",
+        { class: "lrs-card" },
+        tlsProblem
+          ? [
+              el("div", { class: "lrs-card-head" }, [el("h3", {}, "TLS Certificate & ACME")]),
+              el("p", { class: "server-desc muted" }, `The state of the certificate is not available: ${tlsProblem}`),
+            ]
+          : tlsChildren
+      )
+    );
     page.appendChild(topGrid);
 
     // Card 3: Listener, Security Policy & Terminal Settings

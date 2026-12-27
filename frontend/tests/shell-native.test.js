@@ -200,3 +200,43 @@ test("a plugin form whose settings could not be read cannot be saved", async () 
   assert.equal(find(sh, "BUTTON", "Stage Changes"), undefined);
   assert.ok(find(sh, "BUTTON", "Wake"), "the rest of the page is there");
 });
+
+test("the Web Server page does not pass defaults off as the state of the device", async () => {
+  const answers = device();
+  const noMode = await open(SETTINGS, (p, b, init) => (p === "/api/server/mode" ? refused : answers(p, b, init)));
+  assert.match(host(noMode), /The settings could not be read: no grant/);
+  assert.equal(find(noMode, "BUTTON", "Save Server Settings"), undefined, "saving would store the defaults");
+  assert.ok(find(noMode, "BUTTON", "Try again"));
+
+  const noTls = await open(SETTINGS, (p, b, init) => (p === "/api/server/tls" ? refused : answers(p, b, init)));
+  assert.match(host(noTls), /The state of the certificate is not available: no grant/);
+  assert.doesNotMatch(host(noTls), /Self-signed|OpenWrt ACME package/);
+  assert.ok(find(noTls, "BUTTON", "Save Server Settings"), "the rest of the page is there");
+});
+
+test("a certificate change that is only half done says so and stays on the page", async () => {
+  const tls = ok({ tls_source: "acme", acme_domain: "router.example.org", acme_installed: true, acme_certs: [] });
+  for (const [result, text] of [
+    [{ source: "self-signed", reloaded: true, warning: "The ACME setting could not be removed." }, /The ACME setting could not be removed\./],
+    [{ source: "self-signed", reloaded: false }, /could not be told to load the certificate/],
+  ]) {
+    const sh = await open(SETTINGS, device((p, b, init) => (p === "/api/server/tls" ? (init && init.method === "POST" ? ok(result) : tls) : undefined)));
+    click(sh, "Revert to Self-Signed");
+    await flush();
+    assert.match(host(sh), text);
+    assert.doesNotMatch(host(sh), /regenerated and reloaded/);
+  }
+});
+
+test("a command whose output was cut says so", async () => {
+  const commands = ok({ values: { list: { ".type": "command", name: "List", command: "ls" } } });
+  for (const truncated of [true, undefined]) {
+    const sh = await open(COMMANDS, (p, b) => {
+      if (p.endsWith("/commands/run")) return ok({ exitcode: 0, command: "ls", stdout: "a", stderr: "", truncated });
+      return p.endsWith("/rpc") ? commands : undefined;
+    });
+    click(sh, "Run");
+    await flush();
+    assert.equal(/too long and is cut/.test(host(sh)), Boolean(truncated), host(sh));
+  }
+});

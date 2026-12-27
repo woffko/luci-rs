@@ -166,7 +166,7 @@ fn setup(tag: &str) -> Env {
             r#"{{ "luci-app-demo": {{
             "read":  {{ "ubus": {{ "luci.demo": ["status"] }} }},
             "write": {{ "ubus": {{ "system": ["reboot"] }}, "uci": ["demo"], "cgi-io": ["upload"],
-                        "file": {{ "{}": ["write"] }} }} }} }}"#,
+                        "file": {{ "{}": ["write"], "/etc/crontabs/*": ["write"] }} }} }} }}"#,
             dest.display()
         ),
     )
@@ -2920,4 +2920,30 @@ async fn round3_logout_that_did_not_reach_the_broker_is_no_success() {
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     assert!(!resp.headers().contains_key(header::SET_COOKIE));
     assert_eq!(body_json(resp).await["ok"], json!(false));
+}
+
+/// Round 3 (R3-B3): each call of a batch that needs a confirmation names the
+/// file it would really write, so that one dialog can list them.
+#[tokio::test]
+async fn round3_batch_confirmation_names_the_real_target() {
+    let env = setup("r3-batch-target");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    let resp = app
+        .oneshot(post(
+            "/api/app/luci-app-demo/rpc-batch",
+            &cookie,
+            &csrf,
+            json!({"calls": [{"id": 1, "object": "file", "method": "write",
+                              "params": {"path": "/etc/crontabs/round3", "data": "x"}}]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let item = &body["results"][0];
+    assert_eq!(item["status"], json!(428), "{body}");
+    assert_eq!(item["requires_confirm"], json!(true));
+    assert!(item["confirm_id"].is_string());
+    assert_eq!(item["result"]["path"], json!("/etc/crontabs/round3"));
 }

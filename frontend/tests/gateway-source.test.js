@@ -32,7 +32,10 @@ test("the served documents and policies are found in the gateway's sources", () 
   assert.match(html, /data-app="a&quot;&lt;b&gt;"/);
   assert.doesNotMatch(html, /\/sandbox\/luci\.js/);
   assert.match(source.navStub().html, /sandbox\/nav\.js/);
-  assert.match(source.activeDocumentCsp(), /^sandbox /);
+  assert.match(source.staticDocumentCsp("image/svg+xml", "resources/a.svg"), /^sandbox;/);
+  assert.match(source.staticDocumentCsp("text/html; charset=utf-8", "resources/a.html"), /connect-src 'none'/);
+  assert.match(source.staticDocumentCsp("text/html; charset=utf-8", "resources/view/adblock/map.html"), /unpkg\.com/);
+  assert.equal(source.staticDocumentCsp("text/css", "resources/a.css"), null);
   // Every file that index.html loads is in the asset table.
   const index = fs.readFileSync(path.join(FRONTEND, "shell/index.html"), "utf8");
   const assets = source.embeddedAssets();
