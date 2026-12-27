@@ -12,15 +12,19 @@
 //! - a request counts as in flight until its response body has ended, and a
 //!   connection with requests in flight is closed only when no request or
 //!   response body has moved for a bounded time. Frames that carry no body
-//!   data (HTTP/2 PING, SETTINGS, WINDOW_UPDATE) do not count as movement.
+//!   data (HTTP/2 PING, SETTINGS, WINDOW_UPDATE) do not count as movement;
+//! - a request may be answered before its body has arrived. What is left of
+//!   the body is read and thrown away for a bounded time, so that the answer
+//!   reaches the peer.
 
 use crate::security::{client_key, RequestScheme};
 use crate::tls::TlsManager;
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
-use axum::http::{Request, Response};
+use axum::http::{header, Request, Response, Version};
 use axum::Router;
 use bytes::Bytes;
+use http_body_util::BodyExt as _;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
@@ -63,6 +67,9 @@ pub struct ConnLimits {
     /// request or response body moving (bounds stalled request bodies and
     /// peers that stop reading a response; stays above the 120s exec limit).
     pub active_io_timeout: Duration,
+    /// Time an HTTP/1 peer gets to finish sending a body that its request's
+    /// handler did not read.
+    pub unread_body_timeout: Duration,
     /// Requests one HTTP/2 connection may have in flight at the same time.
     pub h2_max_concurrent_streams: u32,
     /// Interval of HTTP/2 keep-alive pings.
@@ -81,6 +88,7 @@ impl Default for ConnLimits {
             header_read_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(60),
             active_io_timeout: Duration::from_secs(150),
+            unread_body_timeout: Duration::from_secs(10),
             h2_max_concurrent_streams: 32,
             h2_keepalive_interval: Duration::from_secs(20),
             h2_keepalive_timeout: Duration::from_secs(20),
@@ -135,6 +143,11 @@ impl Drop for IpPermit {
 /// "the body has ended" stays close to "the peer has received it" even for a
 /// response that the handler produced as one large buffer.
 const RESPONSE_PIECE_BYTES: usize = 64 * 1024;
+
+/// Read buffer of one HTTP/1 connection, and so the longest request head.
+/// hyper's own limit is 408 KiB, which any peer can make it use up, on every
+/// connection it may open.
+const HTTP1_BUFFER_BYTES: usize = 64 * 1024;
 
 /// After an idle connection was asked to shut down gracefully (HTTP/2 GOAWAY),
 /// it gets this long to finish before it is dropped.
@@ -277,6 +290,83 @@ where
     }
 }
 
+/// A request body that is read to its end even if the handler does not.
+///
+/// When a handler answers without reading the body (401, 405, 413), hyper
+/// closes an HTTP/1 connection right after the answer. Data that is still on
+/// its way then meets a closed socket, the peer gets a reset, and on some
+/// systems it loses the answer with it. Reading the rest avoids that and keeps
+/// the connection usable. An HTTP/2 answer needs none of this: h2 ends the
+/// one stream.
+#[derive(Debug)]
+struct RequestBody {
+    inner: Option<Incoming>,
+    /// Time for reading the rest; `None` leaves it to hyper.
+    drain: Option<Duration>,
+    /// The peer waits for `100 Continue`, which hyper sends as soon as the
+    /// body is polled. Until then there is nothing on its way.
+    held_back: bool,
+}
+
+impl RequestBody {
+    fn new(req: Request<Incoming>, unread_body_timeout: Duration) -> Request<Self> {
+        let drain = (req.version() < Version::HTTP_2).then_some(unread_body_timeout);
+        let held_back = req.headers().contains_key(header::EXPECT);
+        req.map(|body| Self {
+            inner: Some(body),
+            drain,
+            held_back,
+        })
+    }
+}
+
+impl HttpBody for RequestBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        self.held_back = false;
+        let Some(body) = self.inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let polled = Pin::new(body).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
+            self.inner = None;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.as_ref().is_none_or(HttpBody::is_end_stream)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), HttpBody::size_hint)
+    }
+}
+
+impl Drop for RequestBody {
+    fn drop(&mut self) {
+        let (Some(limit), false, false) = (self.drain, self.held_back, self.is_end_stream()) else {
+            return;
+        };
+        let (Some(mut body), Ok(runtime)) =
+            (self.inner.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        runtime.spawn(async move {
+            let rest = async { while let Some(Ok(_)) = body.frame().await {} };
+            let _ = tokio::time::timeout(limit, rest).await;
+        });
+    }
+}
+
 /// Marks every request with its peer and scheme, counts it as in flight until
 /// its response body has ended, and reports body movement to the watchdog.
 #[derive(Clone)]
@@ -285,6 +375,7 @@ struct ActivityService {
     peer: SocketAddr,
     scheme: RequestScheme,
     activity: Arc<ConnActivity>,
+    unread_body_timeout: Duration,
 }
 
 impl Service<Request<Incoming>> for ActivityService {
@@ -300,7 +391,7 @@ impl Service<Request<Incoming>> for ActivityService {
     fn call(&mut self, req: Request<Incoming>) -> Self::Future {
         let guard = InFlightGuard::new(&self.activity);
         let activity = Arc::clone(&self.activity);
-        let mut req = req.map(|body| TrackedBody {
+        let mut req = RequestBody::new(req, self.unread_body_timeout).map(|body| TrackedBody {
             inner: body,
             activity: Arc::clone(&activity),
             guard: None,
@@ -442,12 +533,14 @@ async fn serve_connection<I>(
         peer,
         scheme,
         activity: Arc::clone(&activity),
+        unread_body_timeout: limits.unread_body_timeout,
     });
 
     let mut builder = AutoHttpBuilder::new(TokioExecutor::new());
     builder
         .http1()
         .timer(TokioTimer::new())
+        .max_buf_size(HTTP1_BUFFER_BYTES)
         .header_read_timeout(limits.header_read_timeout);
     builder
         .http2()

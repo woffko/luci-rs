@@ -7,7 +7,7 @@
 use axum::body::Body;
 use axum::extract::ws::{Message as WsFrame, WebSocketUpgrade};
 use axum::extract::ConnectInfo;
-use axum::http::Request;
+use axum::http::{Request, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
@@ -59,6 +59,16 @@ fn router() -> Router {
             "/echo",
             post(|body: Bytes| async move { format!("got {}", body.len()) }),
         )
+        // Answers without a look at the body, like a refusal.
+        .route("/refuse", post(|| async { StatusCode::UNAUTHORIZED }))
+        .route("/empty", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/big-echo",
+            post(|body: Body| async move {
+                let body = axum::body::to_bytes(body, 8 << 20).await.unwrap();
+                format!("got {}", body.len())
+            }),
+        )
         .route("/slow", get(slow_body))
         .route(
             "/ws",
@@ -91,6 +101,7 @@ fn limits() -> ConnLimits {
         header_read_timeout: Duration::from_secs(30),
         idle_timeout: Duration::from_secs(30),
         active_io_timeout: Duration::from_secs(30),
+        unread_body_timeout: Duration::from_secs(10),
         h2_max_concurrent_streams: 32,
         h2_keepalive_interval: Duration::from_secs(20),
         h2_keepalive_timeout: Duration::from_secs(20),
@@ -336,6 +347,91 @@ async fn stalled_request_body_is_dropped() {
 /// Round 2 (gateway F2): HTTP/2 keep-alive pings and their answers are not
 /// progress. A request body that stalls is dropped although the peer keeps
 /// answering pings.
+/// Reads one response head; fails when none arrives in time.
+async fn read_head(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let read = async {
+        while !head.ends_with(b"\r\n\r\n") {
+            let byte = stream.read_u8().await.expect("the answer must arrive");
+            head.push(byte);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("no answer in time");
+    String::from_utf8(head).unwrap()
+}
+
+/// Round 3 (G1): a request is refused before its body has been read. The peer
+/// can still finish sending, sees the answer, and goes on using the
+/// connection. A peer that does not finish loses the connection.
+#[tokio::test]
+async fn round3_an_early_answer_arrives_and_keeps_the_connection() {
+    let (addr, server) = start(ConnLimits {
+        unread_body_timeout: Duration::from_millis(500),
+        ..limits()
+    })
+    .await;
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let part = vec![b'a'; 256 * 1024];
+    for _ in 0..2 {
+        stream
+            .write_all(b"POST /refuse HTTP/1.1\r\nHost: t\r\nContent-Length: 4194304\r\n\r\n")
+            .await
+            .unwrap();
+        for _ in 0..16 {
+            stream.write_all(&part).await.expect("still being read");
+        }
+        let head = read_head(&mut stream).await;
+        assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    }
+    stream
+        .write_all(b"GET /empty HTTP/1.1\r\nHost: t\r\n\r\n")
+        .await
+        .unwrap();
+    let head = read_head(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+
+    stream
+        .write_all(b"POST /refuse HTTP/1.1\r\nHost: t\r\nContent-Length: 4194304\r\n\r\n")
+        .await
+        .unwrap();
+    stream.write_all(&part).await.unwrap();
+    let head = read_head(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    let rest = read_until_closed(&mut stream, Duration::from_secs(3)).await;
+    assert!(rest.is_empty());
+    server.abort();
+}
+
+/// Round 3 (G1): a client that asks first (`Expect: 100-continue`) is told to
+/// go on only by a handler that wants the body.
+#[tokio::test]
+async fn round3_expect_continue_is_answered_or_refused() {
+    let (addr, server) = start(limits()).await;
+    let ask = |path: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: t\r\nExpect: 100-continue\r\n\
+             Content-Length: 4194304\r\n\r\n"
+        )
+    };
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(ask("/refuse").as_bytes()).await.unwrap();
+    let head = read_head(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    let rest = read_until_closed(&mut stream, Duration::from_secs(3)).await;
+    assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(ask("/big-echo").as_bytes()).await.unwrap();
+    let head = read_head(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 100"), "{head}");
+    stream.write_all(&vec![b'a'; 4_194_304]).await.unwrap();
+    let head = read_head(&mut stream).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    server.abort();
+}
+
 #[tokio::test]
 async fn stalled_http2_request_body_is_dropped_although_pings_are_answered() {
     let (addr, server) = start(ConnLimits {
