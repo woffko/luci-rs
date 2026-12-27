@@ -15,7 +15,7 @@ use crate::cutover::{
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, open_regular_nofollow,
     read_regular_chunk_locked, resolve_parent_realpath, resolve_write_target, run_bounded_command,
-    SafeFsError, DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED,
+    SafeFsError, WriteTarget, DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED,
     DEFAULT_MAX_EXEC_OUTPUT,
 };
 use crate::peercred::{lchown_path, peer_credentials};
@@ -2158,48 +2158,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        // rpcd opens the path it is given and follows every link on the way.
-        // For a write or a removal the place the request really reaches is
-        // judged as well: by the policy and rpcd's ACL when a link other than
-        // the OS aliases is on the way, and by the confirmation rule always
-        // (/lib64/functions.sh is /lib/functions.sh).
-        let mut real_targets: Vec<RpcCheck> = Vec::new();
-        if object == "file" {
-            if let Some(RpcCheck::File {
-                path,
-                perm: perm @ (FilePerm::Write | FilePerm::Remove),
-            }) = checks.first().cloned()
-            {
-                if let Some(clean) = canonical_clean_path(&path) {
-                    let follow_final = perm == FilePerm::Write;
-                    let looked_up = tokio::task::spawn_blocking(move || {
-                        resolve_write_target(&clean, follow_final)
-                    })
-                    .await;
-                    match looked_up {
-                        Ok(Ok(target)) => {
-                            if target.untrusted_link {
-                                checks.push(RpcCheck::File {
-                                    path: target.path.clone(),
-                                    perm,
-                                });
-                            }
-                            for real in [Some(target.path), target.link_target]
-                                .into_iter()
-                                .flatten()
-                            {
-                                real_targets.push(RpcCheck::File { path: real, perm });
-                            }
-                        }
-                        Ok(Err(_)) => return BrokerResponse::err(400, "invalid file path"),
-                        Err(e) => {
-                            return BrokerResponse::err(500, format!("path check failed: {e}"))
-                        }
-                    }
-                }
-            }
-        }
-
         // 1. Evaluate Per-App Capability Firewall on all extracted checks.
         for check in &checks {
             match self.ask_policy(app_id, check).await {
@@ -2216,14 +2174,58 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        // 3. High-risk actions need a broker-held confirmation that the Trusted
+        // 3. rpcd opens the path it is given and follows every link on the
+        //    way. The caller may use the path as written; the place the
+        //    request really reaches is judged as well, and rpcd gets that
+        //    place, so that a link changed in the meantime leads nowhere else.
+        //    Reads (`file.read`, `file.md5`) are judged as written only.
+        let mut landing: Option<WriteTarget> = None;
+        if object == "file" {
+            if let Some(RpcCheck::File {
+                path,
+                perm: perm @ (FilePerm::Write | FilePerm::Remove),
+            }) = checks.first().cloned()
+            {
+                let (target, found) = match self
+                    .authorize_landing(&sess.rpcd_sid, app_id, &path, perm)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(resp) => return *resp,
+                };
+                audit_violation = audit_violation.or(found);
+                if let Some(real) = target.elsewhere() {
+                    params.insert("path".into(), Value::String(real.to_owned()));
+                }
+                // The confirmation rule looks at every name of the file
+                // (/lib64/functions.sh is /lib/functions.sh).
+                for real in [Some(&target.path), target.link_target.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    checks.push(RpcCheck::File {
+                        path: real.clone(),
+                        perm,
+                    });
+                }
+                landing = Some(target);
+            }
+        }
+
+        // 4. High-risk actions need a broker-held confirmation that the Trusted
         //    Shell approved for exactly this request (never a caller-set flag).
-        if checks
-            .iter()
-            .chain(real_targets.iter())
-            .any(requires_shell_confirm)
-        {
-            let description = json!(["rpc", app_id, object, method, Value::Object(params.clone())]);
+        //    For a file the dialog names the real one, and the approval holds
+        //    for that one only.
+        if checks.iter().any(requires_shell_confirm) {
+            let resolved = landing.as_ref().map(|t| (&t.path, &t.link_target));
+            let description = json!([
+                "rpc",
+                app_id,
+                object,
+                method,
+                Value::Object(params.clone()),
+                resolved
+            ]);
             if let Some(resp) = self
                 .confirmation_gate(
                     cookie,
@@ -2233,11 +2235,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 )
                 .await
             {
-                return resp;
+                return match &landing {
+                    Some(target) => with_confirm_detail(resp, json!({ "path": target.lands_at() })),
+                    None => resp,
+                };
             }
         }
 
-        // 4. ALWAYS inject server-side `ubus_rpc_session` — never allow empty/forged sid.
+        // 5. ALWAYS inject server-side `ubus_rpc_session` — never allow empty/forged sid.
         params.insert(
             "ubus_rpc_session".into(),
             Value::String(sess.rpcd_sid.clone()),
@@ -2272,7 +2277,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         };
 
-        // 5. Track per-app staged UCI configs and clear other sessions on password change.
+        // 6. Track per-app staged UCI configs and clear other sessions on password change.
         if object == "uci" {
             if matches!(method, "set" | "add" | "delete" | "order" | "rename") {
                 if let Some(cfg) = params.get("config").and_then(Value::as_str) {
@@ -2299,7 +2304,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             self.sweep_session_state().await;
         }
 
-        // 6. Never leak any `ubus_rpc_session` token back out of the broker.
+        // 7. Never leak any `ubus_rpc_session` token back out of the broker.
         scrub_sids(&mut raw);
         match audit_violation {
             Some(v) => BrokerResponse::ok_with_audit(raw, v),
@@ -2601,6 +2606,44 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let (scope, object, function) = rpcd_access_triple(check);
         self.ask_rpcd(rpcd_sid, scope, &object, &function).await?;
         Ok(audit)
+    }
+
+    /// Finds the file that a write to, or a removal of, `path` reaches and,
+    /// when a link leads there, asks the policy and rpcd about it. The caller
+    /// must have been let pass for `path` itself: what is answered here
+    /// depends on the file system.
+    async fn authorize_landing(
+        &self,
+        rpcd_sid: &str,
+        app_id: &str,
+        path: &str,
+        perm: FilePerm,
+    ) -> Result<(WriteTarget, Option<Violation>), Box<BrokerResponse>> {
+        let unusable = || Box::new(BrokerResponse::err(400, "invalid file path"));
+        let clean = canonical_clean_path(path).ok_or_else(unusable)?;
+        // `unlink()` takes the link away, `open()` follows it.
+        let follow_final = perm == FilePerm::Write;
+        let looked_up =
+            tokio::task::spawn_blocking(move || resolve_write_target(&clean, follow_final)).await;
+        let target = match looked_up {
+            Ok(Ok(target)) => target,
+            Ok(Err(_)) => return Err(unusable()),
+            Err(e) => {
+                return Err(Box::new(BrokerResponse::err(
+                    500,
+                    format!("path check failed: {e}"),
+                )))
+            }
+        };
+        let mut audit = None;
+        if let Some(real) = target.elsewhere() {
+            let check = RpcCheck::File {
+                path: real.to_owned(),
+                perm,
+            };
+            audit = self.authorize_real(rpcd_sid, app_id, real, &check).await?;
+        }
+        Ok((target, audit))
     }
 
     /// The granted name of `command` when the policy does not allow it as

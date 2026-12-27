@@ -109,8 +109,25 @@ pub struct WriteTarget {
     pub link_target: Option<String>,
 }
 
+impl WriteTarget {
+    /// The file the request reaches.
+    pub fn lands_at(&self) -> &str {
+        self.link_target.as_deref().unwrap_or(&self.path)
+    }
+
+    /// The same, but only when a link other than the OS aliases leads there.
+    /// The caller did not name that place and must be allowed to use it. The
+    /// name of an OS alias stays: an ACL that grants `/var/...` does not cover
+    /// `/tmp/...`.
+    pub fn elsewhere(&self) -> Option<&str> {
+        (self.untrusted_link || self.link_target.is_some()).then(|| self.lands_at())
+    }
+}
+
 /// Resolves the directory links of `clean_path` (lexically canonical and
-/// absolute) for a write through rpcd, which opens the path as it is given.
+/// absolute) for a write through rpcd, which would follow them. rpcd is given
+/// the result: what remains open is a link put on the resolved path before
+/// rpcd opens it, and neither `file.write` nor an upload can make a link.
 ///
 /// Unlike [`resolve_parent_realpath`] the directories need not exist: the
 /// deepest existing one is resolved and the rest is appended. With

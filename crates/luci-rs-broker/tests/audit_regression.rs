@@ -1655,6 +1655,17 @@ impl Fixture {
             .await
     }
 
+    /// `file.write` of a few bytes to `rel`, without a confirmation.
+    async fn write(&self, app: &str, rel: &str) -> luci_rs_broker::protocol::BrokerResponse {
+        let params = json!({ "path": self.p(rel), "data": "x" });
+        self.rpc(app, "write", params, None).await
+    }
+
+    async fn remove(&self, app: &str, rel: &str) -> luci_rs_broker::protocol::BrokerResponse {
+        let params = json!({ "path": self.p(rel) });
+        self.rpc(app, "remove", params, None).await
+    }
+
     async fn exec(&self, app: &str, command: &str) -> luci_rs_broker::protocol::BrokerResponse {
         let params = json!({ "command": command });
         self.rpc(app, "exec", params, None).await
@@ -1835,4 +1846,176 @@ async fn round3_a_sibling_applet_does_not_run_the_granted_one() {
     // Two granted applets of one file: which one was meant is unknown.
     let r = t.cgi("luci-app-two", &t.p("bin/busybox"), &[]).await;
     assert_eq!(r.status, 403, "{r:?}");
+}
+
+/// R3-B1: a write through a link needs the grant of the file it reaches.
+#[tokio::test]
+async fn round3_file_write_through_a_file_link_needs_the_grant_of_its_target() {
+    let t = Fixture::new(
+        "r3-b1",
+        allow_all,
+        |r| json!({ "luci-app-own": { "write": { "file": { format!("{r}/own/*"): ["write"] } } } }),
+    )
+    .await;
+    t.file("other/firewall", "keep");
+    t.file("own/real", "x");
+    t.link(&t.p("other/firewall"), "own/out");
+    t.link("real", "own/in");
+
+    let r = t.write("luci-app-own", "own/out").await;
+    assert_eq!(r.status, 403, "{r:?}");
+    let reason = r.audit_violation.expect("violation").reason;
+    assert!(reason.ends_with(&t.p("other/firewall")), "{reason}");
+    assert!(t.sent("write").is_empty());
+
+    // A link that stays inside the grant works; rpcd gets the file itself.
+    let r = t.write("luci-app-own", "own/in").await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(t.sent("write")[0]["path"], json!(t.p("own/real")));
+
+    // A removal takes the link away, not its target.
+    let r = t.remove("luci-app-own", "own/out").await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(t.sent("remove")[0]["path"], json!(t.p("own/out")));
+}
+
+/// R3-B1: the session of the operator is asked about the target too.
+#[tokio::test]
+async fn round3_rpcd_is_asked_about_the_target_of_a_file_link() {
+    fn not_other(scope: &str, object: &str, _: &str) -> bool {
+        scope != "file" || !object.contains("/other/")
+    }
+    let t = Fixture::new(
+        "r3-b1-rpcd",
+        not_other,
+        |_| json!({ "luci-app-own": { "write": { "file": { "/*": ["write"] } } } }),
+    )
+    .await;
+    t.file("other/firewall", "keep");
+    t.link(&t.p("other/firewall"), "own/out");
+    let r = t.write("luci-app-own", "own/out").await;
+    assert_eq!(r.status, 403, "{r:?}");
+    assert!(t.sent("write").is_empty());
+}
+
+/// R3-B1: learning mode lets the write pass and reports the missing grant,
+/// the one of the target.
+#[tokio::test]
+async fn round3_learning_mode_reports_the_target_of_a_file_link() {
+    let t = Fixture::in_mode(
+        PolicyMode::Learning,
+        "r3-b1-learn",
+        allow_all,
+        |r| json!({ "luci-app-own": { "write": { "file": { format!("{r}/own/*"): ["write"] } } } }),
+    )
+    .await;
+    t.file("other/file", "x");
+    t.link("../other/file", "own/out");
+    let r = t.write("luci-app-own", "own/out").await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let missing = r.audit_violation.expect("violation").suggested_acl_snippet;
+    assert_eq!(missing, json!({ "file": { t.p("other/file"): ["write"] } }));
+    assert_eq!(t.sent("write")[0]["path"], json!(t.p("other/file")));
+}
+
+/// R3-B3: the request for confirmation names the file that is written or
+/// removed, whatever the caller called it.
+#[tokio::test]
+async fn round3_write_confirmation_names_the_real_file() {
+    let t = Fixture::new(
+        "r3-b3",
+        allow_all,
+        |_| json!({ "luci-app-files": { "write": { "file": { "/*": ["write"] } } } }),
+    )
+    .await;
+    t.link("/etc", "conf");
+    for (method, rel) in [
+        ("write", "conf/luci-rs/x"),
+        ("remove", "conf/luci-rs/x"),
+        ("write", "conf/rc.common"),
+    ] {
+        let params = json!({"path": t.p(rel), "data": "x"});
+        let real = format!("/etc/{}", rel.trim_start_matches("conf/"));
+        // The shell compares the answers to equal requests.
+        for _ in 0..2 {
+            let r = t.rpc("luci-app-files", method, params.clone(), None).await;
+            assert_eq!(r.status, 428, "{r:?}");
+            assert_eq!(r.result, Some(json!({ "path": real })), "{method} {rel}");
+        }
+    }
+    // The plain name of a file is named as well.
+    let r = t
+        .rpc(
+            "luci-app-files",
+            "write",
+            json!({"path": "/etc//rc.common", "data": "x"}),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 428, "{r:?}");
+    assert_eq!(r.result, Some(json!({ "path": "/etc/rc.common" })));
+}
+
+/// R3-B3: an approval covers the file the dialog named and no other.
+#[tokio::test]
+async fn round3_write_confirmation_is_bound_to_the_real_file() {
+    let t = Fixture::new(
+        "r3-b3-bound",
+        allow_all,
+        |_| json!({ "luci-app-files": { "write": { "file": { "/*": ["write"] } } } }),
+    )
+    .await;
+    let params = json!({"path": t.p("accounts"), "data": "x"});
+    t.link("/etc/passwd", "accounts");
+    let first = t.rpc("luci-app-files", "write", params.clone(), None).await;
+    assert_eq!(first.status, 428, "{first:?}");
+    let id = first.confirm_id.unwrap();
+    assert!(approve(&t.eng, &t.cookie, &t.csrf, &id).await);
+    std::fs::remove_file(t.root.join("accounts")).unwrap();
+    t.link("/etc/group", "accounts");
+    let r = t
+        .rpc("luci-app-files", "write", params.clone(), Some(id))
+        .await;
+    assert_eq!(r.status, 403, "{r:?}");
+    assert!(t.sent("write").is_empty());
+
+    // Nothing changed in between: the approved write goes to the named file.
+    let r = t.rpc("luci-app-files", "write", params.clone(), None).await;
+    let id = r.confirm_id.unwrap();
+    assert!(approve(&t.eng, &t.cookie, &t.csrf, &id).await);
+    let r = t.rpc("luci-app-files", "write", params, Some(id)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(t.sent("write")[0]["path"], json!("/etc/group"));
+}
+
+/// R3-B5: a page that may not write a path is not told what is there.
+#[tokio::test]
+async fn round3_ungranted_writes_do_not_reveal_what_exists() {
+    let t = Fixture::new("r3-b5-write", allow_all, |r| {
+        json!({ "luci-app-none": { "read": { "uci": ["none"] } },
+                "luci-app-own": { "write": { "file": { format!("{r}/closed/*"): ["write"] } } } })
+    })
+    .await;
+    t.file("closed/file", "x");
+    t.link("/nowhere/x", "closed/dangling");
+    t.link("loop", "closed/loop");
+    for rel in [
+        "closed/file",
+        "closed/absent",
+        "closed/file/below/x",
+        "closed/dangling",
+        "closed/loop",
+        "closed/loop/below",
+        "absent/deep/x",
+    ] {
+        let r = t.write("luci-app-none", rel).await;
+        assert_eq!(r.status, 403, "write {rel}: {r:?}");
+        let r = t.remove("luci-app-none", rel).await;
+        assert_eq!(r.status, 403, "remove {rel}: {r:?}");
+    }
+    // Who may write there is told that the path cannot be used.
+    for rel in ["closed/file/below/x", "closed/dangling"] {
+        let r = t.write("luci-app-own", rel).await;
+        assert_eq!(r.status, 400, "{rel}: {r:?}");
+    }
 }

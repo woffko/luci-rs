@@ -727,7 +727,7 @@ Status at `a776d13` / status on the fix branch.
 | MED-13 | Fixed | Fixed | Not built for MIPS |
 | LOW-01 | Partial | Partial | R2-B12 |
 | LOW-02 | Fixed | Fixed | |
-| LOW-03 | Partial | Partial | Writes are judged where they land (R2-B1); reads through ubus are still matched by text, as rpcd does |
+| LOW-03 | Partial | Partial | Writes are judged where they land (R2-B1); reads through ubus are still matched by text; rpcd 2026.07.19 and later checks the target against the session, older rpcd does not |
 | LOW-04 | Partial | Partial | R2-B13 fixed; `set_app_mode` has no caller outside a test |
 | LOW-05 | Partial | Partial | `GetServerMode` runs `/etc/init.d/uhttpd running` for every authenticated call |
 | LOW-06 | Partial | Partial | Default `0.0.0.0`, service starts on first install, no seccomp profile |
