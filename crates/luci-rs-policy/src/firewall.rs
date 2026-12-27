@@ -787,6 +787,18 @@ fn app_compat_overlay(app_id: &str, check: &RpcCheck) -> bool {
                 write: false,
             },
         ) => matches!(config.as_str(), "dhcp" | "attendedsysupgrade" | "firewall"),
+        // The upgrade card of luci-app-attendedsysupgrade asks once whether to
+        // look for new firmware and stores the answer in its package's config
+        // (`login_check_for_upgrades`). Without this the question could never
+        // be answered and came back with every visit. The answer is a staged
+        // change: the operator still applies it.
+        (
+            "luci-mod-status-index",
+            RpcCheck::Uci {
+                config,
+                write: true,
+            },
+        ) => config == "attendedsysupgrade",
         _ => false,
     }
 }
@@ -1381,6 +1393,32 @@ mod tests {
         for op in ["exec", "download", "backup"] {
             assert!(!fw.evaluate("luci-app-wol", &cgi(op)).is_allowed(), "{op}");
         }
+    }
+
+    #[test]
+    fn dashboard_may_store_the_answer_of_the_upgrade_question_only() {
+        let fw = CapabilityFirewall::new(
+            AclSet::default(),
+            &MenuIndex::default(),
+            PolicyMode::Enforcing,
+        );
+        let write = |config: &str| RpcCheck::Uci {
+            config: config.into(),
+            write: true,
+        };
+        assert!(fw
+            .evaluate(DASHBOARD_APP_ID, &write("attendedsysupgrade"))
+            .is_allowed());
+        for other in ["firewall", "network", "system", "luci"] {
+            assert!(
+                !fw.evaluate(DASHBOARD_APP_ID, &write(other)).is_allowed(),
+                "{other}"
+            );
+        }
+        // Another app gets nothing from this rule.
+        assert!(!fw
+            .evaluate("luci-app-demo", &write("attendedsysupgrade"))
+            .is_allowed());
     }
 
     #[test]
