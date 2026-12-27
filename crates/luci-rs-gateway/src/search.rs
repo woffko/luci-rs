@@ -37,6 +37,9 @@ pub struct SearchHit {
 struct SearchDoc {
     kind: &'static str,
     target: String,
+    /// The route whose visibility decides about this document. `None`: every
+    /// session may find it.
+    gate: Option<String>,
     app_id: String,
     title: String,
     title_lc: String,
@@ -89,6 +92,7 @@ impl SearchIndex {
                         docs.push(SearchDoc {
                             kind: "route",
                             target: node.route.clone(),
+                            gate: Some(node.route.clone()),
                             app_id: node.app_id.clone(),
                             title: node.title.clone(),
                             title_lc: node.title.to_lowercase(),
@@ -146,7 +150,8 @@ impl SearchIndex {
         let mut results = Vec::new();
 
         for doc in &self.docs {
-            if doc.kind == "route" && route_is_hidden(&doc.target, excluded_routes) {
+            let gate = doc.gate.as_deref();
+            if gate.is_some_and(|route| route_is_hidden(route, excluded_routes)) {
                 continue;
             }
 
@@ -274,6 +279,7 @@ fn route_is_hidden(route: &str, hidden: &HashSet<String>) -> bool {
 fn builtin_shell_docs() -> Vec<SearchDoc> {
     let make = |kind: &'static str,
                 target: &str,
+                gate: Option<&str>,
                 app_id: &str,
                 title: &str,
                 trail: &str,
@@ -282,6 +288,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
         SearchDoc {
             kind,
             target: target.to_owned(),
+            gate: gate.map(str::to_owned),
             app_id: app_id.to_owned(),
             title: title.to_owned(),
             title_lc: title.to_lowercase(),
@@ -301,6 +308,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
         make(
             "route",
             "overview",
+            Some("admin/status/overview"),
             "luci-mod-status-index",
             "Dashboard Overview",
             "Dashboard / Overview",
@@ -321,6 +329,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
         make(
             "action",
             "open:server",
+            Some("admin/services/luci-rs"),
             "luci-rs",
             "Web Server (luci-rs) — Port 443 & ACME TLS",
             "Services / Web Server (luci-rs)",
@@ -343,6 +352,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
         make(
             "action",
             "open:theme",
+            None,
             "luci-rs",
             "Appearance & Color Accent",
             "luci-rs / Appearance & Theme",
@@ -359,6 +369,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
         make(
             "action",
             "open:pending",
+            None,
             "luci-rs",
             "Pending UCI Changes",
             "luci-rs / Pending UCI Changes",
@@ -726,12 +737,33 @@ mod tests {
             let excl = HashSet::from([other.to_owned()]);
             assert_eq!(idx.query("syn-flood", None, &excl, 10).len(), 1, "{other}");
         }
-        // The shell's own entries are no routes and are never hidden by one.
+        // The shell's own entries are no routes: their names mean nothing here.
         let excl = HashSet::from(["open:server".to_owned(), "open".to_owned()]);
         assert!(idx
             .query("port 443", None, &excl, 10)
             .iter()
             .any(|h| h.target == "open:server"));
+
+        // One that opens a page is hidden with that page, or a parent of it.
+        for (query, page, target) in [
+            ("port 443", "admin/services/luci-rs", "open:server"),
+            ("port 443", "admin/services", "open:server"),
+            ("dashboard overview", "admin/status/overview", "overview"),
+        ] {
+            let found = |excl: &HashSet<String>| {
+                idx.query(query, None, excl, 10)
+                    .iter()
+                    .any(|h| h.target == target)
+            };
+            assert!(found(&HashSet::new()), "{target}");
+            assert!(!found(&HashSet::from([page.to_owned()])), "{target}");
+        }
+        // The others belong to every session.
+        for (query, target) in [("tokyo", "open:theme"), ("rollback", "open:pending")] {
+            let excl = HashSet::from(["admin".to_owned()]);
+            let hits = idx.query(query, None, &excl, 10);
+            assert!(hits.iter().any(|h| h.target == target), "{target}");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

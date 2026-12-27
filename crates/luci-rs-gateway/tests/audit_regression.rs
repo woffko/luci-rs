@@ -1274,6 +1274,88 @@ async fn round3_upload_is_aborted_when_its_request_is_dropped() {
     }
 }
 
+/// A broker client whose answer about the menu the test decides.
+#[derive(Debug)]
+struct MenuBroker {
+    via: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
+    menu: Arc<Mutex<Value>>,
+}
+
+impl BrokerClient for MenuBroker {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> luci_rs_gateway::broker_client::BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>
+    {
+        Box::pin(async move {
+            let menu = matches!(req, BrokerRequest::FilterMenuRoutes { .. })
+                .then(|| self.menu.lock().unwrap().clone());
+            let answer = self.via.broker.send(req).await?;
+            Ok(menu.map_or(answer, BrokerResponse::ok))
+        })
+    }
+}
+
+/// Round 3 (G7): what search shows follows the broker's answer for this
+/// session at this moment, also for the entries the shell adds itself.
+#[tokio::test]
+async fn round3_search_follows_the_present_rights_of_the_session() {
+    let env = setup("r3-search");
+    // The access rule of luci-rs itself; its settings page comes with it.
+    fs::write(
+        env.dir.join("acl.d/luci-rs.json"),
+        r#"{ "luci-rs-admin": { "read": { "uci": ["luci-rs"] } } }"#,
+    )
+    .unwrap();
+    let (cookie, _) = login(&env).await;
+    let menu = Arc::new(Mutex::new(Value::Null));
+    let broker = MenuBroker {
+        via: Arc::clone(&env.state),
+        menu: Arc::clone(&menu),
+    };
+    let app = build_router(Arc::new(AppState::new(
+        env.state.config.clone(),
+        broker,
+        None,
+    )));
+    let get = |uri: &'static str| {
+        let req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "router.lan")
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            body_json(resp).await["result"].clone()
+        }
+    };
+    let targets = |result: Value| -> Vec<String> {
+        let hits = result["hits"].as_array().unwrap();
+        hits.iter()
+            .map(|h| h["target"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let demo = "admin/services/demo".to_owned();
+    let server = "open:server".to_owned();
+
+    // A page load while the service of the demo page was off.
+    *menu.lock().unwrap() = json!({ "excluded": ["admin/services/demo"], "denied": [] });
+    get("/api/bootstrap").await;
+    assert!(!targets(get("/api/search?q=demo").await).contains(&demo));
+    // Now it is on: the page is found without another page load.
+    *menu.lock().unwrap() = json!({ "excluded": [], "denied": [] });
+    assert!(targets(get("/api/search?q=demo").await).contains(&demo));
+
+    // The web server settings, for a session that may open them and for one
+    // that may not.
+    assert!(targets(get("/api/search?q=uhttpd").await).contains(&server));
+    *menu.lock().unwrap() = json!({ "excluded": [], "denied": ["admin/services/luci-rs"] });
+    assert!(!targets(get("/api/search?q=uhttpd").await).contains(&server));
+}
+
 /// A body that counts how often it is read and never ends.
 fn counted_body(read: &Arc<AtomicUsize>) -> Body {
     let read = Arc::clone(read);

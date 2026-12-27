@@ -917,8 +917,8 @@ async fn api_bootstrap<B: BrokerClient>(
     }
 
     // The broker evaluates the menu `depends` (fs, uci, acl). `excluded` holds
-    // for every session and also filters the search index; `denied` is what
-    // this session's ACL groups do not cover.
+    // for every session; `denied` is what this session's ACL groups do not
+    // cover.
     let mut hidden_routes = std::collections::HashSet::new();
     if let Ok(resp) = state
         .broker
@@ -1018,12 +1018,10 @@ async fn api_search<B: BrokerClient>(
         return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
     };
     // Evaluate per-session route visibility so restricted accounts never see
-    // ACL-denied admin routes or setting titles in search results.
-    let mut hidden = state
-        .excluded_routes
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    // ACL-denied admin routes or setting titles in search results. Only this
+    // answer counts: `excluded_routes` is as old as the last page load of any
+    // session, and a page that has become available since was not found.
+    let mut hidden = HashSet::new();
     match state
         .broker
         .send(BrokerRequest::FilterMenuRoutes { cookie })
