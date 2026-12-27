@@ -29,6 +29,7 @@ html, body {
 }
 
 body {
+  min-height: 100vh;
   padding: 22px 28px 32px;
 }
 body.modal-overlay-active {
@@ -155,6 +156,10 @@ pre code { padding: 0; background: none; }
   margin: 0 0 18px;
   box-shadow: var(--shadow-sm);
   min-width: 0;
+}
+/* Contain wide read-only tables (e.g. Status -> Firewall nftables) inside their
+ * card without clipping open dropdown popups in form/interactive sections. */
+.cbi-section:not(:has(.cbi-dropdown)):not(:has(.cbi-dynlist)) {
   overflow-x: auto;
 }
 
@@ -283,8 +288,9 @@ textarea,
   color: var(--text-primary);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
-  padding: 7px 12px;
+  padding: 6px 12px;
   font: inherit;
+  line-height: 1.4;
   min-height: 36px;
   max-width: 100%;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
@@ -292,10 +298,29 @@ textarea,
 
 .cbi-value-field input[type="text"],
 .cbi-value-field input[type="password"],
+.cbi-value-field input[type="number"],
 .cbi-value-field input[type="url"],
+.cbi-value-field input[type="email"],
 .cbi-value-field input:not([type]),
 .cbi-value-field select {
   width: 320px;
+}
+
+select[multiple] {
+  height: auto;
+  min-height: 108px;
+  padding: 4px 6px;
+}
+
+/* Optional wrapper used by legacy/third-party LuCI views around <select>. */
+.cbi-select {
+  display: inline-block;
+  width: 320px;
+  max-width: 100%;
+  vertical-align: middle;
+}
+.cbi-select > select {
+  width: 100%;
 }
 
 textarea {
@@ -336,15 +361,29 @@ input[readonly]:not([type="checkbox"]):not([type="radio"]) {
   align-items: center;
   gap: 6px;
   max-width: 100%;
+  vertical-align: middle;
 }
 .control-group > input:not([type="button"]):not([type="submit"]):not([type="reset"]) {
   flex: 1 1 120px;
   width: auto;
   min-width: 0;
 }
+.cbi-value-field .control-group:has(> input.cbi-input-password) {
+  width: 320px;
+}
+.cbi-value-field .control-group:has(> input.cbi-input-password) > input.cbi-input-password {
+  flex: 1 1 auto;
+  width: auto;
+}
 .control-group > .btn,
 .control-group > .cbi-button,
-.control-group > button,
+.control-group > button {
+  flex: 0 0 auto;
+  width: auto;
+  min-height: 36px;
+  border-radius: var(--radius-sm);
+  padding: 6px 12px;
+}
 .control-group > .cbi-dropdown.btn,
 .control-group > .cbi-dropdown.cbi-button {
   flex: 0 0 auto;
@@ -380,15 +419,42 @@ input[readonly]:not([type="checkbox"]):not([type="radio"]) {
 .cbi-value-field > :is(.cbi-button, .btn, button) + :is(input, select) {
   margin-left: 8px;
 }
+/* Wrap inline input + sibling action buttons (e.g. System -> Local Time) with
+ * clean horizontal and vertical spacing instead of touching borders on wrap. */
+.cbi-value-field:has(> input):has(> :is(.btn, .cbi-button, button)),
+.cbi-value-field > div:has(> input):has(> :is(.btn, .cbi-button, button)):not(.control-group) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.cbi-value-field:has(> input):has(> :is(.btn, .cbi-button, button)) > *,
+.cbi-value-field > div:has(> input):has(> :is(.btn, .cbi-button, button)):not(.control-group) > * {
+  margin-left: 0 !important;
+}
+.cbi-value-field:has(> input):has(> :is(.btn, .cbi-button, button)) > .cbi-value-description {
+  flex: 1 0 100%;
+  margin-top: 0;
+}
 
 /* Checkboxes and radio buttons. LuCI renders
- * <div class="cbi-checkbox"><input type="checkbox"><label></label></div>. */
+ * <div class="cbi-checkbox"><input type="checkbox"><label></label></div>
+ * and for UISelect(widget='radio'|'checkbox'):
+ * <span class="cbi-radio"><input><label></label><span>Text</span></span>. */
 .cbi-checkbox,
 .cbi-radio {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   min-height: 36px;
+}
+.cbi-checkbox > label:empty,
+.cbi-radio > label:empty {
+  display: none;
+}
+.cbi-checkbox > span,
+.cbi-radio > span {
+  cursor: pointer;
 }
 input[type="checkbox"],
 input[type="radio"] {
@@ -398,6 +464,34 @@ input[type="radio"] {
   margin: 0;
   vertical-align: middle;
   cursor: pointer;
+}
+
+/* ui.RangeSlider */
+.cbi-range-slider {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  width: min(100%, 360px);
+  min-height: 36px;
+  vertical-align: middle;
+}
+.cbi-range-slider > input[type="range"] {
+  flex: 1 1 180px;
+  min-width: 120px;
+  accent-color: var(--primary-color-high);
+  cursor: pointer;
+}
+.cbi-range-slider-value,
+.cbi-range-slider-calc {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.cbi-range-slider-calc-units {
+  font-size: 12.5px;
+  color: var(--text-secondary);
 }
 
 /* Form rows show a checkbox as a switch. */
@@ -466,92 +560,262 @@ input[type="radio"] {
   opacity: 0.6;
   pointer-events: none;
 }
+
+/* Closed bar and live preview clone (ui.js clones <ul> into ul.preview while open).
+ * Horizontal flex row so multi-select values sit side-by-side instead of stacking. */
 .cbi-dropdown > ul {
   list-style: none;
   margin: 0;
   padding: 0;
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
   overflow: hidden;
 }
+.cbi-dropdown > ul.preview {
+  display: none;
+}
+.cbi-dropdown[open] > ul.preview {
+  display: flex;
+}
+.cbi-dropdown[empty] > ul:not(.dropdown) {
+  flex: 0 0 0;
+  max-width: 0;
+}
+
+/* Items are hidden until ui.js marks closed/preview items with [display="0..N"].
+ * Never show [placeholder] or [selected] without [display], because ui.js inserts
+ * li[placeholder] first in the list and sets [display="0"] on whichever item is active. */
 .cbi-dropdown > ul > li {
   display: none;
   align-items: center;
   gap: 6px;
   padding: 6px 12px;
   min-height: 34px;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.cbi-dropdown > ul > li[display],
-.cbi-dropdown > ul > li[selected],
-.cbi-dropdown > ul > li[placeholder] {
+.cbi-dropdown > ul:not(.dropdown) > li[display] {
   display: flex;
+  flex: 1 1 auto;
 }
-.cbi-dropdown[multiple] > ul > li[selected]:not([display]) { display: none; }
-.cbi-dropdown > ul > li[selected] ~ li[placeholder],
-.cbi-dropdown > ul > li[display] ~ li[placeholder] { display: none; }
-.cbi-dropdown > ul > li[placeholder] { color: var(--text-muted); }
+.cbi-dropdown > ul:not(.dropdown) > li[display]:has(> .zonebadge) {
+  padding: 4px 8px;
+}
+.cbi-dropdown > ul > li[placeholder] {
+  color: var(--text-muted);
+}
+
+/* Multi-select closed/preview items render as compact inline chips on one row. */
+.cbi-dropdown[multiple] > ul:not(.dropdown) {
+  gap: 5px;
+  padding: 4px 4px 4px 7px;
+}
+.cbi-dropdown[multiple][empty] > ul:not(.dropdown) {
+  padding: 0;
+}
+.cbi-dropdown[multiple] > ul:not(.dropdown) > li[display] {
+  flex: 0 1 auto;
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+.cbi-dropdown[multiple] > ul:not(.dropdown) > li[display] > label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: none;
+}
+
+/* Multi-select checkboxes live inside <li><form><input type="checkbox"></form>.
+ * Keep <form> hidden when closed (ui.js only syncs checked state on open) and keep
+ * pointer-events: none even when open so clicks target <li> and ui.js toggleItem()
+ * runs cleanly without triggering CSP-blocked inline onclick handlers. */
+.cbi-dropdown > ul > li > form {
+  display: none;
+  pointer-events: none;
+  margin: 0;
+  padding: 0;
+  align-items: center;
+  flex-shrink: 0;
+}
+.cbi-dropdown > ul > li > form > input[type="checkbox"] {
+  pointer-events: none;
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
 .cbi-dropdown > ul > li .hide-close { display: none; }
 .cbi-dropdown > ul > li img { width: 16px; height: 16px; flex-shrink: 0; }
-.cbi-dropdown > ul > li > input.create-item-input {
+.cbi-dropdown > ul > li input.create-item-input {
   width: 100%;
-  min-width: 0;
+  min-width: 140px;
   min-height: 30px;
-  padding: 4px 9px;
+  padding: 4px 10px;
+  flex: 1 1 auto;
+  pointer-events: auto;
 }
+
+/* Caret (.open) and multi-select overflow / empty-placeholder indicator (.more). */
 .cbi-dropdown > .open,
 .cbi-dropdown > .more {
-  padding: 0 11px 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--text-muted);
   font-size: 12px;
   flex-shrink: 0;
 }
-.cbi-dropdown > .more { display: none; }
-.cbi-dropdown[more] > .more { display: block; }
-.cbi-dropdown[empty] > .more { display: none; }
+.cbi-dropdown > .open {
+  padding: 0 11px 0 6px;
+}
+.cbi-dropdown > .more {
+  display: none;
+  padding: 0 4px;
+}
+.cbi-dropdown[multiple][more] > .more {
+  display: inline-flex;
+}
+.cbi-dropdown[multiple][empty] > .more {
+  display: flex;
+  flex: 1 1 auto;
+  justify-content: flex-start;
+  padding: 6px 12px;
+  min-height: 34px;
+  font-size: inherit;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
+/* Open popup menu. Do NOT hardcode top here: ui.js sets inline top OR bottom
+ * depending on viewport/modal space. Keep max-height transition so ui.js's
+ * transitionend listener focuses the active item after opening. */
 .cbi-dropdown[open] > ul.dropdown {
   position: absolute;
-  top: calc(100% + 5px);
+  display: block;
   left: -1px;
   min-width: calc(100% + 2px);
+  max-width: min(560px, 90vw);
+  width: max-content;
   max-height: 280px;
   overflow-y: auto;
+  margin: 3px 0;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
-  z-index: 600;
+  z-index: 1100;
   padding: 5px;
+  transition: max-height 0.125s ease-in;
+}
+.cbi-page-actions .cbi-dropdown[open] > ul.dropdown,
+.right .cbi-dropdown[open] > ul.dropdown,
+.td.cbi-section-actions .cbi-dropdown[open] > ul.dropdown {
+  left: auto;
+  right: -1px;
 }
 .cbi-dropdown[open] > ul.dropdown > li {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
   border-radius: var(--radius-xs);
   padding: 7px 11px;
+  min-height: 34px;
   white-space: normal;
   overflow: visible;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.cbi-dropdown[open] > ul.dropdown > li[placeholder] {
+  display: none;
+}
+.cbi-dropdown[optional][open] > ul.dropdown > li[placeholder] {
+  display: flex;
+  color: var(--text-muted);
+}
+.cbi-dropdown[multiple][open] > ul.dropdown > li > form {
+  display: flex;
+}
+.cbi-dropdown[multiple][open] > ul.dropdown > li > label {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.cbi-dropdown[open] > ul.dropdown > li[data-value="-"] {
+  cursor: default;
+  padding: 5px 7px;
+  opacity: 1;
+}
+.cbi-dropdown[open] > ul.dropdown > li[data-value="-"]:hover,
+.cbi-dropdown[open] > ul.dropdown > li[data-value="-"].focus {
+  background: transparent;
+}
+.cbi-dropdown[open] > ul.dropdown > li[unselectable]:not([data-value="-"]) {
+  opacity: 0.55;
+  cursor: default;
 }
 .cbi-dropdown[open] > ul.dropdown > li .hide-close {
-  display: block;
-  flex-basis: 100%;
-  font-size: 12px;
+  display: initial;
+  color: inherit;
+}
+.cbi-dropdown[open] > ul.dropdown > li .hide-close small {
   color: var(--text-muted);
 }
 .cbi-dropdown[open] > ul.dropdown > li .hide-open { display: none; }
 .cbi-dropdown[open] > ul.dropdown > li:hover,
-.cbi-dropdown[open] > ul.dropdown > li[focus] {
+.cbi-dropdown[open] > ul.dropdown > li.focus {
   background: var(--accent-soft);
 }
 .cbi-dropdown[open] > ul.dropdown > li[selected] {
   background: var(--primary-color-high);
   color: var(--on-primary-color);
 }
-.cbi-dropdown[open] > ul.dropdown > li[selected] .hide-close {
+.cbi-dropdown[open] > ul.dropdown > li[selected]:hover,
+.cbi-dropdown[open] > ul.dropdown > li[selected].focus {
+  background: var(--primary-color-medium);
   color: var(--on-primary-color);
-  opacity: 0.85;
+}
+.cbi-dropdown[open] > ul.dropdown > li[selected] .hide-close,
+.cbi-dropdown[open] > ul.dropdown > li[selected] .hide-close small {
+  color: var(--on-primary-color);
+  opacity: 0.88;
+}
+/* Multi-select selected rows use a soft accent fill so accent-colored checkboxes
+ * remain high-contrast and crisp even when multiple items are checked. */
+.cbi-dropdown[multiple][open] > ul.dropdown > li[selected] {
+  background: var(--accent-soft-strong);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.cbi-dropdown[multiple][open] > ul.dropdown > li[selected]:hover,
+.cbi-dropdown[multiple][open] > ul.dropdown > li[selected].focus {
+  background: color-mix(in srgb, var(--primary-color-high) 24%, transparent);
+  color: var(--text-primary);
+}
+.cbi-dropdown[multiple][open] > ul.dropdown > li[selected] .hide-close,
+.cbi-dropdown[multiple][open] > ul.dropdown > li[selected] .hide-close small {
+  color: var(--text-secondary);
+  opacity: 1;
 }
 .cbi-dropdown[open] > ul.dropdown > li[selected] .zonebadge,
 .cbi-dropdown[open] > ul.dropdown > li[selected] .ifacebadge {
@@ -567,28 +831,25 @@ input[type="radio"] {
   padding: 0;
   border-radius: var(--radius-pill);
 }
-.cbi-dropdown.btn > ul > li,
-.cbi-dropdown.cbi-button > ul > li {
+.cbi-dropdown.btn > ul:not(.dropdown) > li,
+.cbi-dropdown.cbi-button > ul:not(.dropdown) > li {
   min-height: 32px;
-  padding: 5px 6px 5px 15px;
+  padding: 5px 8px 5px 15px;
   font-size: 13px;
   line-height: 1.4;
+}
+.cbi-dropdown.btn > .open,
+.cbi-dropdown.cbi-button > .open {
+  align-self: stretch;
+  padding: 0 12px 0 9px;
+  border-left: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  color: inherit;
 }
 .cbi-dropdown.btn[open] > ul.dropdown,
 .cbi-dropdown.cbi-button[open] > ul.dropdown {
   color: var(--text-primary);
   font-weight: 500;
 }
-.cbi-dropdown.cbi-button-apply > .open,
-.cbi-dropdown.cbi-button-action > .open,
-.cbi-dropdown.cbi-button-save > .open,
-.cbi-dropdown.cbi-button-positive > .open,
-.cbi-dropdown.cbi-button-edit > .open,
-.cbi-dropdown.btn.primary > .open,
-.cbi-dropdown.btn.important > .open,
-.cbi-dropdown.cbi-button.important > .open,
-.cbi-dropdown.cbi-button-negative.important > .open,
-.cbi-dropdown.cbi-button-remove.important > .open { color: inherit; }
 
 /* ui.DynamicList */
 .cbi-dynlist {
@@ -603,41 +864,68 @@ input[type="radio"] {
   position: relative;
   display: flex;
   align-items: center;
-  min-height: 34px;
-  padding: 5px 36px 5px 12px;
+  min-height: 36px;
+  padding: 5px 38px 5px 12px;
   background: var(--bg-input);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   overflow-wrap: anywhere;
-  cursor: pointer;
+  cursor: move;
 }
+.cbi-dynlist > .item > span {
+  pointer-events: none;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+/* ui.js detects clicks on the delete button via:
+ * (rect.right - ev.clientX) <= parseFloat(getComputedStyle(item, '::after').width).
+ * Anchor ::after flush to right: 0 so its entire visual area matches the hit zone. */
 .cbi-dynlist > .item::after {
   content: "\00d7";
   position: absolute;
-  top: 50%;
-  right: 8px;
-  width: 20px;
-  height: 20px;
-  margin-top: -10px;
-  border-radius: 50%;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 32px;
+  border-left: 1px solid var(--border-subtle);
+  border-radius: 0 calc(var(--radius-sm) - 1px) calc(var(--radius-sm) - 1px) 0;
   display: grid;
   place-items: center;
+  font-size: 16px;
   font-weight: 700;
   color: var(--danger-color);
   background: var(--danger-soft);
+  cursor: pointer;
+  transition: background 0.14s;
 }
-.cbi-dynlist > .item.drag-over-above { box-shadow: 0 -3px 0 var(--primary-color-high); }
-.cbi-dynlist > .item.drag-over-below { box-shadow: 0 3px 0 var(--primary-color-high); }
+.cbi-dynlist > .item:hover::after {
+  background: color-mix(in srgb, var(--danger-color) 20%, transparent);
+}
+.cbi-dynlist > .item.dragging { opacity: 0.5; }
+.cbi-dynlist > .item.drag-over,
+.cbi-dynlist > .add-item.drag-over {
+  box-shadow: 0 -3px 0 var(--primary-color-high);
+}
 .cbi-dynlist > .add-item {
   display: flex;
+  flex-wrap: nowrap;
   gap: 6px;
   align-items: center;
+  width: 100%;
 }
 .cbi-dynlist > .add-item > input,
 .cbi-dynlist > .add-item > .cbi-dropdown {
-  flex: 1;
+  flex: 1 1 auto;
   width: auto;
   min-width: 0;
+}
+.cbi-dynlist > .add-item > .cbi-button-add {
+  flex: 0 0 auto;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  font-size: 16px;
 }
 
 /* ui.FileUpload */
@@ -832,7 +1120,7 @@ input[type="radio"] {
   padding: 5px 9px;
 }
 .td .cbi-dropdown:not(.btn):not(.cbi-button) { min-height: 32px; }
-.td .cbi-dropdown:not(.btn):not(.cbi-button) > ul > li { min-height: 30px; padding: 4px 9px; }
+.td .cbi-dropdown:not(.btn):not(.cbi-button) > ul:not(.dropdown) > li { min-height: 30px; padding: 4px 9px; }
 .td .cbi-dropdown.btn,
 .td .cbi-dropdown.cbi-button {
   width: auto;
@@ -840,10 +1128,10 @@ input[type="radio"] {
   min-height: 30px;
   padding: 0;
 }
-.td .cbi-dropdown.btn > ul > li,
-.td .cbi-dropdown.cbi-button > ul > li {
+.td .cbi-dropdown.btn > ul:not(.dropdown) > li,
+.td .cbi-dropdown.cbi-button > ul:not(.dropdown) > li {
   min-height: 28px;
-  padding: 4px 4px 4px 12px;
+  padding: 4px 6px 4px 12px;
   font-size: 12.5px;
   line-height: 1.4;
 }
@@ -1208,7 +1496,7 @@ select + :is(.btn, .cbi-button),
   font-weight: 400;
   line-height: 1.5;
   text-align: left;
-  white-space: pre;
+  white-space: pre-wrap;
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.2s ease-in;
@@ -1223,8 +1511,15 @@ select + :is(.btn, .cbi-button),
 [data-tooltip] {
   cursor: help;
 }
-.cbi-tooltip.error { border-color: var(--danger-color); }
-.cbi-tooltip.warning { border-color: var(--warn-color); }
+.cbi-tooltip.error {
+  border-color: var(--danger-color);
+  background: color-mix(in srgb, var(--danger-color) 12%, var(--bg-elevated));
+  color: var(--danger-color);
+}
+.cbi-tooltip.warning {
+  border-color: var(--warn-color);
+  background: color-mix(in srgb, var(--warn-color) 12%, var(--bg-elevated));
+}
 
 /* ui.showModal(): #modal_overlay holds one .modal. */
 #modal_overlay {
@@ -1450,8 +1745,12 @@ svg { max-width: 100%; }
   .cbi-value-title { padding-top: 0; }
   .cbi-value-field input[type="text"],
   .cbi-value-field input[type="password"],
+  .cbi-value-field input[type="number"],
+  .cbi-value-field input[type="url"],
+  .cbi-value-field input[type="email"],
   .cbi-value-field input:not([type]),
   .cbi-value-field select,
+  .cbi-select,
   .cbi-dropdown,
   .cbi-dynlist { width: 100%; }
 

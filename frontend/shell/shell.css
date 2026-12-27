@@ -1014,12 +1014,21 @@ a.btn-primary { text-decoration: none; }
 .lrs-field input,
 .lrs-field select,
 .lrs-field textarea {
-  padding: 8px 12px;
+  min-height: 38px;
+  padding: 7px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--bg-input);
   color: var(--text-primary);
   font: inherit;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.lrs-field input:focus,
+.lrs-field select:focus,
+.lrs-field textarea:focus {
+  outline: none;
+  border-color: var(--primary-color-high);
+  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .lrs-field textarea {
   min-height: 70px;

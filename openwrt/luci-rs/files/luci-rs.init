@@ -53,6 +53,14 @@ collect_cert_name() {
 ensure_certificate() {
 	local cert="$1" key="$2" host addr name px5g=/usr/sbin/px5g openssl=/usr/bin/openssl gen=""
 	if [ -s "$cert" ] && [ -s "$key" ]; then
+		case "$key" in
+			/etc/luci-rs/*)
+				if [ ! -L "$key" ]; then
+					chown root:luci-rs "$key" 2>/dev/null || true
+					chmod 0640 "$key" 2>/dev/null || true
+				fi
+				;;
+		esac
 		return 0
 	fi
 	if [ -e "$cert" ] || [ -e "$key" ]; then
