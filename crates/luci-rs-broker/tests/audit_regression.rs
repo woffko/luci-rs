@@ -998,6 +998,121 @@ async fn round2_high01_intermediate_dir_symlink_blocked_on_upload_and_download()
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Round 2: a caller without a grant gets the same refusal for a path that
+/// exists and for one that does not, from every handler that resolves a path.
+/// Only a caller the policy lets through learns "not found".
+#[tokio::test]
+async fn round2_ungranted_paths_do_not_reveal_whether_they_exist() {
+    let root = std::env::temp_dir().join(format!(
+        "luci-rs-audit-regression-{}-r2-oracle",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let open_dir = root.join("open");
+    let closed_dir = root.join("closed");
+    std::fs::create_dir_all(&open_dir).unwrap();
+    std::fs::create_dir_all(&closed_dir).unwrap();
+    std::fs::write(closed_dir.join("there"), b"x").unwrap();
+    let glob = format!("{}/*", open_dir.display());
+    let acl_json = json!({
+        "luci-app-narrow": {
+            "read": { "file": { &glob: ["read", "exec"] }, "cgi-io": ["download", "exec"] },
+            "write": { "file": { &glob: ["write"] }, "cgi-io": ["upload"] }
+        }
+    })
+    .to_string();
+    let mut acls = AclSet::default();
+    acls.merge_file(AclSet::parse_str("luci-app-narrow", &acl_json).unwrap());
+    let eng = BrokerEngine::new(
+        FakeUbus {
+            access: allow_all,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            command_template: "true",
+            luci_rs_main: "{}",
+        },
+        CapabilityFirewall::new(acls, &MenuIndex::default(), PolicyMode::Enforcing),
+        root.join("staging"),
+        None,
+    );
+    let (cookie, csrf) = login(&eng).await;
+    let app = "luci-app-narrow".to_string();
+
+    // (path, expected status for download / chunk / exec / upload)
+    let there = closed_dir.join("there").display().to_string();
+    let absent = closed_dir.join("absent").display().to_string();
+    let absent_dir = root.join("nowhere/deep/x").display().to_string();
+    for path in [&there, &absent, &absent_dir] {
+        let dl = eng
+            .handle(BrokerRequest::AuthorizeDownload {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: app.clone(),
+                path: path.clone(),
+            })
+            .await;
+        assert_eq!(dl.status, 403, "download {path}: {dl:?}");
+        let chunk = eng
+            .handle(BrokerRequest::ReadDownloadChunk {
+                cookie: cookie.clone(),
+                app_id: app.clone(),
+                path: path.clone(),
+                expected_dev: 0,
+                expected_ino: 0,
+                offset: 0,
+                max_len: 16,
+            })
+            .await;
+        assert_eq!(chunk.status, 403, "chunk {path}: {chunk:?}");
+        let exec = eng
+            .handle(BrokerRequest::CgiExec {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: app.clone(),
+                command: path.clone(),
+                args: vec![],
+                timeout_secs: Some(1),
+            })
+            .await;
+        assert_eq!(exec.status, 403, "exec {path}: {exec:?}");
+        let up = eng
+            .handle(BrokerRequest::UploadBegin {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: app.clone(),
+                dest_path: path.clone(),
+                mode: None,
+                confirm_id: None,
+            })
+            .await;
+        assert_eq!(up.status, 403, "upload {path}: {up:?}");
+        assert_eq!(dl.error, chunk.error, "{path}");
+    }
+
+    // With a grant the caller is told that the file is not there.
+    let missing = open_dir.join("absent").display().to_string();
+    let dl = eng
+        .handle(BrokerRequest::AuthorizeDownload {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            app_id: app.clone(),
+            path: missing.clone(),
+        })
+        .await;
+    assert_eq!(dl.status, 404, "{dl:?}");
+    let exec = eng
+        .handle(BrokerRequest::CgiExec {
+            cookie,
+            csrf,
+            app_id: app,
+            command: missing,
+            args: vec![],
+            timeout_secs: Some(1),
+        })
+        .await;
+    assert_eq!(exec.status, 404, "{exec:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Round 2 HIGH-03 & live nftables bug: CgiExec rejects spaces in `command`
 /// and returns HTTP 404 (not 500) when an optional binary does not exist.
 #[tokio::test]

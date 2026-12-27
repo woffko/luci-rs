@@ -623,6 +623,7 @@ const CONFIRM_FILES: &[&str] = &[
     "/etc/odhcp6c.user",
     "/etc/sysctl.conf",
     "/etc/group",
+    "/etc/firewall.user",
     // Kernel settings that name a program the kernel runs as root.
     "/proc/sys/kernel/core_pattern",
     "/proc/sys/kernel/modprobe",

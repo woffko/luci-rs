@@ -1339,7 +1339,6 @@
 
     const r = res.json.result || {};
     const finalPort = Number(r.https_port || targetPort);
-    const delayMs = Number(r.redirect_delay_ms || 2200);
     const targetUrl = buildTargetOriginUrl(finalPort);
     const healthUrl = `${targetUrl.split("#")[0]}api/health`;
 
@@ -1353,25 +1352,79 @@
     link.textContent = `Open ${targetUrl} now`;
     $("redirect-backdrop").classList.remove("hidden");
 
-    let navigated = false;
+    // The broker answers before it moves the server, so the outcome is read
+    // from the two addresses. The new one says when luci-rs has arrived in
+    // the new mode (uhttpd, which may still hold that port, does not answer
+    // like luci-rs). This one comes back in the old mode when the switch was
+    // undone. A browser that does not yet accept the certificate on the new
+    // port cannot ask there; it goes over once this address has been silent
+    // for longer than an undone switch takes.
+    const wantCoexist = !replaceLuci;
+    const sameOrigin = new URL(targetUrl).origin === window.location.origin;
+    const startedAt = Date.now();
+    let wasDown = false;
+    let downSince = 0;
+    let finished = false;
     const go = () => {
-      if (navigated) return;
-      navigated = true;
+      if (finished) return;
+      finished = true;
       window.location.replace(targetUrl);
     };
-    const fallbackTimer = setTimeout(go, delayMs);
-    setTimeout(async () => {
-      while (!navigated) {
-        try {
-          await fetch(healthUrl, { mode: "no-cors", cache: "no-store" });
-          clearTimeout(fallbackTimer);
-          go();
-          return;
-        } catch (_) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
-        }
+    const undone = () => {
+      if (finished) return;
+      finished = true;
+      $("redirect-backdrop").classList.add("hidden");
+      if (errBox) {
+        errBox.textContent =
+          "The switch did not take effect: luci-rs still answers on this address in the previous mode. " +
+          "The system log (luci-rs-broker) names the reason.";
+        errBox.classList.remove("hidden");
       }
-    }, 1000);
+      refreshServerMode();
+    };
+    link.addEventListener("click", () => {
+      finished = true;
+    });
+    while (!finished) {
+      await new Promise((resolve) => setTimeout(resolve, SWITCH_POLL_MS));
+      const [here, there] = await Promise.all([
+        probeHealth("/api/health"),
+        sameOrigin ? null : probeHealth(healthUrl),
+      ]);
+      if (finished) return;
+      const now = Date.now();
+      if (there && there.coexist === wantCoexist) return go();
+      if (here) {
+        if (wasDown) return here.coexist === wantCoexist ? go() : undone();
+        if (now - startedAt > SWITCH_UNDONE_MS) return undone();
+      } else {
+        if (!wasDown || !downSince) downSince = now;
+        wasDown = true;
+        if (now - downSince > SWITCH_UNDONE_MS) return go();
+      }
+    }
+  }
+
+  const SWITCH_POLL_MS = 400;
+  // Longer than the broker waits for the moved server before it undoes the
+  // switch (about 12 s in all).
+  const SWITCH_UNDONE_MS = 14000;
+
+  // `/api/health` of luci-rs at `url`, or null: no answer, not luci-rs, or
+  // the broker behind it is away.
+  async function probeHealth(url) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 1500);
+    try {
+      const r = await fetch(url, { cache: "no-store", credentials: "omit", signal: ctl.signal });
+      if (!r.ok) return null;
+      const j = await r.json();
+      return j && typeof j.coexist === "boolean" ? j : null;
+    } catch (_) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // Native Module: Services -> Web Server (luci-rs)

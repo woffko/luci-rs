@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio_rustls::TlsAcceptor;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Error)]
 pub enum TlsError {
@@ -61,8 +61,30 @@ pub struct TlsManager {
 }
 
 impl TlsManager {
+    /// Loads the pair on disk, or makes a temporary certificate when there
+    /// is none.
+    ///
+    /// A pair that is there but cannot be used (cut short, a key that belongs
+    /// to another certificate, a format rustls does not read) also gets a
+    /// temporary certificate, with an error in the log. Refusing to start
+    /// would take away the interface in which the operator can put a good
+    /// pair back; with the classic interface switched off it would leave
+    /// none. The pair on disk is loaded at the next reload once it is good.
     pub fn load_or_generate(cert_path: &Path, key_path: &Path) -> Result<Self, TlsError> {
-        let state = build_tls_state(cert_path, key_path)?;
+        let state = match build_tls_state(cert_path, key_path) {
+            Ok(state) => state,
+            Err(e @ TlsError::CertGen(_)) => return Err(e),
+            Err(e) => {
+                error!(
+                    cert = %cert_path.display(),
+                    key = %key_path.display(),
+                    "the TLS certificate and key on disk cannot be used ({e}); \
+                     serving a temporary self-signed certificate until they are replaced"
+                );
+                let (certs, key) = generate_ephemeral_self_signed()?;
+                tls_state_from_pair(certs, key, true)?
+            }
+        };
         Ok(Self {
             inner: Arc::new(RwLock::new(state)),
             cert_path: cert_path.to_path_buf(),
@@ -544,6 +566,59 @@ mod tests {
         let renewed = mgr.reload().expect("renewed pair");
         assert_ne!(renewed.sha256_fingerprint, made.sha256_fingerprint);
         assert!(!renewed.self_signed);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A start with an unusable pair on disk serves a temporary certificate
+    /// instead of failing, and takes the pair once it is good.
+    #[cfg(feature = "tls-ring")]
+    #[test]
+    fn start_with_an_unusable_pair_serves_a_temporary_certificate() {
+        let dir = std::env::temp_dir().join(format!("luci-rs-tls-badstart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("other")).expect("dir");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let made = generate_persistent(&cert, &key, &["router.lan".to_owned()]).expect("generate");
+        let key_pem = std::fs::read(&key).expect("key");
+        generate_persistent(
+            &dir.join("other/cert.pem"),
+            &dir.join("other/key.pem"),
+            &["router.lan".to_owned()],
+        )
+        .expect("second pair");
+
+        // A key that belongs to another certificate.
+        std::fs::copy(dir.join("other/key.pem"), &key).expect("foreign key");
+        let mgr = TlsManager::load_or_generate(&cert, &key).expect("starts anyway");
+        let temporary = mgr.meta();
+        assert!(temporary.self_signed);
+        assert_ne!(temporary.sha256_fingerprint, made.sha256_fingerprint);
+        // Still unusable: the temporary certificate stays.
+        assert!(mgr.reload().is_err());
+        assert_eq!(mgr.meta().sha256_fingerprint, temporary.sha256_fingerprint);
+        // Repaired: the pair on disk is served.
+        std::fs::write(&key, &key_pem).expect("own key");
+        let loaded = mgr.reload().expect("good pair");
+        assert_eq!(loaded.sha256_fingerprint, made.sha256_fingerprint);
+        assert!(!loaded.self_signed);
+
+        // A file cut short, and an empty one.
+        std::fs::write(&cert, b"-----BEGIN CERTIFICATE-----\nMIIB").expect("cut");
+        assert!(
+            TlsManager::load_or_generate(&cert, &key)
+                .expect("cut")
+                .meta()
+                .self_signed
+        );
+        std::fs::write(&key, b"").expect("empty");
+        assert!(
+            TlsManager::load_or_generate(&cert, &key)
+                .expect("empty")
+                .meta()
+                .self_signed
+        );
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }

@@ -45,9 +45,15 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, Semaphore};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const MAX_INFLIGHT_CONNS: usize = 32;
+/// Commands the broker runs itself at one time (`CgiExec`, configured
+/// commands). Each holds one of the [`MAX_INFLIGHT_CONNS`] places for up to
+/// two minutes; without a bound of their own, one operator's commands could
+/// take every place and keep others from logging in.
+const MAX_RUNNING_COMMANDS: usize = 8;
+const TOO_MANY_COMMANDS: &str = "too many commands are running; try again when one has finished";
 /// Time rpcd waits for `uci confirm` before it restores the configuration
 /// (the default of LuCI's `luci.apply.rollback`).
 const UCI_ROLLBACK_SECS: u64 = 90;
@@ -380,6 +386,7 @@ pub struct BrokerEngine<T: UbusTransport> {
     cutover_host: Arc<dyn CutoverHost>,
     cutover_timings: CutoverTimings,
     gateway_gid: Option<u32>,
+    command_slots: Semaphore,
 }
 
 impl<T: UbusTransport> BrokerEngine<T> {
@@ -402,6 +409,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             cutover_host: Arc::new(InertHost),
             cutover_timings: CutoverTimings::default(),
             gateway_gid: None,
+            command_slots: Semaphore::new(MAX_RUNNING_COMMANDS),
         }
     }
 
@@ -2546,38 +2554,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
             full_cmd.push_str(a);
         }
 
-        // Resolve intermediate parent-directory symlinks (HIGH-01) so a symlink
-        // directory beneath an allowed prefix cannot traverse to another binary.
-        let cmd_for_resolve = command.to_owned();
-        let parent_res =
-            tokio::task::spawn_blocking(move || resolve_parent_realpath(&cmd_for_resolve)).await;
-        let (resolved_cmd, has_untrusted_symlink) = match parent_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
-                return BrokerResponse::err(404, "command not found");
-            }
-            Ok(Err(e)) => return BrokerResponse::err(400, e.to_string()),
-            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
-        };
-        let mut resolved_full_cmd = resolved_cmd.clone();
-        for a in args {
-            resolved_full_cmd.push(' ');
-            resolved_full_cmd.push_str(a);
-        }
-
-        let mut checks = vec![
+        // The name as the caller wrote it is authorised first. Only a caller
+        // who may run it learns from the answer whether the program exists.
+        let checks = [
             RpcCheck::CgiIo { op: "exec".into() },
             RpcCheck::File {
                 path: full_cmd.clone(),
                 perm: FilePerm::Exec,
             },
         ];
-        if has_untrusted_symlink {
-            checks.push(RpcCheck::File {
-                path: resolved_full_cmd.clone(),
-                perm: FilePerm::Exec,
-            });
-        }
         let mut audit = None;
         {
             let fw = self.firewall.read().await;
@@ -2601,7 +2586,39 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(false) => return BrokerResponse::err(403, "rpcd denied command execution"),
             Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
         }
+
+        // Resolve intermediate parent-directory symlinks (HIGH-01) so a symlink
+        // directory beneath an allowed prefix cannot traverse to another binary.
+        let cmd_for_resolve = command.to_owned();
+        let parent_res =
+            tokio::task::spawn_blocking(move || resolve_parent_realpath(&cmd_for_resolve)).await;
+        let (resolved_cmd, has_untrusted_symlink) = match parent_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
+                return BrokerResponse::err(404, "command not found");
+            }
+            Ok(Err(e)) => return BrokerResponse::err(400, e.to_string()),
+            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
+        };
+        let mut resolved_full_cmd = resolved_cmd.clone();
+        for a in args {
+            resolved_full_cmd.push(' ');
+            resolved_full_cmd.push_str(a);
+        }
         if has_untrusted_symlink {
+            let resolved_check = RpcCheck::File {
+                path: resolved_full_cmd.clone(),
+                perm: FilePerm::Exec,
+            };
+            match self.firewall.read().await.evaluate(app_id, &resolved_check) {
+                Decision::Allow => {}
+                Decision::AllowWithAudit(v) => {
+                    if audit.is_none() {
+                        audit = Some(v);
+                    }
+                }
+                Decision::Deny(v) => return BrokerResponse::denied_policy(v),
+            }
             match rpcd_access(
                 &self.ubus,
                 &sess.rpcd_sid,
@@ -2619,6 +2636,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
         let timeout =
             Duration::from_secs(timeout_secs.unwrap_or(30).clamp(1, MAX_EXEC_TIMEOUT_SECS));
+        let Ok(_slot) = self.command_slots.try_acquire() else {
+            return BrokerResponse::err(503, TOO_MANY_COMMANDS);
+        };
         match run_bounded_command(&resolved_cmd, args, timeout, DEFAULT_MAX_EXEC_OUTPUT).await {
             Ok(out) => {
                 let is_utf8 = std::str::from_utf8(&out.stdout).is_ok();
@@ -2735,20 +2755,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let Some(canonical) = canonical_clean_path(raw_path) else {
             return BrokerResponse::err(400, "invalid download path");
         };
-        let can_for_res = canonical.clone();
-        let (resolved, has_untrusted_symlink) = match tokio::task::spawn_blocking(move || {
-            resolve_parent_realpath(&can_for_res)
-        })
-        .await
-        {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
-                return BrokerResponse::err(404, "file not found");
-            }
-            Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
-            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
-        };
-        let mut checks = vec![
+        // The path as the caller wrote it is authorised first. Only a caller
+        // who may read it learns from the answer whether the file exists.
+        let checks = [
             RpcCheck::CgiIo {
                 op: "download".into(),
             },
@@ -2757,12 +2766,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 perm: FilePerm::Read,
             },
         ];
-        if has_untrusted_symlink {
-            checks.push(RpcCheck::File {
-                path: resolved.clone(),
-                perm: FilePerm::Read,
-            });
-        }
         {
             let fw = self.firewall.read().await;
             for check in &checks {
@@ -2783,7 +2786,28 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
             }
         }
+        let can_for_res = canonical.clone();
+        let (resolved, has_untrusted_symlink) = match tokio::task::spawn_blocking(move || {
+            resolve_parent_realpath(&can_for_res)
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
+                return BrokerResponse::err(404, "file not found");
+            }
+            Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
+            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
+        };
         if has_untrusted_symlink {
+            let resolved_check = RpcCheck::File {
+                path: resolved.clone(),
+                perm: FilePerm::Read,
+            };
+            if let Decision::Deny(v) = self.firewall.read().await.evaluate(app_id, &resolved_check)
+            {
+                return BrokerResponse::denied_policy(v);
+            }
             match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &resolved, "read").await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -2837,6 +2861,30 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let Some(canonical) = canonical_clean_path(raw_path) else {
             return BrokerResponse::err(400, "invalid download path");
         };
+        // Re-verify policy and rpcd access on every chunk (defense in depth),
+        // the caller's spelling first and before the path is looked at.
+        {
+            let fw = self.firewall.read().await;
+            let checks = [
+                RpcCheck::CgiIo {
+                    op: "download".into(),
+                },
+                RpcCheck::File {
+                    path: canonical.clone(),
+                    perm: FilePerm::Read,
+                },
+            ];
+            for check in &checks {
+                if let Decision::Deny(v) = fw.evaluate(app_id, check) {
+                    return BrokerResponse::denied_policy(v);
+                }
+            }
+        }
+        match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &canonical, "read").await {
+            Ok(true) => {}
+            Ok(false) => return BrokerResponse::err(403, "rpcd denied file read"),
+            Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+        }
         let can_for_res = canonical.clone();
         let (resolved, has_untrusted_symlink) = match tokio::task::spawn_blocking(move || {
             resolve_parent_realpath(&can_for_res)
@@ -2850,36 +2898,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
             Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
         };
-        // Re-verify policy and rpcd access on every chunk (defense in depth).
-        {
-            let fw = self.firewall.read().await;
-            let mut checks = vec![
-                RpcCheck::CgiIo {
-                    op: "download".into(),
-                },
-                RpcCheck::File {
-                    path: canonical.clone(),
-                    perm: FilePerm::Read,
-                },
-            ];
-            if has_untrusted_symlink {
-                checks.push(RpcCheck::File {
-                    path: resolved.clone(),
-                    perm: FilePerm::Read,
-                });
-            }
-            for check in &checks {
-                if let Decision::Deny(v) = fw.evaluate(app_id, check) {
-                    return BrokerResponse::denied_policy(v);
-                }
-            }
-        }
-        match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &canonical, "read").await {
-            Ok(true) => {}
-            Ok(false) => return BrokerResponse::err(403, "rpcd denied file read"),
-            Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
-        }
         if has_untrusted_symlink {
+            let resolved_check = RpcCheck::File {
+                path: resolved.clone(),
+                perm: FilePerm::Read,
+            };
+            if let Decision::Deny(v) = self.firewall.read().await.evaluate(app_id, &resolved_check)
+            {
+                return BrokerResponse::denied_policy(v);
+            }
             match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &resolved, "read").await {
                 Ok(true) => {}
                 Ok(false) => return BrokerResponse::err(403, "rpcd denied resolved file read"),
@@ -2926,22 +2953,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let Some(canonical) = canonical_clean_path(raw_dest) else {
             return BrokerResponse::err(400, "invalid upload destination path");
         };
-        // Resolve intermediate parent-directory symlinks (HIGH-01) so a symlink
-        // under an allowed prefix cannot traverse into a sensitive directory.
-        let can_for_res = canonical.clone();
-        let (resolved, has_untrusted_symlink) = match tokio::task::spawn_blocking(move || {
-            resolve_parent_realpath(&can_for_res)
-        })
-        .await
-        {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
-                return BrokerResponse::err(400, "upload parent directory does not exist");
-            }
-            Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
-            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
-        };
-        let mut checks = vec![
+        // The destination as the caller wrote it is authorised first. Only a
+        // caller who may write there learns whether its directory exists.
+        let checks = [
             RpcCheck::CgiIo {
                 op: "upload".into(),
             },
@@ -2950,12 +2964,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 perm: FilePerm::Write,
             },
         ];
-        if has_untrusted_symlink {
-            checks.push(RpcCheck::File {
-                path: resolved.clone(),
-                perm: FilePerm::Write,
-            });
-        }
         {
             let fw = self.firewall.read().await;
             for check in &checks {
@@ -2976,7 +2984,30 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
             }
         }
+        // Resolve intermediate parent-directory symlinks (HIGH-01) so a symlink
+        // under an allowed prefix cannot traverse into a sensitive directory.
+        let can_for_res = canonical.clone();
+        let (resolved, has_untrusted_symlink) = match tokio::task::spawn_blocking(move || {
+            resolve_parent_realpath(&can_for_res)
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
+                return BrokerResponse::err(400, "upload parent directory does not exist");
+            }
+            Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
+            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
+        };
         if has_untrusted_symlink {
+            let resolved_check = RpcCheck::File {
+                path: resolved.clone(),
+                perm: FilePerm::Write,
+            };
+            if let Decision::Deny(v) = self.firewall.read().await.evaluate(app_id, &resolved_check)
+            {
+                return BrokerResponse::denied_policy(v);
+            }
             match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &resolved, "write").await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -3511,6 +3542,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
 
         let program = argv.remove(0);
+        let Ok(_slot) = self.command_slots.try_acquire() else {
+            return BrokerResponse::err(503, TOO_MANY_COMMANDS);
+        };
         match run_bounded_command(
             &program,
             &argv,
@@ -3636,6 +3670,19 @@ async fn handle_connection<T: UbusTransport>(
             BrokerResponse::err(413, "IPC request exceeds 256 KiB cap")
         } else {
             match serde_json::from_str::<BrokerRequest>(&line) {
+                // A command nobody waits for any more is stopped: the
+                // gateway closes the socket when its client has gone.
+                // Other requests run to their end, half of a change is
+                // worse than an answer nobody reads.
+                Ok(req) if runs_a_command(&req) => {
+                    tokio::select! {
+                        resp = engine.handle(req) => resp,
+                        () = peer_gone(limited.get_mut().get_mut()) => {
+                            debug!("client left; its command was stopped");
+                            return Ok(());
+                        }
+                    }
+                }
                 Ok(req) => engine.handle(req).await,
                 Err(e) => BrokerResponse::err(400, format!("invalid IPC JSON: {e}")),
             }
@@ -3654,6 +3701,25 @@ async fn handle_connection<T: UbusTransport>(
             std::io::ErrorKind::TimedOut,
             "IPC request deadline exceeded",
         )),
+    }
+}
+
+/// Requests whose handler runs a program and waits for it.
+fn runs_a_command(req: &BrokerRequest) -> bool {
+    matches!(
+        req,
+        BrokerRequest::CgiExec { .. } | BrokerRequest::RunConfiguredCommand { .. }
+    )
+}
+
+/// Completes when the peer has closed its end of the socket.
+async fn peer_gone<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) {
+    let mut scratch = [0u8; 64];
+    loop {
+        match reader.read(&mut scratch).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
     }
 }
 

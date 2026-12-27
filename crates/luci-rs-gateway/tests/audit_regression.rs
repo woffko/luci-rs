@@ -1206,6 +1206,76 @@ async fn round2_static_module_and_i18n_responses_share_one_buffer() {
     assert_eq!(env.state.i18n_json.read().unwrap().len(), 0);
 }
 
+/// Round 2: the shell may ask `/api/health` on the other of the two ports of
+/// its own host (to follow the server it told to move), and no other origin
+/// may read the answer.
+#[tokio::test]
+async fn round2_port_switch_probe_is_allowed_for_the_sibling_port_only() {
+    let env = setup("r2-probe");
+    let app = build_router(Arc::clone(&env.state));
+    let shell = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "router.lan:8443")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let csp = shell.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(
+        csp.contains("connect-src 'self' https://router.lan:443 https://router.lan:8443;"),
+        "{csp}"
+    );
+    assert!(csp.contains("script-src 'self';") && csp.contains("frame-ancestors 'none'"));
+
+    let health = |host: &'static str, origin: Option<&'static str>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder()
+                .uri("/api/health")
+                .header(header::HOST, host);
+            if let Some(origin) = origin {
+                req = req.header(header::ORIGIN, origin);
+            }
+            let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()[header::VARY], "Origin");
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .map(|v| v.to_str().unwrap().to_owned())
+        }
+    };
+    // The shell on 8443 asks the server that arrived on 443, and back.
+    assert_eq!(
+        health("router.lan", Some("https://router.lan:8443"))
+            .await
+            .as_deref(),
+        Some("https://router.lan:8443")
+    );
+    assert_eq!(
+        health("router.lan:8443", Some("https://router.lan"))
+            .await
+            .as_deref(),
+        Some("https://router.lan")
+    );
+    // Another host, another port, plain HTTP, or no origin at all.
+    for origin in [
+        Some("https://evil.example:8443"),
+        Some("https://router.lan:9443"),
+        Some("http://router.lan:8443"),
+        Some("https://router.lan.evil.example"),
+        Some("null"),
+        None,
+    ] {
+        assert_eq!(health("router.lan", origin).await, None, "{origin:?}");
+    }
+}
+
 /// Round 2: a page that sends its own frame to another LuCI page lands on a
 /// stub that asks the shell for that page, and a document a package ships
 /// under /luci-static never runs in the origin of the interface.

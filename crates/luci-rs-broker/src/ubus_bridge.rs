@@ -224,7 +224,16 @@ pub fn extract_rpc_checks(
                 method,
                 "set" | "add" | "delete" | "order" | "rename" | "revert" | "commit" | "apply"
             );
-            if let Some(cfg) = params.get("config").and_then(Value::as_str) {
+            // rpcd acts on the whole session for these and ignores a
+            // `config` attribute. They are never the read of one config,
+            // whatever the caller adds to the call.
+            let whole_session =
+                matches!(method, "apply" | "confirm" | "rollback" | "reload_config");
+            if let Some(cfg) = params
+                .get("config")
+                .and_then(Value::as_str)
+                .filter(|_| !whole_session)
+            {
                 return vec![RpcCheck::Uci {
                     config: cfg.to_owned(),
                     write,
@@ -328,6 +337,38 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    /// A `config` attribute added to a call that rpcd applies to the whole
+    /// session does not turn it into the read of that config.
+    #[test]
+    fn session_wide_uci_methods_are_judged_by_method() {
+        let with_config = json!({ "config": "luci" });
+        let params = with_config.as_object().unwrap();
+        for method in ["apply", "confirm", "rollback", "reload_config"] {
+            assert_eq!(
+                extract_rpc_checks("uci", method, params),
+                vec![RpcCheck::Ubus {
+                    object: "uci".into(),
+                    method: method.into(),
+                }],
+                "{method}"
+            );
+        }
+        assert_eq!(
+            extract_rpc_checks("uci", "get", params),
+            vec![RpcCheck::Uci {
+                config: "luci".into(),
+                write: false,
+            }]
+        );
+        assert_eq!(
+            extract_rpc_checks("uci", "set", params),
+            vec![RpcCheck::Uci {
+                config: "luci".into(),
+                write: true,
+            }]
+        );
+    }
 
     type MockHandler = Box<
         dyn Fn(&str, &str, &Map<String, Value>) -> Result<Map<String, Value>, UbusError> + Send,

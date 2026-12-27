@@ -335,6 +335,36 @@ pub fn shell_csp() -> &'static str {
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 }
 
+/// The HTTPS ports between which the Web Server page moves this server:
+/// the standard port when it replaces uhttpd, 8443 next to it.
+pub const SWITCH_HTTPS_PORTS: [u16; 2] = [443, 8443];
+
+/// The origins of this host on [`SWITCH_HTTPS_PORTS`]. `host` is a value
+/// [`validate_host_header`] returned.
+pub fn sibling_origins(host: &str) -> [String; 2] {
+    SWITCH_HTTPS_PORTS.map(|port| {
+        if port == 443 {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}:{port}")
+        }
+    })
+}
+
+/// [`shell_csp`] for one request. While the server moves to the other port,
+/// the shell asks `/api/health` there whether it has arrived, so
+/// `connect-src` also names this host on those two ports and nothing else.
+pub fn shell_csp_for_host(host: Option<&str>) -> String {
+    let Some(host) = host else {
+        return shell_csp().to_owned();
+    };
+    let extra = SWITCH_HTTPS_PORTS.map(|port| format!("https://{host}:{port}"));
+    shell_csp().replace(
+        "connect-src 'self';",
+        &format!("connect-src 'self' {};", extra.join(" ")),
+    )
+}
+
 /// Sandbox flags of app documents: scripts, forms and downloads as before;
 /// `allow-modals` for the `confirm()` / `alert()` dialogs some LuCI pages use
 /// (firmware reset, file browser, key regeneration), which the browser labels
@@ -497,6 +527,23 @@ impl DownloadTicketStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_csp_names_only_this_host_on_the_two_switch_ports() {
+        assert_eq!(shell_csp_for_host(None), shell_csp());
+        let csp = shell_csp_for_host(Some("router.lan"));
+        assert!(csp.contains("connect-src 'self' https://router.lan:443 https://router.lan:8443;"));
+        assert_eq!(csp.matches("router.lan").count(), 2);
+        assert!(shell_csp_for_host(Some("[fd00::1]"))
+            .contains("connect-src 'self' https://[fd00::1]:443 https://[fd00::1]:8443;"));
+        assert_eq!(
+            sibling_origins("router.lan"),
+            [
+                "https://router.lan".to_owned(),
+                "https://router.lan:8443".to_owned()
+            ]
+        );
+    }
 
     #[test]
     fn client_key_keeps_ipv4_and_reduces_ipv6_to_its_64() {

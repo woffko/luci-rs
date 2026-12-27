@@ -16,8 +16,8 @@ use crate::js_wrap::{ModuleWrapper, WrapError};
 use crate::search::SearchIndex;
 use crate::security::{
     build_clear_cookie, build_session_cookie, ct_eq, extract_request_host, extract_session_cookie,
-    is_valid_app_id, sandbox_csp_for_request, shell_csp, validate_host_header,
-    validate_same_origin, DownloadTicketStore, RequestScheme,
+    is_valid_app_id, sandbox_csp_for_request, shell_csp_for_host, sibling_origins,
+    validate_host_header, validate_same_origin, DownloadTicketStore, RequestScheme,
 };
 use crate::tls::CertMeta;
 use crate::ws_proxy::ws_app_handler;
@@ -218,7 +218,7 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES));
 
     Router::new()
-        .route("/", get(shell_index))
+        .route("/", get(shell_index::<B>))
         .route("/favicon.ico", get(favicon_handler))
         .route("/assets/{*path}", get(embedded_asset))
         .route("/luci-static/{*path}", get(luci_static_handler::<B>))
@@ -398,7 +398,13 @@ fn client_ip_from_ext(ext: &Extensions) -> String {
 // Shell, Assets, and Sandbox routes
 // ---------------------------------------------------------------------------
 
-async fn shell_index() -> Response {
+async fn shell_index<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    let host = extract_request_host(&headers, &uri)
+        .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts));
     let mut resp = (StatusCode::OK, SHELL_HTML).into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -407,7 +413,7 @@ async fn shell_index() -> Response {
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    if let Ok(csp) = HeaderValue::from_str(shell_csp()) {
+    if let Ok(csp) = HeaderValue::from_str(&shell_csp_for_host(host.as_deref())) {
         h.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
     resp
@@ -566,7 +572,34 @@ async fn sandbox_mod_handler<B: BrokerClient>(
 // Auth & Bootstrap API
 // ---------------------------------------------------------------------------
 
-async fn api_health<B: BrokerClient>(State(state): State<Arc<AppState<B>>>) -> Response {
+async fn api_health<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    // The shell on the other of the two ports of this host may read the
+    // answer: it waits here for the server it has just told to move. The
+    // answer holds nothing a visitor of the log-in page does not get.
+    let sibling = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|origin| {
+            extract_request_host(&headers, &uri)
+                .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts))
+                .is_some_and(|host| sibling_origins(&host).iter().any(|o| o == origin))
+        })
+        .and_then(|origin| HeaderValue::from_str(origin).ok());
+    let mut resp = api_health_body(&state).await;
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = sibling {
+        resp.headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    resp
+}
+
+async fn api_health_body<B: BrokerClient>(state: &AppState<B>) -> Response {
     let broker_ok = state
         .broker
         .send(BrokerRequest::Ping)

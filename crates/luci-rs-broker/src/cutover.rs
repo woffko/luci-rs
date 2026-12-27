@@ -202,7 +202,10 @@ pub async fn run_cutover(
             host.service_action("luci-rs", "restart").await;
             return CutoverOutcome::RolledBack(reason);
         }
-        if uhttpd_present {
+        // Only a return from the standard ports brings uhttpd back. A change
+        // of the port while already next to it leaves uhttpd as the
+        // administrator has it, which may be stopped and disabled.
+        if uhttpd_present && !prev.coexist {
             host.service_action("uhttpd", "enable").await;
             host.service_action("uhttpd", "start").await;
         }
@@ -936,6 +939,22 @@ mod tests {
         assert_eq!(host.model().uci, TAKEOVER);
         assert_eq!(host.owner(443), PortOwner::Gateway);
         assert!(!host.log().contains(&"uhttpd start".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_port_change_next_to_uhttpd_leaves_a_stopped_uhttpd_alone() {
+        let moved = ServerMode {
+            https_port: 9443,
+            ..COEXIST
+        };
+        let host = FakeHost::new(COEXIST, false, moved);
+        let out = run_cutover(&host, COEXIST, moved, fast()).await;
+        assert_eq!(out, CutoverOutcome::Switched);
+        assert_eq!(host.owner(9443), PortOwner::Gateway);
+        let log = host.log();
+        assert!(!log.contains(&"uhttpd start".to_owned()), "{log:?}");
+        assert!(!log.contains(&"uhttpd enable".to_owned()), "{log:?}");
+        assert!(!host.model().uhttpd_running);
     }
 
     #[test]

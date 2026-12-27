@@ -22,6 +22,13 @@ const MAX_TRACKED_IPS: usize = 1024;
 /// window has moved on. Bounds guessing spread over many source addresses.
 const GLOBAL_MAX_FAILURES: usize = 40;
 const GLOBAL_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// How long a client key counts as known after a successful log-in, and how
+/// many such keys are remembered. A known key is not refused because of the
+/// wrong passwords of other clients: without this, anyone who can reach the
+/// log-in page could keep the administrator out by guessing at a steady rate
+/// from several addresses.
+const KNOWN_CLIENT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_KNOWN_CLIENTS: usize = 32;
 
 /// Non-secret session summary safe to display in `System -> Access`.
 #[derive(Debug, Clone, Serialize)]
@@ -312,12 +319,16 @@ pub enum AttemptOutcome {
 /// - Buckets IPv6 addresses to `/64` (prevents SLAAC `/128` rotation bypass).
 /// - Strictly caps tracked keys (`MAX_TRACKED_IPS`) to prevent memory exhaustion;
 ///   a locked-out key is never dropped to make room.
-/// - Caps wrong-password attempts over all keys together.
+/// - Caps wrong-password attempts over all keys together, except for keys
+///   that logged in successfully before (see [`KNOWN_CLIENT_RETENTION`]);
+///   their own per-key limit still applies.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     buckets: HashMap<String, Bucket>,
     /// Times of recent wrong-password attempts from any key.
     recent_failures: VecDeque<Instant>,
+    /// Keys with a successful log-in, and when it was.
+    known_clients: HashMap<String, Instant>,
 }
 
 impl RateLimiter {
@@ -325,7 +336,9 @@ impl RateLimiter {
         let key = normalize_client_key(raw_ip);
         self.prune(now);
 
-        if self.recent_failures.len() >= GLOBAL_MAX_FAILURES {
+        if self.recent_failures.len() >= GLOBAL_MAX_FAILURES
+            && !self.known_clients.contains_key(&key)
+        {
             return false;
         }
 
@@ -383,6 +396,21 @@ impl RateLimiter {
                 self.recent_failures.pop_front();
             }
         }
+        if outcome == AttemptOutcome::Success {
+            if self.known_clients.len() >= MAX_KNOWN_CLIENTS
+                && !self.known_clients.contains_key(&key)
+            {
+                let oldest = self
+                    .known_clients
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    self.known_clients.remove(&k);
+                }
+            }
+            self.known_clients.insert(key.clone(), now);
+        }
         if let Some(b) = self.buckets.get_mut(&key) {
             b.inflight = b.inflight.saturating_sub(1);
             b.last_activity = now;
@@ -422,6 +450,8 @@ impl RateLimiter {
         {
             self.recent_failures.pop_front();
         }
+        self.known_clients
+            .retain(|_, at| now.saturating_duration_since(*at) < KNOWN_CLIENT_RETENTION);
     }
 
     #[cfg(test)]
@@ -575,6 +605,56 @@ mod tests {
             rl.release(&ip, outcome, now);
         }
         assert!(rl.try_acquire("203.0.113.2", now));
+    }
+
+    /// Wrong passwords of other clients do not keep out a client that logged
+    /// in before; its own wrong passwords still lock it out.
+    #[test]
+    fn a_known_client_is_not_refused_for_the_failures_of_others() {
+        let mut rl = RateLimiter::default();
+        let now = Instant::now();
+        let admin = "192.0.2.10";
+        assert!(rl.try_acquire(admin, now));
+        rl.release(admin, AttemptOutcome::Success, now);
+
+        let flood = |rl: &mut RateLimiter, at: Instant| {
+            for n in 0..GLOBAL_MAX_FAILURES {
+                let ip = format!("198.51.100.{n}");
+                if rl.try_acquire(&ip, at) {
+                    rl.release(&ip, AttemptOutcome::BadCredentials, at);
+                }
+            }
+        };
+        let later = now + Duration::from_secs(3600);
+        flood(&mut rl, later);
+        assert!(
+            !rl.try_acquire("203.0.113.1", later),
+            "a stranger is refused"
+        );
+        assert!(rl.try_acquire(admin, later), "the known client is not");
+        rl.release(admin, AttemptOutcome::Success, later);
+
+        // Its own limit still holds.
+        for _ in 0..MAX_FAILURES_PER_WINDOW {
+            assert!(rl.try_acquire(admin, later));
+            rl.release(admin, AttemptOutcome::BadCredentials, later);
+        }
+        assert!(!rl.try_acquire(admin, later));
+
+        // The memory of a successful log-in ends, and it is bounded.
+        let much_later = later + KNOWN_CLIENT_RETENTION + Duration::from_secs(1);
+        flood(&mut rl, much_later);
+        assert!(!rl.try_acquire(admin, much_later));
+        let mut rl = RateLimiter::default();
+        for n in 0..(MAX_KNOWN_CLIENTS + 8) {
+            let ip = format!("192.0.2.{n}");
+            let at = now + Duration::from_secs(n as u64);
+            assert!(rl.try_acquire(&ip, at));
+            rl.release(&ip, AttemptOutcome::Success, at);
+        }
+        assert_eq!(rl.known_clients.len(), MAX_KNOWN_CLIENTS);
+        assert!(!rl.known_clients.contains_key("192.0.2.0"));
+        assert!(rl.known_clients.contains_key("192.0.2.39"));
     }
 
     #[test]

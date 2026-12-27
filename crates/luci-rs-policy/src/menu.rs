@@ -111,24 +111,18 @@ where
             let sections = sections_of(config);
             match spec {
                 Value::Bool(true) => sections.is_some_and(|s| !s.is_empty()),
-                Value::Bool(false) => sections.is_none_or(|s| s.is_empty()),
+                // As in stock LuCI (`check_uci_depends` of dispatcher.uc):
+                // `false` for a config asks for nothing, and `false` for a
+                // section asks only that the section exists.
                 Value::Object(wanted) => wanted.iter().all(|(section, opts)| {
                     let Some(sections) = sections else {
-                        return matches!(opts, Value::Bool(false));
+                        return false;
                     };
                     if let Some(stype) = section.strip_prefix('@') {
-                        if matches!(opts, Value::Bool(false)) {
-                            !sections
-                                .values()
-                                .any(|s| s.get(".type").and_then(Value::as_str) == Some(stype))
-                        } else {
-                            sections.values().any(|s| {
-                                s.get(".type").and_then(Value::as_str) == Some(stype)
-                                    && uci_section_matches(s, opts)
-                            })
-                        }
-                    } else if matches!(opts, Value::Bool(false)) {
-                        !sections.contains_key(section)
+                        sections.values().any(|s| {
+                            s.get(".type").and_then(Value::as_str) == Some(stype)
+                                && uci_section_matches(s, opts)
+                        })
                     } else {
                         sections
                             .get(section)
@@ -148,7 +142,6 @@ fn uci_section_matches(section: &Value, opts: &Value) -> bool {
     match opts {
         Value::String(stype) => sec.get(".type").and_then(Value::as_str) == Some(stype),
         Value::Bool(true) => sec.keys().any(|k| !k.starts_with('.')),
-        Value::Bool(false) => !sec.keys().any(|k| !k.starts_with('.')),
         Value::Object(wanted) => wanted.iter().all(|(option, value)| match sec.get(option) {
             Some(Value::Array(list)) => {
                 if matches!(value, Value::Bool(false)) {
@@ -979,6 +972,29 @@ mod tests {
             &dep(r#"{ "uci": [ { "missing": true }, { "wireless": true } ] }"#),
             lookup
         ));
+        // `false` as stock LuCI reads it: nothing is asked of a config, and
+        // a section only has to exist.
+        for (json, want) in [
+            (r#"{ "uci": { "wireless": false } }"#, true),
+            (r#"{ "uci": { "missing": false } }"#, true),
+            (
+                r#"{ "uci": { "wireless": { "@wifi-device": false } } }"#,
+                true,
+            ),
+            (
+                r#"{ "uci": { "wireless": { "@wifi-vlan": false } } }"#,
+                false,
+            ),
+            (r#"{ "uci": { "wireless": { "radio0": false } } }"#, true),
+            (r#"{ "uci": { "wireless": { "radio9": false } } }"#, false),
+            (r#"{ "uci": { "missing": { "@any": false } } }"#, false),
+        ] {
+            assert_eq!(
+                uci_alternatives_satisfied(&dep(json), lookup),
+                want,
+                "{json}"
+            );
+        }
     }
 
     #[test]

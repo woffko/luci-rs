@@ -309,6 +309,10 @@ pub async fn run_bounded_command(
         .id()
         .and_then(|id| i32::try_from(id).ok())
         .unwrap_or(0);
+    // When the caller gives up (its client is gone and this future is
+    // dropped), the command and everything it started go with it.
+    // `kill_on_drop` alone reaches only the first process.
+    let mut on_drop = KillGroupOnDrop(pgid);
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -357,12 +361,27 @@ pub async fn run_bounded_command(
         })
     };
 
-    match tokio::time::timeout(timeout, run_future).await {
+    let result = match tokio::time::timeout(timeout, run_future).await {
         Ok(res) => res,
         Err(_) => {
             kill_process_group(pgid);
             let _ = child.wait().await;
             Err(SafeFsError::Timeout)
+        }
+    };
+    // The command has ended and was waited for: its group id may belong to
+    // another process from here on.
+    on_drop.0 = 0;
+    result
+}
+
+/// Kills a process group when dropped, unless disarmed by setting the id to 0.
+struct KillGroupOnDrop(i32);
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        if self.0 > 1 {
+            kill_process_group(self.0);
         }
     }
 }
@@ -641,6 +660,46 @@ mod tests {
         )
         .await;
         assert!(matches!(res, Err(SafeFsError::Timeout)));
+    }
+
+    /// A caller that gives up takes the command and its children with it.
+    #[tokio::test]
+    async fn dropping_the_call_kills_the_whole_process_group() {
+        let dir = std::env::temp_dir().join(format!("luci-rs-dropkill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let pidfile = dir.join("child.pid");
+        let script = format!(
+            "sleep 60 & echo $! > {}; sleep 60",
+            pidfile.to_str().expect("utf-8")
+        );
+        let args = ["-c".to_owned(), script];
+        let call = run_bounded_command("/bin/sh", &args, Duration::from_secs(60), 1024);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), call)
+                .await
+                .is_err(),
+            "the command is still running when the caller gives up"
+        );
+        let child: i32 = fs::read_to_string(&pidfile)
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("pid");
+        // A killed process that nobody waited for yet shows state Z.
+        let gone = |pid: i32| match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z')),
+        };
+        let mut waited = 0;
+        while !gone(child) && waited < 40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += 1;
+        }
+        assert!(gone(child), "the background child {child} is still alive");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn commit_dir(tag: &str) -> std::path::PathBuf {

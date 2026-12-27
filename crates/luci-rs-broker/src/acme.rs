@@ -68,6 +68,11 @@ pub fn read_validated_cert_pem(path: &Path) -> Result<Vec<u8>, String> {
     {
         return Err("certificate file does not contain a PEM certificate".into());
     }
+    // The certificate is installed world-readable. A file that also carries
+    // a private key (the "combined" layout of some ACME clients) is refused.
+    if bytes.windows(16).any(|w| w == b"PRIVATE KEY-----") {
+        return Err("certificate file also contains a private key".into());
+    }
     Ok(bytes)
 }
 
@@ -85,6 +90,14 @@ pub fn read_validated_key_pem(path: &Path) -> Result<Vec<u8>, String> {
     let has_key = bytes.windows(16).any(|w| w == b"PRIVATE KEY-----");
     if !(has_begin && has_key) {
         return Err("key file does not contain a PEM private key".into());
+    }
+    // The gateway has no passphrase to open it with.
+    if bytes
+        .windows(26)
+        .any(|w| w == b"ENCRYPTED PRIVATE KEY-----")
+        || bytes.windows(20).any(|w| w == b"Proc-Type: 4,ENCRYPT")
+    {
+        return Err("private key is encrypted".into());
     }
     Ok(bytes)
 }
@@ -162,6 +175,27 @@ pub fn resolve_acme_cert_files(
     None
 }
 
+/// Whether a `state_dir` from UCI may serve as a place to take certificates
+/// from. The value is the operator's (anyone with `uci: acme` write), and
+/// what is found below it is installed as the TLS identity by root, so it has
+/// to be a directory that only its owner can write to, owned by the user the
+/// broker runs as, and never the file system root.
+fn is_private_state_dir(dir: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(canon) = fs::canonicalize(dir) else {
+        // Not there yet: nothing can be taken from it either.
+        return true;
+    };
+    if canon.parent().is_none() {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    let own_uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+    meta.is_dir() && meta.mode() & 0o022 == 0 && (meta.uid() == 0 || meta.uid() == own_uid)
+}
+
 /// Extracts ACME `state_dir` and configured `cert` sections from the JSON map
 /// returned by `ubus call uci get '{"config":"acme"}'`, augmented with any
 /// ready certificates already present in `ssl_acme_dir` / `state_dir`.
@@ -178,7 +212,7 @@ pub fn discover_acme_certs(
         for sec in vals.values().filter_map(Value::as_object) {
             if sec.get(".type").and_then(Value::as_str) == Some("acme") {
                 if let Some(sd) = sec.get("state_dir").and_then(Value::as_str) {
-                    if sd.starts_with('/') && !sd.contains("..") {
+                    if sd.starts_with('/') && !sd.contains("..") && is_private_state_dir(sd) {
                         state_dir = PathBuf::from(sd);
                     }
                 }
@@ -446,6 +480,57 @@ mod tests {
         install_tls_pair_atomic(&cert_src, &key_src, &dest_cert, &dest_key, None).unwrap();
         assert_eq!(fs::read(&dest_key).unwrap(), SAMPLE_KEY);
         assert_eq!(fs::read(&dest_cert).unwrap(), SAMPLE_CERT);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pem_checks_refuse_a_key_in_the_certificate_file_and_an_encrypted_key() {
+        let root = std::env::temp_dir().join(format!("luci-rs-acme-pem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let combined = root.join("combined.cer");
+        fs::write(&combined, [SAMPLE_CERT, SAMPLE_KEY].concat()).unwrap();
+        assert!(read_validated_cert_pem(&combined).is_err());
+        let plain = root.join("fullchain.cer");
+        fs::write(&plain, SAMPLE_CERT).unwrap();
+        assert!(read_validated_cert_pem(&plain).is_ok());
+
+        let key = root.join("plain.key");
+        fs::write(&key, SAMPLE_KEY).unwrap();
+        assert!(read_validated_key_pem(&key).is_ok());
+        for locked in [
+            &b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n-----END ENCRYPTED PRIVATE KEY-----\n"[..],
+            &b"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n\nMIIB\n-----END RSA PRIVATE KEY-----\n"[..],
+        ] {
+            fs::write(&key, locked).unwrap();
+            assert!(read_validated_key_pem(&key).is_err());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_state_dir_others_can_write_to_is_not_taken_from_uci() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("luci-rs-acme-sd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let private = root.join("private");
+        let shared = root.join("shared");
+        let fallback = root.join("default");
+        for d in [&private, &shared, &fallback] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let ssl = root.join("ssl");
+        let chosen = |dir: &str| {
+            let uci = json!({ "cfg01": { ".type": "acme", "state_dir": dir } });
+            discover_acme_certs(uci.as_object(), None, &fallback, &ssl).0
+        };
+        assert_eq!(chosen(private.to_str().unwrap()), private);
+        assert_eq!(chosen(shared.to_str().unwrap()), fallback);
+        assert_eq!(chosen("/"), fallback);
+        assert_eq!(chosen("/tmp"), fallback);
+        assert_eq!(chosen("/etc/../tmp"), fallback);
         let _ = fs::remove_dir_all(&root);
     }
 
