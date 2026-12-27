@@ -66,7 +66,7 @@ pub fn render_sandbox_html(
 </head>
 <body data-app="{app}" data-route="{route}" data-view="{view}" data-nonce="{nonce}" data-luci-base="{has_base}">
   <div id="modal_overlay"></div>
-  <div id="maincontent"><div id="view"><div class="alert-message">Loading {app}…</div></div></div>
+  <div id="maincontent"><div id="tabmenu"><ul class="tabs" hidden></ul></div><div id="view"><div class="alert-message notice">Loading {app}…</div></div></div>
   <script src="/assets/sandbox/shim.js"></script>
 {luci_tag}</body>
 </html>

@@ -37,6 +37,7 @@ body.modal-overlay-active {
 }
 
 #maincontent,
+#tabmenu,
 #view,
 .cbi-map {
   max-width: 1360px;
@@ -1359,12 +1360,15 @@ select + :is(.btn, .cbi-button),
 
 /* -------------------------------------------------------------- feedback */
 
+/* As in LuCI, a bare alert is a warning, `notice` is neutral and `info` is a
+   quiet hint. None of them takes the accent colour as its background: with a
+   red accent a hint would read as an error. */
 .alert-message {
   padding: 13px 18px;
   margin: 0 0 14px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  border: 1px solid color-mix(in srgb, var(--warn-color) 35%, transparent);
+  background: var(--warn-soft);
   overflow-wrap: anywhere;
 }
 .alert-message > :last-child { margin-bottom: 0; }

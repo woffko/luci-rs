@@ -83,6 +83,60 @@ const RPCD_EXEC_PATH: &[&str] = &["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
 /// (`rpc_file_exec_lookup`): the string itself when it is the absolute path
 /// of an executable regular file, else the first such file of that name in
 /// the search path. `None` is rpcd's "not found".
+/// The granted spelling of a command whose executable is not granted itself.
+///
+/// rpcd's `file.stat` reports the target of a symlink as `path`
+/// (`/sbin/logread` -> `/usr/libexec/logread-ubox`), and views run the
+/// program under that name, while the ACL of their package grants the link.
+/// Stock LuCI gets away with it only where some other package holds a
+/// catch-all grant. When `exe` is the same file as an executable that an ACL
+/// names, and the firewall allows `app_id` that executable with the same
+/// arguments, the granted name is returned. The caller must run the granted
+/// name, not `exe`: only command lines the ACL grants are ever executed, and a
+/// multi-call binary still sees the applet name that was granted.
+#[cfg(test)]
+fn granted_spelling(
+    fw: &CapabilityFirewall,
+    app_id: &str,
+    exe: &str,
+    args: &[&str],
+) -> Option<String> {
+    same_file_names(exe, fw.exec_grant_executables())
+        .into_iter()
+        .find(|granted| {
+            matches!(
+                fw.evaluate(app_id, &exec_check(granted, args)),
+                Decision::Allow
+            )
+        })
+}
+
+/// The names in `candidates` that are another path to the file `exe` is.
+fn same_file_names(exe: &str, candidates: Vec<String>) -> Vec<String> {
+    let Ok(real) = std::fs::canonicalize(exe) else {
+        return Vec::new();
+    };
+    candidates
+        .into_iter()
+        .filter(|granted| {
+            granted != exe && std::fs::canonicalize(granted).ok().as_deref() == Some(real.as_path())
+        })
+        .collect()
+}
+
+/// The firewall check for running `exe` with `args`, as rpcd spells it.
+fn exec_check(exe: &str, args: &[&str]) -> RpcCheck {
+    let mut line = exe.to_owned();
+    for arg in args {
+        line.push(' ');
+        line.push_str(arg);
+    }
+    RpcCheck::File {
+        path: line,
+        perm: FilePerm::Exec,
+    }
+}
+
 fn resolve_executable(command: &str, search: &[&str]) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1927,7 +1981,23 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     let Some(resolved) = resolved else {
                         return ubus_status_response(UBUS_STATUS_NOT_FOUND);
                     };
-                    if resolved != cmd {
+                    // A program named by the target of a granted symlink runs
+                    // under the granted name (see `granted_spelling`); rpcd
+                    // gets the command in that spelling too.
+                    let argv: Vec<String> = params
+                        .get("params")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let alias = self.granted_alias(app_id, &resolved, &argv).await;
+                    if let Some(granted) = alias {
+                        params.insert("command".into(), Value::String(granted));
+                    } else if resolved != cmd {
                         params.insert("command".into(), Value::String(resolved));
                     }
                 }
@@ -2288,6 +2358,35 @@ impl<T: UbusTransport> BrokerEngine<T> {
         BrokerResponse::ok(json!({ "reverted": configs }))
     }
 
+    /// The granted name of `command` when the firewall does not allow it as
+    /// asked but allows the same file under a name that an ACL grants
+    /// (see [`granted_spelling`]). The symlink lookups run off the runtime.
+    async fn granted_alias(&self, app_id: &str, command: &str, args: &[String]) -> Option<String> {
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let candidates = {
+            let fw = self.firewall.read().await;
+            let as_asked = exec_check(command, &argv);
+            if matches!(fw.evaluate(app_id, &as_asked), Decision::Allow) {
+                return None;
+            }
+            fw.exec_grant_executables()
+        };
+        let exe = command.to_owned();
+        let same = tokio::task::spawn_blocking(move || same_file_names(&exe, candidates))
+            .await
+            .ok()?;
+        if same.is_empty() {
+            return None;
+        }
+        let fw = self.firewall.read().await;
+        same.into_iter().find(|granted| {
+            matches!(
+                fw.evaluate(app_id, &exec_check(granted, &argv)),
+                Decision::Allow
+            )
+        })
+    }
+
     async fn handle_cgi_exec(
         &self,
         cookie: &str,
@@ -2307,6 +2406,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
         {
             return BrokerResponse::err(400, "command must be a clean absolute path");
         }
+        // A program named by the target of a granted symlink runs under the
+        // granted name (see `granted_spelling`).
+        let alias = self.granted_alias(app_id, command, args).await;
+        let command = alias.as_deref().unwrap_or(command);
         let mut full_cmd = command.to_owned();
         for a in args {
             if a.bytes().any(|b| b == 0) {
@@ -3436,6 +3539,81 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use crate::ubus_bridge::BoxFuture;
+
+    #[test]
+    fn a_symlink_target_runs_under_the_granted_name() {
+        use luci_rs_policy::{AclSet, MenuIndex, PolicyMode};
+
+        let dir = std::env::temp_dir().join(format!("luci-rs-exec-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let target = dir.join("logread-ubox");
+        let link = dir.join("logread");
+        let other = dir.join("other");
+        std::fs::write(&target, "#!/bin/sh\n").expect("target");
+        std::fs::write(&other, "#!/bin/sh\n").expect("other");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let (target_s, link_s, other_s) = (
+            target.to_str().expect("utf8"),
+            link.to_str().expect("utf8"),
+            other.to_str().expect("utf8"),
+        );
+
+        let mut acls = AclSet::default();
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-app-unbound",
+                &format!(
+                    r#"{{ "luci-app-unbound": {{ "read": {{ "file": {{
+                        "{link_s} -e unbound:": ["exec"] }} }} }} }}"#
+                ),
+            )
+            .expect("acl"),
+        );
+        let mut menu = MenuIndex::default();
+        for e in MenuIndex::parse_str(
+            "luci-app-unbound",
+            r#"{ "admin/services/unbound": { "title": "Unbound",
+                 "action": { "type": "view", "path": "unbound/status" },
+                 "depends": { "acl": ["luci-app-unbound"] } } }"#,
+        )
+        .expect("menu")
+        {
+            menu.insert(e);
+        }
+        let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
+
+        // The target of the granted link, with the granted arguments.
+        assert_eq!(
+            granted_spelling(&fw, "luci-app-unbound", target_s, &["-e", "unbound:"]),
+            Some(link_s.to_owned())
+        );
+        // Other arguments are not granted under either name.
+        assert_eq!(
+            granted_spelling(&fw, "luci-app-unbound", target_s, &["-f"]),
+            None
+        );
+        // Another file, another app, a missing file.
+        assert_eq!(
+            granted_spelling(&fw, "luci-app-unbound", other_s, &["-e", "unbound:"]),
+            None
+        );
+        assert_eq!(
+            granted_spelling(&fw, "luci-app-other", target_s, &["-e", "unbound:"]),
+            None
+        );
+        let missing = dir.join("missing");
+        assert_eq!(
+            granted_spelling(
+                &fw,
+                "luci-app-unbound",
+                missing.to_str().expect("utf8"),
+                &["-e", "unbound:"]
+            ),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn executable_lookup_follows_rpcd() {

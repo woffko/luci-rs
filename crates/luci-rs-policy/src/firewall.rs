@@ -434,6 +434,29 @@ impl CapabilityFirewall {
             })
     }
 
+    /// Executables that an `exec` file grant of any ACL group names
+    /// literally: the text before the first space of the pattern, when it is
+    /// an absolute path without glob characters. The broker uses the list to
+    /// recognise a command that reaches a granted program through the target
+    /// of a symlink; the decision itself is always made by [`Self::evaluate`].
+    pub fn exec_grant_executables(&self) -> Vec<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for group in self.acls.groups.values() {
+            for scope in [&group.read, &group.write] {
+                for (pat, perms) in &scope.file {
+                    if !perms.contains(&FilePerm::Exec) {
+                        continue;
+                    }
+                    let exe = pat.split(' ').next().unwrap_or("");
+                    if exe.starts_with('/') && !exe.contains(['*', '?', '[', '\\']) {
+                        out.insert(exe.to_owned());
+                    }
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
     /// `true` when one of `app_id`'s ACL groups grants `perm` on any file
     /// pattern (write grants count only from the `write` section).
     fn has_any_file_grant(&self, app_id: &str, perm: FilePerm) -> bool {

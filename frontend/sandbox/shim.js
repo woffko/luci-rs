@@ -324,6 +324,8 @@
   // (`ui.changes`): `admin/uci/{apply_rollback,apply_unchecked,confirm,revert}`.
   // Status codes follow the stock controller.
   const UCI_ACTION_RE = /\/admin\/uci\/(apply_rollback|apply_unchecked|confirm|revert)(?:[/?#]|$)/;
+  // LuCI's menu document (`ui.menu.load()`).
+  const MENU_RE = /\/cgi-bin\/luci\/admin\/menu(?:[?#]|$)/;
 
   async function handleUciAction(action) {
     const plain = (status, text) => ({ status, contentType: "text/plain", text: text || "" });
@@ -366,6 +368,15 @@
     const uciAction = UCI_ACTION_RE.exec(cleanUrl);
     if (uciAction) {
       return handleUciAction(uciAction[1]);
+    }
+    // `ui.menu.load()`: the menu tree of this session, from the shell.
+    if (MENU_RE.test(cleanUrl)) {
+      const res = await postBridge({ type: "menu.get" });
+      return {
+        status: res && res.ok ? 200 : (res && res.status) || 502,
+        contentType: "application/json; charset=UTF-8",
+        text: JSON.stringify((res && res.menu) || {}),
+      };
     }
     const staticPath = staticResourcePath(cleanUrl);
     if (staticPath) {
@@ -456,6 +467,7 @@
     if (!isSameOriginOrRelativeUrl(s)) return false;
     return (
       UCI_ACTION_RE.test(s) ||
+      MENU_RE.test(s) ||
       staticResourcePath(s) !== null ||
       s.includes("/ubus") ||
       s.includes("/cgi-bin/cgi-exec") ||

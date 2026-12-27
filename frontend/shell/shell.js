@@ -241,6 +241,30 @@
     );
   }
 
+  // The navigation tree in the shape of LuCI's `admin/menu` document.
+  function luciMenuTree() {
+    const root = { satisfied: true, children: {} };
+    const add = (node) => {
+      const parts = String((node && node.route) || "").split("/").filter(Boolean);
+      if (!parts.length || parts.some((seg) => seg === "__proto__" || seg === "constructor" || seg === "prototype")) return;
+      let cur = root;
+      for (const seg of parts) {
+        if (!cur.children) cur.children = {};
+        if (!Object.prototype.hasOwnProperty.call(cur.children, seg)) cur.children[seg] = { satisfied: true };
+        cur = cur.children[seg];
+      }
+      if (node.title) cur.title = String(node.title);
+      if (Number.isFinite(node.order)) cur.order = node.order;
+      if (node.action && typeof node.action === "object" && node.action.type) {
+        cur.action = { type: String(node.action.type) };
+        if (node.action.path) cur.action.path = String(node.action.path);
+      }
+      for (const child of node.children || []) add(child);
+    };
+    for (const section of state.navTree) add(section);
+    return root;
+  }
+
   function flattenNav(nodes, trail = []) {
     for (const n of nodes) {
       const nodeTrail = [...trail, n];
@@ -2321,6 +2345,13 @@
           return;
         }
         reply({ ok: true, status: 200, buffer }, [buffer]);
+        return;
+      }
+
+      // LuCI's menu tree (`ui.menu.load()`), made of the entries this session
+      // may see. Views use it to find out whether another page exists.
+      if (msg.type === "menu.get") {
+        reply({ ok: true, status: 200, menu: luciMenuTree() });
         return;
       }
 
