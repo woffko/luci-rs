@@ -981,6 +981,44 @@ made that card scroll sideways. Reported by the owner from a phone. Fixed:
   DUID and IAID, it stays, small, in front of the value;
 - the boxes of the Network card break a long address.
 
+**R2-U17 (Low, layout) A line that LuCI keeps whole runs out of its box.**
+The boxes of the Dashboard's Network card hold lines of the class `nowrap`
+(a name with its value). The theme gave every box an equal share of the row
+and a fixed least width of 96 px, so a line longer than the share (an IPv6
+address with its prefix) ran out of its box by about 50 px, over the next
+box or the edge of the card. Stock LuCI sizes a box by its content. Fixed:
+a box is at least as wide as its longest line and never wider than the
+card; boxes that do not fit go to the next row.
+
+**R2-U18 (Low, layout, phone) A pass over all pages at phone width.** After
+release 8 all pages of both routers (118 each) were opened at 390 px,
+view-only, and every element that scrolls sideways or leaves its
+card was listed. A text area and a graph scroll inside themselves by design
+and are not counted. What was left, and is fixed:
+
+- a `nowrap` line longer than the screen, in a box of the Network card and
+  in a table cell (Network > Interfaces scrolled sideways by 26 px): on a
+  phone such a line wraps, after its name first, then inside the value. The
+  same for a long label in a cell and for a value shown with `<output>`;
+- a table of two columns that stays a table (R2-U16) could be wider than
+  its card when the first column holds a long name (the rule lists of
+  Status > Firewall, 49 px): the table takes the width of its card and the
+  last column gives way;
+- a section that an application lays out as columns side by side, with an
+  inline `display: flex`, cut its second column off: the columns go below
+  each other;
+- LuCI sets the width of the action column in pixels on each cell, from
+  the widest row. Measured in a wider window (a phone turned upright
+  afterwards), that width did not fit: in a stacked record the cell takes
+  the row;
+- the head line of an interface in the status page of the MultiWAN
+  application wraps instead of running out of its frame;
+- the name of a field starts left also where the cell is set right.
+
+One page still scrolls sideways as a whole on a phone: the File Manager.
+Its list has column widths in pixels and its own resize handles; that is
+the layout of the application, the same in stock LuCI.
+
 Not changed: in a window between about 760 and 1100 px wide, Firewall >
 Zones (and other tables with several controls per row) scrolls inside its
 card, with or without the filter row. Stock LuCI is wider there by the
