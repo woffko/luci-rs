@@ -914,6 +914,81 @@ stock LuCI: the operator applies it. Test
 `dashboard_may_store_the_answer_of_the_upgrade_question_only`. Lab: after
 the answer the page shows the staged change, as stock LuCI does.
 
+### 9.1 Comparison on the owner's routers
+
+On 2026-12-27 the owner allowed a view-only pass over both routers with the
+web interface logged in. Release 7 was installed first. The walkers of
+section 6 ran behind a request filter in the browser: GET requests pass; of
+the POST requests only log-in, log-out, read calls and a short list of
+status commands pass; everything else is stopped in the browser and
+counted. Pages: 119 on each router, luci-rs and stock LuCI. Dialogs: 423
+states in stock LuCI and 416 in luci-rs on one router, 421 and 412 on the
+other. No change reached a router: `uci changes` was empty on both after
+the pass, and the logs of luci-rs hold no error.
+
+What the filter stopped limits the comparison. A page that saves its form
+before it opens a dialog (LuCI does this on several pages) got that save
+stopped on both sides, so the dialogs behind it were compared in the lab
+only. The three pages of the owner's traffic shaper application were
+compared without their status data. One page with many tabs ran into the
+time limit of the walker in luci-rs (seven of nine tabs); that page was
+compared in full in the lab.
+
+The pass found no difference in function. It found layout differences that
+the lab, with its nearly empty tables, could not show:
+
+**R2-U13 (Low, layout) The filter row of table sections widens the table.**
+With "Table Filters" on (System > System), LuCI adds a row of text fields
+below the column titles. A text field is about twenty characters wide by
+itself and the theme did not size these, so every column was at least that
+wide: Firewall > Zones was 292 px wider than its card, Port Forwards and
+Traffic Rules 5 px. Fixed: a filter field takes the width of its column.
+
+**R2-U14 (Low, layout) A table of many columns leaves its card.** The page
+is narrower in luci-rs than in stock LuCI: the side menu and the card take
+about 150 px. A table of nine or more columns (a list of wireless clients,
+a list of interfaces with addresses, the static leases) was up to 152 px
+wider than its card; where the card holds a drop-down it cannot scroll, and
+the last column stood outside it. Fixed: such a table is set tighter (cell
+padding 6 px, text 12.5 px) in a wide window.
+
+**R2-U15 (Low, layout) Short values broke, long ones did not.** A value in
+`<code>` or `<var>` could break anywhere (an earlier fix on this branch, for
+long paths), so a MAC address came out in three lines once its column was
+squeezed. An IPv6 address in plain text could not break at all and set the
+least width of its table. Fixed: the frame script marks a cell that holds a
+value of 28 characters or more without a space; only a marked cell may
+break a value, and it keeps a least width. The mark follows the content
+(rows added or replaced by a poll, text changed in place). A select with
+buttons after it in the same cell keeps a width on which two small buttons
+fit side by side.
+
+**R2-U16 (Low, layout, phone) Stacked tables were tall; long addresses
+widened the Dashboard.** Below 720 px a table is shown as one record per
+row. Each field took two lines (name above value): a list of 24 DHCP
+leases on the Dashboard was 7092 px high, 4472 px in stock LuCI. A table
+of two columns without column names (the System, Memory and Storage cards
+of the Dashboard) was stacked too, and an IPv6 address in the Network card
+made that card scroll sideways. Reported by the owner from a phone. Fixed:
+
+- a field is one line, the column name to the left of the value; an empty
+  field is left out;
+- a table of two columns without column names stays a table;
+- a lease list (`table.leases`, `table.leases6` and the list of the Kea
+  application) shows a lease in two lines: host name, interface and the
+  button, then the addresses and the time left. Where a column is known by
+  its English name the name is left out; in another language, and for
+  DUID and IAID, it stays, small, in front of the value;
+- the boxes of the Network card break a long address.
+
+Not changed: in a window between about 760 and 1100 px wide, Firewall >
+Zones (and other tables with several controls per row) scrolls inside its
+card, with or without the filter row. Stock LuCI is wider there by the
+width of the side menu; the classic menu layout gives luci-rs the same
+width.
+
+### 9.2 Terminal
+
 **Terminal page, note of the owner.** The terminal (ttyd) page works neither
 in stock LuCI nor in luci-rs on the owner's routers. It is left for later
 on the owner's instruction, with their note that the terminal probably has
