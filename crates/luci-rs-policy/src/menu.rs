@@ -302,7 +302,6 @@ impl MenuIndex {
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
                 })
                 .and_then(|v| i32::try_from(v).ok())
-                .filter(|&v| v != 0)
                 .unwrap_or(DEFAULT_MENU_ORDER);
             let action = obj.get("action").and_then(parse_action);
             let depends = obj.get("depends").map(parse_depends).unwrap_or_default();
@@ -778,6 +777,31 @@ mod tests {
         );
         let tabs: Vec<&str> = realtime.children.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(tabs, ["Load", "Bandwidth"]);
+    }
+
+    #[test]
+    fn order_zero_is_an_order_and_sorts_first() {
+        // LuCI sorts by `order ?? 1000`: an explicit 0 is the first entry and
+        // the page a `firstchild` parent opens.
+        let raw = r#"{
+            "admin/services/app": { "title": "App", "order": 30, "action": { "type": "firstchild" } },
+            "admin/services/app/incidents": { "title": "Incidents", "order": 10,
+                "action": { "type": "view", "path": "app/incidents" } },
+            "admin/services/app/overview": { "title": "Overview", "order": 0,
+                "action": { "type": "view", "path": "app/overview" } },
+            "admin/services/app/zlast": { "title": "No Order",
+                "action": { "type": "view", "path": "app/zlast" } }
+        }"#;
+        let mut idx = MenuIndex::default();
+        for e in MenuIndex::parse_str("luci-app-example", raw).expect("parse") {
+            idx.insert(e);
+        }
+        let tree = idx.build_tree_excluding("admin/services", &HashSet::new());
+        assert_eq!(tree.len(), 1);
+        let app = &tree[0];
+        let titles: Vec<&str> = app.children.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Overview", "Incidents", "No Order"]);
+        assert_eq!(app.target.as_deref(), Some("admin/services/app/overview"));
     }
 
     #[test]

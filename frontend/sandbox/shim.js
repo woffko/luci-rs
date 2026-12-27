@@ -879,7 +879,7 @@
 
       // If the matched setting lives inside an inactive LuCI tab, activate that tab first!
       const tabContainer = matchEl.closest("[data-tab]");
-      if (tabContainer && tabContainer.getAttribute("data-tab-active") === "false") {
+      if (tabContainer && tabContainer.getAttribute("data-tab-active") !== "true") {
         const tabName = tabContainer.getAttribute("data-tab");
         const tabLink = mount.querySelector(`.cbi-tabmenu > li[data-tab="${CSS.escape(tabName)}"] > a`);
         if (tabLink) tabLink.click();

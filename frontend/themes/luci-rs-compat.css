@@ -43,9 +43,28 @@ body.modal-overlay-active {
 }
 
 .hidden,
-[hidden],
-[data-tab-active="false"] {
+[hidden] {
   display: none !important;
+}
+
+/* Tab panes. LuCI hides every pane and shows the one marked active; panes
+   that were never active carry no data-tab-active attribute at all. A hidden
+   pane keeps its width, because views measure the content of inactive tabs
+   (graphs). */
+[data-tab-title]:not([data-tab-active="true"]),
+[data-tab-active="false"] {
+  height: 0 !important;
+  min-height: 0 !important;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  border-top-width: 0 !important;
+  border-bottom-width: 0 !important;
+  box-shadow: none !important;
+  overflow: hidden !important;
+  opacity: 0;
+  visibility: hidden;
 }
 
 a {
