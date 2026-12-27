@@ -1117,8 +1117,27 @@ input[type="radio"] {
  * A long address in it may break anywhere: otherwise it sets the least width
  * of the whole table, and the last column leaves the card. */
 .td.col-7, .td.col-8, .td.col-9, .td.col-10 { overflow-wrap: anywhere; }
-/* The same for a value set in monospace: a path or an address in a cell. */
-.td var, .td code { overflow-wrap: anywhere; }
+/* A cell that holds a long unbreakable value (an IPv6 address, a path, a
+ * key; the frame script marks it) may break that value, down to a least
+ * width. Unmarked, the value sets the least width of the whole table. Short
+ * values stay whole: a MAC address in <code> used to come out in three lines. */
+:is(.td, td)[data-luci-rs-long] { overflow-wrap: anywhere; min-width: 21ch; }
+:is(.td, td)[data-luci-rs-long] :is(var, code) { overflow-wrap: anywhere; }
+
+/* A table of nine or more columns is set tighter. The page is narrower here
+ * than in stock LuCI (the side menu and the card take their share), and such
+ * a table would leave its card, or scroll in it, where stock shows it whole. */
+@media (min-width: 721px) {
+  .table:has(.tr > :nth-child(9)) > .tr > :is(.th, .td),
+  .table:has(.tr > :nth-child(9)) > * > .tr > :is(.th, .td) {
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+  .table:has(.tr > :nth-child(9)) > .tr > .td,
+  .table:has(.tr > :nth-child(9)) > * > .tr > .td { font-size: 12.5px; }
+  .table:has(.tr > :nth-child(9)) .tr > :first-child { padding-left: 12px; }
+  .table:has(.tr > :nth-child(9)) .tr > :last-child { padding-right: 12px; }
+}
 
 /* Controls inside table cells are compact and take the cell's width,
  * EXCEPT ComboButtons (.cbi-dropdown.btn / .cbi-dropdown.cbi-button), which
@@ -1156,6 +1175,26 @@ input[type="radio"] {
   line-height: 1.4;
 }
 .td .cbi-value-description { margin-top: 3px; }
+/* A select with buttons after it in the same cell (a pick with Save and Clear)
+ * keeps a width on which two small buttons fit side by side below it. */
+.td > select:has(~ .btn, ~ .cbi-button, ~ button) { min-width: 150px; }
+
+/* The filter row of a table section (System -> System -> "Table Filters").
+ * A text field is about twenty characters wide by itself; left alone, the
+ * fields set the width of every column and the table leaves its card. Here
+ * a field takes the width of its column instead. */
+.tr.cbi-section-table-filter > .th { padding-top: 6px; padding-bottom: 6px; }
+.th input.cbi-section-filter {
+  width: 100%;
+  min-width: 44px;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  text-overflow: ellipsis;
+}
 
 .cbi-section-table-row[draggable="true"] > .td:first-child,
 .drag-handle { cursor: grab; }
@@ -1735,6 +1774,11 @@ body.modal-overlay-active #modal_overlay {
   padding: 10px 12px;
 }
 .network-status-table > .ifacebox > .ifacebox-body > * { margin: 0; }
+/* A long address breaks inside its box; a box is never wider than the card
+ * (a flex item does not shrink below its longest word by itself). */
+.network-status-table > .ifacebox,
+.network-status-table > .ifacebox > .ifacebox-body > * { min-width: 0; }
+.network-status-table > .ifacebox > .ifacebox-body { overflow-wrap: anywhere; }
 .network-status-table > .ifacebox > .ifacebox-body > span { flex: 1; }
 .network-status-table > .ifacebox > .ifacebox-body > div {
   display: flex;
@@ -1782,24 +1826,107 @@ svg { max-width: 100%; }
   .cbi-dropdown,
   .cbi-dynlist { width: 100%; }
 
-  /* Tables become stacked records; data-title carries the column name. */
-  .table,
-  .table > tbody,
-  .tr,
-  .td { display: block; width: auto; }
-  .tr.table-titles,
-  .tr.cbi-section-table-titles,
-  .tr.cbi-section-table-descr { display: none; }
-  .tr { padding: 8px 0; border-bottom: 1px solid var(--border-subtle); }
-  .td { border-bottom: none; padding: 4px 6px; }
-  .td[data-title]::before {
+  /* Tables become stacked records: one line per field, the column name
+   * (data-title) to the left of its value. A table of two columns without
+   * column names is a list of names and values (the cards of the Dashboard):
+   * it stays a table, as in stock LuCI. */
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])),
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) > tbody,
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr,
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td { display: block; width: auto; }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.table-titles,
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.cbi-section-table-titles,
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.cbi-section-table-descr { display: none; }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr { padding: 7px 0; border-bottom: 1px solid var(--border-subtle); }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td {
+    --record-label: clamp(92px, 31vw, 170px);
+    min-width: 0;
+    border-bottom: none;
+    padding: 3px 6px;
+  }
+  /* The name floats in the left padding of the cell, so the value keeps its
+   * own flow (text, badges, a control) and never runs under the name. */
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title] { padding-left: calc(var(--record-label) + 16px); }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::before {
     content: attr(data-title);
     display: block;
+    float: left;
+    width: var(--record-label);
+    margin-left: calc(-1 * var(--record-label) - 10px);
+    padding-top: 2px;
     font-size: 11.5px;
     font-weight: 700;
+    line-height: 1.5;
     color: var(--text-muted);
+    overflow-wrap: break-word;
   }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::after { content: ""; display: block; clear: both; }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]:empty { display: none; }
+  .table:not(:is(:has(.tr > :nth-child(3)), :has([data-title]))) .td { padding-left: 6px; padding-right: 6px; }
   .td.cbi-section-actions { width: auto; text-align: left; white-space: normal; }
   .td.cbi-section-actions > div,
   .td.cbi-section-actions > * > div { flex-wrap: wrap; justify-content: flex-start; }
+
+  /* Firewall zones: the forwards go below their zone when the two do not fit
+   * beside each other. */
+  .zone-forwards { flex-wrap: wrap; }
+
+  /* Lease lists (the Dashboard, DHCP pages): a lease is two short lines, not
+   * one line per field. Host name, interface and the button come first; the
+   * addresses and the time left follow. The values of a lease explain
+   * themselves, so their names are left out where the column is known by its
+   * English name; in another language, or for another column (DUID, IAID),
+   * the name stays, small, in front of the value. */
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:not(.table-titles):not(.placeholder) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 12px;
+    padding: 8px 6px;
+  }
+  /* The first line ends here. */
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:not(.table-titles):not(.placeholder)::after {
+    content: "";
+    order: -1;
+    flex: 0 0 100%;
+    height: 0;
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title] {
+    padding: 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::before {
+    display: inline;
+    float: none;
+    width: auto;
+    margin: 0 5px 0 0;
+    padding: 0;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::after { content: none; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-title="Hostname"], [data-title="Host"], [data-title="IPv4 address"], [data-title="IPv6 addresses"], [data-title="MAC address"], [data-title="Interface"], [data-title="Remaining time"], [data-title="Lease time remaining"], [data-title="Static Lease"])::before { content: none; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-title="Hostname"], [data-title="Host"]) {
+    order: -4;
+    flex: 1 1 0;
+    /* A long name wraps beside the button; it is not squeezed to a few letters. */
+    min-width: min(7.5em, 28vw);
+    font-size: 14px;
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title="Interface"] { order: -3; flex: 0 0 auto; font-size: 12px; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td.cbi-section-actions { order: -2; flex: 0 0 auto; width: auto; margin-left: auto; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td.cbi-section-actions :is(.btn, .cbi-button) {
+    min-height: 26px;
+    padding: 3px 10px;
+    font-size: 12px;
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-title="IPv4 address"], [data-title="IPv6 addresses"]) { color: var(--text-primary); }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title="IPv6 addresses"] { flex: 1 1 100%; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-title="Remaining time"], [data-title="Lease time remaining"]) { margin-left: auto; }
 }

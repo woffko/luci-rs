@@ -1065,6 +1065,52 @@
     }, 3000);
   }
 
+  // ---- long values in table cells ----
+  // A table column is never narrower than its longest unbreakable piece of
+  // text, so one IPv6 address or path pushes a table out of its card where
+  // stock LuCI, with a wider page, shows it whole. The theme lets a marked
+  // cell break such a value (down to a least width). Only a cell that holds
+  // one is marked: a short value (a MAC address, "none") is never broken.
+  const LONG_VALUE = /\S{28,}/;
+  const CELL_SELECTOR = ".td, td";
+  const CELL_CONTROLS = 'select, textarea, input:not([type="hidden"]), .cbi-dropdown';
+
+  function markLongCell(cell) {
+    const text = cell.textContent || "";
+    // The text of a form control is not laid out as text of the cell.
+    const long = text.length >= 28 && LONG_VALUE.test(text) && !cell.querySelector(CELL_CONTROLS);
+    if (long !== cell.hasAttribute("data-luci-rs-long")) cell.toggleAttribute("data-luci-rs-long", long);
+  }
+
+  function watchLongCells(root) {
+    if (!root || typeof MutationObserver !== "function") return;
+    try {
+      for (const cell of root.querySelectorAll(CELL_SELECTOR)) markLongCell(cell);
+      // The mark is an attribute, and attributes are not observed: no loop.
+      new MutationObserver((records) => {
+        try {
+          const cells = new Set();
+          for (const record of records) {
+            const target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+            const own = target && target.closest(CELL_SELECTOR);
+            if (own) cells.add(own);
+            // Only what was added is searched, never the whole table again.
+            for (const node of record.addedNodes) {
+              if (node.nodeType !== 1) continue;
+              if (node.matches(CELL_SELECTOR)) cells.add(node);
+              for (const cell of node.querySelectorAll(CELL_SELECTOR)) cells.add(cell);
+            }
+          }
+          for (const cell of cells) if (cell.isConnected) markLongCell(cell);
+        } catch (_err) {
+          /* a layout aid: never in the way of the page */
+        }
+      }).observe(root, { childList: true, subtree: true, characterData: true });
+    } catch (_err) {
+      /* as above */
+    }
+  }
+
   async function renderSingleView(mount, viewPath) {
     const mod = await loadLuciClass(`view/${viewPath}`);
     if (HIGHLIGHT) scheduleSettingHighlight(mount, HIGHLIGHT);
@@ -1168,6 +1214,7 @@
     }
 
     const mount = document.getElementById("view");
+    watchLongCells(document.body);
     if (!VIEW_PATH) {
       mount.textContent = `App '${APP_ID}' mounted (${ROUTE}).`;
       return;
