@@ -77,6 +77,11 @@ pub trait CutoverHost: Send + Sync + std::fmt::Debug + 'static {
         action: &'a str,
     ) -> BoxFuture<'a, Option<i32>>;
     fn port_owner(&self, port: u16) -> BoxFuture<'_, PortOwner>;
+    /// `true` when a listener can be bound to `ip` on this device (the
+    /// address is assigned to one of its interfaces).
+    fn address_is_local(&self, _ip: std::net::IpAddr) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
     /// Current PIDs of the luci-rs gateway process(es), if observable.
     /// Used to verify that `procd` actually spawned a fresh gateway after
     /// `restart` when `prev` and `target` share a listening port.
@@ -397,6 +402,8 @@ impl CutoverHost for SystemHost {
             let timeout = match action {
                 "restart" => Duration::from_secs(15),
                 "start" | "stop" => Duration::from_secs(10),
+                // Creating a key pair takes seconds on a slow CPU.
+                "regen_cert" => Duration::from_secs(40),
                 _ => Duration::from_secs(5),
             };
             let script = format!("/etc/init.d/{service}");
@@ -407,6 +414,14 @@ impl CutoverHost for SystemHost {
                     None
                 }
             }
+        })
+    }
+
+    fn address_is_local(&self, ip: std::net::IpAddr) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || std::net::UdpSocket::bind((ip, 0)).is_ok())
+                .await
+                .unwrap_or(false)
         })
     }
 

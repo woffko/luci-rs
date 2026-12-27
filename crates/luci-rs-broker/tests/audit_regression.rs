@@ -18,6 +18,8 @@ struct FakeUbus {
     access: AccessFn,
     calls: Calls,
     command_template: &'static str,
+    /// JSON object: the options of `luci-rs.main` that `uci get` reports.
+    luci_rs_main: &'static str,
 }
 
 fn obj(v: Value) -> Map<String, Value> {
@@ -59,6 +61,10 @@ impl UbusTransport for FakeUbus {
                 obj(json!({"values": {
                     ".type": "command", "name": "Fixed", "command": self.command_template
                 }}))
+            }
+            ("uci", "get") if s("config") == "luci-rs" && s("section") == "main" => {
+                let values: Value = serde_json::from_str(self.luci_rs_main).expect("json");
+                obj(json!({ "values": values }))
             }
             // Stock behaviour: the call completes and reports the outcome.
             ("luci", "setPassword") => obj(json!({ "result": s("password") == "good" })),
@@ -115,6 +121,7 @@ fn engine(
             access,
             calls: Arc::clone(&calls),
             command_template: tpl,
+            luci_rs_main: "{}",
         },
         fw,
         dir.join("staging"),
@@ -449,6 +456,11 @@ mod server_mode {
             Box::pin(async move {
                 self.log.lock().unwrap().push("uci restore".into());
             })
+        }
+        /// Every address is the device's own but the documentation range
+        /// 203.0.113.0/24.
+        fn address_is_local(&self, ip: std::net::IpAddr) -> BoxFuture<'_, bool> {
+            Box::pin(async move { !ip.to_string().starts_with("203.0.113.") })
         }
     }
 
@@ -905,6 +917,7 @@ async fn round2_high01_intermediate_dir_symlink_blocked_on_upload_and_download()
             access: allow_all,
             calls: Arc::new(Mutex::new(Vec::new())),
             command_template: "true",
+            luci_rs_main: "{}",
         },
         fw,
         root.join("staging"),
@@ -974,6 +987,7 @@ async fn round2_high03_cgi_exec_rejects_spaces_and_maps_enoent_to_404() {
             access: allow_all,
             calls: Arc::new(Mutex::new(Vec::new())),
             command_template: "true",
+            luci_rs_main: "{}",
         },
         CapabilityFirewall::new(acls, &MenuIndex::default(), PolicyMode::Enforcing),
         dir.join("staging"),
@@ -1035,4 +1049,257 @@ async fn round2_high04_file_exec_sanitizes_env() {
         .await;
     assert!(resp.ok, "benign LANG/TZ env must pass: {resp:?}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Round 2: a TLS path that is not a plain file name in /etc/luci-rs is
+/// refused, not replaced by the default (the init script would then delete
+/// and rewrite the configured path as root).
+#[tokio::test]
+async fn round2_tls_paths_outside_the_managed_directory_are_refused() {
+    use server_mode::{fast, RecordingHost};
+
+    for main in [
+        r#"{"tls_cert": "/etc/luci-rs/cert.pem", "tls_key": "/etc/luci-rs/../shadow"}"#,
+        r#"{"tls_cert": "/etc/luci-rs/../passwd", "tls_key": "/etc/luci-rs/key.pem"}"#,
+        r#"{"tls_cert": "/etc/luci-rs//cert.pem", "tls_key": "/etc/luci-rs/key.pem"}"#,
+        r#"{"tls_cert": "/etc/ssl/cert.pem", "tls_key": "/etc/ssl/key.pem"}"#,
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "luci-rs-audit-regression-{}-r2-tls",
+            std::process::id()
+        ));
+        let fw = CapabilityFirewall::new(
+            AclSet::default(),
+            &MenuIndex::default(),
+            PolicyMode::Enforcing,
+        );
+        let eng = BrokerEngine::new(
+            FakeUbus {
+                access: allow_all,
+                calls: Arc::new(Mutex::new(Vec::new())),
+                command_template: "true",
+                luci_rs_main: main,
+            },
+            fw,
+            dir.join("staging"),
+            None,
+        );
+        let host = Arc::new(RecordingHost::default());
+        let eng = eng.with_cutover_host(Arc::clone(&host) as Arc<_>, fast());
+        let (cookie, csrf) = login(&eng).await;
+        for source in ["self-signed", "acme"] {
+            let r = eng
+                .handle(BrokerRequest::ApplyTlsCert {
+                    cookie: cookie.clone(),
+                    csrf: csrf.clone(),
+                    source: source.into(),
+                    acme_domain: Some("router.example.com".into()),
+                    confirm_id: None,
+                })
+                .await;
+            assert_eq!(r.status, 400, "{main} {source}: {r:?}");
+        }
+        assert!(
+            host.log.lock().unwrap().is_empty(),
+            "no init action may run: {:?}",
+            host.log.lock().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Round 2: the default paths pass, the new certificate is made before the
+/// ACME setting is dropped, and a failed generation is reported.
+#[tokio::test]
+async fn round2_self_signed_regeneration_reports_the_outcome() {
+    use luci_rs_broker::cutover::{CutoverHost, PortOwner, ServerMode};
+    use server_mode::fast;
+
+    #[derive(Debug)]
+    struct Host {
+        code: i32,
+        log: Mutex<Vec<String>>,
+    }
+    impl CutoverHost for Host {
+        fn has_service(&self, _service: &str) -> bool {
+            true
+        }
+        fn service_action<'a>(
+            &'a self,
+            service: &'a str,
+            action: &'a str,
+        ) -> BoxFuture<'a, Option<i32>> {
+            Box::pin(async move {
+                self.log.lock().unwrap().push(format!("{service} {action}"));
+                Some(self.code)
+            })
+        }
+        fn port_owner(&self, _port: u16) -> BoxFuture<'_, PortOwner> {
+            Box::pin(async { PortOwner::Free })
+        }
+        fn restore_mode(&self, _mode: ServerMode) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    for (code, want_ok) in [(0, true), (1, false)] {
+        let (eng, calls, dir) = engine("r2-regen", allow_all, "true");
+        let host = Arc::new(Host {
+            code,
+            log: Mutex::new(Vec::new()),
+        });
+        let eng = eng.with_cutover_host(Arc::clone(&host) as Arc<_>, fast());
+        let (cookie, csrf) = login(&eng).await;
+        let req = |confirm_id: Option<String>| BrokerRequest::ApplyTlsCert {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            source: "self-signed".into(),
+            acme_domain: None,
+            confirm_id,
+        };
+        let first = eng.handle(req(None)).await;
+        assert_eq!(first.status, 428, "{first:?}");
+        let id = first.confirm_id.unwrap();
+        assert!(approve(&eng, &cookie, &csrf, &id).await);
+        let done = eng.handle(req(Some(id))).await;
+        assert_eq!(done.ok, want_ok, "exit code {code}: {done:?}");
+        assert_eq!(
+            host.log.lock().unwrap().as_slice(),
+            ["luci-rs regen_cert"],
+            "exit code {code}"
+        );
+        let commits = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == "uci" && c.1 == "commit")
+            .count();
+        assert_eq!(commits, usize::from(want_ok), "exit code {code}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Round 2: settings that would take the web interface away are refused
+/// before a confirmation is created.
+#[tokio::test]
+async fn round2_server_config_refuses_a_foreign_address_and_a_remote_terminal() {
+    use server_mode::{fast, RecordingHost};
+
+    let (eng, calls, dir) = engine("r2-cfg", allow_all, "true");
+    let host = Arc::new(RecordingHost::default());
+    let eng = eng.with_cutover_host(Arc::clone(&host) as Arc<_>, fast());
+    let (cookie, csrf) = login(&eng).await;
+    let req = |listen: &str, ttyd: &str| BrokerRequest::SetServerConfig {
+        cookie: cookie.clone(),
+        csrf: csrf.clone(),
+        listen_addr: listen.into(),
+        policy_mode: "enforcing".into(),
+        allowed_hosts: Vec::new(),
+        ttyd_upstream: ttyd.into(),
+        confirm_id: None,
+    };
+    let local_ttyd = "ws://127.0.0.1:7681/ws";
+
+    let r = eng.handle(req("203.0.113.7", local_ttyd)).await;
+    assert_eq!(r.status, 400, "{r:?}");
+    assert!(r.error.unwrap().contains("not an address of this device"));
+
+    for ttyd in [
+        "ws://192.0.2.44:7681/ws",
+        "ws://example.com/ws",
+        "wss://127.0.0.1:7681/ws",
+        "ws://127.0.0.1@192.0.2.44/ws",
+        "ws://127.0.0.1:99999/ws",
+    ] {
+        let r = eng.handle(req("0.0.0.0", ttyd)).await;
+        assert_eq!(r.status, 400, "{ttyd}: {r:?}");
+    }
+    assert!(calls.lock().unwrap().iter().all(|c| c.1 != "set"));
+
+    for (listen, ttyd) in [
+        ("0.0.0.0", local_ttyd),
+        ("192.0.2.1", "ws://[::1]:7681/ws"),
+        ("::", "ws://localhost:7681/ws"),
+    ] {
+        let r = eng.handle(req(listen, ttyd)).await;
+        assert_eq!(r.status, 428, "{listen} {ttyd}: {r:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Round 2: a write that reaches a protected place through a link asks for
+/// the same confirmation as the plain path, and a link out of the granted
+/// directory is judged by the policy at the place it leads to.
+#[tokio::test]
+async fn round2_file_write_is_judged_where_it_lands() {
+    let root = std::env::temp_dir().join(format!(
+        "luci-rs-audit-regression-{}-r2-alias",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("plain")).unwrap();
+    // A directory link into a tree that needs confirmation, and a file link.
+    std::os::unix::fs::symlink("/usr", root.join("alias")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/env", root.join("plain/tool")).unwrap();
+    std::os::unix::fs::symlink(root.join("nowhere/x"), root.join("plain/dangling")).unwrap();
+
+    let engine_with = |grants: Value| {
+        let acl = json!({ "luci-app-files": { "write": { "file": grants } } }).to_string();
+        let mut acls = AclSet::default();
+        acls.merge_file(AclSet::parse_str("luci-app-files", &acl).unwrap());
+        let fw = CapabilityFirewall::new(acls, &MenuIndex::default(), PolicyMode::Enforcing);
+        BrokerEngine::new(
+            FakeUbus {
+                access: allow_all,
+                calls: Arc::new(Mutex::new(Vec::new())),
+                command_template: "true",
+                luci_rs_main: "{}",
+            },
+            fw,
+            root.join("staging"),
+            None,
+        )
+    };
+    let write = |cookie: &str, csrf: &str, method: &str, path: String| BrokerRequest::AppRpc {
+        cookie: cookie.to_owned(),
+        csrf: csrf.to_owned(),
+        app_id: "luci-app-files".into(),
+        object: "file".into(),
+        method: method.into(),
+        params: obj(json!({ "path": path, "data": "x" })),
+        confirm_id: None,
+    };
+    let p = |rel: &str| format!("{}/{rel}", root.display());
+
+    // Everything granted, as for a file manager.
+    let eng = engine_with(json!({ "/*": ["write"] }));
+    let (cookie, csrf) = login(&eng).await;
+    for (method, rel, want) in [
+        ("write", "plain/note.txt", 200),
+        ("write", "plain/new/dir/note.txt", 200),
+        ("write", "alias/luci-rs-test-file", 428),
+        ("remove", "alias/luci-rs-test-file", 428),
+        ("write", "alias/new/dir/file", 428),
+        ("write", "plain/tool", 428),
+        // Removing a link removes the link, not its target.
+        ("remove", "plain/tool", 200),
+        ("write", "plain/dangling", 400),
+    ] {
+        let r = eng.handle(write(&cookie, &csrf, method, p(rel))).await;
+        assert_eq!(r.status, want, "{method} {rel}: {r:?}");
+    }
+
+    // Only the own directory granted: the link leads out of it.
+    let eng = engine_with(json!({ format!("{}/*", root.display()): ["write"] }));
+    let (cookie, csrf) = login(&eng).await;
+    let r = eng
+        .handle(write(&cookie, &csrf, "write", p("plain/note.txt")))
+        .await;
+    assert_eq!(r.status, 200, "{r:?}");
+    let r = eng
+        .handle(write(&cookie, &csrf, "write", p("alias/luci-rs-test-file")))
+        .await;
+    assert_eq!(r.status, 403, "{r:?}");
+
+    let _ = std::fs::remove_dir_all(root);
 }

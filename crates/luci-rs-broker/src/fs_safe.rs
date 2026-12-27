@@ -79,14 +79,94 @@ pub fn resolve_parent_realpath(clean_path: &str) -> Result<(String, bool), SafeF
     let Some(resolved_str) = resolved.to_str() else {
         return Err(SafeFsError::InvalidPath("non-UTF-8 resolved path".into()));
     };
-    if resolved_str == clean_path {
-        return Ok((resolved_str.to_owned(), false));
+    let untrusted = follows_untrusted_link(clean_path, resolved_str);
+    Ok((resolved_str.to_owned(), untrusted))
+}
+
+/// `true` when `resolved` differs from `clean_path` by more than OpenWrt's own
+/// top-level aliases `/var -> /tmp` and `/var/run -> /run`.
+fn follows_untrusted_link(clean_path: &str, resolved: &str) -> bool {
+    if resolved == clean_path {
+        return false;
     }
     let only_os_var_alias = (clean_path.starts_with("/var/")
-        && resolved_str == format!("/tmp/{}", &clean_path[5..]))
+        && resolved == format!("/tmp/{}", &clean_path[5..]))
         || (clean_path.starts_with("/var/run/")
-            && resolved_str == format!("/run/{}", &clean_path[9..]));
-    Ok((resolved_str.to_owned(), !only_os_var_alias))
+            && resolved == format!("/run/{}", &clean_path[9..]));
+    !only_os_var_alias
+}
+
+/// Where a write to, or a removal of, a path really lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteTarget {
+    /// The path with every directory link on the way followed.
+    pub path: String,
+    /// A link other than the OS aliases of [`resolve_parent_realpath`] was
+    /// followed on the way.
+    pub untrusted_link: bool,
+    /// The file the last component points to, when it is a link and the
+    /// caller asked for it to be followed.
+    pub link_target: Option<String>,
+}
+
+/// Resolves the directory links of `clean_path` (lexically canonical and
+/// absolute) for a write through rpcd, which opens the path as it is given.
+///
+/// Unlike [`resolve_parent_realpath`] the directories need not exist: the
+/// deepest existing one is resolved and the rest is appended. With
+/// `follow_final`, a last component that is a link is followed as well, as
+/// `open(O_CREAT)` does; a link whose target does not resolve is an error.
+pub fn resolve_write_target(
+    clean_path: &str,
+    follow_final: bool,
+) -> Result<WriteTarget, SafeFsError> {
+    let path = Path::new(clean_path);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(WriteTarget {
+            path: clean_path.to_owned(),
+            untrusted_link: false,
+            link_target: None,
+        });
+    };
+    let mut missing = Vec::new();
+    let mut dir = parent;
+    let mut resolved = loop {
+        match fs::canonicalize(dir) {
+            Ok(real) => break real,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match (dir.parent(), dir.file_name()) {
+                    (Some(up), Some(part)) => {
+                        missing.push(part);
+                        dir = up;
+                    }
+                    _ => return Err(SafeFsError::Io(e)),
+                }
+            }
+            Err(e) => return Err(SafeFsError::Io(e)),
+        }
+    };
+    for part in missing.iter().rev() {
+        resolved.push(part);
+    }
+    resolved.push(name);
+    let non_utf8 = || SafeFsError::InvalidPath("non-UTF-8 resolved path".into());
+    let resolved_str = resolved.to_str().ok_or_else(non_utf8)?.to_owned();
+    let untrusted_link = follows_untrusted_link(clean_path, &resolved_str);
+
+    let mut link_target = None;
+    if follow_final
+        && fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        let real = fs::canonicalize(&resolved).map_err(|_| {
+            SafeFsError::InvalidPath("the path is a link whose target does not resolve".into())
+        })?;
+        link_target = Some(real.to_str().ok_or_else(non_utf8)?.to_owned());
+    }
+    Ok(WriteTarget {
+        path: resolved_str,
+        untrusted_link,
+        link_target,
+    })
 }
 
 /// Opens an existing file strictly with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
@@ -305,14 +385,21 @@ pub fn read_regular_chunk_locked(
     let file_len = meta.len();
     if file_len == 0 {
         // Pseudo-files under /proc report st_size == 0 even when readable.
+        // A file that cannot seek must not answer a later chunk with its
+        // start again.
         if offset > 0 {
-            let _ = file.seek(SeekFrom::Start(offset));
+            file.seek(SeekFrom::Start(offset))?;
         }
         let mut buf = vec![0u8; max_len];
         let mut filled = 0usize;
         let mut hit_eof = false;
         while filled < max_len {
-            let n = file.read(&mut buf[filled..])?;
+            let n = match file.read(&mut buf[filled..]) {
+                Ok(n) => n,
+                // What was read so far is still good data.
+                Err(_) if filled > 0 => break,
+                Err(e) => return Err(SafeFsError::Io(e)),
+            };
             if n == 0 {
                 hit_eof = true;
                 break;

@@ -265,12 +265,30 @@ pub fn discover_acme_certs(
     (state_dir, by_domain.into_values().collect())
 }
 
-fn write_atomic_pem(
+/// `true` for a file directly inside `/etc/luci-rs`: the only place where the
+/// broker, the init script and the ACME hook replace TLS files. The test is
+/// made on the configured text itself, so a value such as
+/// `/etc/luci-rs/../shadow` or `/etc/luci-rs//cert.pem` is not accepted (the
+/// init script reads the same option and applies the same rule).
+pub fn is_managed_tls_path(path: &str) -> bool {
+    path.strip_prefix("/etc/luci-rs/").is_some_and(|name| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
+/// Writes `data` to a new file beside `dest` (mode, group and content final,
+/// synced) and returns its path; [`fs::rename`] then puts it in place.
+fn stage_pem(
     dest: &Path,
     data: &[u8],
     mode: u32,
     group_gid: Option<u32>,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let parent = dest
         .parent()
         .ok_or_else(|| "invalid TLS target path".to_owned())?;
@@ -308,17 +326,16 @@ fn write_atomic_pem(
             .map_err(|e| format!("chmod temp TLS file failed: {e}"))?;
         f.sync_all()
             .map_err(|e| format!("fsync temp TLS file failed: {e}"))?;
-        fs::rename(&tmp, dest).map_err(|e| format!("rename TLS file failed: {e}"))?;
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
         Ok(())
     })();
 
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    match write_res {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
     }
-    write_res
 }
 
 /// Atomically installs a validated ACME certificate & private key pair to
@@ -334,9 +351,33 @@ pub fn install_tls_pair_atomic(
     let cert_bytes = read_validated_cert_pem(cert_src)?;
     let key_bytes = read_validated_key_pem(key_src)?;
     let key_mode = if group_gid.is_some() { 0o640 } else { 0o600 };
-    write_atomic_pem(dest_key, &key_bytes, key_mode, group_gid)?;
-    write_atomic_pem(dest_cert, &cert_bytes, 0o644, group_gid)?;
-    Ok(())
+    // Both files are complete and on disk before either takes its final
+    // name: a full disk or a refused target leaves the old pair untouched,
+    // not a new key beside the old certificate.
+    let key_tmp = stage_pem(dest_key, &key_bytes, key_mode, group_gid)?;
+    let cert_tmp = match stage_pem(dest_cert, &cert_bytes, 0o644, group_gid) {
+        Ok(tmp) => tmp,
+        Err(e) => {
+            let _ = fs::remove_file(&key_tmp);
+            return Err(e);
+        }
+    };
+    let renamed = fs::rename(&key_tmp, dest_key)
+        .and_then(|()| fs::rename(&cert_tmp, dest_cert))
+        .map_err(|e| format!("rename TLS file failed: {e}"));
+    if renamed.is_err() {
+        let _ = fs::remove_file(&key_tmp);
+        let _ = fs::remove_file(&cert_tmp);
+    }
+    for dir in [dest_key.parent(), dest_cert.parent()]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(dir) = File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    renamed
 }
 
 #[cfg(test)]
@@ -346,6 +387,67 @@ mod tests {
 
     const SAMPLE_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
     const SAMPLE_KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn managed_tls_path_is_a_plain_file_name_in_etc_luci_rs() {
+        for ok in [
+            "/etc/luci-rs/cert.pem",
+            "/etc/luci-rs/key.pem",
+            "/etc/luci-rs/my_cert-2.pem",
+        ] {
+            assert!(is_managed_tls_path(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/etc/luci-rs",
+            "/etc/luci-rs/",
+            "/etc/luci-rs/.",
+            "/etc/luci-rs/..",
+            "/etc/luci-rs/../shadow",
+            "/etc/luci-rs/../../bin/busybox",
+            "/etc/luci-rs//cert.pem",
+            "/etc/luci-rs/sub/cert.pem",
+            "/etc/luci-rs/a:b",
+            "/etc/luci-rs/a b",
+            "/etc/luci-rsx/cert.pem",
+            "/etc/ssl/cert.pem",
+            "etc/luci-rs/cert.pem",
+        ] {
+            assert!(!is_managed_tls_path(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pair_that_cannot_be_staged_leaves_the_old_pair_untouched() {
+        let root = std::env::temp_dir().join(format!("luci-rs-acme-pair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("dst")).unwrap();
+        let cert_src = root.join("src/cert.pem");
+        let key_src = root.join("src/key.pem");
+        fs::write(&cert_src, SAMPLE_CERT).unwrap();
+        fs::write(&key_src, SAMPLE_KEY).unwrap();
+        let dest_key = root.join("dst/key.pem");
+        fs::write(&dest_key, b"old key").unwrap();
+        // The certificate target is a directory: it cannot be replaced.
+        let dest_cert = root.join("dst/cert.pem");
+        fs::create_dir_all(&dest_cert).unwrap();
+
+        assert!(install_tls_pair_atomic(&cert_src, &key_src, &dest_cert, &dest_key, None).is_err());
+        assert_eq!(fs::read(&dest_key).unwrap(), b"old key");
+        let left: Vec<_> = fs::read_dir(root.join("dst"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "no temporary file is left: {left:?}");
+
+        // A good target: both files are replaced.
+        fs::remove_dir_all(&dest_cert).unwrap();
+        install_tls_pair_atomic(&cert_src, &key_src, &dest_cert, &dest_key, None).unwrap();
+        assert_eq!(fs::read(&dest_key).unwrap(), SAMPLE_KEY);
+        assert_eq!(fs::read(&dest_cert).unwrap(), SAMPLE_CERT);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn domain_validation_rejects_traversal_and_accepts_hostnames() {

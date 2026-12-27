@@ -234,23 +234,35 @@ async fn main() {
                 let ad = acl_dir.clone();
                 let pd = plugins_dir.clone();
                 let load_res = tokio::task::spawn_blocking(move || {
-                    let (mut next_menu, _) = MenuIndex::load_dir(&md);
-                    let (next_acls, _) = AclSet::load_dir(&ad);
+                    let (mut next_menu, menu_errs) = MenuIndex::load_dir(&md);
+                    for err in &menu_errs {
+                        warn!("menu.d load on reload: {err}");
+                    }
+                    let (next_acls, acl_errs) = AclSet::load_dir(&ad);
+                    for err in &acl_errs {
+                        warn!("acl.d load on reload: {err}");
+                    }
                     next_menu.register_builtin_native_modules(&next_acls);
-                    let (next_plugins, _) = PluginRegistry::load_dir(&pd);
+                    let (next_plugins, plugin_errs) = PluginRegistry::load_dir(&pd);
+                    for err in &plugin_errs {
+                        warn!("plugin load on reload: {err}");
+                    }
                     next_plugins.apply_to_menu(&mut next_menu);
                     let routes = next_menu.entries.len();
                     let next_fw = CapabilityFirewall::new(next_acls, &next_menu, mode);
                     (routes, next_fw)
                 })
                 .await;
-                if let Ok((routes, next_fw)) = load_res {
-                    eng_reload.reload_firewall(next_fw).await;
-                    info!(
-                        routes,
-                        mode = ?mode,
-                        "reloaded OpenWrt menu.d, acl.d, and native plugins on SIGHUP (sessions preserved)"
-                    );
+                match load_res {
+                    Ok((routes, next_fw)) => {
+                        eng_reload.reload_firewall(next_fw).await;
+                        info!(
+                            routes,
+                            mode = ?mode,
+                            "reloaded OpenWrt menu.d, acl.d, and native plugins on SIGHUP (sessions preserved)"
+                        );
+                    }
+                    Err(e) => warn!("reload failed, the previous policy stays in force: {e}"),
                 }
             }
         });

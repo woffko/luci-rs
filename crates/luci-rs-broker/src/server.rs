@@ -1,8 +1,9 @@
 //! Async Unix-socket broker server and request dispatcher.
 
 use crate::acme::{
-    discover_acme_certs, install_tls_pair_atomic, is_valid_acme_domain, resolve_acme_cert_files,
-    DEFAULT_ACME_SSL_DIR, DEFAULT_ACME_STATE_DIR, DEFAULT_TLS_CERT_PATH, DEFAULT_TLS_KEY_PATH,
+    discover_acme_certs, install_tls_pair_atomic, is_managed_tls_path, is_valid_acme_domain,
+    resolve_acme_cert_files, DEFAULT_ACME_SSL_DIR, DEFAULT_ACME_STATE_DIR, DEFAULT_TLS_CERT_PATH,
+    DEFAULT_TLS_KEY_PATH,
 };
 use crate::cmdline::{
     display_command_line, split_command_line, split_command_words, unsupported_template_syntax,
@@ -13,8 +14,9 @@ use crate::cutover::{
 };
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, open_regular_nofollow,
-    read_regular_chunk_locked, resolve_parent_realpath, run_bounded_command, SafeFsError,
-    DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED, DEFAULT_MAX_EXEC_OUTPUT,
+    read_regular_chunk_locked, resolve_parent_realpath, resolve_write_target, run_bounded_command,
+    SafeFsError, DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED,
+    DEFAULT_MAX_EXEC_OUTPUT,
 };
 use crate::peercred::{lchown_path, peer_credentials};
 use crate::protocol::{BrokerRequest, BrokerResponse, MAX_IPC_REQUEST_BYTES};
@@ -163,6 +165,35 @@ fn resolve_executable(command: &str, search: &[&str]) -> Option<String> {
         .iter()
         .map(|dir| format!("{dir}/{command}"))
         .find(|candidate| is_executable_file(candidate))
+}
+
+/// `true` for `ws://HOST[:PORT][/path]` whose host is the device itself.
+fn is_loopback_ws_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("ws://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let port_ok = |p: &str| p.parse::<u16>().is_ok_and(|n| n != 0);
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((h, "")) => h,
+            Some((h, tail)) if tail.strip_prefix(':').is_some_and(port_ok) => h,
+            _ => return false,
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if port_ok(p) => h,
+            Some(_) => return false,
+            None => authority,
+        }
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Validates and restricts `params.env` for `ubus file.exec`.
@@ -1027,6 +1058,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
             );
         };
         let listen_addr = listen_ip.to_string();
+        // An address that no interface of the device carries cannot be bound:
+        // the gateway would exit at every start and the interface would be
+        // gone until someone repairs the config over SSH.
+        if !listen_ip.is_unspecified() && !self.cutover_host.address_is_local(listen_ip).await {
+            return BrokerResponse::err(
+                400,
+                format!("listen_addr {listen_addr} is not an address of this device"),
+            );
+        }
 
         let policy_mode = policy_mode_raw.trim();
         if !matches!(policy_mode, "enforcing" | "learning" | "admin-unrestricted") {
@@ -1075,6 +1115,18 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
+        let (prev_listen, prev_policy, prev_hosts, prev_ttyd) =
+            self.read_server_extra_uci(&sess.rpcd_sid).await;
+        // The gateway relays terminal WebSockets to this address. A new value
+        // set through the web interface has to stay on the device itself; a
+        // value an administrator wrote into the config is kept as it is.
+        if ttyd_upstream != prev_ttyd && !is_loopback_ws_url(ttyd_upstream) {
+            return BrokerResponse::err(
+                400,
+                "ttyd_upstream must be a ws:// URL on 127.0.0.1, [::1] or localhost",
+            );
+        }
+
         if let Some(resp) = self
             .confirmation_gate(
                 cookie,
@@ -1092,9 +1144,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
         {
             return resp;
         }
-
-        let (prev_listen, prev_policy, prev_hosts, prev_ttyd) =
-            self.read_server_extra_uci(&sess.rpcd_sid).await;
 
         let mut set_args = Map::new();
         set_args.insert(
@@ -1366,15 +1415,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
             .await
         {
             if let Some(vals) = map.get("values").and_then(Value::as_object) {
+                // The configured text as it is: the init script reads the
+                // same option, so a value that is not a clean path must be
+                // seen (and refused) here, not replaced by the default.
                 if let Some(c) = vals.get("tls_cert").and_then(Value::as_str) {
-                    if let Some(clean) = canonical_clean_path(c) {
-                        tls_cert = clean;
-                    }
+                    tls_cert = c.to_owned();
                 }
                 if let Some(k) = vals.get("tls_key").and_then(Value::as_str) {
-                    if let Some(clean) = canonical_clean_path(k) {
-                        tls_key = clean;
-                    }
+                    tls_key = k.to_owned();
                 }
                 if let Some(d) = vals
                     .get("acme_domain")
@@ -1481,16 +1529,17 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
 
         if source == "reload" {
-            let _ = self.cutover_host.service_action("luci-rs", "sighup").await;
-            return BrokerResponse::ok(json!({ "reloaded": true }));
+            let code = self.cutover_host.service_action("luci-rs", "sighup").await;
+            return BrokerResponse::ok(json!({ "reloaded": code == Some(0) }));
         }
 
         let (tls_cert, tls_key, _) = self.read_tls_uci(&sess.rpcd_sid).await;
-        // Restrict broker-managed certificate writes strictly inside `/etc/luci-rs/`.
-        if !tls_cert.starts_with("/etc/luci-rs/") || !tls_key.starts_with("/etc/luci-rs/") {
+        // The broker and the init script replace TLS files only directly
+        // inside `/etc/luci-rs/`.
+        if !is_managed_tls_path(&tls_cert) || !is_managed_tls_path(&tls_key) {
             return BrokerResponse::err(
                 400,
-                "managed TLS installation requires tls_cert and tls_key inside /etc/luci-rs/",
+                "managed TLS installation requires tls_cert and tls_key to be plain file names directly inside /etc/luci-rs/",
             );
         }
 
@@ -1569,15 +1618,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 .call("uci", "commit", commit_args, Duration::from_secs(3))
                 .await;
 
-            let _ = self.cutover_host.service_action("luci-rs", "sighup").await;
+            let reloaded = self.cutover_host.service_action("luci-rs", "sighup").await == Some(0);
             info!(
                 domain,
-                "installed ACME TLS certificate and signalled luci-rs reload"
+                reloaded, "installed ACME TLS certificate and signalled luci-rs reload"
             );
             return BrokerResponse::ok(json!({
                 "source": "acme",
                 "acme_domain": domain,
-                "reloaded": true,
+                "reloaded": reloaded,
             }));
         }
 
@@ -1593,6 +1642,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
         {
             return resp;
         }
+        // The certificate first: if it cannot be made, the old one stays in
+        // place and the ACME setting is left as it was.
+        let code = self
+            .cutover_host
+            .service_action("luci-rs", "regen_cert")
+            .await;
+        if code != Some(0) {
+            warn!(?code, "regenerating the self-signed TLS certificate failed");
+            return BrokerResponse::err(
+                500,
+                "creating a new self-signed certificate failed; the previous certificate is still in use (see the system log)",
+            );
+        }
+
         let mut del_args = Map::new();
         del_args.insert(
             "ubus_rpc_session".into(),
@@ -1611,11 +1674,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let _ = self
             .ubus
             .call("uci", "commit", commit_args, Duration::from_secs(3))
-            .await;
-
-        let _ = self
-            .cutover_host
-            .service_action("luci-rs", "regen_cert")
             .await;
         info!("reverted to self-signed TLS certificate and signalled luci-rs reload");
         BrokerResponse::ok(json!({
@@ -2005,7 +2063,48 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
 
         // 1. Evaluate Per-App Capability Firewall on all extracted checks.
-        let checks = extract_rpc_checks(object, method, &params);
+        let mut checks = extract_rpc_checks(object, method, &params);
+        // rpcd opens the path it is given and follows every link on the way.
+        // For a write or a removal the place the request really reaches is
+        // judged as well: by the policy and rpcd's ACL when a link other than
+        // the OS aliases is on the way, and by the confirmation rule always
+        // (/lib64/functions.sh is /lib/functions.sh).
+        let mut real_targets: Vec<RpcCheck> = Vec::new();
+        if object == "file" {
+            if let Some(RpcCheck::File {
+                path,
+                perm: perm @ (FilePerm::Write | FilePerm::Remove),
+            }) = checks.first().cloned()
+            {
+                if let Some(clean) = canonical_clean_path(&path) {
+                    let follow_final = perm == FilePerm::Write;
+                    let looked_up = tokio::task::spawn_blocking(move || {
+                        resolve_write_target(&clean, follow_final)
+                    })
+                    .await;
+                    match looked_up {
+                        Ok(Ok(target)) => {
+                            if target.untrusted_link {
+                                checks.push(RpcCheck::File {
+                                    path: target.path.clone(),
+                                    perm,
+                                });
+                            }
+                            for real in [Some(target.path), target.link_target]
+                                .into_iter()
+                                .flatten()
+                            {
+                                real_targets.push(RpcCheck::File { path: real, perm });
+                            }
+                        }
+                        Ok(Err(_)) => return BrokerResponse::err(400, "invalid file path"),
+                        Err(e) => {
+                            return BrokerResponse::err(500, format!("path check failed: {e}"))
+                        }
+                    }
+                }
+            }
+        }
         let mut audit_violation: Option<Violation> = None;
         {
             let fw = self.firewall.read().await;
@@ -2052,7 +2151,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
         // 3. High-risk actions need a broker-held confirmation that the Trusted
         //    Shell approved for exactly this request (never a caller-set flag).
-        if checks.iter().any(requires_shell_confirm) {
+        if checks
+            .iter()
+            .chain(real_targets.iter())
+            .any(requires_shell_confirm)
+        {
             let description = json!(["rpc", app_id, object, method, Value::Object(params.clone())]);
             if let Some(resp) = self
                 .confirmation_gate(
@@ -2676,9 +2779,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
             Err(e) => return BrokerResponse::err(500, e.to_string()),
         };
+        // The caller's own spelling goes back: every chunk is authorised
+        // again from it, and an ACL that names /var/... does not cover the
+        // /tmp/... the path resolves to. Files of /proc and /sys report a
+        // size that says nothing about their content.
+        let pseudo = resolved.starts_with("/proc/") || resolved.starts_with("/sys/");
         BrokerResponse::ok(json!({
-            "path": resolved,
-            "size": meta.len(),
+            "path": canonical,
+            "size": if pseudo { 0 } else { meta.len() },
             "dev": meta.dev(),
             "ino": meta.ino(),
         }))

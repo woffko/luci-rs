@@ -139,6 +139,9 @@ pub struct CapabilityFirewall {
 /// ACL groups of the stock `luci-base` package that every LuCI page assumes.
 const BASE_GROUPS: [&str; 3] = ["unauthenticated", "luci-base", "luci-base-network-status"];
 
+/// The directory of LuCI's file upload field (`form.FileUpload`).
+const UPLOAD_DIR: &str = "/etc/luci-uploads/";
+
 /// Identity of the network pages (interfaces, devices, wireless), whose
 /// interface dialog hosts the protocol handlers of `luci-proto-*` packages.
 pub const NETWORK_APP_ID: &str = "luci-mod-network";
@@ -432,7 +435,30 @@ impl CapabilityFirewall {
     /// Only the `read` section of base groups is ever inherited across apps;
     /// staging/applying UCI changes or any `write` grants added to a base group
     /// are never propagated to unrelated sandboxed apps.
+    ///
+    /// One exception, as in LuCI: every view may upload into the directory of
+    /// the file upload field (`form.FileUpload`, `/etc/luci-uploads`) and
+    /// remove a file there, which the stock base group grants in its `write`
+    /// section. Nothing else is taken from that section.
     fn base_groups_allow(&self, check: &RpcCheck) -> bool {
+        let upload_dir = match check {
+            RpcCheck::CgiIo { op } => op == "upload",
+            RpcCheck::File {
+                path,
+                perm: FilePerm::Write | FilePerm::Remove,
+            } => canonical_clean_path(path).is_some_and(|clean| clean.starts_with(UPLOAD_DIR)),
+            _ => false,
+        };
+        if upload_dir {
+            return BASE_GROUPS
+                .iter()
+                .filter_map(|name| self.acls.group(name))
+                .any(|group| match check {
+                    RpcCheck::CgiIo { op } => group.write.cgi_io.contains(op),
+                    RpcCheck::File { path, perm } => scope_allows_file(&group.write, path, *perm),
+                    _ => false,
+                });
+        }
         let allowed_read = match check {
             RpcCheck::Ubus { object, method } => {
                 !(object == "uci" && !matches!(method.as_str(), "changes" | "get" | "configs"))
@@ -564,6 +590,22 @@ const CONFIRM_FILES: &[&str] = &[
     "/etc/profile",
     "/etc/sysupgrade.conf",
     "/etc/apk/repositories",
+    // Read or run by root at boot, at a button press or at a network event.
+    "/etc/rc.common",
+    "/etc/inittab",
+    "/etc/preinit",
+    "/etc/diag.sh",
+    "/etc/shinit",
+    "/etc/hotplug.json",
+    "/etc/hotplug-preinit.json",
+    "/etc/udhcpc.user",
+    "/etc/odhcp6c.user",
+    "/etc/sysctl.conf",
+    "/etc/group",
+    // Kernel settings that name a program the kernel runs as root.
+    "/proc/sys/kernel/core_pattern",
+    "/proc/sys/kernel/modprobe",
+    "/sys/kernel/uevent_helper",
     "/etc/config/rpcd",
     "/etc/config/dropbear",
     "/etc/config/luci-rs",
@@ -581,6 +623,19 @@ const CONFIRM_TREES: &[&str] = &[
     "/etc/apk/keys",
     "/etc/apk/repositories.d",
     "/etc/luci-rs",
+    "/etc/rc.button",
+    "/etc/udhcpc.user.d",
+    "/etc/odhcp6c.user.d",
+    "/etc/ppp",
+    "/etc/board.d",
+    "/etc/modules.d",
+    "/etc/modules-boot.d",
+    "/etc/sysctl.d",
+    "/etc/capabilities",
+    // Scripts under /www/cgi-bin run as root in uhttpd; the rest is the code
+    // every page of the interface loads.
+    "/www",
+    "/boot",
     "/root/.ssh",
     "/usr",
     "/bin",
@@ -812,6 +867,110 @@ fn make_violation(app_id: &str, check: &RpcCheck, reason: &str) -> Violation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LuCI's file upload field works in every view: the stock base group
+    /// grants the upload itself and the upload directory. Nothing else of
+    /// that group's `write` section is shared.
+    #[test]
+    fn every_view_may_use_the_upload_directory_and_nothing_more() {
+        let mut acls = AclSet::default();
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-base",
+                r#"{ "luci-base": {
+                    "read": { "file": { "/": ["list"], "/*": ["list"] },
+                              "ubus": { "file": ["list"], "uci": ["changes", "get"] } },
+                    "write": { "cgi-io": ["upload"],
+                               "file": { "/etc/luci-uploads/*": ["write"], "/etc/extra/*": ["write"] },
+                               "ubus": { "file": ["remove"], "uci": ["set", "apply"] },
+                               "uci": ["system"] } } }"#,
+            )
+            .expect("acl"),
+        );
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-app-wol",
+                r#"{ "luci-app-wol": { "read": { "uci": ["etherwake"] } } }"#,
+            )
+            .expect("acl"),
+        );
+        let mut menu = MenuIndex::default();
+        for e in MenuIndex::parse_str(
+            "luci-app-wol",
+            r#"{ "admin/services/wol": { "title": "Wake on LAN",
+                "action": { "type": "view", "path": "wol" },
+                "depends": { "acl": ["luci-app-wol"] } } }"#,
+        )
+        .expect("menu")
+        {
+            menu.insert(e);
+        }
+        let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
+        let file = |path: &str, perm| RpcCheck::File {
+            path: path.into(),
+            perm,
+        };
+        let allowed = |check: RpcCheck| fw.evaluate("luci-app-wol", &check).is_allowed();
+
+        assert!(allowed(RpcCheck::CgiIo {
+            op: "upload".into()
+        }));
+        assert!(allowed(file("/etc/luci-uploads/ca.pem", FilePerm::Write)));
+        assert!(allowed(file("/etc/luci-uploads/ca.pem", FilePerm::Remove)));
+
+        // Not the directory: other write grants of the base group, a path
+        // that only starts there, staged UCI changes.
+        assert!(!allowed(file("/etc/extra/x", FilePerm::Write)));
+        assert!(!allowed(file(
+            "/etc/luci-uploads/../shadow",
+            FilePerm::Write
+        )));
+        assert!(!allowed(file("/etc/shadow", FilePerm::Write)));
+        assert!(!allowed(RpcCheck::Uci {
+            config: "system".into(),
+            write: true
+        }));
+        assert!(!allowed(RpcCheck::Ubus {
+            object: "uci".into(),
+            method: "set".into()
+        }));
+    }
+
+    #[test]
+    fn writes_that_plant_root_code_need_a_confirmation() {
+        let write = |path: &str| RpcCheck::File {
+            path: path.into(),
+            perm: FilePerm::Write,
+        };
+        for path in [
+            "/etc/rc.common",
+            "/etc/inittab",
+            "/etc/rc.button/reset",
+            "/etc/ppp/ip-up.d/x",
+            "/etc/udhcpc.user",
+            "/etc/udhcpc.user.d/x",
+            "/etc/modules.d/99-x",
+            "/etc/sysctl.conf",
+            "/etc/group",
+            "/www/cgi-bin/x",
+            "/www/luci-static/resources/ui.js",
+            "/boot/grub/grub.cfg",
+            "/proc/sys/kernel/core_pattern",
+            "/sys/kernel/uevent_helper",
+            "/overlay/upper/etc/rc.common",
+        ] {
+            assert!(requires_shell_confirm(&write(path)), "{path}");
+        }
+        for path in [
+            "/etc/config/network",
+            "/etc/luci-uploads/ca.pem",
+            "/tmp/x",
+            "/etc/rc.commonx",
+            "/wwwx/y",
+        ] {
+            assert!(!requires_shell_confirm(&write(path)), "{path}");
+        }
+    }
 
     #[test]
     fn protocol_handler_groups_belong_to_the_network_app() {
@@ -1250,7 +1409,7 @@ mod tests {
             "/libexec",
             "/usrlocal/x",
             "/root/notes",
-            "/www/index.html",
+            "/srv/index.html",
         ] {
             assert!(
                 !requires_shell_confirm(&file(path, FilePerm::Write)),
