@@ -16,6 +16,7 @@ pub const SHELL_HTML: &str = include_str!("../../../frontend/shell/index.html");
 pub const SHELL_CSS: &str = include_str!("../../../frontend/shell/shell.css");
 pub const SHELL_JS: &str = include_str!("../../../frontend/shell/shell.js");
 pub const SANDBOX_SHIM_JS: &str = include_str!("../../../frontend/sandbox/shim.js");
+pub const SANDBOX_NAV_JS: &str = include_str!("../../../frontend/sandbox/nav.js");
 pub const TOKENS_CSS: &str = include_str!("../../../frontend/themes/tokens.css");
 pub const COMPAT_CSS: &str = include_str!("../../../frontend/themes/luci-rs-compat.css");
 
@@ -100,6 +101,7 @@ pub fn serve_embedded_asset(path: &str) -> Response {
         "shell/shell.css" => ("text/css; charset=utf-8", SHELL_CSS),
         "shell/shell.js" => ("application/javascript; charset=utf-8", SHELL_JS),
         "sandbox/shim.js" => ("application/javascript; charset=utf-8", SANDBOX_SHIM_JS),
+        "sandbox/nav.js" => ("application/javascript; charset=utf-8", SANDBOX_NAV_JS),
         "themes/tokens.css" => ("text/css; charset=utf-8", TOKENS_CSS),
         "themes/luci-rs-compat.css" => ("text/css; charset=utf-8", COMPAT_CSS),
         _ => return (StatusCode::NOT_FOUND, "asset not found").into_response(),
@@ -144,7 +146,6 @@ pub fn render_sandbox_html(
   <link rel="stylesheet" href="/assets/themes/luci-rs-compat.css">
 </head>
 <body data-app="{app}" data-route="{route}" data-view="{view}" data-nonce="{nonce}" data-luci-base="{has_base}">
-  <div id="modal_overlay"></div>
   <div id="maincontent"><div id="tabmenu"><ul class="tabs" hidden></ul></div><div id="view"><div class="alert-message notice">Loading {app}…</div></div></div>
   <script src="/assets/sandbox/shim.js"></script>
 {luci_tag}</body>
@@ -218,11 +219,25 @@ pub fn serve_luci_static(cache: &StaticCache, www_root: &Path, rel_path: &str) -
         )
             .into_response()
     };
+    let mime = guess_mime(&file_canon);
     let headers = [
-        (header::CONTENT_TYPE, guess_mime(&file_canon)),
+        (header::CONTENT_TYPE, mime),
         (header::CACHE_CONTROL, "public, max-age=300"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
+    // A document a package ships (HTML, SVG) may run script. Opened by its
+    // address it would run in the origin of the interface, with the
+    // operator's session. It gets an origin of its own instead. As an image,
+    // or inside a page frame, nothing changes for it.
+    let finish = |mut resp: Response| {
+        if is_active_document(mime) {
+            resp.headers_mut().insert(
+                header::CONTENT_SECURITY_POLICY,
+                header::HeaderValue::from_static(ACTIVE_DOCUMENT_CSP),
+            );
+        }
+        resp
+    };
 
     if meta.len() > MAX_CACHED_STATIC_FILE_BYTES {
         let Ok(file) = fs::File::open(&file_canon) else {
@@ -231,7 +246,7 @@ pub fn serve_luci_static(cache: &StaticCache, www_root: &Path, rel_path: &str) -
         let mut resp = (StatusCode::OK, headers, stream_file(file, meta.len())).into_response();
         resp.headers_mut()
             .insert(header::CONTENT_LENGTH, meta.len().into());
-        return resp;
+        return finish(resp);
     }
 
     let stamp = StaticStamp {
@@ -251,7 +266,7 @@ pub fn serve_luci_static(cache: &StaticCache, www_root: &Path, rel_path: &str) -
             body
         }
     };
-    (StatusCode::OK, headers, body).into_response()
+    finish((StatusCode::OK, headers, body).into_response())
 }
 
 /// A body that reads `file` in pieces, at most `len` bytes (the size it had
@@ -299,6 +314,38 @@ pub fn discover_status_cards(www_root: &Path) -> Vec<String> {
     }
     cards.sort();
     cards
+}
+
+/// The policy for a static file that a browser renders as a document.
+const ACTIVE_DOCUMENT_CSP: &str = "sandbox allow-scripts allow-popups; frame-ancestors 'self'";
+
+fn is_active_document(mime: &str) -> bool {
+    mime.starts_with("text/html") || mime.starts_with("image/svg+xml")
+}
+
+/// The stub behind an address of stock LuCI (`/cgi-bin/luci/...`) and behind
+/// an unknown address below `/sandbox/app/`; see `frontend/sandbox/nav.js`.
+pub fn render_nav_stub() -> Response {
+    const HTML: &str = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  \
+<meta name=\"referrer\" content=\"no-referrer\">\n  <title>luci-rs</title>\n</head>\n<body>\n  \
+<script src=\"/assets/sandbox/nav.js\"></script>\n  \
+<noscript>This address belongs to the classic LuCI interface. Open the start page instead.</noscript>\n\
+</body>\n</html>\n";
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; script-src 'self'; base-uri 'none'; form-action 'none'; \
+                 frame-ancestors 'self'",
+            ),
+        ],
+        HTML,
+    )
+        .into_response()
 }
 
 fn guess_mime(path: &Path) -> &'static str {

@@ -971,6 +971,32 @@
     openRoute(route);
   }
 
+  // The frame of the current page went to an address of stock LuCI. Open
+  // that page, or, when this device has none at that address, the page that
+  // was open: its frame holds only the stub now.
+  function followFrameNavigation(msg) {
+    let route = "";
+    if (typeof msg.route === "string") {
+      route = msg.route;
+    } else if (typeof msg.relative === "string" && state.activeRoute) {
+      // "plugins/x" asked from "admin/statistics/collectd" is
+      // "admin/statistics/plugins/x", as in the address bar of stock LuCI.
+      const parent = state.activeRoute.split("/").slice(0, -1).join("/");
+      route = `${parent}/${msg.relative}`;
+    }
+    route = route.replace(/^\/+|\/+$/g, "").slice(0, 512);
+    const back = activePath();
+    if (route && resolveRouteWithArgs(route)) {
+      openRoute(route);
+      return;
+    }
+    openRoute(back);
+    showPolicyBanner(`This page is not available on this device: ${route.slice(0, 160)}`);
+  }
+
+  // Opens an address of another host in a new tab for a page. Never an
+  // address of this interface: a page must not get a document of its choice
+  // opened in the origin of the shell.
   function openExternalLink(raw) {
     let url;
     try {
@@ -979,6 +1005,7 @@
       return;
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") return;
+    if (url.origin === window.location.origin) return;
     window.open(url.href, "_blank", "noopener,noreferrer");
   }
 
@@ -2231,6 +2258,14 @@
     if (!frame || ev.source !== frame.contentWindow) return;
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
+    // A page that sent its own frame to another LuCI page
+    // (`location.href = L.url(...)`) is now the gateway's stub document,
+    // which knows no nonce and asks for that page. The message names a route
+    // and nothing else, which a link in the page may do as well.
+    if (msg.type === "nav.request") {
+      if (state.channelNonce) followFrameNavigation(msg);
+      return;
+    }
     if (!state.channelNonce || !state.channelAppId || msg.nonce !== state.channelNonce) return;
 
     // Bind both identity and channel nonce/window at receipt time (CRIT-01):

@@ -1206,6 +1206,92 @@ async fn round2_static_module_and_i18n_responses_share_one_buffer() {
     assert_eq!(env.state.i18n_json.read().unwrap().len(), 0);
 }
 
+/// Round 2: a page that sends its own frame to another LuCI page lands on a
+/// stub that asks the shell for that page, and a document a package ships
+/// under /luci-static never runs in the origin of the interface.
+#[tokio::test]
+async fn round2_navigation_stub_and_static_documents() {
+    let env = setup("r2-nav");
+    let res = env.dir.join("www/luci-static/resources");
+    fs::create_dir_all(res.join("view/demo")).unwrap();
+    fs::write(
+        res.join("view/demo/map.html"),
+        "<script>fetch('/api/auth/session')</script>",
+    )
+    .unwrap();
+    fs::write(
+        res.join("view/demo/icon.svg"),
+        "<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>",
+    )
+    .unwrap();
+    fs::write(res.join("view/demo/plain.css"), "a{}").unwrap();
+    let app = build_router(Arc::clone(&env.state));
+    let get = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, "router.lan")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    for uri in [
+        "/cgi-bin/luci",
+        "/cgi-bin/luci/",
+        "/cgi-bin/luci/admin/system/package-manager",
+        "/sandbox/app/plugins/collectd",
+    ] {
+        let resp = get(uri).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let csp = resp.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(csp.contains("default-src 'none'"), "{uri}: {csp}");
+        assert!(csp.contains("script-src 'self'"), "{uri}: {csp}");
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store", "{uri}");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("/assets/sandbox/nav.js"), "{uri}");
+        // Nothing of the address is echoed into the document.
+        assert!(!html.contains("package-manager") && !html.contains("collectd"));
+    }
+    let nav = get("/assets/sandbox/nav.js").await;
+    assert_eq!(nav.status(), StatusCode::OK);
+    // The page document of an app is still the page document.
+    let page = get("/sandbox/app/luci-app-demo").await;
+    let body = page.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("/assets/sandbox/shim.js"));
+    // ui.js creates the overlay itself; a second element with its id hid it
+    // from getElementById.
+    assert!(!html.contains("modal_overlay"));
+
+    for uri in [
+        "/luci-static/resources/view/demo/map.html",
+        "/luci-static/resources/view/demo/icon.svg",
+    ] {
+        let resp = get(uri).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(csp.starts_with("sandbox "), "{uri}: {csp}");
+        assert!(!csp.contains("allow-same-origin"), "{uri}: {csp}");
+    }
+    let css = get("/luci-static/resources/view/demo/plain.css").await;
+    assert!(css.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+}
+
 /// Round 2 (gateway F6): a new `allowed_hosts` list must still contain the
 /// name the request came in under. The gateway restarts with the new list and
 /// would refuse the operator's next request.

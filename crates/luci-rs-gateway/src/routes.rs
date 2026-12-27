@@ -6,8 +6,8 @@
 //! - Authenticated WebSocket proxy (`/ws/app/{app_id}`)
 
 use crate::assets::{
-    discover_status_cards, render_sandbox_html, serve_embedded_asset, serve_luci_static,
-    StaticCache, SHELL_HTML,
+    discover_status_cards, render_nav_stub, render_sandbox_html, serve_embedded_asset,
+    serve_luci_static, StaticCache, SHELL_HTML,
 };
 use crate::broker_client::BrokerClient;
 use crate::budget::{body_budget_middleware, BodyBudget, BodyBudgetConfig};
@@ -224,6 +224,11 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route("/luci-static/{*path}", get(luci_static_handler::<B>))
         .route("/sandbox/luci.js", get(sandbox_luci_runtime_handler::<B>))
         .route("/sandbox/app/{app_id}", get(sandbox_app_handler::<B>))
+        // Where a page lands that sends its own frame to another LuCI page.
+        .route("/sandbox/app/{app_id}/{*rest}", get(nav_stub))
+        .route("/cgi-bin/luci", get(nav_stub))
+        .route("/cgi-bin/luci/", get(nav_stub))
+        .route("/cgi-bin/luci/{*path}", get(nav_stub))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
         .route("/api/health", get(api_health::<B>))
         .route("/api/auth/login", post(api_login::<B>))
@@ -414,6 +419,10 @@ async fn favicon_handler() -> Response {
 
 async fn embedded_asset(Path(path): Path<String>) -> Response {
     serve_embedded_asset(&path)
+}
+
+async fn nav_stub() -> Response {
+    render_nav_stub()
 }
 
 async fn sandbox_luci_runtime_handler<B: BrokerClient>(
