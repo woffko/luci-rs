@@ -1612,10 +1612,15 @@ body.modal-overlay-active #modal_overlay {
 .ifacebox > .ifacebox-body > * { margin: 2px; }
 .ifacebox > .ifacebox-body img { margin: 1px; }
 
+/* As in LuCI a badge may wrap: the firewall status page puts whole rule
+   matches into badges, and a badge that cannot wrap makes its table as wide
+   as the longest rule. */
 .ifacebadge {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 0 5px;
+  max-width: 100%;
   margin: 1px;
   padding: 2px 8px;
   vertical-align: middle;
@@ -1626,7 +1631,7 @@ body.modal-overlay-active #modal_overlay {
   font-size: 12px;
   font-weight: 500;
   line-height: 1.5;
-  white-space: nowrap;
+  white-space: normal;
   cursor: default;
 }
 .ifacebadge > img { width: 16px; height: 16px; flex-shrink: 0; }

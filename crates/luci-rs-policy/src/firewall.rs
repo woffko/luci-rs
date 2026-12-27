@@ -139,6 +139,13 @@ pub struct CapabilityFirewall {
 /// ACL groups of the stock `luci-base` package that every LuCI page assumes.
 const BASE_GROUPS: [&str; 3] = ["unauthenticated", "luci-base", "luci-base-network-status"];
 
+/// Identity of the network pages (interfaces, devices, wireless), whose
+/// interface dialog hosts the protocol handlers of `luci-proto-*` packages.
+pub const NETWORK_APP_ID: &str = "luci-mod-network";
+
+/// ACL groups of protocol handler packages start with this.
+const PROTO_GROUP_PREFIX: &str = "luci-proto-";
+
 /// Identity of the dashboard document (status overview cards).
 pub const DASHBOARD_APP_ID: &str = "luci-mod-status-index";
 
@@ -186,6 +193,20 @@ impl CapabilityFirewall {
                 .entry(stem.clone())
                 .or_default()
                 .extend(groups.iter().cloned());
+        }
+
+        // 3. The interface dialog of the network pages runs the protocol
+        // handlers (`protocol/<name>.js`) that `luci-proto-*` packages
+        // install. A handler uses what the ACL group of its own package
+        // grants (WireGuard derives the public key of an interface through
+        // `luci.wireguard`), so these groups belong to the network app too.
+        if let Some(network) = app_groups.get_mut(NETWORK_APP_ID) {
+            network.extend(
+                acls.groups
+                    .keys()
+                    .filter(|name| name.starts_with(PROTO_GROUP_PREFIX))
+                    .cloned(),
+            );
         }
 
         Self {
@@ -791,6 +812,70 @@ fn make_violation(app_id: &str, check: &RpcCheck, reason: &str) -> Violation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_handler_groups_belong_to_the_network_app() {
+        let mut acls = AclSet::default();
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-wireguard",
+                r#"{ "luci-proto-wireguard": {
+                    "read": { "ubus": { "luci.wireguard": ["getWgInstances"] } },
+                    "write": { "ubus": { "luci.wireguard": ["generateKeyPair",
+                        "getPublicAndPrivateKeyFromPrivate", "generatePsk"] } } } }"#,
+            )
+            .expect("acl"),
+        );
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-mod-network",
+                r#"{ "luci-mod-network-config": { "write": { "uci": ["network"] } } }"#,
+            )
+            .expect("acl"),
+        );
+        let mut menu = MenuIndex::default();
+        for (app, json) in [
+            (
+                "luci-mod-network",
+                r#"{ "admin/network/network": { "title": "Interfaces",
+                    "action": { "type": "view", "path": "network/interfaces" },
+                    "depends": { "acl": ["luci-mod-network-config"] } } }"#,
+            ),
+            (
+                "luci-app-wol",
+                r#"{ "admin/services/wol": { "title": "Wake on LAN",
+                    "action": { "type": "view", "path": "wol" },
+                    "depends": { "acl": ["luci-app-wol"] } } }"#,
+            ),
+        ] {
+            for e in MenuIndex::parse_str(app, json).expect("menu") {
+                menu.insert(e);
+            }
+        }
+        let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
+        let derive = RpcCheck::Ubus {
+            object: "luci.wireguard".into(),
+            method: "getPublicAndPrivateKeyFromPrivate".into(),
+        };
+        assert!(matches!(
+            fw.evaluate(NETWORK_APP_ID, &derive),
+            Decision::Allow
+        ));
+        // Only the network pages host protocol handlers.
+        assert!(matches!(
+            fw.evaluate("luci-app-wol", &derive),
+            Decision::Deny(_)
+        ));
+        // A method the protocol group does not name stays blocked.
+        let other = RpcCheck::Ubus {
+            object: "luci.wireguard".into(),
+            method: "somethingElse".into(),
+        };
+        assert!(matches!(
+            fw.evaluate(NETWORK_APP_ID, &other),
+            Decision::Deny(_)
+        ));
+    }
 
     fn sample_firewall(mode: PolicyMode) -> CapabilityFirewall {
         let mut acls = AclSet::default();
