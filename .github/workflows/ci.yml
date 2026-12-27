@@ -45,6 +45,10 @@ jobs:
           sh -n openwrt/luci-rs/files/luci-rs.uci-defaults
           sh -n openwrt/luci-rs/files/luci-rs.acme-hotplug
           sh openwrt/luci-rs/tests/path-checks.sh
+          # OpenWrt's shell and tools.
+          if command -v busybox; then
+            busybox ash openwrt/luci-rs/tests/path-checks.sh
+          fi
       - name: Validate example plugin manifests JSON
         run: |
           python3 -c 'import glob, json; [json.load(open(p)) for p in glob.glob("examples/plugins/*.json")]'

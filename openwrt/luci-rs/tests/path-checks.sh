@@ -1,16 +1,30 @@
 #!/bin/sh
-# Checks the path, address and host-name tests of the init script and of the
-# ACME hook without running either: the functions are cut out and called.
+# Checks the init script and the ACME hook without root, uci or procd: which
+# values they accept, and which files the init script mounts, creates and
+# replaces. The functions are cut out and called; they work below a temporary
+# directory, with stand-ins for what needs a router.
 # usage: sh path-checks.sh [INIT [HOOK]]
 here="$(cd "$(dirname "$0")" && pwd)"
 init="${1:-$here/../files/luci-rs.init}"
 hook="${2:-$here/../files/luci-rs.acme-hotplug}"
-eval "$(sed -n '/^is_valid_ip_literal() {/,/^}/p;/^is_safe_tls_path() {/,/^}/p;/^is_managed_tls_path() {/,/^}/p;/^is_valid_cert_name() {/,/^}/p' "$init")"
+
+# Every function of a script, and the one constant they use. Nothing else of
+# its top level runs.
+functions_of() { sed -n '/^TLS_DIR=/p;/^[a-z_0-9]*() {$/,/^}$/p' "$1"; }
+
 fail=0
+bad() { echo "FAIL $*"; fail=1; }
 t() { # fn expect value
 	if "$1" "$3"; then r=0; else r=1; fi
-	[ "$r" = "$2" ] || { echo "FAIL $1 '$3' -> $r, want $2"; fail=1; }
+	[ "$r" = "$2" ] || bad "$1 '$3' -> $r, want $2"
 }
+eq() { # what got want
+	[ "$2" = "$3" ] || bad "$1: got '$2', want '$3'"
+}
+mode_of() { ls -ld "$1" | cut -c1-10; }
+
+# --- values ---
+eval "$(functions_of "$init")"
 for p in /etc/luci-rs/cert.pem /etc/luci-rs/key.pem /etc/ssl/acme/a.b-c_d.crt /x.pem /etc/luci-rs/sub/k.pem; do t is_safe_tls_path 0 "$p"; done
 for p in "" relative/x.pem /etc/luci-rs/../shadow /etc/luci-rs/../../bin/busybox /etc/luci-rs/./k.pem /etc//x /etc/x/ /etc/.. /etc/. "/etc:/www/x.pem" "/etc/a b.pem" '/etc/*.pem' '/etc/$(id).pem' "/etc/x
 y" '/etc/x;y' "/etc/x'y" /..; do t is_safe_tls_path 1 "$p"; done
@@ -19,8 +33,234 @@ for p in /etc/luci-rs/../shadow /etc/luci-rs/sub/k.pem /etc/luci-rs/ /etc/luci-r
 for a in 0.0.0.0 192.168.1.1 :: ::1 fe80::1 2001:db8::1 ::ffff:1.2.3.4; do t is_valid_ip_literal 0 "$a"; done
 for a in "" 1.2.3.4.5 a.b.c.d : 1.2.3 lan 1.2.3.4/24 "1.2.3.4 " 12:34; do t is_valid_ip_literal 1 "$a"; done
 # the hook's own copy
-eval "$(sed -n '/^is_managed_tls_path() {/,/^}/p' "$hook")"
+eval "$(functions_of "$hook")"
 for p in /etc/luci-rs/cert.pem /etc/luci-rs/key.pem; do t is_managed_tls_path 0 "$p"; done
 for p in /etc/luci-rs/../shadow /etc/luci-rs/../../www/luci-static/k.pem /etc/luci-rs/sub/k.pem /etc/luci-rs/ /etc/luci-rs/.. /etc/luci-rs/. /etc/ssl/k.pem "/etc/luci-rs/a b" ""; do t is_managed_tls_path 1 "$p"; done
+
+root="$(mktemp -d "${TMPDIR:-/tmp}/luci-rs-path-checks.XXXXXX")" || exit 1
+trap 'rm -rf "$root"' EXIT
+log="$root/log"
+# A script with its paths moved below the directory $1.
+moved() { sed "s|/etc/|$1/etc/|g;s|/usr/sbin/px5g|$1/px5g|;s|/usr/bin/openssl|$1/openssl|"; }
+
+# --- init script: stand-ins for rc.common, procd.sh and uci ---
+# T_CERT and T_KEY are the UCI values. Jail mounts go to one file, whatever
+# else is worth a look to another.
+eval "$(functions_of "$init" | moved "$root")"
+logger() { echo "logger $*" >>"$log"; }
+chown() { echo "chown $*" >>"$log"; }
+uci() { return 1; }
+config_load() { :; }
+config_get() {
+	case "$3" in
+		tls_cert) eval "$1=\$T_CERT" ;;
+		tls_key) eval "$1=\$T_KEY" ;;
+		*) eval "$1=\$4" ;;
+	esac
+}
+config_get_bool() { eval "$1=\$4"; }
+config_list_foreach() { :; }
+for f in procd_open_instance procd_close_instance procd_set_param procd_append_param procd_add_jail procd_add_jail_mount_rw; do
+	eval "$f() { :; }"
+done
+procd_add_jail_mount() { for m in "$@"; do echo "$m" >>"$root/mounts"; done; }
+running=0
+procd_running() { return "$running"; }
+# The real one exits 0 as well when procd does not know the service.
+procd_send_signal() { echo "signal $*" >>"$log"; }
+
+# Stand-ins for the two certificate generators; a file with the same name and
+# "-fails" makes one fail. Like the gateway, the first writes only new files.
+PROG="$root/prog"
+cat >"$PROG" <<'EOP'
+#!/bin/sh
+[ -e "$0-fails" ] && exit 1
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--tls-cert) cert="$2" ;;
+		--tls-key) key="$2" ;;
+	esac
+	shift
+done
+[ -e "$key" ] && exit 1
+echo "new key" >"$key"
+[ -e "$cert" ] && { rm "$key"; exit 1; }
+echo "new cert" >"$cert"
+EOP
+cat >"$root/px5g.off" <<'EOP'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-out) echo "px5g cert" >"$2"; [ -e "$0-fails" ] && echo cut >"$2" ;;
+		-keyout) echo "px5g key" >"$2" ;;
+	esac
+	shift
+done
+[ ! -e "$0-fails" ]
+EOP
+chmod +x "$PROG" "$root/px5g.off"
+
+tls="$root/etc/luci-rs"
+ssl="$root/etc/ssl"
+mkdir -p "$tls/sub" "$ssl" "$root/etc/config"
+echo cert >"$tls/cert.pem"
+echo key >"$tls/key.pem"
+echo cert >"$tls/sub/s.crt"
+echo cert >"$ssl/r.crt"
+echo key >"$ssl/r.key"
+echo secret >"$root/etc/config/x"
+ln -s r.crt "$ssl/link.crt"
+ln -s ../config "$ssl/linkdir"
+ln -s nowhere "$ssl/dangling"
+mkfifo "$ssl/fifo"
+: >"$ssl/empty"
+
+# --- init script: what start_service accepts and mounts (R3-P1) ---
+start() { # want cert key; nothing but files and TLS_DIR may get into the jail
+	T_CERT="$2" T_KEY="$3"
+	: >"$log"
+	: >"$root/mounts"
+	if start_service; then r=0; else r=1; fi
+	[ "$r" = "$1" ] || bad "start_service cert=$2 key=$3 -> $r, want $1"
+	while read -r m; do
+		case "$m" in
+			"$tls") ;;
+			"$root"/*) [ -f "$m" ] || bad "cert=$2 key=$3 mounts $m into the jail" ;;
+		esac
+	done <"$root/mounts"
+}
+mounted() { grep -qxF -e "$1" "$root/mounts" || bad "$1 is not mounted into the jail"; }
+warned() { grep -qF -e "logger -t luci-rs -p daemon.warn $1 " "$log"; }
+
+start 0 "$tls/cert.pem" "$tls/key.pem"
+mounted "$tls"
+eq "mode of the managed key" "$(mode_of "$tls/key.pem")" "-rw-r-----"
+warned "$tls/cert.pem" && bad "a warning about a plain certificate"
+start 0 "$ssl/r.crt" "$ssl/r.key"
+mounted "$ssl/r.crt"
+mounted "$ssl/r.key"
+grep -q "^chown" "$log" && bad "a pair outside TLS_DIR was re-owned"
+start 0 "$ssl/link.crt" "$tls/key.pem"
+mounted "$ssl/link.crt"
+start 0 "$tls/sub/s.crt" "$tls/key.pem"
+# One file with the certificate and the key.
+start 0 "$tls/cert.pem" "$tls/cert.pem"
+start 0 "$ssl/r.crt" "$ssl/r.crt"
+
+start 1 "$root/etc" "$root/etc"
+start 1 "$root/etc/config" "$ssl/r.key"
+start 1 "$ssl/r.crt" "$root/etc/config"
+start 1 "$ssl/linkdir" "$ssl/r.key"
+start 1 "$ssl/fifo" "$ssl/r.key"
+start 1 "$ssl/empty" "$ssl/r.key"
+start 1 "$ssl/missing" "$ssl/r.key"
+start 1 "$ssl/dangling" "$ssl/r.key"
+before="$(mode_of "$tls/sub")"
+start 1 "$tls/cert.pem" "$tls/sub"
+eq "mode of a directory named as key" "$(mode_of "$tls/sub")" "$before"
+grep -q "^chown .*/sub" "$log" && bad "a directory named as key was re-owned"
+chmod 0755 "$tls/sub"
+start 1 "$tls/sub" "$tls/key.pem"
+# The last test before the mount works by itself, too.
+: >"$root/mounts"
+add_tls_jail_mount "$root/etc"
+eq "a directory at the mount" "$(cat "$root/mounts")" ""
+
+# Only TLS_DIR is in the jail: a link from it to a file elsewhere does not
+# work there, a link to a file beside it does.
+ln -s ../ssl/r.crt "$tls/out.pem"
+ln -s cert.pem "$tls/in.pem"
+start 0 "$tls/out.pem" "$tls/key.pem"
+warned "$tls/out.pem" || bad "no warning about a link that leads out of TLS_DIR"
+start 0 "$tls/in.pem" "$tls/key.pem"
+warned "$tls/in.pem" && bad "a warning about a link that stays in TLS_DIR"
+rm -f "$tls/out.pem" "$tls/in.pem"
+
+# --- init script: creating and replacing the pair (R3-B8) ---
+regen() { # want cert key
+	T_CERT="$2" T_KEY="$3"
+	: >"$log"
+	if regen_cert 2>/dev/null; then r=0; else r=1; fi
+	[ "$r" = "$1" ] || bad "regen_cert cert=$2 key=$3 -> $r, want $1"
+	clean "$2" "$3"
+}
+clean() { # cert key; no temporary file is left beside them
+	for f in "$tls"/.new.* "$tls"/*.regen "$tls"/*.new; do
+		[ -e "$f" ] && [ "$f" != "$1" ] && [ "$f" != "$2" ] || continue
+		bad "left behind: $f"
+		rm -rf "$f"
+	done
+}
+new_pair="new cert
+new key"
+px5g_pair="px5g cert
+px5g key"
+old_pair() { echo "old cert" >"$tls/cert.pem"; echo "old key" >"$tls/key.pem"; }
+kept() { # what
+	eq "$1" "$(cat "$tls/cert.pem" "$tls/key.pem")" "old cert
+old key"
+}
+
+old_pair
+regen 0 "$tls/cert.pem" "$tls/key.pem"
+eq "regenerated pair" "$(cat "$tls/cert.pem" "$tls/key.pem")" "$new_pair"
+eq "mode of the new key" "$(mode_of "$tls/key.pem")" "-rw-r-----"
+eq "mode of the new certificate" "$(mode_of "$tls/cert.pem")" "-rw-r--r--"
+grep -q "^signal luci-rs gateway HUP" "$log" || bad "regen_cert does not signal the gateway"
+# A stopped gateway: sighup says so, and the pair is replaced all the same.
+running=1
+t sighup 1 ""
+old_pair
+regen 0 "$tls/cert.pem" "$tls/key.pem"
+eq "pair regenerated for a stopped gateway" "$(cat "$tls/cert.pem" "$tls/key.pem")" "$new_pair"
+running=0
+t sighup 0 ""
+# A name that is the other one with a suffix.
+for s in regen new regen.new; do
+	echo old >"$tls/x"
+	echo old >"$tls/x.$s"
+	regen 0 "$tls/x" "$tls/x.$s"
+	eq "pair x, x.$s" "$(cat "$tls/x" "$tls/x.$s" 2>/dev/null)" "$new_pair"
+	rm -f "$tls/x" "$tls/x.$s"
+done
+# A pair that cannot be replaced stays as it is.
+old_pair
+regen 1 "$tls/cert.pem" "$tls/cert.pem"
+kept "one file for both"
+regen 1 "$tls/cert.pem" "$tls/sub"
+kept "a directory as key"
+eq "content of a directory named as key" "$(ls -A "$tls/sub")" "s.crt"
+old_pair
+ln -s "$ssl/r.key" "$tls/link.pem"
+regen 1 "$tls/cert.pem" "$tls/link.pem"
+eq "target of a link named as key" "$(cat "$ssl/r.key")" "key"
+rm -f "$tls/link.pem"
+# The gateway cannot make one (MIPS): px5g, and without it the old pair stays.
+: >"$PROG-fails"
+regen 1 "$tls/cert.pem" "$tls/key.pem"
+kept "no generator"
+mv "$root/px5g.off" "$root/px5g"
+regen 0 "$tls/cert.pem" "$tls/key.pem"
+eq "pair made by px5g" "$(cat "$tls/cert.pem" "$tls/key.pem")" "$px5g_pair"
+old_pair
+: >"$root/px5g-fails"
+regen 1 "$tls/cert.pem" "$tls/key.pem"
+kept "px5g that fails halfway"
+rm -f "$PROG-fails" "$root/px5g-fails"
+# What a power cut left goes, a directory that may still be in use stays.
+mkdir "$tls/.new.stale" "$tls/.new.busy"
+touch -t 202001010000 "$tls/.new.stale"
+T_CERT="$tls/cert.pem" T_KEY="$tls/key.pem"
+regen_cert
+eq "temporary directories" "$(cd "$tls" && ls -d .new.*)" ".new.busy"
+# The first start.
+rm -rf "$tls"
+start 0 "$tls/cert.pem" "$tls/key.pem"
+clean "" ""
+eq "first pair" "$(cat "$tls/cert.pem" "$tls/key.pem")" "$new_pair"
+rm -f "$tls"/*.pem
+start 1 "$tls/cert.pem" "$tls/cert.pem"
+eq "one name for a first pair" "$(ls -A "$tls")" ""
+
 [ "$fail" = 0 ] && echo "path checks: all pass"
 exit $fail

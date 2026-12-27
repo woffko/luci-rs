@@ -11,6 +11,8 @@ EXTRA_HELP="	sighup      Reload TLS certificate, menu.d, and i18n catalogs witho
 
 PROG=/usr/bin/luci-rs
 BROKER_SOCK=/var/run/luci-rs-broker/broker.sock
+# The only directory in which this script creates, replaces or re-owns files.
+TLS_DIR=/etc/luci-rs
 
 is_valid_cert_name() {
 	case "$1" in
@@ -49,10 +51,22 @@ is_safe_tls_path() {
 # script creates, replaces or re-owns TLS files.
 is_managed_tls_path() {
 	is_safe_tls_path "$1" || return 1
-	case "${1#/etc/luci-rs/}" in
+	case "${1#"$TLS_DIR"/}" in
 		"$1"|""|*/*) return 1 ;;
 	esac
 	return 0
+}
+
+# True for a regular file that is not empty. `-s` alone is also true for a
+# directory. Links are followed: a link to a file counts as that file.
+is_tls_file() {
+	[ -f "$1" ] && [ -s "$1" ]
+}
+
+# True for a name that a new file may be renamed to: a regular file or nothing
+# at all. `mv` would put the file into a directory of that name.
+is_replaceable_tls_file() {
+	[ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }
 }
 
 collect_allowed_host() {
@@ -76,8 +90,9 @@ collect_cert_name() {
 	fi
 }
 
-# Writes a new self-signed certificate and key to the two given paths.
-# Needs the luci-rs config loaded (names for the certificate).
+# Writes a new self-signed certificate and key to the two given paths, where
+# nothing exists yet. Needs the luci-rs config loaded (names for the
+# certificate).
 generate_certificate() {
 	local cert="$1" key="$2" host addr name px5g=/usr/sbin/px5g openssl=/usr/bin/openssl gen=""
 	host="$(uci -q get system.@system[0].hostname)"
@@ -105,7 +120,6 @@ generate_certificate() {
 	IFS="$old_ifs"
 	set +f
 
-	rm -f "$cert.new" "$key.new"
 	if "$PROG" "$@" 2>/dev/null; then
 		:
 	else
@@ -113,24 +127,19 @@ generate_certificate() {
 		[ -x "$openssl" ] && gen="$openssl req -x509 -sha256 -outform der -nodes"
 		[ -x "$px5g" ] && gen="$px5g selfsigned -der"
 		if [ -z "$gen" ]; then
-			logger -t luci-rs -p daemon.err "no TLS certificate at $cert and no way to create one; install px5g-mbedtls or put a certificate and key there"
+			logger -t luci-rs -p daemon.err "no way to create a TLS certificate; install px5g-mbedtls or put a certificate and key in $TLS_DIR"
 			return 1
 		fi
+		rm -f "$cert" "$key"
 		( umask 077
 		$gen -days 397 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
-			-keyout "$key.new" -out "$cert.new" \
+			-keyout "$key" -out "$cert" \
 			-subj "/O=luci-rs/CN=$host" \
-			-addext extendedKeyUsage=serverAuth -addext "subjectAltName=DNS:$host" ) >/dev/null 2>&1
-		if [ ! -s "$cert.new" ] || [ ! -s "$key.new" ]; then
-			rm -f "$cert.new" "$key.new"
-			logger -t luci-rs -p daemon.err "creating the TLS certificate at $cert failed"
-			return 1
-		fi
-		sync
-		mv "$key.new" "$key" && mv "$cert.new" "$cert" || return 1
+			-addext extendedKeyUsage=serverAuth -addext "subjectAltName=DNS:$host" ) >/dev/null 2>&1 ||
+			rm -f "$cert" "$key"
 	fi
 	if [ ! -s "$cert" ] || [ ! -s "$key" ]; then
-		logger -t luci-rs -p daemon.err "creating the TLS certificate at $cert failed"
+		logger -t luci-rs -p daemon.err "creating a TLS certificate failed"
 		return 1
 	fi
 	# Root owns TLS key material; unprivileged luci-rs gets read-only group access.
@@ -139,14 +148,44 @@ generate_certificate() {
 	chmod 0644 "$cert"
 }
 
+# Puts a new self-signed pair at the two given paths in TLS_DIR. It is made in
+# a private directory beside them and renamed into place: a failed generation
+# leaves what was there, and no temporary name can be that of the other file.
+install_new_certificate() {
+	local cert="$1" key="$2" work rc=1
+	if [ "$cert" = "$key" ]; then
+		logger -t luci-rs -p daemon.err "not creating a TLS certificate: tls_cert and tls_key name the same file $cert"
+		return 1
+	fi
+	mkdir -p "$TLS_DIR"
+	# What a power cut in the middle of an earlier run left behind.
+	find "$TLS_DIR/" -maxdepth 1 -type d -name '.new.*' -mmin +60 -exec rm -rf {} \; 2>/dev/null
+	if ! work="$(mktemp -d "$TLS_DIR/.new.XXXXXX")"; then
+		logger -t luci-rs -p daemon.err "creating a TLS certificate failed: cannot write to $TLS_DIR"
+		return 1
+	fi
+	if generate_certificate "$work/cert" "$work/key"; then
+		sync
+		mv -f "$work/key" "$key" && mv -f "$work/cert" "$cert" && rc=0
+	fi
+	rm -rf "$work"
+	return $rc
+}
+
 # Creates the certificate and key once, so that the fingerprint the operator
 # accepted stays the same across restarts. The gateway cannot do this itself:
 # it runs unprivileged and its jail mounts /etc/luci-rs read-only.
 # Files are created and re-owned only directly inside /etc/luci-rs; a pair kept
 # elsewhere is the operator's and is used as it is.
 ensure_certificate() {
-	local cert="$1" key="$2"
-	if [ -s "$cert" ] && [ -s "$key" ]; then
+	local cert="$1" key="$2" path
+	for path in "$cert" "$key"; do
+		if [ -e "$path" ] && [ ! -f "$path" ]; then
+			logger -t luci-rs -p daemon.err "refusing to start: the TLS certificate or key $path is not a regular file"
+			return 1
+		fi
+	done
+	if is_tls_file "$cert" && is_tls_file "$key"; then
 		if is_managed_tls_path "$key" && [ ! -L "$key" ]; then
 			chown root:luci-rs "$key" 2>/dev/null || true
 			chmod 0640 "$key" 2>/dev/null || true
@@ -154,7 +193,7 @@ ensure_certificate() {
 		return 0
 	fi
 	if ! is_managed_tls_path "$cert" || ! is_managed_tls_path "$key"; then
-		logger -t luci-rs -p daemon.err "TLS certificate $cert or key $key is missing or empty; a certificate is created only directly in /etc/luci-rs"
+		logger -t luci-rs -p daemon.err "TLS certificate $cert or key $key is missing or empty; a certificate is created only directly in $TLS_DIR"
 		return 1
 	fi
 	if [ -L "$cert" ] || [ -L "$key" ]; then
@@ -170,9 +209,31 @@ ensure_certificate() {
 		return 1
 	fi
 
-	mkdir -p /etc/luci-rs
-	generate_certificate "$cert" "$key" || return 1
+	install_new_certificate "$cert" "$key" || return 1
 	logger -t luci-rs "created a self-signed TLS certificate at $cert"
+}
+
+# Makes a certificate or key visible in the jail, which has all of TLS_DIR. One
+# kept elsewhere is mounted as a single file, so that nothing else of its
+# directory enters the jail; the gateway sees a replaced file after a restart.
+# ujail mounts whatever the path names, a directory with everything in it, so
+# the type is tested right here once more. A file that does not get into the
+# jail does not stop the gateway: it serves a temporary certificate.
+add_tls_jail_mount() {
+	local dir real
+	case "$1" in
+		"$TLS_DIR"/*)
+			dir="$(readlink -f "$TLS_DIR")"
+			real="$(readlink -f "$1")"
+			case "$real" in
+				"$dir"/*) ;;
+				*) logger -t luci-rs -p daemon.warn "$1 is a link to $real, which the gateway cannot see: it serves a temporary certificate. Set tls_cert and tls_key to the files themselves, or copy them to $TLS_DIR" ;;
+			esac
+			;;
+		*)
+			is_tls_file "$1" && procd_add_jail_mount "$1"
+			;;
+	esac
 }
 
 start_service() {
@@ -253,18 +314,9 @@ start_service() {
 	# gateway at the next SIGHUP.
 	procd_add_jail luci-rs
 	procd_add_jail_mount /www /usr/share/luci /usr/share/rpcd/acl.d /usr/lib/lua/luci/i18n /usr/share/luci-rs
-	[ -d /etc/luci-rs ] && procd_add_jail_mount /etc/luci-rs
-	# A certificate or key kept elsewhere is mounted as a single file, so that
-	# nothing else of its directory enters the jail. The gateway sees a
-	# replaced file after a restart.
-	case "$tls_cert" in
-		/etc/luci-rs/*) ;;
-		*) procd_add_jail_mount "$tls_cert" ;;
-	esac
-	case "$tls_key" in
-		/etc/luci-rs/*) ;;
-		*) procd_add_jail_mount "$tls_key" ;;
-	esac
+	[ -d "$TLS_DIR" ] && procd_add_jail_mount "$TLS_DIR"
+	add_tls_jail_mount "$tls_cert"
+	add_tls_jail_mount "$tls_key"
 	procd_add_jail_mount_rw /var/run/luci-rs-broker
 	[ -d /var/run/luci-rs-plugins ] && procd_add_jail_mount_rw /var/run/luci-rs-plugins
 
@@ -277,7 +329,9 @@ start_service() {
 	procd_close_instance
 }
 
+# Fails when no gateway is running: procd_send_signal exits 0 even then.
 sighup() {
+	procd_running luci-rs gateway || return 1
 	procd_send_signal luci-rs gateway HUP
 }
 
@@ -287,24 +341,18 @@ regen_cert() {
 	config_get tls_cert main tls_cert "/etc/luci-rs/cert.pem"
 	config_get tls_key main tls_key "/etc/luci-rs/key.pem"
 	if ! is_managed_tls_path "$tls_cert" || ! is_managed_tls_path "$tls_key"; then
-		logger -t luci-rs -p daemon.err "regen_cert replaces only a certificate and key kept directly in /etc/luci-rs"
+		logger -t luci-rs -p daemon.err "regen_cert replaces only a certificate and key kept directly in $TLS_DIR"
 		return 1
 	fi
-	if [ -L "$tls_cert" ] || [ -L "$tls_key" ]; then
-		logger -t luci-rs -p daemon.err "refusing to replace symlink TLS file"
+	if ! is_replaceable_tls_file "$tls_cert" || ! is_replaceable_tls_file "$tls_key"; then
+		logger -t luci-rs -p daemon.err "refusing to replace $tls_cert and $tls_key: one of them is not a regular file"
 		return 1
 	fi
-	# The new pair is made beside the old one and renamed over it: a failed
-	# generation leaves the old certificate in place.
-	rm -f "$tls_cert.regen" "$tls_key.regen"
-	if ! generate_certificate "$tls_cert.regen" "$tls_key.regen"; then
-		rm -f "$tls_cert.regen" "$tls_key.regen" "$tls_cert.regen.new" "$tls_key.regen.new"
-		return 1
-	fi
-	sync
-	mv -f "$tls_key.regen" "$tls_key" && mv -f "$tls_cert.regen" "$tls_cert" || return 1
+	install_new_certificate "$tls_cert" "$tls_key" || return 1
 	logger -t luci-rs "created a new self-signed TLS certificate at $tls_cert"
-	sighup
+	# The exit code tells whether the pair was replaced. A gateway that is not
+	# running loads it when it starts.
+	sighup || true
 }
 
 # No reload_service: `reload` then re-registers the instance (rc.common runs
