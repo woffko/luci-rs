@@ -139,6 +139,44 @@ impl Drop for IpPermit {
     }
 }
 
+/// Log-in bodies that one connection may have in progress.
+const MAX_LOGIN_BODIES_PER_CONN: usize = 2;
+
+/// What the middleware may know and note about the connection of a request.
+/// An extension of every request; clones refer to the same connection.
+#[derive(Debug, Clone, Default)]
+pub struct PeerConn(Arc<PeerConnState>);
+
+#[derive(Debug, Default)]
+struct PeerConnState {
+    login_bodies: AtomicUsize,
+}
+
+impl PeerConn {
+    /// A place for one log-in request, or `None` when this connection has too
+    /// many in progress. Other connections play no role.
+    pub fn login_slot(&self) -> Option<LoginSlot> {
+        self.0
+            .login_bodies
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_LOGIN_BODIES_PER_CONN).then_some(n + 1)
+            })
+            .ok()?;
+        Some(LoginSlot(self.clone()))
+    }
+}
+
+/// See [`PeerConn::login_slot`]; dropping it gives the place back.
+#[derive(Debug)]
+pub struct LoginSlot(PeerConn);
+
+impl Drop for LoginSlot {
+    fn drop(&mut self) {
+        let PeerConn(state) = &self.0;
+        state.login_bodies.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Response data is handed to hyper in pieces of at most this size, so that
 /// "the body has ended" stays close to "the peer has received it" even for a
 /// response that the handler produced as one large buffer.
@@ -375,6 +413,7 @@ struct ActivityService {
     peer: SocketAddr,
     scheme: RequestScheme,
     activity: Arc<ConnActivity>,
+    conn: PeerConn,
     unread_body_timeout: Duration,
 }
 
@@ -400,6 +439,7 @@ impl Service<Request<Incoming>> for ActivityService {
         });
         req.extensions_mut().insert(ConnectInfo(self.peer));
         req.extensions_mut().insert(self.scheme);
+        req.extensions_mut().insert(self.conn.clone());
         let fut = self.inner.call(req);
         Box::pin(async move {
             // If hyper drops this future (the peer went away), the guard goes
@@ -533,6 +573,7 @@ async fn serve_connection<I>(
         peer,
         scheme,
         activity: Arc::clone(&activity),
+        conn: PeerConn::default(),
         unread_body_timeout: limits.unread_body_timeout,
     });
 
@@ -607,5 +648,21 @@ async fn serve_connection<I>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_in_places_belong_to_one_connection() {
+        let (conn, other) = (PeerConn::default(), PeerConn::default());
+        let first = conn.login_slot().expect("first");
+        let _second = conn.clone().login_slot().expect("second");
+        assert!(conn.login_slot().is_none());
+        assert!(other.login_slot().is_some());
+        drop(first);
+        assert!(conn.login_slot().is_some());
     }
 }

@@ -8,21 +8,25 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, Request, StatusCode};
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use luci_rs_broker::protocol::BrokerRequest;
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
 use luci_rs_broker::server::BrokerEngine;
 use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
-use luci_rs_gateway::broker_client::{BrokerClient, InProcessBrokerClient};
+use luci_rs_gateway::broker_client::{BrokerClient, BrokerClientError, InProcessBrokerClient};
 use luci_rs_gateway::budget::{BodyBudgetConfig, BODY_COST_FACTOR};
 use luci_rs_gateway::config::GatewayConfig;
 use luci_rs_gateway::routes::{build_router, build_router_with_budget, AppState};
+use luci_rs_gateway::serve::{serve_listener, ConnLimits};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::UbusError;
 use serde_json::{json, Map, Value};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
 
 type AccessFn = fn(&str, &str, &str) -> bool;
@@ -932,7 +936,7 @@ async fn round2_search_hides_pages_below_a_route_the_session_may_not_see() {
 
 /// Round 2 (gateway F1, request side): a body is read under a budget before
 /// the handler sees it. Too large: 413. Not arriving: 408. More in flight than
-/// the client's share or the whole budget covers: 503, without reading.
+/// the session's share or the whole budget covers: 503, without reading.
 #[tokio::test]
 async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
     let env = setup("r2-budget");
@@ -940,29 +944,31 @@ async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
     let app = build_router_with_budget(
         Arc::clone(&env.state),
         BodyBudgetConfig {
-            global_cost: 1000 * BODY_COST_FACTOR,
-            per_client_cost: 600 * BODY_COST_FACTOR,
-            max_body_bytes: 500,
-            max_auth_body_bytes: 100,
+            global_cost: 100_000 * BODY_COST_FACTOR,
+            per_session_cost: 60_000 * BODY_COST_FACTOR,
+            max_body_bytes: 50_000,
+            max_login_body_bytes: 100,
             read_deadline: deadline,
         },
     );
-    let (cookie, csrf) = login(&env).await;
+    // Three operators behind one address: the shares are per session.
+    let sessions = [login(&env).await, login(&env).await, login(&env).await];
     let rpc = "/api/app/luci-app-demo/rpc";
-    let from = |client: &str, uri: &str, declared: Option<usize>, body: Body| {
+    let from = |who: usize, uri: &str, declared: Option<usize>, body: Body| {
+        let (cookie, csrf) = &sessions[who];
         let mut req = Request::builder()
             .method("POST")
             .uri(uri)
             .header(header::HOST, "router.lan")
             .header(header::ORIGIN, "https://router.lan")
             .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
-            .header("X-CSRF-Token", &csrf)
+            .header("X-CSRF-Token", csrf)
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(n) = declared {
             req = req.header(header::CONTENT_LENGTH, n);
         }
         let mut req = req.body(body).unwrap();
-        let peer: SocketAddr = format!("{client}:40000").parse().unwrap();
+        let peer: SocketAddr = "192.0.2.1:40000".parse().unwrap();
         req.extensions_mut().insert(ConnectInfo(peer));
         req
     };
@@ -975,23 +981,18 @@ async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
         text
     };
 
-    // Size: the login route takes 100 bytes, an ordinary route 500, whether
+    // Size: the login route takes 100 bytes, an ordinary route 50,000, whether
     // the length is declared or only found out while reading.
     for (uri, len, declared) in [
         ("/api/auth/login", 101, true),
         ("/api/auth/login", 101, false),
-        (rpc, 501, true),
-        (rpc, 501, false),
+        (rpc, 50_001, true),
+        (rpc, 50_001, false),
     ] {
         let text = padded(len);
         let resp = app
             .clone()
-            .oneshot(from(
-                "192.0.2.1",
-                uri,
-                declared.then_some(len),
-                Body::from(text),
-            ))
+            .oneshot(from(0, uri, declared.then_some(len), Body::from(text)))
             .await
             .unwrap();
         assert_eq!(
@@ -1003,7 +1004,7 @@ async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
     let resp = app
         .clone()
         .oneshot(from(
-            "192.0.2.1",
+            0,
             "/api/auth/login",
             Some(100),
             Body::from(padded(100)),
@@ -1017,19 +1018,19 @@ async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
     );
     let resp = app
         .clone()
-        .oneshot(from("192.0.2.1", rpc, None, Body::from(padded(101))))
+        .oneshot(from(0, rpc, None, Body::from(padded(101))))
         .await
         .unwrap();
     assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    // Budget: client A parks two bodies of 300 bytes (its share is 600).
+    // Budget: session A parks two bodies of 30,000 bytes (its share is 60,000).
     let started = Instant::now();
     let mut parked = Vec::new();
     for _ in 0..2 {
         parked.push(tokio::spawn(app.clone().oneshot(from(
-            "192.0.2.10",
+            0,
             rpc,
-            Some(300),
+            Some(30_000),
             never(),
         ))));
     }
@@ -1037,35 +1038,30 @@ async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
     // Its third is refused at once, although the whole budget has room.
     let resp = app
         .clone()
-        .oneshot(from("192.0.2.10", rpc, Some(300), never()))
+        .oneshot(from(0, rpc, Some(30_000), never()))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
-    // Another client is still served: one body parked, the next would pass
-    // the whole budget (1000), a small one still fits.
+    // Another session is still served: one body parked, the next would pass
+    // the whole budget (100,000), a small one still fits.
     parked.push(tokio::spawn(app.clone().oneshot(from(
-        "192.0.2.11",
+        1,
         rpc,
-        Some(300),
+        Some(30_000),
         never(),
     ))));
     tokio::time::sleep(Duration::from_millis(50)).await;
     let resp = app
         .clone()
-        .oneshot(from("192.0.2.11", rpc, Some(300), never()))
+        .oneshot(from(1, rpc, Some(30_000), never()))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     let small = padded(60);
     let resp = app
         .clone()
-        .oneshot(from(
-            "192.0.2.12",
-            rpc,
-            Some(small.len()),
-            Body::from(small),
-        ))
+        .oneshot(from(2, rpc, Some(small.len()), Body::from(small)))
         .await
         .unwrap();
     assert!(
@@ -1091,10 +1087,10 @@ async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
     }
     assert!(started.elapsed() >= deadline);
-    let body = padded(300);
+    let body = padded(30_000);
     let resp = app
         .clone()
-        .oneshot(from("192.0.2.10", rpc, Some(300), Body::from(body)))
+        .oneshot(from(0, rpc, Some(30_000), Body::from(body)))
         .await
         .unwrap();
     assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -1105,26 +1101,475 @@ async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
     let big = padded(20 * 1024);
     let resp = app
         .clone()
-        .oneshot(from(
-            "192.0.2.1",
-            "/api/auth/login",
-            Some(big.len()),
-            Body::from(big),
-        ))
+        .oneshot(from(0, "/api/auth/login", Some(big.len()), Body::from(big)))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let resp = app
         .clone()
-        .oneshot(from(
-            "192.0.2.1",
-            "/api/auth/verify",
-            Some(2 * 1024 * 1024),
-            never(),
-        ))
+        .oneshot(from(0, "/api/auth/verify", Some(2 * 1024 * 1024), never()))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// A broker client that counts the questions about sessions and can keep
+/// requests waiting or fail.
+#[derive(Debug)]
+struct SpyBroker {
+    via: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
+    questions: Arc<AtomicUsize>,
+    delay: fn(&BrokerRequest) -> Duration,
+    down: Arc<AtomicBool>,
+}
+
+impl BrokerClient for SpyBroker {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> luci_rs_gateway::broker_client::BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>
+    {
+        Box::pin(async move {
+            if self.down.load(Ordering::SeqCst) {
+                return Err(BrokerClientError::Timeout);
+            }
+            if matches!(req, BrokerRequest::SessionInfo { .. }) {
+                self.questions.fetch_add(1, Ordering::SeqCst);
+            }
+            let delay = (self.delay)(&req);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            self.via.broker.send(req).await
+        })
+    }
+}
+
+/// A second gateway in front of the broker of `env`: it knows nothing of the
+/// sessions, like one that has just been restarted.
+fn spy(env: &Env, delay: fn(&BrokerRequest) -> Duration) -> Arc<AppState<SpyBroker>> {
+    let broker = SpyBroker {
+        via: Arc::clone(&env.state),
+        questions: Arc::default(),
+        delay,
+        down: Arc::default(),
+    };
+    Arc::new(AppState::new(env.state.config.clone(), broker, None))
+}
+
+fn no_delay(_: &BrokerRequest) -> Duration {
+    Duration::ZERO
+}
+
+/// A body that counts how often it is read and never ends.
+fn counted_body(read: &Arc<AtomicUsize>) -> Body {
+    let read = Arc::clone(read);
+    Body::from_stream(futures_util::stream::poll_fn(move |_| {
+        if read.fetch_add(1, Ordering::SeqCst) < 100 {
+            Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from_static(
+                &[b'x'; 1024],
+            ))))
+        } else {
+            Poll::Pending
+        }
+    }))
+}
+
+/// Sends a request whose body never ends; returns the status and how often
+/// the body was read. The answer must not wait for the body.
+async fn status_without_the_body(
+    app: &axum::Router,
+    uri: &str,
+    headers: &[(&'static str, String)],
+) -> (StatusCode, usize) {
+    let read = Arc::new(AtomicUsize::new(0));
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::HOST, "router.lan");
+    for (name, value) in headers {
+        req = req.header(*name, value);
+    }
+    let answer = app.clone().oneshot(req.body(counted_body(&read)).unwrap());
+    let resp = tokio::time::timeout(Duration::from_secs(2), answer)
+        .await
+        .unwrap_or_else(|_| panic!("{uri}: the answer waits for the body"))
+        .unwrap();
+    (resp.status(), read.load(Ordering::SeqCst))
+}
+
+/// Every route that takes a body, except the log-in.
+const BODY_ROUTES: [&str; 18] = [
+    "/api/auth/sessions/revoke",
+    "/api/auth/verify",
+    "/api/theme",
+    "/api/server/mode",
+    "/api/server/tls",
+    "/api/server/config",
+    "/api/uci/apply",
+    "/api/uci/confirm",
+    "/api/uci/revert",
+    "/api/confirm",
+    "/api/app/luci-app-demo/rpc",
+    "/api/app/luci-app-demo/rpc-batch",
+    "/api/app/luci-app-demo/exec",
+    "/api/app/luci-app-demo/upload",
+    "/api/app/luci-app-demo/download-ticket",
+    "/api/app/luci-app-demo/inspect-backup",
+    "/api/native/commands/run",
+    "/api/plugins/native-demo/action",
+];
+
+/// Round 3 (G1, G5): without a session that the broker knows, no byte of a
+/// body is read, whatever cookie and token the request carries. Such requests
+/// do not keep anybody from logging in or working.
+#[tokio::test]
+async fn round3_no_body_is_read_without_a_proven_session() {
+    let env = setup("r3-gate");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    let json = ("content-type", "application/json".to_owned());
+    let form = (
+        "content-type",
+        format!("multipart/form-data; boundary={BOUNDARY}"),
+    );
+    let forged = ("cookie", "luci_rs_sid=00ff".to_owned());
+    let real = ("cookie", format!("luci_rs_sid={cookie}"));
+    let token = |t: &str| ("x-csrf-token", t.to_owned());
+    let foreign = ("origin", "https://evil.example".to_owned());
+    for uri in BODY_ROUTES {
+        let kind = if uri.ends_with("/upload") {
+            &form
+        } else {
+            &json
+        };
+        for (headers, status) in [
+            (vec![], StatusCode::UNAUTHORIZED),
+            (vec![real.clone()], StatusCode::UNAUTHORIZED),
+            (vec![forged.clone(), token("x")], StatusCode::UNAUTHORIZED),
+            (vec![real.clone(), token("x")], StatusCode::FORBIDDEN),
+            (
+                vec![real.clone(), token(&csrf), foreign.clone()],
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let mut all = headers.clone();
+            all.push(kind.clone());
+            let got = status_without_the_body(&app, uri, &all).await;
+            assert_eq!(got, (status, 0), "{uri} {headers:?}");
+        }
+    }
+    // Routes that take no body do not read one either.
+    let got = status_without_the_body(&app, "/", &[]).await;
+    assert_eq!(got, (StatusCode::METHOD_NOT_ALLOWED, 0));
+    let got = status_without_the_body(&app, "/api/auth/logout", &[]).await;
+    assert_eq!(got, (StatusCode::OK, 0));
+
+    // While requests with made-up sessions and log-ins that never end pile
+    // up, a log-in and a session go on.
+    let never =
+        || Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+    let mut parked = Vec::new();
+    for i in 0..64 {
+        let mut rpc = post(BODY_ROUTES[10], &format!("{i:x}"), "x", json!({}));
+        *rpc.body_mut() = never();
+        let mut login = post("/api/auth/login", "00", "x", json!({}));
+        *login.body_mut() = never();
+        parked.push(tokio::spawn(app.clone().oneshot(rpc)));
+        parked.push(tokio::spawn(app.clone().oneshot(login)));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let creds = json!({"username": "root", "password": "pw"});
+    let resp = app
+        .clone()
+        .oneshot(post("/api/auth/login", "00", "x", creds))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let call = json!({"object": "luci.demo", "method": "status"});
+    let resp = app
+        .clone()
+        .oneshot(post(BODY_ROUTES[10], &cookie, &csrf, call))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    for task in parked {
+        task.abort();
+    }
+}
+
+/// Round 3 (G1): the gate remembers what the broker has said about a session,
+/// but every change on the broker's side counts.
+#[tokio::test]
+async fn round3_the_gate_follows_the_brokers_sessions() {
+    let env = setup("r3-truth");
+    let state = spy(&env, no_delay);
+    let app = build_router(Arc::clone(&state));
+    let questions = || state.broker.questions.load(Ordering::SeqCst);
+    let rpc = "/api/app/luci-app-demo/rpc";
+    let batch = "/api/app/luci-app-demo/rpc-batch";
+    let call = json!({"object": "luci.demo", "method": "status"});
+    let send = |uri: &str, (cookie, csrf): &(String, String), body: &Value| {
+        let answer = app.clone().oneshot(post(uri, cookie, csrf, body.clone()));
+        async { answer.await.unwrap() }
+    };
+    let refused_unread = |uri: &'static str, (cookie, csrf): &(String, String)| {
+        let headers = [
+            ("cookie", format!("luci_rs_sid={cookie}")),
+            ("x-csrf-token", csrf.clone()),
+        ];
+        let app = app.clone();
+        async move { status_without_the_body(&app, uri, &headers).await }
+    };
+
+    // The sessions are older than this gateway. The first request of each is
+    // served after one question; the next ones need none.
+    let (first, second) = (login(&env).await, login(&env).await);
+    for (session, asked) in [(&first, 1), (&first, 1), (&second, 2), (&second, 2)] {
+        assert_eq!(send(rpc, session, &call).await.status(), StatusCode::OK);
+        assert_eq!(questions(), asked);
+    }
+
+    // Two sessions of one browser: the token of one does not open the other,
+    // although both are remembered, and both go on.
+    let mixed = (second.0.clone(), first.1.clone());
+    let got = refused_unread(rpc, &mixed).await;
+    assert_eq!(got, (StatusCode::FORBIDDEN, 0));
+    for session in [&first, &second] {
+        assert_eq!(send(rpc, session, &call).await.status(), StatusCode::OK);
+    }
+
+    // A log-out counts at once.
+    let resp = send("/api/auth/logout", &first, &json!({})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let got = refused_unread(rpc, &first).await;
+    assert_eq!(got, (StatusCode::UNAUTHORIZED, 0));
+
+    // A session that ends without the gateway (revoked by another one, idle
+    // too long, password changed): the broker refuses the next call, and from
+    // then on nothing is read.
+    let end = |session: &(String, String)| {
+        let cookie = session.0.clone();
+        env.state.broker.send(BrokerRequest::Logout { cookie })
+    };
+    end(&second).await.unwrap();
+    let resp = send(rpc, &second, &call).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let got = refused_unread(rpc, &second).await;
+    assert_eq!(got, (StatusCode::UNAUTHORIZED, 0));
+
+    // The same for a batch, which answers 200 and reports the 401 per call.
+    let third = login(&env).await;
+    let calls = json!({ "calls": [call] });
+    assert_eq!(send(batch, &third, &calls).await.status(), StatusCode::OK);
+    end(&third).await.unwrap();
+    let resp = send(batch, &third, &calls).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(body_json(resp).await["results"][0]["status"], 401);
+    let got = refused_unread(batch, &third).await;
+    assert_eq!(got, (StatusCode::UNAUTHORIZED, 0));
+
+    // A log-in through this gateway needs no question.
+    let before = questions();
+    let creds = json!({"username": "root", "password": "pw"});
+    let none = (String::from("00"), String::from("x"));
+    let resp = send("/api/auth/login", &none, &creds).await;
+    let set_cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap();
+    let cookie = set_cookie
+        .strip_prefix("luci_rs_sid=")
+        .and_then(|c| c.split(';').next())
+        .unwrap()
+        .to_owned();
+    let csrf = body_json(resp).await["result"]["csrf"].clone();
+    let fourth = (cookie, csrf.as_str().unwrap().to_owned());
+    assert_eq!(send(rpc, &fourth, &call).await.status(), StatusCode::OK);
+    assert_eq!(questions(), before);
+
+    // Without the broker nobody is let in, and nothing is read.
+    state.broker.down.store(true, Ordering::SeqCst);
+    let fifth = login(&env).await;
+    let got = refused_unread(rpc, &fifth).await;
+    assert_eq!(got, (StatusCode::BAD_GATEWAY, 0));
+}
+
+/// Round 3 (G1): one confirmation is good for a minute, and the broker has
+/// ten seconds for it.
+#[tokio::test(start_paused = true)]
+async fn round3_a_confirmation_expires_and_does_not_wait_for_ever() {
+    fn slow_questions(req: &BrokerRequest) -> Duration {
+        match req {
+            BrokerRequest::SessionInfo { .. } => Duration::from_secs(60),
+            _ => Duration::ZERO,
+        }
+    }
+    let env = setup("r3-ttl");
+    let session = login(&env).await;
+    let state = spy(&env, no_delay);
+    let app = build_router(Arc::clone(&state));
+    let theme = || post("/api/theme", &session.0, &session.1, json!({}));
+    for (later, asked) in [(0, 1), (59, 1), (2, 2)] {
+        tokio::time::advance(Duration::from_secs(later)).await;
+        app.clone().oneshot(theme()).await.unwrap();
+        assert_eq!(state.broker.questions.load(Ordering::SeqCst), asked);
+    }
+
+    let started = tokio::time::Instant::now();
+    let app = build_router(spy(&env, slow_questions));
+    let resp = app.oneshot(theme()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(started.elapsed().as_secs(), 10);
+}
+
+/// Round 3 (G4): once a body has arrived, it is charged by what it is. A small
+/// body of unknown length does not keep others of its session out for as long
+/// as its handler works.
+#[tokio::test]
+async fn round3_a_small_body_of_unknown_length_is_charged_as_small() {
+    fn slow_commands(req: &BrokerRequest) -> Duration {
+        match req {
+            BrokerRequest::CgiExec { .. } => Duration::from_millis(500),
+            _ => Duration::ZERO,
+        }
+    }
+    let env = setup("r3-chunked");
+    let (cookie, csrf) = login(&env).await;
+    let app = build_router(spy(&env, slow_commands));
+    let exec = || {
+        let text = json!({"command": "/bin/true", "args": []}).to_string();
+        let pieces = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(text))]);
+        let mut req = post("/api/app/luci-app-demo/exec", &cookie, &csrf, Value::Null);
+        *req.body_mut() = Body::from_stream(pieces);
+        req
+    };
+    let started = Instant::now();
+    let working: Vec<_> = (0..8)
+        .map(|_| tokio::spawn(app.clone().oneshot(exec())))
+        .collect();
+    for task in working {
+        let status = task.await.unwrap().unwrap().status();
+        assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert!(started.elapsed() < Duration::from_secs(2), "side by side");
+}
+
+/// Round 3 (G5): a body is charged by its structure. A document of tiny
+/// elements that would take 100 times its size is refused before it is parsed;
+/// the largest texts that stock pages save pass.
+#[tokio::test]
+async fn round3_a_document_of_tiny_elements_is_refused_before_it_is_parsed() {
+    let env = setup("r3-tiny");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    let rpc = "/api/app/luci-app-demo/rpc";
+    let mut req = post(rpc, &cookie, &csrf, Value::Null);
+    *req.body_mut() = Body::from(format!(
+        r#"{{"object":"luci.demo","method":"status","params":{{"x":[{}0]}}}}"#,
+        r#"{"":0},"#.repeat(20_000)
+    ));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(env.count("luci.demo.status"), 0);
+
+    let text = "0.0.0.0 \"example\", {com}\n".repeat(200 * 1024 / 25);
+    let hosts: Vec<String> = (0..10_000).map(|i| format!("192.0.2.{i:05}")).collect();
+    for params in [json!({ "data": text }), json!({ "values": hosts })] {
+        let call = json!({"object": "luci.demo", "method": "status", "params": params});
+        let resp = app
+            .clone()
+            .oneshot(post(rpc, &cookie, &csrf, call))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
+
+/// Serves `app` on a real listener and returns its address.
+async fn listen(app: axum::Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve_listener(listener, None, app, ConnLimits::default()));
+    (addr, task)
+}
+
+async fn h2_client(addr: SocketAddr) -> h2::client::SendRequest<Bytes> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (client, conn) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(conn);
+    client
+}
+
+/// A `POST` for an HTTP/2 client of [`listen`].
+fn h2_post(addr: SocketAddr, uri: &str, session: Option<&(String, String)>) -> Request<()> {
+    let mut req = Request::post(format!("http://{addr}{uri}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some((cookie, csrf)) = session {
+        req = req
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .header("x-csrf-token", csrf);
+    }
+    req.body(()).unwrap()
+}
+
+/// Round 3 (G1): requests that are refused early do not use up their HTTP/2
+/// connection, and log-in bodies that never arrive block log-ins on their own
+/// connection only.
+#[tokio::test]
+async fn round3_refused_and_stalled_requests_stay_with_their_connection() {
+    let env = setup("r3-conn");
+    let (addr, server) = listen(build_router(Arc::clone(&env.state))).await;
+    let session = login(&env).await;
+    let rpc = "/api/app/luci-app-demo/rpc";
+    let call = Bytes::from(json!({"object": "luci.demo", "method": "status"}).to_string());
+    let creds = Bytes::from(json!({"username": "root", "password": "pw"}).to_string());
+
+    // 16 MiB of refused bodies, many times the window of the connection.
+    let client = h2_client(addr).await;
+    let forged = (String::from("00ff"), String::from("x"));
+    for _ in 0..64 {
+        let mut ready = client.clone().ready().await.unwrap();
+        let (answer, mut tx) = ready
+            .send_request(h2_post(addr, rpc, Some(&forged)), false)
+            .unwrap();
+        let _ = tx.send_data(Bytes::from(vec![b'x'; 256 * 1024]), true);
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer);
+        assert_eq!(answer.await.unwrap().unwrap().status(), 401);
+    }
+    let mut ready = client.clone().ready().await.unwrap();
+    let (answer, mut tx) = ready
+        .send_request(h2_post(addr, rpc, Some(&session)), false)
+        .unwrap();
+    tx.send_data(call, true).unwrap();
+    assert_eq!(answer.await.unwrap().status(), 200);
+
+    // Two log-ins of one connection wait for their bodies, so it gets no
+    // third. Everybody else logs in.
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let mut ready = client.clone().ready().await.unwrap();
+        stalled.push(ready.send_request(h2_post(addr, "/api/auth/login", None), false));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let log_in = |client: h2::client::SendRequest<Bytes>| {
+        let creds = creds.clone();
+        async move {
+            let mut ready = client.ready().await.unwrap();
+            let (answer, mut tx) = ready
+                .send_request(h2_post(addr, "/api/auth/login", None), false)
+                .unwrap();
+            let _ = tx.send_data(creds, true);
+            answer.await.unwrap()
+        }
+    };
+    let refused = log_in(client.clone()).await;
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    assert_eq!(log_in(h2_client(addr).await).await.status(), 200);
+    // The places come back with the requests.
+    drop(stalled);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(log_in(client).await.status(), 200);
+    server.abort();
 }
 
 /// Round 2 (gateway F1, response side): the responses for one static file,

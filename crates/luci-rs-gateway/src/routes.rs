@@ -10,8 +10,9 @@ use crate::assets::{
     serve_luci_static, StaticCache, SHELL_HTML,
 };
 use crate::broker_client::BrokerClient;
-use crate::budget::{body_budget_middleware, BodyBudget, BodyBudgetConfig};
+use crate::budget::{BodyBudget, BodyBudgetConfig};
 use crate::config::GatewayConfig;
+use crate::gate::{csrf_of, login_body, session_body, session_stream, Gate, SessionProofs};
 use crate::js_wrap::{ModuleWrapper, WrapError};
 use crate::search::SearchIndex;
 use crate::security::{
@@ -67,6 +68,9 @@ pub struct AppState<B: BrokerClient> {
     pub i18n_json: RwLock<HashMap<String, Bytes>>,
     pub js_wrapper: ModuleWrapper,
     pub static_cache: StaticCache,
+    /// Sessions the broker has confirmed lately. The handlers that log in,
+    /// log out or show the session keep it up to date.
+    pub proofs: SessionProofs,
     pub tickets: Mutex<DownloadTicketStore>,
     pub cert_meta: RwLock<Option<CertMeta>>,
 }
@@ -96,6 +100,7 @@ impl<B: BrokerClient> AppState<B> {
             i18n_json: RwLock::new(HashMap::new()),
             js_wrapper,
             static_cache: StaticCache::default(),
+            proofs: SessionProofs::default(),
             tickets: Mutex::new(DownloadTicketStore::default()),
             cert_meta: RwLock::new(cert_meta),
         }
@@ -211,13 +216,15 @@ pub fn build_router_with_budget<B: BrokerClient>(
     state: Arc<AppState<B>>,
     budget: BodyBudgetConfig,
 ) -> Router {
-    // The upload is streamed to the broker chunk by chunk; it has its own
-    // size limit and is not buffered by the body budget.
-    let upload_route = Router::new()
-        .route("/api/app/{app_id}/upload", post(api_app_upload::<B>))
-        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES));
+    let gate = Gate {
+        state: Arc::clone(&state),
+        budget: BodyBudget::new(budget),
+    };
 
-    Router::new()
+    // The routes are grouped by what happens to a request body before the
+    // handler runs. These read none: they are GET routes, and the handler of
+    // the log-out looks at the headers only.
+    let bodiless = Router::new()
         .route("/", get(shell_index::<B>))
         .route("/favicon.ico", get(favicon_handler))
         .route("/assets/{*path}", get(embedded_asset))
@@ -231,15 +238,33 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route("/cgi-bin/luci/{*path}", get(nav_stub))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
         .route("/api/health", get(api_health::<B>))
-        .route("/api/auth/login", post(api_login::<B>))
         .route("/api/auth/logout", post(api_logout::<B>))
         .route("/api/auth/session", get(api_session_info::<B>))
         .route("/api/auth/sessions", get(api_list_sessions::<B>))
-        .route("/api/auth/sessions/revoke", post(api_revoke_session::<B>))
-        .route("/api/auth/verify", post(api_verify_password::<B>))
         .route("/api/bootstrap", get(api_bootstrap::<B>))
         .route("/api/search", get(api_search::<B>))
         .route("/api/i18n/{lang}", get(api_i18n::<B>))
+        .route("/api/uci/pending", get(api_uci_pending::<B>))
+        .route("/api/plugins", get(api_plugins_list::<B>))
+        .route(
+            "/api/plugins/{plugin_id}/manifest",
+            get(api_plugin_manifest::<B>),
+        )
+        .route("/api/download/{ticket}", get(api_download_stream::<B>))
+        .route("/ws/app/{app_id}", get(ws_app_handler::<B>));
+
+    let login = Router::new()
+        .route("/api/auth/login", post(api_login::<B>))
+        .layer(middleware::from_fn_with_state(
+            gate.clone(),
+            login_body::<B>,
+        ));
+
+    // Every route with a JSON body belongs here: the body is read under the
+    // budget, and only for a proven session.
+    let json = Router::new()
+        .route("/api/auth/sessions/revoke", post(api_revoke_session::<B>))
+        .route("/api/auth/verify", post(api_verify_password::<B>))
         .route(
             "/api/theme",
             get(api_get_theme::<B>).post(api_set_theme::<B>),
@@ -253,7 +278,6 @@ pub fn build_router_with_budget<B: BrokerClient>(
             get(api_get_tls_status::<B>).post(api_apply_tls_cert::<B>),
         )
         .route("/api/server/config", post(api_set_server_config::<B>))
-        .route("/api/uci/pending", get(api_uci_pending::<B>))
         .route("/api/uci/apply", post(api_uci_apply::<B>))
         .route("/api/uci/confirm", post(api_uci_confirm::<B>))
         .route("/api/uci/revert", post(api_uci_revert::<B>))
@@ -264,11 +288,6 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route(
             "/api/native/commands/run",
             post(api_native_command_run::<B>),
-        )
-        .route("/api/plugins", get(api_plugins_list::<B>))
-        .route(
-            "/api/plugins/{plugin_id}/manifest",
-            get(api_plugin_manifest::<B>),
         )
         .route(
             "/api/plugins/{plugin_id}/action",
@@ -282,15 +301,22 @@ pub fn build_router_with_budget<B: BrokerClient>(
             "/api/app/{app_id}/inspect-backup",
             post(api_inspect_backup::<B>),
         )
-        .route("/api/download/{ticket}", get(api_download_stream::<B>))
-        .route("/ws/app/{app_id}", get(ws_app_handler::<B>))
-        // Every body of the routes above is read under the budget before its
-        // handler (and the handler's JSON extractor) runs.
         .layer(middleware::from_fn_with_state(
-            BodyBudget::new(budget),
-            body_budget_middleware,
-        ))
-        .merge(upload_route)
+            gate.clone(),
+            session_body::<B>,
+        ));
+
+    // The upload is streamed to the broker chunk by chunk; it has its own
+    // size limit and is not buffered under the budget.
+    let upload = Router::new()
+        .route("/api/app/{app_id}/upload", post(api_app_upload::<B>))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(gate, session_stream::<B>));
+
+    bodiless
+        .merge(login)
+        .merge(json)
+        .merge(upload)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             host_validation_middleware::<B>,
@@ -364,7 +390,7 @@ async fn host_validation_middleware<B: BrokerClient>(
     resp
 }
 
-fn broker_json_response(resp: BrokerResponse) -> Response {
+pub(crate) fn broker_json_response(resp: BrokerResponse) -> Response {
     let code = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut r = (code, Json(resp)).into_response();
     r.headers_mut()
@@ -372,14 +398,14 @@ fn broker_json_response(resp: BrokerResponse) -> Response {
     r
 }
 
-fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
     let mut r = (status, Json(json!({"ok": false, "error": msg.into()}))).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
 
-fn extract_csrf(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_csrf(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok())
@@ -670,6 +696,9 @@ async fn api_login<B: BrokerClient>(
     let Some(cookie_token) = res.get("cookie").and_then(Value::as_str) else {
         return api_error(StatusCode::BAD_GATEWAY, "missing session handle");
     };
+    if let Some(csrf) = csrf_of(Some(&res)) {
+        state.proofs.learn(cookie_token, csrf);
+    }
     let cookie_hdr = build_session_cookie(cookie_token, state.config.secure_cookies);
 
     // Strip raw cookie token from JSON body; browser stores it strictly in HttpOnly cookie.
@@ -727,7 +756,13 @@ async fn api_logout<B: BrokerClient>(
                 }
             }
         }
-        let _ = state.broker.send(BrokerRequest::Logout { cookie }).await;
+        let _ = state
+            .broker
+            .send(BrokerRequest::Logout {
+                cookie: cookie.clone(),
+            })
+            .await;
+        state.proofs.forget(&cookie);
     }
     let mut http_resp = (StatusCode::OK, Json(json!({"ok": true}))).into_response();
     http_resp
@@ -749,12 +784,18 @@ async fn api_session_info<B: BrokerClient>(
     match state
         .broker
         .send(BrokerRequest::SessionInfo {
-            cookie,
+            cookie: cookie.clone(),
             touch: false,
         })
         .await
     {
-        Ok(r) => broker_json_response(r),
+        Ok(r) => {
+            match csrf_of(r.result.as_ref()) {
+                Some(csrf) if r.ok => state.proofs.learn(&cookie, csrf),
+                _ => state.proofs.forget(&cookie),
+            }
+            broker_json_response(r)
+        }
         Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -1632,6 +1673,10 @@ async fn api_app_rpc_batch<B: BrokerClient>(
             Ok(r) => r,
             Err(e) => BrokerResponse::err(502, e.to_string()),
         };
+        if resp.status == 401 {
+            // The answer to the batch is a 200, so the gate does not see it.
+            state.proofs.forget(&cookie);
+        }
         results.push(json!({
             "id": item.id,
             "ok": resp.ok,
