@@ -702,22 +702,6 @@ html, body {
   display: inline-block;
   box-shadow: 0 0 0 2px var(--accent-soft-strong);
 }
-.status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--warn-color);
-  display: inline-block;
-  box-shadow: 0 0 0 3px var(--warn-soft);
-}
-.status-dot.primary {
-  background: var(--ok-color);
-  box-shadow: 0 0 0 3px var(--ok-soft);
-}
-.popover-server {
-  right: 122px;
-  width: 344px;
-}
 .server-meta {
   display: flex;
   flex-direction: column;
@@ -1217,8 +1201,8 @@ a.btn-primary { text-decoration: none; }
   }
 }
 @media (max-width: 520px) {
-  /* The port chip keeps its dot, the theme chip its swatch. */
-  #server-label, #theme-btn > span:not(.swatch-dot) {
+  /* The theme chip keeps its swatch. */
+  #theme-btn > span:not(.swatch-dot) {
     position: absolute;
     width: 1px;
     height: 1px;

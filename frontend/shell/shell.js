@@ -1425,25 +1425,14 @@
       uhttpdInstalled: Boolean(r.uhttpd_installed),
       uhttpdRunning: Boolean(r.uhttpd_running),
     };
-    renderServerControls();
   }
 
   async function refreshTlsStatus() {
     const { ok, json } = await apiFetch("/api/server/tls");
     if (ok && json && json.ok && json.result) {
       state.tlsStatus = json.result;
-      renderServerControls();
     }
     return state.tlsStatus;
-  }
-
-  function renderServerControls() {
-    const s = state.serverMode;
-    const acmeTag = state.tlsStatus && state.tlsStatus.acme_domain ? " · ACME" : "";
-    $("server-label").textContent = s.coexist
-      ? `Port ${s.httpsPort}${acmeTag}`
-      : `Port ${s.httpsPort} · Primary${acmeTag}`;
-    $("server-dot").classList.toggle("primary", !s.coexist);
   }
 
   function buildTargetOriginUrl(targetPort) {
@@ -3248,7 +3237,6 @@
     showShell();
     refreshPending();
     refreshServerMode();
-    refreshTlsStatus();
 
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
     if (hashRoute && resolveRouteEntry(hashRoute)) {
@@ -3327,10 +3315,6 @@
     attributes: true,
     attributeFilter: ["class"],
     subtree: true,
-  });
-  $("server-btn").addEventListener("click", () => {
-    $("theme-popover").classList.add("hidden");
-    openRoute("admin/services/luci-rs");
   });
   document.querySelectorAll("#mode-group button").forEach((b) => {
     b.addEventListener("click", () => persistTheme({ mode: b.dataset.mode }));
