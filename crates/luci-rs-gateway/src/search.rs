@@ -145,7 +145,7 @@ impl SearchIndex {
         let mut results = Vec::new();
 
         for doc in &self.docs {
-            if doc.kind == "route" && excluded_routes.contains(&doc.target) {
+            if doc.kind == "route" && route_is_hidden(&doc.target, excluded_routes) {
                 continue;
             }
 
@@ -253,6 +253,21 @@ impl SearchIndex {
         results.truncate(max_hits);
         results
     }
+}
+
+/// `true` when `route` or one of its ancestors is in `hidden`. The menu drops
+/// the whole subtree of a hidden route, so its pages must not be found by
+/// search either.
+fn route_is_hidden(route: &str, hidden: &HashSet<String>) -> bool {
+    if hidden.is_empty() {
+        return false;
+    }
+    if hidden.contains(route) {
+        return true;
+    }
+    route
+        .match_indices('/')
+        .any(|(i, _)| hidden.contains(&route[..i]))
 }
 
 fn builtin_shell_docs() -> Vec<SearchDoc> {
@@ -695,6 +710,42 @@ mod tests {
         let excl = HashSet::from(["admin/network/firewall/zones".to_owned()]);
         assert!(idx.query("syn-flood", None, &excl, 10).is_empty());
 
+        // A hidden route hides the pages below it, as in the menu. Stock
+        // menus put `depends.acl` on the parent only.
+        for parent in ["admin/network/firewall", "admin/network", "admin"] {
+            let excl = HashSet::from([parent.to_owned()]);
+            assert!(
+                idx.query("syn-flood", None, &excl, 10).is_empty(),
+                "hidden parent {parent}"
+            );
+        }
+        // Only whole path segments count, and other subtrees stay visible.
+        for other in [
+            "admin/network/fire",
+            "admin/network/firewall/zone",
+            "admin/system",
+        ] {
+            let excl = HashSet::from([other.to_owned()]);
+            assert_eq!(idx.query("syn-flood", None, &excl, 10).len(), 1, "{other}");
+        }
+        // The shell's own entries are no routes and are never hidden by one.
+        let excl = HashSet::from(["open:server".to_owned(), "open".to_owned()]);
+        assert!(idx
+            .query("port 443", None, &excl, 10)
+            .iter()
+            .any(|h| h.target == "open:server"));
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn hidden_routes_cover_their_subtree() {
+        let hidden = HashSet::from(["admin/a".to_owned()]);
+        assert!(route_is_hidden("admin/a", &hidden));
+        assert!(route_is_hidden("admin/a/b", &hidden));
+        assert!(route_is_hidden("admin/a/b/c", &hidden));
+        assert!(!route_is_hidden("admin/ab", &hidden));
+        assert!(!route_is_hidden("admin", &hidden));
+        assert!(!route_is_hidden("admin/a", &HashSet::new()));
     }
 }
