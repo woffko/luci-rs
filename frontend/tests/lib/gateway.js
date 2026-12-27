@@ -43,6 +43,8 @@ const reply = {
   raw: (status, body, headers) => new Reply(status, body, headers),
   /** The connection breaks: `fetch()` of the page rejects. */
   drop: () => new Reply(0, null),
+  /** The handler answers itself, over `req.res` (node's ServerResponse). */
+  taken: () => new Reply(-1, null),
 };
 
 // "POST /api/app/:app/rpc" -> { method, re, names }
@@ -312,6 +314,7 @@ class MockGateway {
       params: {},
       status: null,
       at: Date.now(),
+      res,
     };
     if (type.includes("application/json")) {
       try {
@@ -350,6 +353,7 @@ class MockGateway {
       req.socket.destroy();
       return;
     }
+    if (out.status < 0) return;
     const isText = typeof out.body === "string" || Buffer.isBuffer(out.body);
     const headers = { "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", ...out.headers };
     if (!isText) {

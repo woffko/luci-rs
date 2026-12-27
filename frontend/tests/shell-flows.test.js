@@ -21,3 +21,39 @@ browserTest("a start without an answer shows the reason and goes on by itself", 
   assert.equal(await h.visible("#login-view"), false);
   assert.match((await h.current()).url(), /luci-mod-network-config/);
 });
+
+browserTest("R3-S6 a file that stalls does not hold its connection after the page is left", async (h) => {
+  const frame = await h.start("admin/system/flash");
+  h.gw.state.files["/tmp/slow"] = "x";
+  let closed = false;
+  h.gw.on("GET /api/download/:ticket", (r) => {
+    r.res.on("close", () => {
+      closed = true;
+    });
+    r.res.writeHead(200, { "content-type": "application/octet-stream" });
+    r.res.write(Buffer.alloc(65536));
+    return reply.taken();
+  });
+  h.bridge(frame, { type: "cgi.read", path: "/tmp/slow" }, { reply: false });
+  await h.gw.waitForCalls("GET /api/download/*");
+  await h.page.waitForTimeout(200);
+  assert.equal(closed, false);
+  await h.open("admin/network/network");
+  await h.until(() => closed, "the transfer is ended");
+});
+
+browserTest("R3-S6 a session that ends elsewhere brings up the log-in form, and nothing opens behind it", async (h) => {
+  const frame = await h.start("admin/system/flash");
+  h.gw.expireSessions();
+  h.bridge(frame, { type: "cgi.exec", command: "/bin/ping" }, { reply: false });
+  await h.until(() => h.visible("#login-view"), "the log-in form");
+  assert.equal(await h.page.textContent("#login-error"), "Session expired. Please sign in again.");
+  h.gw.clearLog();
+  await h.page.evaluate(() => {
+    window.location.hash = "#/admin/network/dhcp";
+  });
+  await h.page.waitForTimeout(300);
+  assert.deepEqual(h.gw.calls("/sandbox/app/*"), []);
+  await h.login();
+  assert.match((await h.current()).url(), /luci-mod-network-dhcp/);
+});

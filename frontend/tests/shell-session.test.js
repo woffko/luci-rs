@@ -3,7 +3,7 @@
  * shell sees them. */
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { flush, startShell } = require("./lib/shell-vm");
+const { deferred, flush, startShell } = require("./lib/shell-vm");
 
 const DEMO = "https://router.lan/#/admin/services/demo";
 const ok = (result = {}) => ({ status: 200, json: { ok: true, status: 200, result } });
@@ -127,4 +127,125 @@ test("a late answer to a start does not throw out who signed in meanwhile", asyn
   await flush();
   assert.equal(sh.hidden("app-shell"), false);
   assert.equal(sh.hidden("login-view"), true);
+});
+
+// ---- end of the session -----------------------------------------------------
+
+const EXPIRED = "Session expired. Please sign in again.";
+function assertLoggedOut(sh, what) {
+  assert.equal(sh.hidden("login-view"), false, what);
+  assert.equal(sh.hidden("app-shell"), true, what);
+  assert.equal(sh.$("login-error").textContent, EXPIRED, what);
+  assert.equal(sh.frameApp(), null, what);
+}
+
+for (const [type, msg] of [
+  ["rpc.call", { object: "file", method: "read", params: {} }],
+  ["rpc.batch", { calls: [{ id: 1, object: "file", method: "read" }] }],
+  ["cgi.exec", { command: "/bin/true" }],
+  ["cgi.backup", {}],
+  ["cgi.upload", { filename: "/tmp/x", buffer: new ArrayBuffer(1) }],
+  ["cgi.download", { path: "/tmp/x" }],
+  ["cgi.read", { path: "/tmp/x" }],
+]) {
+  test(`R3-S6 ${type} with an expired session leads to the log-in form`, async () => {
+    const sh = await start({ api: (p) => (p.startsWith("/api/app/") ? unauth : undefined) });
+    const sent = sh.send({ type, ...msg });
+    await flush();
+    assertLoggedOut(sh);
+    assert.equal(sent.reply(), undefined);
+  });
+}
+
+test("R3-S6 a session that ends between the ticket and the file, or inside a batch, is noticed", async () => {
+  const cases = [
+    [{ type: "cgi.read", path: "/tmp/x" }, (p) => (p.endsWith("/download-ticket") ? ok({ ticket: "t1" }) : p === "/api/download/t1" ? unauth : undefined)],
+    [
+      { type: "rpc.batch", calls: [{ id: 1, object: "a", method: "b" }] },
+      (p) => (p.endsWith("/rpc-batch") ? { status: 200, json: { ok: true, results: [{ id: 1, ok: false, status: 401, error: "session expired or invalid" }] } } : undefined),
+    ],
+  ];
+  for (const [msg, api] of cases) {
+    const sh = await start({ api });
+    sh.send(msg);
+    await flush();
+    assertLoggedOut(sh, msg.type);
+  }
+});
+
+test("R3-S6 a page of the shell with an expired session leads to the log-in form", async () => {
+  const sh = await start({
+    href: "https://router.lan/#/admin/services/commands",
+    api: (p) => (p.startsWith("/api/app/") ? unauth : undefined),
+  });
+  assertLoggedOut(sh);
+});
+
+test("R3-S6 the pending changes with an expired session lead to the log-in form", async () => {
+  for (const [button, path] of [
+    ["pending-apply", "/api/uci/apply"],
+    ["pending-revert", "/api/uci/revert"],
+  ]) {
+    const sh = await start({ api: (p) => (p === path ? unauth : undefined) });
+    await sh.$(button).click();
+    assertLoggedOut(sh, button);
+    assert.equal(sh.$("pending-status").textContent, "");
+  }
+});
+
+test("R3-S6 after an expired session no address opens a page behind the log-in form", async () => {
+  let over = false;
+  const sh = await start({ api: () => (over ? unauth : undefined) });
+  over = true;
+  sh.send({ type: "rpc.call", object: "a", method: "b", params: {} });
+  await flush();
+  await sh.go("admin/services/other");
+  assertLoggedOut(sh);
+});
+
+test("R3-S6 a late answer to an earlier session does not end the next one", async () => {
+  const late = deferred();
+  let session = "a".repeat(64);
+  const sh = await start({
+    api: (p) => {
+      if (p === "/api/auth/session") return ok({ csrf: session, username: "root" });
+      if (p.endsWith("/exec")) return late.promise;
+      if (p.endsWith("/rpc")) return unauth;
+      return undefined;
+    },
+  });
+  sh.send({ type: "cgi.exec", command: "/bin/slow" });
+  sh.send({ type: "rpc.call", object: "a", method: "b", params: {} });
+  await flush();
+  assertLoggedOut(sh);
+  session = "b".repeat(64);
+  await sh.$("login-form").dispatch("submit");
+  assert.equal(sh.hidden("app-shell"), false);
+  late.resolve(unauth);
+  await flush();
+  assert.equal(sh.hidden("app-shell"), false);
+  assert.equal(sh.frameApp(), "luci-app-demo");
+});
+
+test("R3-S6 a file read ends with its page, also while the file stalls", async () => {
+  const ended = [];
+  let stream;
+  const body = new ReadableStream({
+    start(c) {
+      stream = c;
+      c.enqueue(new Uint8Array(1024));
+    },
+  });
+  const sh = await start({
+    api: (p) => {
+      if (p.endsWith("/download-ticket")) return ok({ ticket: "t1" });
+      if (p !== "/api/download/t1") return undefined;
+      return { status: 200, body, stream: { abort: (why) => (ended.push(why), stream.error(why)) } };
+    },
+  });
+  sh.send({ type: "cgi.read", path: "/tmp/x" });
+  await flush();
+  assert.equal(ended.length, 0);
+  await sh.go("admin/services/other");
+  assert.equal(ended.length, 1);
 });

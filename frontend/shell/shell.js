@@ -147,14 +147,26 @@
     return node;
   }
 
+  // Whether an answer says that the session of this tab is over. If so, its
+  // page stops and the log-in form is up when this returns. `csrf` is the
+  // token the request belongs to: a late answer to a request of an earlier
+  // session ends nothing.
+  function endsSession(status, csrf) {
+    if (status !== 401) return false;
+    if (csrf && csrf === state.csrf) showLogin("Session expired. Please sign in again.");
+    return true;
+  }
+
   const NO_ANSWER = "The device did not answer. Check the connection and try again.";
 
   // Never rejects: a request without an answer (network down, server
   // restarting, aborted) has status 0, so that no caller is left half-way.
+  // An answer that ends the session is dealt with here, see endsSession().
   async function apiFetch(url, opts = {}) {
+    const csrf = state.csrf;
     const headers = Object.assign({}, opts.headers || {});
-    if (state.csrf && opts.method && opts.method !== "GET") {
-      headers["X-CSRF-Token"] = state.csrf;
+    if (csrf && opts.method && opts.method !== "GET") {
+      headers["X-CSRF-Token"] = csrf;
     }
     let resp;
     let text;
@@ -168,6 +180,7 @@
     } catch (_) {
       return { status: 0, ok: false, json: { ok: false, error: NO_ANSWER } };
     }
+    endsSession(resp.status, csrf);
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
@@ -219,11 +232,12 @@
   }
 
   function showLogin(errorMsg) {
-    cancelAllShellConfirms();
+    // Without a token no address opens a page behind the form.
+    state.csrf = null;
     // What the pages of the session that just ended kept in this tab.
     pageStore.clear("luci-rs:");
     // Its page too: behind the login form it would keep running and polling.
-    if (state.channelNonce) unmountSandbox();
+    unmountSandbox();
     $("app-shell").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     const err = $("login-error");
@@ -605,9 +619,15 @@
     return fresh;
   }
 
-  // Ends the channel of the open page: nothing it asked for is answered,
-  // asked or approved from here on.
-  function closeChannel() {
+  // Ends the reads that the open page has started.
+  let viewAbort = new AbortController();
+
+  // Ends the open view: nothing it asked for is answered, asked or approved
+  // from here on. Every change of the view goes through here, because it
+  // goes through mountSandbox() or unmountSandbox().
+  function leaveView() {
+    viewAbort.abort();
+    viewAbort = new AbortController();
     cancelAllShellConfirms();
     if (state.channelPort) {
       state.channelPort.onmessage = null;
@@ -623,7 +643,7 @@
   // Loads a sandbox document for `appId`. The document opens the message
   // channel itself (`sandbox.ready`).
   function mountSandbox(appId, params) {
-    closeChannel();
+    leaveView();
     state.channelNonce = randomNonce();
     state.channelAppId = appId;
     state.channelParams = params;
@@ -661,7 +681,7 @@
   // not a sandbox page calls this: a merely hidden iframe would keep running
   // and keep a valid channel.
   function unmountSandbox() {
-    closeChannel();
+    leaveView();
     replaceSandboxFrame(true);
   }
 
@@ -2363,7 +2383,9 @@
       clearInterval(tick);
       if (outcome === "unauth") {
         applyState.phase = "idle";
-        showLogin("Session expired during apply confirmation. Please sign in again.");
+        setPendingStatus("", "");
+        // Unless somebody has signed in again by now.
+        if (!state.csrf) showLogin("Session expired during apply confirmation. Please sign in again.");
         return false;
       }
       if (outcome === "confirmed") {
@@ -2399,6 +2421,10 @@
       body: JSON.stringify({ app_id: appId, rollback }),
     });
     const result = res.ok && res.json && res.json.result;
+    if (res.status === 401) {
+      setPendingStatus("", "");
+      return res;
+    }
     if (!result) {
       applyState.phase = "idle";
       setPendingStatus("err", `Apply failed: ${(res.json && res.json.error) || res.status}`);
@@ -2428,10 +2454,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ app_id: appId }),
     });
-    if (res.status === 401) {
-      showLogin("Session expired. Please sign in again.");
-      return res;
-    }
+    if (res.status === 401) return res;
     if (res.ok) {
       if (applyState.phase === "confirmed" || applyState.phase === "rolled-back") {
         applyState.phase = "idle";
@@ -2636,6 +2659,7 @@
     // False once this page is unmounted. A handler that is still waiting for
     // an answer then stops: it asks nothing, approves nothing, sends nothing.
     const alive = () => state.channelPort === port;
+    const csrf = state.csrf;
     const reply = (payload, transfer) => {
       if (alive()) port.postMessage({ type: "reply", id: msg.id, ...payload }, transfer || []);
     };
@@ -2666,10 +2690,7 @@
           reply({ ok: false, status: 403, error: "Cancelled by operator" });
           return;
         }
-        if (res.status === 401) {
-          showLogin("Session expired. Please sign in again.");
-          return;
-        }
+        if (res.status === 401) return;
         if (res.status === 403 && res.json && res.json.audit_violation) {
           showPolicyBanner(`Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`);
         }
@@ -2709,10 +2730,7 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ calls: slice }),
             }));
-          if (res.status === 401) {
-            showLogin("Session expired. Please sign in again.");
-            return;
-          }
+          if (res.status === 401) return;
           // No answer at all: the remaining chunks are not sent.
           if (!res.status) unanswered = res;
           const chunkRes =
@@ -2733,10 +2751,7 @@
           }
         }
         // The batch endpoint answers 200 and reports an expired session per call.
-        if (rawResults.some((r) => r && r.status === 401)) {
-          showLogin("Session expired. Please sign in again.");
-          return;
-        }
+        if (rawResults.some((r) => endsSession(r.status, csrf))) return;
 
         const needConfirm = [];
         for (let i = 0; i < rawResults.length; i++) {
@@ -2774,10 +2789,7 @@
                     batchAccepted,
                     alive
                   );
-            if (!single.cancelled && single.res && single.res.status === 401) {
-              showLogin("Session expired. Please sign in again.");
-              return;
-            }
+            if (!single.cancelled && single.res.status === 401) return;
             if (single.cancelled) {
               tellIfGone();
               item = { id: item.id, ok: false, status: 403, error: "Cancelled by operator" };
@@ -2825,6 +2837,7 @@
             timeout_secs: msg.timeout_secs || 120,
           }),
         });
+        if (res.status === 401) return;
         reply({
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
@@ -2847,10 +2860,7 @@
             timeout_secs: 120,
           }),
         });
-        if (res.status === 401) {
-          showLogin("Session expired. Please sign in again.");
-          return;
-        }
+        if (res.status === 401) return;
         const out = res.ok && res.json && res.json.ok ? res.json.result : null;
         if (!alive()) return;
         if (!out || out.code !== 0 || !out.stdout_b64) {
@@ -2904,6 +2914,7 @@
           reply({ ok: false, status: 403, error: "Cancelled by operator" });
           return;
         }
+        if (res.status === 401) return;
         reply({
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
@@ -2939,11 +2950,14 @@
       // this app and path); the bytes go back to the sandbox instead of into
       // a browser download.
       if (msg.type === "cgi.read") {
+        // Leaving the page ends the transfer, also one that stalls.
+        const { signal } = viewAbort;
         const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/download-ticket`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ path: String(msg.path || ""), filename: "" }),
         });
+        if (!alive()) return;
         const ticket = res.json && res.json.ok && res.json.result && res.json.result.ticket;
         if (!ticket) {
           const status = (res.json && res.json.status) || (res.status === 200 ? 403 : res.status);
@@ -2952,7 +2966,9 @@
         }
         const resp = await fetch(`/api/download/${encodeURIComponent(ticket)}`, {
           credentials: "same-origin",
+          signal,
         });
+        if (endsSession(resp.status, csrf)) return;
         if (!resp.ok) {
           reply({ ok: false, status: resp.status, error: "Read failed" });
           return;
@@ -3078,10 +3094,7 @@
       // buttons of every page (`ui.changes`).
       if (msg.type === "uci.apply") {
         const res = await uciApply(appId, msg.rollback !== false);
-        if (res.status === 401) {
-          showLogin("Session expired. Please sign in again.");
-          return;
-        }
+        if (res.status === 401) return;
         const result = res.ok && res.json && res.json.result;
         if (res.status === 403 && res.json && res.json.audit_violation) {
           showPolicyBanner(`Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`);
@@ -3355,7 +3368,6 @@
     const boot = await apiFetch("/api/bootstrap");
     if (mine !== startSeq) return;
     if (!boot.ok || !boot.json || !boot.json.ok) {
-      state.csrf = null;
       startFailed(boot);
       return;
     }
