@@ -640,13 +640,24 @@
     return fresh;
   }
 
+  // Counts the views: a page in the frame or a page of the shell itself.
+  let viewSeq = 0;
   // Ends the reads that the open page has started.
   let viewAbort = new AbortController();
+
+  // For a page of the shell: a function that says whether that page is still
+  // the open one. It has to ask after every wait before it writes to
+  // #overview-host, which all of these pages share.
+  function viewAlive() {
+    const mine = viewSeq;
+    return () => viewSeq === mine;
+  }
 
   // Ends the open view: nothing it asked for is answered, asked or approved
   // from here on. Every change of the view goes through here, because it
   // goes through mountSandbox() or unmountSandbox().
   function leaveView() {
+    viewSeq++;
     viewAbort.abort();
     viewAbort = new AbortController();
     cancelAllShellConfirms();
@@ -756,6 +767,7 @@
   // -------------------------------------------------------------------------
   async function openNativeCommands() {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
@@ -768,6 +780,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ object: "uci", method: "get", params: { config: "luci", type: "command" } }),
     });
+    if (!alive()) return;
     const values = (res.json && res.json.result && res.json.result.values) || {};
     const cmds = Object.entries(values);
 
@@ -806,7 +819,8 @@
                 message: "This executes the configured command on the router via luci-rs-broker.",
                 detail: { section: secId, args: extra },
               },
-              false
+              null,
+              alive
             );
             if (cancelled) return;
             if (out.ok && out.json && out.json.ok && out.json.result) {
@@ -842,6 +856,7 @@
   // -------------------------------------------------------------------------
   async function openNativeOpenVpn() {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
@@ -858,6 +873,7 @@
         body: JSON.stringify({ object: "uci", method: "get", params: { config: "openvpn_recipes" } }),
       }),
     ]);
+    if (!alive()) return;
 
     const instances = (instRes.json && instRes.json.result && instRes.json.result.values) || {};
     const recipes = (recRes.json && recRes.json.result && recRes.json.result.values) || {};
@@ -1026,11 +1042,13 @@
   // -------------------------------------------------------------------------
   async function openDeclarativePlugin(pluginId) {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
 
     const res = await apiFetch(`/api/plugins/${encodeURIComponent(pluginId)}/manifest`);
+    if (!alive()) return;
     if (!res.ok || !res.json || !res.json.ok || !res.json.result) {
       host.appendChild(el("div", { class: "card" }, "Failed to load native plugin manifest."));
       return;
@@ -1055,6 +1073,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ object: sec.ubus_object, method: sec.ubus_method, params: sec.params || {} }),
         });
+        if (!alive()) return;
         const data = (r.json && r.json.result) || {};
         for (const f of (sec.fields || [])) {
           card.appendChild(
@@ -1072,6 +1091,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ object: "uci", method: "get", params: { config: sec.config, section: sec.section } }),
         });
+        if (!alive()) return;
         const vals = (r.json && r.json.result && r.json.result.values) || {};
         const inputs = {};
         for (const f of (sec.fields || [])) {
@@ -1136,7 +1156,7 @@
                 class: b.danger ? "btn-danger btn-sm" : "btn-primary btn-sm",
                 onclick: async () => {
                   if (b.confirm) {
-                    const ok = await requestShellConfirm(b.label, `Execute ${b.ubus_object}.${b.ubus_method}?`, b.params || {});
+                    const ok = await requestShellConfirm(b.label, `Execute ${b.ubus_object}.${b.ubus_method}?`, b.params || {}, alive);
                     if (!ok) return;
                   }
                   await withBrokerConfirm(
@@ -1156,7 +1176,8 @@
                       message: `Execute ${b.ubus_object}.${b.ubus_method}?`,
                       detail: b.params || {},
                     },
-                    Boolean(b.confirm)
+                    b.confirm ? OWN_DIALOG : null,
+                    alive
                   );
                 },
               },
@@ -1442,67 +1463,93 @@
   // bound to the session and to the exact request and is used up by the
   // repeat. Nothing a sandboxed app sends can stand in for this.
   //
-  // `prompt` is `{ title, message, detail }`. `preApproved` is for requests the
-  // shell itself built after the operator already confirmed exactly this
-  // operation in a shell dialog.
+  // `prompt` is `{ title, message, detail }`.
   //
-  // Returns `{ res, cancelled }`.
+  // An acceptance covers what its dialog showed, is used once, and ends when
+  // its page is left. `accepted` is for a request the operator has already
+  // said yes to in another dialog: the `brokerWords()` of the answer that
+  // dialog was made from, or OWN_DIALOG. It takes the place of the dialog only
+  // while the broker still says the same.
   //
   // `alive` (optional) tells whether the page the request came from is still
-  // mounted. Once it is not, nothing more is asked, approved or sent for it.
-  async function withBrokerConfirm(send, prompt, preApproved, alive) {
+  // open. Once it is not, nothing more is asked, approved or sent for it. The
+  // request that carries the approval is the last step: what it started goes
+  // on without its page.
+  //
+  // Returns `{ res, cancelled }`; `res` is never null.
+  async function withBrokerConfirm(send, prompt, accepted, alive) {
     const gone = () => typeof alive === "function" && !alive();
+    const left = { res: { status: 0, ok: false, json: null }, cancelled: true };
+    if (gone()) return left;
+    let expired = "";
     let res = await send(null);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (!(res.status === 428 && res.json && res.json.requires_confirm && res.json.confirm_id)) {
-        return { res, cancelled: false };
-      }
-      if (gone()) return { res, cancelled: true };
-      const confirmId = String(res.json.confirm_id);
-      if (!preApproved) {
+    for (;;) {
+      if (!needsConfirm(res)) return { res, cancelled: false };
+      if (gone()) return left;
+      if (!isCovered(res.json, accepted)) {
         // What the broker says about the action wins over what the caller
-        // said: it is what the confirmation is bound to.
-        const fromBroker =
-          res.json.result && typeof res.json.result === "object" && !Array.isArray(res.json.result)
-            ? res.json.result
-            : null;
-        const detail =
-          fromBroker && prompt.detail && typeof prompt.detail === "object"
-            ? { ...prompt.detail, ...fromBroker }
-            : prompt.detail;
-        const accepted = await requestShellConfirm(
+        // said, and comes first: it is what the confirmation is bound to.
+        const said = brokerFields(res.json);
+        const yes = await requestShellConfirm(
           prompt.title,
-          res.json.error || prompt.message,
-          detail,
+          expired + (res.json.error || prompt.message),
+          { ...said, ...prompt.detail, ...said },
           alive
         );
-        if (!accepted || gone()) return { res, cancelled: true };
-        // The operator has now seen and accepted this exact request.
-        preApproved = true;
+        if (!yes || gone()) return left;
       }
+      const confirmId = String(res.json.confirm_id);
       const approval = await apiFetch("/api/confirm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ confirm_id: confirmId }),
       });
+      if (gone()) return left;
       if (approval.ok) {
-        if (gone()) return { res, cancelled: true };
         res = await send(confirmId);
-        return { res, cancelled: false };
+        if (!needsConfirm(res)) return { res, cancelled: false };
+      } else if (approval.status === 404) {
+        res = await send(null);
+      } else {
+        return { res: approval, cancelled: false };
       }
-      if (approval.status !== 404) return { res: approval, cancelled: false };
-      // The pending confirmation expired while the dialog was open: ask the
-      // broker for a new one for the same request.
-      res = await send(null);
+      // The confirmation was too late. The broker has described the request
+      // anew, and the operator reads it anew.
+      accepted = null;
+      expired = "The confirmation expired before it was used. ";
     }
-    return { res, cancelled: false };
+  }
+
+  function needsConfirm(res) {
+    return Boolean(res.status === 428 && res.json && res.json.requires_confirm && res.json.confirm_id);
+  }
+
+  // What the broker says about an action it wants confirmed, e.g. the real
+  // `path` behind a link, beside its reason.
+  function brokerFields(json) {
+    const r = json && json.result;
+    return r && typeof r === "object" && !Array.isArray(r) ? r : {};
+  }
+
+  // Reason and fields as one text, to compare them with what a dialog showed.
+  function brokerWords(json) {
+    return JSON.stringify([(json && json.error) || "", brokerFields(json)]);
+  }
+
+  // Stands for a dialog that the shell made from the request itself before it
+  // asked the broker. It covers the request unless the broker names a field.
+  const OWN_DIALOG = "shell";
+
+  function isCovered(json, accepted) {
+    if (accepted === OWN_DIALOG) return Object.keys(brokerFields(json)).length === 0;
+    return accepted === brokerWords(json);
   }
 
   // One sandbox-originated RPC call, with the confirmation flow when the
   // broker demands it. The dialog shows exactly the fields that are sent.
-  // `preApproved`: the operator has already accepted this exact call in a
-  // dialog that listed it (several calls of one batch share one dialog).
-  function brokerRpcCall(appId, object, method, params, preApproved, alive) {
+  // `accepted`: see withBrokerConfirm(); several calls of one batch share the
+  // dialog that listed them.
+  function brokerRpcCall(appId, object, method, params, accepted, alive) {
     const callParams = params && typeof params === "object" ? params : {};
     return withBrokerConfirm(
       (confirmId) =>
@@ -1516,7 +1563,7 @@
         message: "This privileged action requires confirmation.",
         detail: { app: appId, object, method, params: callParams },
       },
-      Boolean(preApproved),
+      accepted,
       alive
     );
   }
@@ -1565,23 +1612,34 @@
       errBox.textContent = "";
     }
 
-    const confirmed = await requestShellConfirm(
-      replaceLuci ? "Replace LuCI on port 443?" : "Restore LuCI coexistence on port 8443?",
-      replaceLuci
+    const alive = viewAlive();
+    const fail = (text) => {
+      if (errBox && alive()) {
+        errBox.textContent = text;
+        errBox.classList.remove("hidden");
+      } else {
+        showPolicyBanner(text);
+      }
+    };
+    const prompt = {
+      title: replaceLuci ? "Replace LuCI on port 443?" : "Restore LuCI coexistence on port 8443?",
+      message: replaceLuci
         ? "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
         : "luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically.",
-      {
+      detail: {
         action: replaceLuci ? "replace_luci_on_443" : "restore_coexist_8443",
         target_https_port: targetPort,
         http_redirect_port: replaceLuci ? 80 : null,
         uhttpd: replaceLuci ? "stop + disable" : "enable + start",
         automatic_rollback: true,
-      }
-    );
-    if (!confirmed) return;
+      },
+    };
+    if (!(await requestShellConfirm(prompt.title, prompt.message, prompt.detail, alive))) return;
 
     if (btn) btn.disabled = true;
-    const { res } = await withBrokerConfirm(
+    // Leaving the page stops this up to the request with the approval. Then
+    // the server moves, and this browser follows it from whatever page is open.
+    const { res, cancelled } = await withBrokerConfirm(
       (confirmId) =>
         apiFetch("/api/server/mode", {
           method: "POST",
@@ -1594,16 +1652,15 @@
             confirm_id: confirmId,
           }),
         }),
-      null,
-      true
+      prompt,
+      OWN_DIALOG,
+      alive
     );
     if (btn) btn.disabled = false;
+    if (cancelled) return;
 
     if (!res.ok || !res.json || !res.json.ok) {
-      if (errBox) {
-        errBox.textContent = (res.json && res.json.error) || "Failed to switch server port";
-        errBox.classList.remove("hidden");
-      }
+      fail((res.json && res.json.error) || "Failed to switch server port");
       return;
     }
 
@@ -1644,12 +1701,10 @@
       if (finished) return;
       finished = true;
       $("redirect-backdrop").classList.add("hidden");
-      if (errBox) {
-        errBox.textContent =
-          "The switch did not take effect: luci-rs still answers on this address in the previous mode. " +
-          "The system log (luci-rs-broker) names the reason.";
-        errBox.classList.remove("hidden");
-      }
+      fail(
+        "The switch did not take effect: luci-rs still answers on this address in the previous mode. " +
+          "The system log (luci-rs-broker) names the reason."
+      );
       refreshServerMode();
     };
     link.addEventListener("click", () => {
@@ -1700,6 +1755,7 @@
   // Native Module: Services -> Web Server (luci-rs)
   async function openNativeLuciRsSettings() {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
@@ -1716,7 +1772,7 @@
       refreshTlsStatus(),
       apiFetch("/api/auth/sessions"),
     ]);
-    if (state.activeRoute !== "admin/services/luci-rs") return;
+    if (!alive()) return;
 
     const s = state.serverMode;
     const t = tls || {};
@@ -1791,7 +1847,6 @@
     const runTlsAction = async (source, domain, title, msg) => {
       tlsErr.classList.add("hidden");
       tlsOk.classList.add("hidden");
-      const needPrompt = source !== "reload";
       const { res, cancelled } = await withBrokerConfirm(
         (confirmId) =>
           apiFetch("/api/server/tls", {
@@ -1803,18 +1858,17 @@
               confirm_id: confirmId,
             }),
           }),
-        needPrompt
-          ? {
-              title,
-              message: msg,
-              detail: {
-                action: source,
-                acme_domain: domain || null,
-                target: t.tls_cert || "/etc/luci-rs/cert.pem",
-              },
-            }
-          : null,
-        !needPrompt
+        {
+          title,
+          message: msg,
+          detail: {
+            action: source,
+            acme_domain: domain || null,
+            target: t.tls_cert || "/etc/luci-rs/cert.pem",
+          },
+        },
+        null,
+        alive
       );
       if (cancelled) return;
       if (!res.ok || !res.json || !res.json.ok) {
@@ -1830,7 +1884,7 @@
           : "TLS certificate reloaded from disk.";
       tlsOk.classList.remove("hidden");
       setTimeout(() => {
-        if (state.activeRoute === "admin/services/luci-rs") openNativeLuciRsSettings();
+        if (alive()) openNativeLuciRsSettings();
       }, 900);
     };
 
@@ -1965,7 +2019,8 @@
         {
           type: "button",
           class: "btn-ghost btn-sm",
-          onclick: () => runTlsAction("reload", null),
+          onclick: () =>
+            runTlsAction("reload", null, "Reload the TLS certificate?", "Loads the certificate files of luci-rs again."),
         },
         "Reload TLS from Disk"
       ),
@@ -2073,7 +2128,9 @@
                 allowed_hosts: hosts,
                 ttyd_upstream: ttydInput.value.trim(),
               },
-            }
+            },
+            null,
+            alive
           );
           saveCfgBtn.disabled = false;
           if (cancelled) return;
@@ -2173,9 +2230,7 @@
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ mgmt_id: item.mgmt_id }),
                     });
-                    if (r.ok && state.activeRoute === "admin/services/luci-rs") {
-                      openNativeLuciRsSettings();
-                    }
+                    if (r.ok && alive()) openNativeLuciRsSettings();
                   },
                 },
                 "Revoke"
@@ -2213,11 +2268,12 @@
   // Native Notice: Services -> uHTTPd (explains uHTTPd is legacy LuCI only)
   async function openNativeUhttpdNotice() {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
     await refreshServerMode();
-    if (state.activeRoute !== "admin/services/uhttpd") return;
+    if (!alive()) return;
 
     const s = state.serverMode;
     const actions = [
@@ -2651,6 +2707,7 @@
   //    one is another document in the same frame.
   // Everything else comes over the port.
   const RPC_BATCH_CHUNK = 32;
+  const stagesChanges = (call) => call.object === "uci" && call.method !== "get" && call.method !== "changes";
   window.addEventListener("message", (ev) => {
     const frame = $("sandbox-frame");
     if (!frame || ev.source !== frame.contentWindow || !state.channelAppId) return;
@@ -2684,6 +2741,11 @@
     const reply = (payload, transfer) => {
       if (alive()) port.postMessage({ type: "reply", id: msg.id, ...payload }, transfer || []);
     };
+    // Only on the screen of the page that asked.
+    const tellIfBlocked = (status, violation) => {
+      if (!alive() || status !== 403 || !violation) return;
+      showPolicyBanner(`Capability Firewall blocked ${appId}: ${violation.reason}`);
+    };
     // After a confirmation that was not given. When the page went away before
     // the operator could answer (one that loads itself again does not wait
     // for its own requests), the operator is told: nobody else is left to say
@@ -2703,7 +2765,7 @@
           msg.object,
           msg.method,
           msg.params,
-          false,
+          null,
           alive
         );
         if (cancelled) {
@@ -2712,12 +2774,9 @@
           return;
         }
         if (res.status === 401) return;
-        if (res.status === 403 && res.json && res.json.audit_violation) {
-          showPolicyBanner(`Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`);
-        }
-        if (msg.object === "uci" && msg.method !== "get" && msg.method !== "changes") {
-          refreshPending();
-        }
+        tellIfBlocked(res.status, res.json && res.json.audit_violation);
+        // Also when the page is gone by now: what it staged is there.
+        if (stagesChanges(msg)) refreshPending();
         reply({
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
@@ -2740,9 +2799,13 @@
         // One result per call, in order. A chunk that fails as a whole gives
         // its own calls an error; the calls of the other chunks keep theirs.
         const rawResults = [];
+        const stages = calls.some(stagesChanges);
         let unanswered = null;
         for (let off = 0; off < calls.length; off += RPC_BATCH_CHUNK) {
-          if (!alive()) return;
+          if (!alive()) {
+            if (stages) refreshPending();
+            return;
+          }
           const slice = calls.slice(off, off + RPC_BATCH_CHUNK);
           const res =
             unanswered ||
@@ -2783,9 +2846,12 @@
         if (needConfirm.length > 1) {
           const summaryLines = needConfirm.map((i, idx) => {
             const c = calls[i];
-            const reason = (rawResults[i] && rawResults[i].error) || "Requires confirmation";
+            const reason = rawResults[i].error || "Requires confirmation";
+            // As JSON: a file name may hold a line break and look like the
+            // next entry of the list.
+            const said = Object.entries(brokerFields(rawResults[i])).map(([k, v]) => `\n   ${k}: ${JSON.stringify(v)}`);
             const shown = JSON.stringify(c.params, null, 2).replace(/\n/g, "\n   ");
-            return `${idx + 1}. ${c.object}.${c.method} — ${reason}\n   ${shown}`;
+            return `${idx + 1}. ${c.object}.${c.method} — ${reason}${said.join("")}\n   ${shown}`;
           });
           batchAccepted = await requestShellConfirm(
             `Confirm ${appId} actions (${needConfirm.length})`,
@@ -2807,12 +2873,15 @@
                     call.object,
                     call.method,
                     call.params,
-                    batchAccepted,
+                    batchAccepted ? brokerWords(item) : null,
                     alive
                   );
             if (!single.cancelled && single.res.status === 401) return;
             if (single.cancelled) {
               tellIfGone();
+              // A "no" to a call that is not what the list showed any more
+              // ends the rest as well.
+              batchAccepted = false;
               item = { id: item.id, ok: false, status: 403, error: "Cancelled by operator" };
             } else {
               const j = single.res.json || {};
@@ -2835,15 +2904,9 @@
             audit_violation: item.audit_violation,
           });
         }
-        for (const item of results) {
-          if (item && item.status === 403 && item.audit_violation) {
-            showPolicyBanner(`Capability Firewall blocked ${appId}: ${item.audit_violation.reason}`);
-            break;
-          }
-        }
-        if (msg.calls.some((c) => c.object === "uci" && c.method !== "get" && c.method !== "changes")) {
-          refreshPending();
-        }
+        const blocked = results.find((r) => r.status === 403 && r.audit_violation);
+        if (blocked) tellIfBlocked(blocked.status, blocked.audit_violation);
+        if (stages) refreshPending();
         reply({ ok: true, status: 200, results });
         return;
       }
@@ -2929,7 +2992,7 @@
           title: `Confirm sensitive file upload (${appId})`,
           message: "Overwriting this file requires confirmation.",
           detail: { app: appId, path: msg.filename, bytes: msg.buffer.byteLength },
-        }, false, alive);
+        }, null, alive);
         if (cancelled) {
           tellIfGone();
           reply({ ok: false, status: 403, error: "Cancelled by operator" });
@@ -3117,9 +3180,7 @@
         const res = await uciApply(appId, msg.rollback !== false);
         if (res.status === 401) return;
         const result = res.ok && res.json && res.json.result;
-        if (res.status === 403 && res.json && res.json.audit_violation) {
-          showPolicyBanner(`Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`);
-        }
+        tellIfBlocked(res.status, res.json && res.json.audit_violation);
         reply({
           ok: Boolean(result),
           status: res.status,

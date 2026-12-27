@@ -89,3 +89,21 @@ browserTest("a failed log-out is not shown as done", async (h) => {
   await h.page.reload();
   await h.until(() => h.visible("#login-view"), "the session is closed");
 });
+
+browserTest("R3-B3 one save has one dialog, and it names the real files", async (h) => {
+  const written = [];
+  h.gw.confirm("file.write", { detail: (c) => ({ path: c.params.path.replace("/tmp/link", "/etc/crontabs") }) });
+  h.gw.rpc("file", "write", (c) => {
+    written.push(c.params.path);
+    return {};
+  });
+  const frame = await h.start("admin/system/flash");
+  const calls = ["a", "b"].map((n, i) => ({ id: i + 1, object: "file", method: "write", params: { path: `/tmp/link/${n}`, data: "x" } }));
+  const saved = h.bridge(frame, { type: "rpc.batch", calls }, { timeout: 15000 });
+  const dialog = await h.dialog();
+  for (const n of ["a", "b"]) assert.ok(dialog.detail.includes(`path: "/etc/crontabs/${n}"`), dialog.detail);
+  await dialog.accept();
+  assert.deepEqual((await saved).results.map((r) => r.ok), [true, true]);
+  assert.deepEqual(written, ["/tmp/link/a", "/tmp/link/b"]);
+  assert.equal(await h.noDialog(300), true);
+});
