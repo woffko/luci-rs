@@ -188,6 +188,72 @@ browserTest("the theme panel opens in the place of the pending changes", async (
   assert.equal(await h.visible("#pending-drawer"), false);
 });
 
+// What the panel shows as chosen, and what the document really has.
+const chosen = (h) =>
+  h.page.evaluate(() => ({
+    mode: document.querySelector("#mode-group .active").dataset.mode,
+    surface: document.getElementById("surface-select").value,
+    haRole: document.getElementById("ha-accent-toggle").checked,
+    inForce: document.documentElement.dataset.surface,
+  }));
+
+browserTest("R3-S13 a theme that was not stored is not shown as chosen", async (h) => {
+  h.allow(/Failed to fetch/);
+  await h.start();
+  await h.page.click("#theme-btn");
+  const before = await chosen(h);
+  for (const [answer, reason] of [
+    [() => reply.fail(500, "the configuration is read-only"), "The change was not saved: the configuration is read-only."],
+    [() => reply.drop(), "The change was not saved: the device did not answer."],
+  ]) {
+    const heal = h.gw.on("POST /api/theme", answer);
+    await h.page.selectOption("#surface-select", "sand");
+    await h.gw.waitForCalls("POST /api/theme");
+    await h.until(async () => (await chosen(h)).surface === before.surface, "the list shows what is in force");
+    assert.deepEqual(await chosen(h), before);
+    assert.equal(await h.visible("#theme-error"), true);
+    assert.equal(await h.page.textContent("#theme-error"), reason);
+    await h.page.click("#ha-accent-toggle");
+    await h.until(async () => (await chosen(h)).haRole === false, "the box is empty again");
+    heal();
+    h.gw.clearLog();
+  }
+  await h.page.selectOption("#surface-select", "sand");
+  await h.until(async () => (await chosen(h)).inForce === "sand", "the next try is stored");
+  assert.equal(await h.visible("#theme-error"), false);
+});
+
+browserTest("theme changes made in quick succession are all stored", async (h) => {
+  await h.start();
+  await h.page.click("#theme-btn");
+  const hold = h.gw.hold("POST /api/theme");
+  await h.page.click('#mode-group [data-mode="dark"]');
+  await hold.arrived;
+  await h.page.click('#menu-group [data-menu="classic"]');
+  await h.page.selectOption("#surface-select", "sand");
+  await h.page.waitForTimeout(100);
+  hold.release();
+  await h.until(() => h.page.evaluate(() => document.documentElement.dataset.menu === "classic"), "the last change is in force");
+  const { mode, menu, surface } = h.gw.state.theme.config;
+  assert.deepEqual({ mode, menu, surface }, { mode: "dark", menu: "classic", surface: "sand" });
+  // What waited went out as one: each request is a write to the flash.
+  assert.equal(h.gw.calls("POST /api/theme").length, 2);
+});
+
+browserTest("a theme change that ends the session brings up the log-in form", async (h) => {
+  await h.start();
+  await h.page.click("#theme-btn");
+  const hold = h.gw.hold("POST /api/theme");
+  await h.page.click('#mode-group [data-mode="dark"]');
+  await hold.arrived;
+  await h.page.click('#menu-group [data-menu="classic"]');
+  h.gw.expireSessions();
+  hold.release();
+  await h.until(() => h.visible("#login-view"), "the log-in form");
+  await h.page.waitForTimeout(100);
+  assert.equal(h.gw.calls("POST /api/theme").length, 1, "nothing is sent without a session");
+});
+
 // ---- the search below the menu ---------------------------------------------
 
 browserTest("R3-S10 an answer to a search that was left opens nothing", async (h) => {

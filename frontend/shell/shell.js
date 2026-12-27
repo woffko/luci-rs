@@ -2679,7 +2679,28 @@
     return 204;
   }
 
+  // Stores a change of the theme settings. A request carries all of them, so
+  // one that is built before the last answer came would write old values back:
+  // what is chosen meanwhile waits and goes out as one request.
+  let themeChange = null;
+  let themeStoring = false;
   async function persistTheme(partial) {
+    themeChange = { ...themeChange, ...partial };
+    if (themeStoring) return;
+    themeStoring = true;
+    try {
+      while (themeChange && state.csrf) {
+        const change = themeChange;
+        themeChange = null;
+        await storeTheme(change);
+      }
+    } finally {
+      themeChange = null;
+      themeStoring = false;
+    }
+  }
+
+  async function storeTheme(partial) {
     const next = {
       mode: partial.mode ?? state.theme.mode,
       surface: partial.surface ?? state.theme.surface,
@@ -2687,12 +2708,14 @@
       ha_role_accent: partial.haRoleAccent ?? state.theme.haRoleAccent,
       menu: partial.menu ?? state.theme.menu ?? "sidebar",
     };
-    const { ok, json } = await apiFetch("/api/theme", {
+    const res = await apiFetch("/api/theme", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(next),
     });
-    if (ok && json && json.ok && json.result) {
+    const { ok, json } = res;
+    const stored = Boolean(ok && json && json.ok && json.result);
+    if (stored) {
       state.theme.mode = next.mode;
       state.theme.surface = next.surface;
       state.theme.accent = json.result.accent_token || next.accent;
@@ -2703,9 +2726,13 @@
       applyThemeToDoc(document.documentElement, state.theme);
       applyMenuLayout();
       syncThemeToSandbox();
-      renderThemeControls();
-      placeThemePopover();
     }
+    // Also after a failure: the controls show again what is in force.
+    renderThemeControls();
+    const err = $("theme-error");
+    err.textContent = stored ? "" : `The change was not saved: ${whyFailed(res)}.`;
+    err.classList.toggle("hidden", stored);
+    placeThemePopover();
   }
 
   function themePopoverOpen() {
@@ -2718,6 +2745,7 @@
     closeNavDropdowns();
     $("sidebar").classList.remove("open");
     $("pending-drawer").classList.add("hidden");
+    $("theme-error").classList.add("hidden");
     $("theme-popover").classList.remove("hidden");
     placeThemePopover();
   }
