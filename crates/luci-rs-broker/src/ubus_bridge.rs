@@ -249,7 +249,7 @@ pub fn extract_rpc_checks(
                 "read" | "md5" => Some(FilePerm::Read),
                 "write" => Some(FilePerm::Write),
                 "list" => Some(FilePerm::List),
-                "stat" => Some(FilePerm::Stat),
+                "stat" | "lstat" => Some(FilePerm::Stat),
                 "remove" => Some(FilePerm::Remove),
                 "exec" => Some(FilePerm::Exec),
                 _ => None,
@@ -368,6 +368,29 @@ mod tests {
                 write: true,
             }]
         );
+    }
+
+    /// `fs.lstat()` of LuCI needs the grant that `fs.stat()` needs: `list` on
+    /// the path.
+    #[test]
+    fn lstat_is_judged_by_the_path_like_stat() {
+        let params = json!({ "path": "/etc/hosts" });
+        for method in ["stat", "lstat"] {
+            let checks = extract_rpc_checks("file", method, params.as_object().unwrap());
+            assert_eq!(
+                checks,
+                vec![RpcCheck::File {
+                    path: "/etc/hosts".into(),
+                    perm: FilePerm::Stat,
+                }],
+                "{method}"
+            );
+            assert_eq!(
+                rpcd_access_triple(&checks[0]),
+                ("file", "/etc/hosts".to_owned(), "list".to_owned()),
+                "{method}"
+            );
+        }
     }
 
     type MockHandler = Box<
