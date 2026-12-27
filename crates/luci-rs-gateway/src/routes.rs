@@ -7,7 +7,7 @@
 
 use crate::assets::{
     discover_status_cards, render_nav_stub, render_sandbox_html, render_unknown_page,
-    serve_embedded_asset, serve_luci_static, StaticCache, SHELL_HTML,
+    serve_embedded_asset, serve_luci_static, StaticCache, SHELL_DOCUMENT,
 };
 use crate::broker_client::BrokerClient;
 use crate::budget::{BodyBudget, BodyBudgetConfig};
@@ -449,7 +449,7 @@ async fn shell_index<B: BrokerClient>(
     }
     let host = extract_request_host(&headers, &uri)
         .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts));
-    let mut resp = (StatusCode::OK, SHELL_HTML).into_response();
+    let mut resp = (StatusCode::OK, SHELL_DOCUMENT.as_str()).into_response();
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,

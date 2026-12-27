@@ -1,6 +1,7 @@
 //! Embedded frontend assets (Shell, Sandbox Shim, Themes) and safe static file
 //! serving for `/luci-static/*` and `/sandbox/app/{app_id}`.
 
+use crate::security::sha256_hex;
 use crate::shared_buf::{read_bounded, FileStamp, SharedBuffers};
 use crate::slots::{ClientSlot, ClientSlots, SlotLimits};
 use axum::body::Body;
@@ -11,7 +12,7 @@ use std::fs;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub const SHELL_HTML: &str = include_str!("../../../frontend/shell/index.html");
 pub const SHELL_CSS: &str = include_str!("../../../frontend/shell/shell.css");
@@ -20,6 +21,25 @@ pub const SANDBOX_SHIM_JS: &str = include_str!("../../../frontend/sandbox/shim.j
 pub const SANDBOX_NAV_JS: &str = include_str!("../../../frontend/sandbox/nav.js");
 pub const TOKENS_CSS: &str = include_str!("../../../frontend/themes/tokens.css");
 pub const COMPAT_CSS: &str = include_str!("../../../frontend/themes/luci-rs-compat.css");
+
+/// The shell and the bootstrap of the page documents speak one protocol. Their
+/// addresses carry a tag of their content, so that after an upgrade a browser
+/// does not pair a new one with a cached old one.
+static SHIM_TAG: LazyLock<String> = LazyLock::new(|| content_tag(SANDBOX_SHIM_JS));
+
+/// The shell document with the tagged address of its script.
+pub static SHELL_DOCUMENT: LazyLock<String> = LazyLock::new(|| {
+    SHELL_HTML.replace(
+        "/assets/shell/shell.js\"",
+        &format!("/assets/shell/shell.js?v={}\"", content_tag(SHELL_JS)),
+    )
+});
+
+fn content_tag(text: &str) -> String {
+    let mut hex = sha256_hex(text.as_bytes());
+    hex.truncate(12);
+    hex
+}
 
 const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 /// Static files up to this size are kept in memory and shared by all
@@ -121,7 +141,7 @@ pub fn render_sandbox_html(
 </head>
 <body data-app="{app}" data-route="{route}" data-view="{view}" data-nonce="{nonce}" data-luci-base="{has_base}">
   <div id="maincontent"><div id="tabmenu"><ul class="tabs" hidden></ul></div><div id="view"><div class="alert-message notice">Loading {app}…</div></div></div>
-  <script src="/assets/sandbox/shim.js"></script>
+  <script src="/assets/sandbox/shim.js?v={shim_tag}"></script>
 {luci_tag}</body>
 </html>
 "#,
@@ -131,6 +151,7 @@ pub fn render_sandbox_html(
         nonce = html_escape_attr(nonce),
         has_base = if has_luci_base { "1" } else { "0" },
         luci_tag = luci_tag,
+        shim_tag = SHIM_TAG.as_str(),
     )
 }
 

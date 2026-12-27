@@ -43,7 +43,7 @@ OpenWrt 25.12 LuCI apps primarily depend on the following core `luci-base` modul
 
 | Tier | Description | Sandbox & Policy Profile |
 |---|---|---|
-| **Tier 1 (Pure Sandbox)** | Pure JS `view` + `ubus`/`uci`, no `cgi-io`, no external `fetch`, no subframes | `sandbox="allow-scripts allow-forms allow-downloads"`, `connect-src 'none'`, `frame-src 'none'`, `enforcing` |
+| **Tier 1 (Pure Sandbox)** | Pure JS `view` + `ubus`/`uci`, no `cgi-io`, no external `fetch`, no subframes | `sandbox="allow-scripts allow-forms allow-downloads allow-modals"`, `connect-src 'none'`, `frame-src 'none'`, `enforcing` |
 | **Tier 2 (Sandbox + Native `cgi-io`)** | Pure JS `view` using `cgi-upload` / `cgi-download` / `cgi-exec` / `cgi-backup` | Same + Rust streaming endpoints `/api/app/<id>/{upload,download-ticket,exec}` |
 | **Tier 3 (Sandbox + Scoped Policy)** | Needs narrow `connect-src`, local `frame-src` (`map.html`), or WS proxy (`ttyd`) | Base sandbox + per-app `CspProfile` or authenticated `/ws/app/<id>` |
 | **Tier 4 (Privileged Admin Tool)** | Wide root-level `acl.d` (`file:*`, `rpcd`, `sysupgrade`) | Sandbox + strict path checks + **Trusted Shell confirmation (`HTTP 428`) on critical mutations** |

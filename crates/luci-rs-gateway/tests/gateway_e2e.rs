@@ -1480,7 +1480,22 @@ fn executes_real_luci_base_under_v8_no_eval_when_env_set() {
               body.dataset = { app: "luci-app-kea", route: "admin/services/kea", view: "", nonce: "test-nonce-1" };
               const viewEl = new FakeElement("div");
 
+              // What one end of the page's channel is given arrives at the other.
+              class FakeChannel {
+                constructor() {
+                  const end = () => ({
+                    postMessage(data) {
+                      setTimeout(() => this.other.onmessage && this.other.onmessage({ data }), 0);
+                    },
+                  });
+                  this.port1 = end();
+                  this.port2 = end();
+                  this.port1.other = this.port2;
+                  this.port2.other = this.port1;
+                }
+              }
               const ctxObj = {
+                MessageChannel: FakeChannel,
                 console, setTimeout, clearTimeout, setInterval, clearInterval,
                 Promise, URLSearchParams, TextEncoder, Uint8Array, ArrayBuffer, Blob,
                 Event: FakeEvent, ProgressEvent: FakeEvent, CustomEvent: FakeEvent,
@@ -1511,32 +1526,37 @@ fn executes_real_luci_base_under_v8_no_eval_when_env_set() {
                 addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
                 requestAnimationFrame: (fn) => setTimeout(fn, 0),
                 parent: {
-                  postMessage(msg) {
-                    posted.push(msg);
-                    let reply = { type: "reply", id: msg.id, nonce: msg.nonce, ok: true };
-                    if (msg.type === "sandbox.ready") {
-                      reply.i18n = {};
-                    } else if (msg.type === "rpc.call") {
-                      if (msg.object === "luci.kea" && msg.method === "getStatus") {
-                        reply.result = { running: true, leases: 42 };
-                      } else if (msg.object === "uci" && msg.method === "get") {
-                        reply.result = { values: { main: { ".type": "kea", enabled: "1" } } };
-                      } else {
-                        reply.result = {};
-                      }
-                    } else if (msg.type === "rpc.batch") {
-                      reply.results = msg.calls.map((c) => ({
-                        id: c.id, ok: true, status: 200,
-                        result: c.object === "luci.kea" ? { running: true, leases: 42 } : {},
-                      }));
+                  postMessage(msg, _target, ports) {
+                    // Only the opening message goes to the window.
+                    if (msg.type !== "sandbox.ready" || !ports || msg.nonce !== "test-nonce-1") {
+                      throw new Error("unexpected window message " + msg.type);
                     }
-                    setTimeout(() => {
-                      for (const fn of (listeners.message || [])) {
-                        fn({ source: ctxObj.parent, data: reply });
-                      }
-                    }, 0);
+                    const port = ports[0];
+                    port.onmessage = (ev) => answer(ev.data, port);
+                    answer(msg, port);
                   },
                 },
+              };
+              const answer = (msg, port) => {
+                posted.push(msg);
+                let reply = { type: "reply", id: msg.id, ok: true };
+                if (msg.type === "sandbox.ready") {
+                  reply.i18n = {};
+                } else if (msg.type === "rpc.call") {
+                  if (msg.object === "luci.kea" && msg.method === "getStatus") {
+                    reply.result = { running: true, leases: 42 };
+                  } else if (msg.object === "uci" && msg.method === "get") {
+                    reply.result = { values: { main: { ".type": "kea", enabled: "1" } } };
+                  } else {
+                    reply.result = {};
+                  }
+                } else if (msg.type === "rpc.batch") {
+                  reply.results = msg.calls.map((c) => ({
+                    id: c.id, ok: true, status: 200,
+                    result: c.object === "luci.kea" ? { running: true, leases: 42 } : {},
+                  }));
+                }
+                port.postMessage(reply);
               };
               ctxObj.window = ctxObj;
               ctxObj.self = ctxObj;

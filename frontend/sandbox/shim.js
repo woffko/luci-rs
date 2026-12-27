@@ -4,7 +4,8 @@
  * 1. Polyfills localStorage / sessionStorage / document.cookie safely in `null`-origin.
  * 2. Intercepts XMLHttpRequest, fetch, and `<form action=".../cgi-download">` to route
  *    JSON-RPC 2.0 (single + batch `/ubus`), `/cgi-bin/cgi-exec`, `/cgi-bin/cgi-upload`
- *    (Transferable ArrayBuffer), and `/cgi-bin/cgi-download` through the postMessage bridge.
+ *    (Transferable ArrayBuffer), and `/cgi-bin/cgi-download` through the message channel
+ *    to the shell.
  * 3. Overrides `LuCI.prototype.require` BEFORE `new LuCI(env)` so every `form.js`, `ui.js`,
  *    `uci.js`, `fs.js`, `rpc.js`, `network.js`, `firewall.js`, `tools/*.js`, and `view/*.js`
  *    loads via `<script src="/sandbox/mod/...">` -> `__luci_rs_define` -> `new _class()`
@@ -33,23 +34,42 @@
   const pending = new Map();
   let i18nMap = {};
 
-  function postBridge(payload, transferables) {
+  // The channel to the shell. This document makes it and hands the far end
+  // over with `sandbox.ready`; it ends with this document. A document that
+  // takes this one's place in the frame has no way to reach it.
+  const channel = new MessageChannel();
+  const port = channel.port1;
+
+  // `send(id)` posts a request; the promise is the shell's reply to it.
+  function awaitReply(send) {
     return new Promise((resolve, reject) => {
       const id = seq++;
       pending.set(id, { resolve, reject });
-      if (transferables && transferables.length) {
-        window.parent.postMessage({ ...payload, id, nonce: NONCE }, "*", transferables);
-      } else {
-        window.parent.postMessage({ ...payload, id, nonce: NONCE }, "*");
-      }
+      send(id);
     });
   }
 
-  // Live theme sync + RPC replies from Trusted App Shell
+  function postBridge(payload, transferables) {
+    return awaitReply((id) => port.postMessage({ ...payload, id }, transferables || []));
+  }
+
+  function openChannel() {
+    const hello = { type: "sandbox.ready", appId: APP_ID, route: ROUTE, nonce: NONCE };
+    return awaitReply((id) => window.parent.postMessage({ ...hello, id }, "*", [channel.port2]));
+  }
+
+  // A shell of an earlier release, still open in this tab after an upgrade,
+  // answers at the window instead of the port.
   window.addEventListener("message", (ev) => {
-    if (ev.source !== window.parent) return;
+    if (ev.source !== window.parent || !ev.data || ev.data.type !== "reply" || ev.data.nonce !== NONCE) return;
+    const mount = document.getElementById("view");
+    if (mount) mount.textContent = "The interface was updated. Reload this browser tab.";
+  });
+
+  // Live theme sync + RPC replies from Trusted App Shell
+  port.onmessage = (ev) => {
     const msg = ev.data;
-    if (!msg || typeof msg !== "object" || msg.nonce !== NONCE) return;
+    if (!msg || typeof msg !== "object") return;
 
     if (msg.type === "theme.sync" && msg.theme) {
       const root = document.documentElement;
@@ -75,7 +95,7 @@
       pending.delete(msg.id);
       resolve(msg);
     }
-  });
+  };
 
   // 1. Safe null-origin Storage & Cookie shims. The values live in the shell,
   // per app, for as long as the browser tab does: the shell hands them back
@@ -102,6 +122,14 @@
       },
     };
   }
+
+  // Resolved when the stored values are back. LuCI starts before that and
+  // keeps all of its own (open tab, features of the device) under one key: a
+  // request answered earlier would have it write that key from scratch.
+  let storageIsBack;
+  const storageBack = new Promise((resolve) => {
+    storageIsBack = resolve;
+  });
 
   function restoreStorage(saved) {
     if (!saved || typeof saved !== "object") return;
@@ -154,9 +182,9 @@
 
   function followLink(target) {
     if (target.external) {
-      window.parent.postMessage({ type: "nav.external", url: target.external, nonce: NONCE }, "*");
+      port.postMessage({ type: "nav.external", url: target.external });
     } else {
-      window.parent.postMessage({ type: "nav.push", route: target.route, nonce: NONCE }, "*");
+      port.postMessage({ type: "nav.push", route: target.route });
     }
   }
 
@@ -442,6 +470,7 @@
   }
 
   async function handleBridgeHttp(method, url, body) {
+    await storageBack;
     const cleanUrl = String(url || "");
     const uciAction = UCI_ACTION_RE.exec(cleanUrl);
     if (uciAction) {
@@ -1196,9 +1225,10 @@
       installFallbackRuntime(env);
     }
 
-    const ready = await postBridge({ type: "sandbox.ready", appId: APP_ID, route: ROUTE });
+    const ready = await openChannel();
     if (ready && ready.i18n) i18nMap = ready.i18n;
     if (ready) restoreStorage(ready.storage);
+    storageIsBack();
 
     if (typeof window.LuCI === "function" && window.L && !window.L.loaded) {
       await new Promise((resolve) => {

@@ -1,0 +1,118 @@
+"use strict";
+/* No browser: the shell's side of the channel to the page in the frame.
+ * sandbox-channel.test.js tests both sides together in a real one. */
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+const { deferred, flush, need, startShell } = require("./lib/shell-vm");
+
+const DEMO = "https://router.lan/#/admin/services/demo";
+const CALL = { type: "rpc.call", object: "file", method: "write", params: { path: "/tmp/x" } };
+
+async function demo(options = {}) {
+  const sh = startShell({ href: DEMO, ...options });
+  await flush();
+  return sh;
+}
+const nonce = (sh) => sh.frameParams().get("nonce");
+const banner = (sh) => (sh.hidden("policy-banner") ? null : sh.$("policy-banner").textContent);
+
+test("R3-S2 only the document the shell mounted opens the channel", async () => {
+  const wrong = [{ nonce: "0".repeat(64) }, { appId: "luci-app-other" }];
+  for (const lie of wrong) {
+    const sh = await demo();
+    const first = nonce(sh);
+    const asked = sh.send({ type: "sandbox.ready", ...lie });
+    await flush();
+    assert.equal(asked.reply(), undefined, JSON.stringify(lie));
+    // The page is mounted again, for the same app and under a new nonce.
+    assert.equal(sh.frameApp(), "luci-app-demo");
+    assert.notEqual(nonce(sh), first);
+    // The document of the new frame is served.
+    const ready = sh.send({ type: "sandbox.ready" });
+    await flush();
+    assert.equal(ready.reply().ok, true);
+  }
+});
+
+test("R3-S2 a message at the window calls nothing", async () => {
+  const sh = await demo();
+  sh.send({ type: "sandbox.ready" });
+  await flush();
+  sh.post({ ...CALL, id: 5, nonce: nonce(sh) });
+  await flush();
+  assert.equal(sh.posts("/rpc").length, 0);
+});
+
+test("R3-S2 a page that loads itself again is mounted again and gets no old answer", async () => {
+  const answer = deferred();
+  const sh = await demo({ api: (p) => (p.endsWith("/rpc") ? answer.promise : undefined) });
+  const late = sh.send(CALL);
+  const old = { nonce: nonce(sh), route: sh.frameParams().get("route"), view: sh.frameParams().get("view") };
+  sh.send({ type: "sandbox.ready" });
+  answer.resolve({ status: 200, json: { ok: true, status: 200, result: { secret: 1 } } });
+  await flush();
+  assert.equal(late.reply(), undefined);
+  assert.equal(sh.frameApp(), "luci-app-demo");
+  assert.notEqual(nonce(sh), old.nonce);
+  assert.equal(sh.frameParams().get("route"), old.route);
+  assert.equal(sh.frameParams().get("view"), old.view);
+  assert.equal(sh.location.hash, "#/admin/services/demo");
+  assert.equal(banner(sh), null);
+});
+
+test("R3-S2 a page that loads itself again without end is stopped", async () => {
+  const sh = await demo();
+  const nonces = new Set();
+  for (let i = 0; i < 20 && sh.frameApp(); i++) {
+    nonces.add(nonce(sh));
+    sh.send({ type: "sandbox.ready" });
+    sh.send({ type: "sandbox.ready" });
+    await flush(5);
+  }
+  assert.equal(nonces.size, 6, "opened once and mounted again five times");
+  assert.equal(sh.hidden("sandbox-frame"), true);
+  assert.equal(banner(sh), "This page kept reloading itself and was stopped. Open it again from the menu.");
+
+  await sh.go("admin/services/other");
+  assert.equal(sh.frameApp(), "luci-app-other");
+  assert.equal(banner(sh), null);
+  // The count belongs to the page that was opened, not to the shell.
+  await sh.go("admin/services/demo");
+  sh.send({ type: "sandbox.ready" });
+  sh.send({ type: "sandbox.ready" });
+  await flush();
+  assert.equal(sh.frameApp(), "luci-app-demo");
+});
+
+test("R3-S2 a page starts without its stored values when the storage is switched off", async () => {
+  const sh = await demo({
+    sessionStorage() {
+      throw new DOMException("denied", "SecurityError");
+    },
+  });
+  const ready = sh.send({ type: "sandbox.ready" });
+  await flush();
+  assert.equal(ready.reply().ok, true);
+  assert.deepEqual(ready.reply().i18n, { deadbeef: "x" });
+  assert.deepEqual(ready.reply().storage, {});
+});
+
+test("R3-S2 the operator is told of a confirmation that its page did not wait for", async () => {
+  const sh = await demo({ api: (p) => (p.endsWith("/rpc") ? need("id1") : undefined) });
+  sh.send(CALL);
+  assert.ok(await sh.waitDialog());
+  sh.send({ type: "sandbox.ready" });
+  await flush();
+  assert.equal(sh.dialog(), null);
+  assert.match(banner(sh), /^An action of luci-app-demo needed a confirmation, .* It was not carried out\.$/);
+  assert.equal(sh.posts("/api/confirm").length, 0);
+
+  // A refusal by the operator is no news to them.
+  const other = await demo({ api: (p) => (p.endsWith("/rpc") ? need("id2") : undefined) });
+  const refused = other.send(CALL);
+  assert.ok(await other.waitDialog());
+  other.decline();
+  await flush();
+  assert.equal(refused.reply().error, "Cancelled by operator");
+  assert.equal(banner(other), null);
+});

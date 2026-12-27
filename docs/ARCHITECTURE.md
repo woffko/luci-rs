@@ -33,8 +33,8 @@ flowchart TB
         subgraph Shell["Trusted App Shell (origin: https://router, strict CSP: script-src 'self')"]
             Nav["Sidebar (menu.d + native) · Ctrl+K · Theme & Accent · Pending Changes / Diff / Rollback"]
             Auth["Auth UI · Out-of-iframe Confirm (HTTP 428) · Native Modules (Commands, OpenVPN, Plugins)"]
-            Bridge["postMessage RPC & Storage Broker (verifies event.source + 256-bit channelNonce)"]
-            subgraph Sandbox["Per-App Sandbox (<iframe sandbox='allow-scripts allow-forms allow-downloads'> without allow-same-origin)"]
+            Bridge["RPC & Storage Bridge (one MessagePort per mounted page)"]
+            subgraph Sandbox["Per-App Sandbox (<iframe sandbox='allow-scripts allow-forms allow-downloads allow-modals'> without allow-same-origin)"]
                 Shim["Bootstrap Shim: XHR/fetch/form/storage intercept + zero-eval L.require + CSS tokens"]
                 SDK["Unmodified OpenWrt luci-base (cbi.js, luci.js, form.js, ui.js, uci.js, fs.js, network.js)"]
                 App["Unmodified /www/luci-static/resources/view/<app>/*.js (wrapped via /sandbox/mod/)"]
@@ -42,7 +42,7 @@ flowchart TB
         end
     end
 
-    Bridge <-->|"postMessage (JSON-RPC single/batch, storage, theme.sync, upload/download)"| Shim
+    Bridge <-->|"MessagePort (JSON-RPC single/batch, storage, theme.sync, upload/download)"| Shim
     Shell <-->|"HTTPS (TLS 1.2/1.3, HTTP/2) · HttpOnly Cookie + X-CSRF-Token\nWSS /ws/app/ttyd"| Gateway
 
     subgraph Router["OpenWrt 25.12+ Router"]
@@ -99,7 +99,7 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
 - **Each `luci-app-*`** runs inside:
   ```html
   <iframe
-    sandbox="allow-scripts allow-forms allow-downloads"
+    sandbox="allow-scripts allow-forms allow-downloads allow-modals"
     referrerpolicy="no-referrer"
     src="/sandbox/app/<app-id>?route=<route>&view=<view>&nonce=<ephemeral>"
   ></iframe>
@@ -113,8 +113,11 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
     - Terminal (`luci-app-ttyd`): `frame-src 'self'` + authenticated `/ws/app/ttyd`.
   - **Documents a Package Ships** (`/luci-static/**.html`, `.svg`): an app page can send its own frame to one, with data in the address, so such a document gets an opaque origin and no more ways out than the app page. SVG: no script. HTML: scripts and styles inline or from the device, no `connect-src`, no forms, no pop-ups. The `map.html` of adblock and banIP may also load from `unpkg.com` (Leaflet) and `*.basemaps.cartocdn.com` (map tiles).
     - *What a policy cannot stop:* a document opened as a page of its own can navigate to any address (`location`, a link, `<meta http-equiv=refresh>`, a download link). Inside the interface the shell's `frame-src 'self'` refuses that request, but Chromium may already have looked up the host name and opened a connection. `<link rel=preconnect>`, `<link rel=dns-prefetch>` and WebRTC (STUN) reach other hosts from every sandboxed document, app pages included; Chromium implements neither CSP `webrtc 'block'` nor `X-DNS-Prefetch-Control` for them.
-  - **`postMessage` Bridge:**
-    - Trusted Shell accepts messages only when `event.source === activeIframe.contentWindow` and `event.data.nonce === channelNonce` (256-bit ephemeral per mount).
+  - **Page address:** the policy follows from `<app-id>` alone, so the gateway serves the page document only when the menu entry `<route>` belongs to that app and opens that `<view>` (plus LuCI's own status overview for the Dashboard). Any other mix gets a plain 404 document without script: a page cannot have its own code run under the wider policy of another app.
+  - **Bridge:**
+    - The page document makes a `MessageChannel` and hands one end to the Trusted Shell with its first message, `sandbox.ready`. The Shell takes it once per mount, and only with the 256-bit nonce and the app it mounted; the document does this before any code of the app runs. Everything else goes over that port. A page may send its own frame to any document of the router, but the port ends with the page document, so no other document can speak for the app or receive an answer meant for it.
+    - A second `sandbox.ready` means that the page loaded itself again, as stock LuCI does after every "Save & Apply". The Shell then mounts the same page anew, with a new nonce and a new port; menu position, address and stored values stay. More than 5 times in 10 seconds stops the page. The Shell reports a confirmation that was still open for the old document as not carried out.
+    - At the window itself the Shell only accepts `sandbox.ready` and `nav.request`, and only from the page frame. `nav.request` comes from the document the gateway serves for addresses of stock LuCI inside the frame (`/cgi-bin/luci/...`, a relative address, `/`) and names a page to open, as a link does.
     - Supports `rpc.call`, `rpc.batch`, `cgi.exec`, `cgi.download` (single-use 30 s ticket), `cgi.upload` (`Transferable ArrayBuffer`), isolated per-app `storage.op`, `nav.push`, `uci.dirty`, and `theme.sync`.
 
 ### 3.3. Per-App Capability Firewall
@@ -221,8 +224,9 @@ luci-rs/
 │   └── luci-rs-gateway/            # Unprivileged gateway (#![forbid(unsafe_code)]): TLS/H2/WS/Shell/Shim
 ├── frontend/
 │   ├── shell/                      # Trusted App Shell (index.html, shell.css, shell.js)
-│   ├── sandbox/                    # Zero-eval Bootstrap Shim (shim.js)
-│   └── themes/                     # Design tokens (tokens.css) + LuCI compat theme (luci-rs-compat.css)
+│   ├── sandbox/                    # Zero-eval Bootstrap Shim (shim.js), navigation stub (nav.js)
+│   ├── themes/                     # Design tokens (tokens.css) + LuCI compat theme (luci-rs-compat.css)
+│   └── tests/                      # Tests of the scripts, with and without a browser (see its README.md)
 ├── examples/plugins/               # Example declarative manifests (avahi.json, wol.json)
 ├── openwrt/luci-rs/                # OpenWrt 25.12 apk Makefile, init.d, ujail, capabilities, uci-defaults
 ├── docker/                         # Unprivileged OpenWrt 25.12 container lab

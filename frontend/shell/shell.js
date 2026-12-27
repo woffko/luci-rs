@@ -88,14 +88,17 @@
     },
     activeAppId: null,
     activeRoute: null,
-    // Sandbox channel: the nonce handed to the iframe document and the app
-    // identity that document was opened for. Both are set together when a
-    // sandbox document is mounted and cleared when it is unloaded, so a
-    // document can never speak for another app.
+    // Sandbox channel: the app identity, the address and the nonce of the
+    // document the shell put into the page frame, and the message port that
+    // document handed over when it started. The port belongs to that one
+    // document: a page can send its frame to another document, but it cannot
+    // take the port along, so only what the shell mounted speaks for the app.
     channelNonce: null,
     channelAppId: null,
-    channelReady: false,
-    channelWindow: null,
+    channelParams: null,
+    channelPort: null,
+    // When the open page was mounted again, see remountSandbox().
+    channelRemounts: [],
     // route -> { node, trail: [ancestor nodes..., node] }
     routeIndex: new Map(),
     serverMode: {
@@ -182,29 +185,16 @@
   }
 
   function syncThemeToSandbox() {
-    const frame = $("sandbox-frame");
-    if (
-      !frame ||
-      !state.channelReady ||
-      !state.channelNonce ||
-      !state.channelWindow ||
-      frame.contentWindow !== state.channelWindow
-    ) {
-      return;
-    }
-    state.channelWindow.postMessage(
-      {
-        type: "theme.sync",
-        nonce: state.channelNonce,
-        theme: {
-          mode: state.theme.mode,
-          surface: state.theme.surface,
-          accent: state.theme.effectiveAccent || state.theme.accent,
-          palette: state.theme.palette,
-        },
+    if (!state.channelPort) return;
+    state.channelPort.postMessage({
+      type: "theme.sync",
+      theme: {
+        mode: state.theme.mode,
+        surface: state.theme.surface,
+        accent: state.theme.effectiveAccent || state.theme.accent,
+        palette: state.theme.palette,
       },
-      "*"
-    );
+    });
   }
 
   function showPolicyBanner(msg) {
@@ -603,28 +593,63 @@
     return fresh;
   }
 
-  // Loads a sandbox document for `appId` and binds the message channel to it.
-  function mountSandbox(appId, params) {
+  // Ends the channel of the open page: nothing it asked for is answered,
+  // asked or approved from here on.
+  function closeChannel() {
     cancelAllShellConfirms();
+    if (state.channelPort) {
+      state.channelPort.onmessage = null;
+      state.channelPort.close();
+    }
+    state.channelNonce = null;
+    state.channelAppId = null;
+    state.channelParams = null;
+    state.channelPort = null;
+    state.channelRemounts = [];
+  }
+
+  // Loads a sandbox document for `appId`. The document opens the message
+  // channel itself (`sandbox.ready`).
+  function mountSandbox(appId, params) {
+    closeChannel();
     state.channelNonce = randomNonce();
     state.channelAppId = appId;
-    state.channelReady = false;
-    state.channelWindow = null;
+    state.channelParams = params;
     params.set("nonce", state.channelNonce);
     $("overview-host").classList.add("hidden");
     const frame = replaceSandboxFrame(false);
     frame.src = `/sandbox/app/${encodeURIComponent(appId)}?${params.toString()}`;
   }
 
+  // Opens the page of the frame again, the menu and the address staying as
+  // they are: it reloaded itself (stock LuCI does that after every "Save &
+  // Apply") or left for an address that is no page. What the frame holds now
+  // was not mounted by the shell and gets no channel. A page that does so
+  // again and again is stopped.
+  const REMOUNT_LIMIT = 5;
+  const REMOUNT_WINDOW_MS = 10000;
+  function remountSandbox() {
+    if (!state.channelAppId) return;
+    const now = performance.now();
+    const recent = state.channelRemounts.filter((at) => now - at < REMOUNT_WINDOW_MS);
+    if (recent.length >= REMOUNT_LIMIT) {
+      unmountSandbox();
+      showPolicyBanner("This page kept reloading itself and was stopped. Open it again from the menu.");
+      return;
+    }
+    // The keyboard stays with the page, as when a frame loads a new document.
+    // Not under an open menu: losing the focus would close it.
+    const hadFocus = document.activeElement === $("sandbox-frame") && $("nav-catcher").classList.contains("hidden");
+    mountSandbox(state.channelAppId, state.channelParams);
+    state.channelRemounts = [...recent, now];
+    if (hadFocus) $("sandbox-frame").focus();
+  }
+
   // Unloads the sandbox document and closes its channel. Every view that is
   // not a sandbox page calls this: a merely hidden iframe would keep running
   // and keep a valid channel.
   function unmountSandbox() {
-    cancelAllShellConfirms();
-    state.channelNonce = null;
-    state.channelAppId = null;
-    state.channelReady = false;
-    state.channelWindow = null;
+    closeChannel();
     replaceSandboxFrame(true);
   }
 
@@ -2483,57 +2508,69 @@
     return out;
   }
 
-  // postMessage Bridge from null-origin sandbox iframe
+  // The message channel of the page in the frame.
+  //
+  // Two messages arrive at the window. Neither proves who sent it, because a
+  // page can send its frame to any document of this server, and neither gives
+  // the sender more than a page that the shell opens.
+  //  * `nav.request`: the gateway's stub document asks for the page whose
+  //    address the frame went to.
+  //  * `sandbox.ready`: a page document has started. The first one after a
+  //    mount is the document the shell mounted (its bootstrap runs before any
+  //    code of the app) and hands over the port of the channel. Every later
+  //    one is another document in the same frame.
+  // Everything else comes over the port.
   const RPC_BATCH_CHUNK = 32;
-  window.addEventListener("message", async (ev) => {
+  window.addEventListener("message", (ev) => {
     const frame = $("sandbox-frame");
-    if (!frame || ev.source !== frame.contentWindow) return;
+    if (!frame || ev.source !== frame.contentWindow || !state.channelAppId) return;
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
-    // A page that sent its own frame to another LuCI page
-    // (`location.href = L.url(...)`) is now the gateway's stub document,
-    // which knows no nonce and asks for that page. The message names a route
-    // and nothing else, which a link in the page may do as well.
     if (msg.type === "nav.request") {
-      if (state.channelNonce) followFrameNavigation(msg);
-      return;
+      followFrameNavigation(msg);
+    } else if (msg.type === "sandbox.ready") {
+      const port = ev.ports[0];
+      if (!state.channelPort && port && msg.nonce === state.channelNonce && msg.appId === state.channelAppId) {
+        state.channelPort = port;
+        port.onmessage = (e) => handlePageMessage(e.data, port);
+        syncThemeToSandbox();
+        let storage = {};
+        try {
+          storage = storedItems(state.channelAppId);
+        } catch (_) {
+          // Storage switched off: the page starts without its values.
+        }
+        port.postMessage({ type: "reply", id: msg.id, ok: true, i18n: state.i18n, lang: state.lang, storage });
+      } else {
+        remountSandbox();
+      }
     }
-    if (!state.channelNonce || !state.channelAppId || msg.nonce !== state.channelNonce) return;
+  });
 
-    // Bind both identity and channel nonce/window at receipt time (CRIT-01):
-    // if another app mounts while this request is in flight, `reply()` drops
-    // the stale response and NEVER discloses the new mount's channel nonce.
-    const boundNonce = state.channelNonce;
-    const boundWindow = ev.source;
+  // A message of the mounted page. `port` belongs to that page alone.
+  async function handlePageMessage(msg, port) {
+    if (!msg || typeof msg !== "object" || state.channelPort !== port) return;
+    // Bound at receipt time (CRIT-01).
     const appId = state.channelAppId;
     // False once this page is unmounted. A handler that is still waiting for
     // an answer then stops: it asks nothing, approves nothing, sends nothing.
-    const alive = () => state.channelNonce === boundNonce;
+    const alive = () => state.channelPort === port;
     const reply = (payload, transfer) => {
-      const curFrame = $("sandbox-frame");
-      if (
-        !curFrame ||
-        state.channelNonce !== boundNonce ||
-        curFrame.contentWindow !== boundWindow
-      ) {
-        return;
-      }
-      boundWindow.postMessage(
-        { type: "reply", id: msg.id, nonce: boundNonce, ...payload },
-        "*",
-        transfer || []
+      if (alive()) port.postMessage({ type: "reply", id: msg.id, ...payload }, transfer || []);
+    };
+    // After a confirmation that was not given. When the page went away before
+    // the operator could answer (one that loads itself again does not wait
+    // for its own requests), the operator is told: nobody else is left to say
+    // that the action did not happen.
+    const tellIfGone = () => {
+      if (alive()) return;
+      showPolicyBanner(
+        `An action of ${appId} needed a confirmation, but its page was closed or loaded again first. ` +
+          "It was not carried out."
       );
     };
 
     try {
-      if (msg.type === "sandbox.ready") {
-        state.channelReady = true;
-        state.channelWindow = boundWindow;
-        syncThemeToSandbox();
-        reply({ ok: true, i18n: state.i18n, lang: state.lang, storage: storedItems(appId) });
-        return;
-      }
-
       if (msg.type === "rpc.call") {
         const { res, cancelled } = await brokerRpcCall(
           appId,
@@ -2544,6 +2581,7 @@
           alive
         );
         if (cancelled) {
+          tellIfGone();
           reply({ ok: false, status: 403, error: "Cancelled by operator" });
           return;
         }
@@ -2660,6 +2698,7 @@
               return;
             }
             if (single.cancelled) {
+              tellIfGone();
               item = { id: item.id, ok: false, status: 403, error: "Cancelled by operator" };
             } else {
               const j = single.res.json || {};
@@ -2780,6 +2819,7 @@
           detail: { app: appId, path: msg.filename, bytes: msg.buffer.byteLength },
         }, false, alive);
         if (cancelled) {
+          tellIfGone();
           reply({ ok: false, status: 403, error: "Cancelled by operator" });
           return;
         }
@@ -2982,7 +3022,7 @@
     } catch (err) {
       reply({ ok: false, error: String(err) });
     }
-  });
+  }
 
   // -------------------------------------------------------------------------
   // Full-Text Settings Search Engine (Inline Sidebar Quick Menu + Ctrl+K Modal)
