@@ -47,7 +47,7 @@ jobs:
           sh openwrt/luci-rs/tests/path-checks.sh
           # OpenWrt's shell and tools.
           if command -v busybox; then
-            busybox ash openwrt/luci-rs/tests/path-checks.sh
+            PATH_CHECKS_SH="busybox ash" busybox ash openwrt/luci-rs/tests/path-checks.sh
           fi
       - name: Validate example plugin manifests JSON
         run: |

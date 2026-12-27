@@ -1,12 +1,15 @@
 #!/bin/sh
 # Checks the init script and the ACME hook without root, uci or procd: which
-# values they accept, and which files the init script mounts, creates and
-# replaces. The functions are cut out and called; they work below a temporary
-# directory, with stand-ins for what needs a router.
+# values they accept, which files they mount, create and replace. The functions
+# of the init script are cut out and called, the hook runs as a whole; both
+# work below a temporary directory, with stand-ins for what needs a router.
 # usage: sh path-checks.sh [INIT [HOOK]]
+# PATH_CHECKS_SH names the shell that runs the hook (default: sh). The shell of
+# OpenWrt: PATH_CHECKS_SH="busybox ash" busybox ash path-checks.sh
 here="$(cd "$(dirname "$0")" && pwd)"
 init="${1:-$here/../files/luci-rs.init}"
 hook="${2:-$here/../files/luci-rs.acme-hotplug}"
+run_sh="${PATH_CHECKS_SH:-sh}"
 
 # Every function of a script, and the one constant they use. Nothing else of
 # its top level runs.
@@ -36,6 +39,8 @@ for a in "" 1.2.3.4.5 a.b.c.d : 1.2.3 lan 1.2.3.4/24 "1.2.3.4 " 12:34; do t is_v
 eval "$(functions_of "$hook")"
 for p in /etc/luci-rs/cert.pem /etc/luci-rs/key.pem; do t is_managed_tls_path 0 "$p"; done
 for p in /etc/luci-rs/../shadow /etc/luci-rs/../../www/luci-static/k.pem /etc/luci-rs/sub/k.pem /etc/luci-rs/ /etc/luci-rs/.. /etc/luci-rs/. /etc/ssl/k.pem "/etc/luci-rs/a b" ""; do t is_managed_tls_path 1 "$p"; done
+for d in r.example a-b.r.example 1.example xn--r-1.example R.Example localhost; do t is_valid_acme_domain 0 "$d"; done
+for d in "" . .r.example r.example. r..example -r.example r.example- r-.example r.-example '*.r.example' r/example "r example" 'r$x.example'; do t is_valid_acme_domain 1 "$d"; done
 
 root="$(mktemp -d "${TMPDIR:-/tmp}/luci-rs-path-checks.XXXXXX")" || exit 1
 trap 'rm -rf "$root"' EXIT
@@ -261,6 +266,241 @@ eq "first pair" "$(cat "$tls/cert.pem" "$tls/key.pem")" "$new_pair"
 rm -f "$tls"/*.pem
 start 1 "$tls/cert.pem" "$tls/cert.pem"
 eq "one name for a first pair" "$(ls -A "$tls")" ""
+
+# --- the hook (R3-P2) ---
+h="$root/h"
+state="$h/etc/acme"
+issued="$state/r.example_ecc"
+cert_pem="-----BEGIN CERTIFICATE-----
+MIIB
+-----END CERTIFICATE-----"
+key_pem="-----BEGIN EC PRIVATE KEY-----
+MIIB
+-----END EC PRIVATE KEY-----"
+cat >"$root/hook.sh" <<EOS
+uci() {
+	case "\$3" in
+		luci-rs.main.acme_domain) v="\$T_DOMAIN" ;;
+		luci-rs.main.tls_cert) v="\$T_CERT" ;;
+		luci-rs.main.tls_key) v="\$T_KEY" ;;
+		acme.@acme*) v="\$T_STATE" ;;
+		*) v="" ;;
+	esac
+	[ -n "\$v" ] && echo "\$v"
+}
+chown() { echo "chown \$*" >>"$log"; }
+logger() { echo "logger \$*" >>"$log"; }
+sync() { :; }
+EOS
+moved "$h" <"$hook" >>"$root/hook.sh"
+
+fresh() { # a certificate as acme-acmesh leaves it after issuing, and an old pair
+	rm -rf "$h"
+	mkdir -p "$h/etc/luci-rs" "$h/etc/ssl/acme" "$issued" "$h/etc/init.d" "$h/outside"
+	chmod 0755 "$state" "$h/outside"
+	echo "$cert_pem" >"$issued/fullchain.cer"
+	echo "$key_pem" >"$issued/r.example.key"
+	ln -s "$issued/fullchain.cer" "$h/etc/ssl/acme/r.example.fullchain.crt"
+	ln -s "$issued/r.example.key" "$h/etc/ssl/acme/r.example.key"
+	hook_old_pair
+	printf '#!/bin/sh\necho "init $1" >>"%s"\n' "$log" >"$h/etc/init.d/luci-rs"
+	chmod +x "$h/etc/init.d/luci-rs"
+	T_DOMAIN=r.example T_STATE="" T_CERT="" T_KEY="" action=renewed
+}
+hook_old_pair() { echo old >"$h/etc/luci-rs/cert.pem"; echo old >"$h/etc/luci-rs/key.pem"; }
+no_links() { rm "$h/etc/ssl/acme/"*; }
+moved_out() { # the certificate is in $h/outside only
+	fresh
+	no_links
+	mv "$issued" "$h/outside/"
+}
+run_hook() { # the variables after T_KEY are there to be ignored
+	: >"$log"
+	ACTION="$action" T_DOMAIN="$T_DOMAIN" T_STATE="$T_STATE" T_CERT="$T_CERT" T_KEY="$T_KEY" \
+		state_dir="$h/outside" domains=x TLS_DIR="$h/outside" ACME_SSL_DIR="$h/outside" \
+		$run_sh "$root/hook.sh" 2>/dev/null </dev/null
+}
+hook_case() { # installed|kept what
+	run_hook
+	case "$(cat "$h/etc/luci-rs/cert.pem" "$h/etc/luci-rs/key.pem" 2>/dev/null)" in
+		"old
+old") got=kept ;;
+		"$cert_pem
+$key_pem") got=installed ;;
+		*) got=changed ;;
+	esac
+	eq "hook: $2" "$got" "$1"
+	for f in "$h"/etc/luci-rs/.new.* "$h"/etc/luci-rs/*.new; do
+		[ -e "$f" ] && bad "hook: $2: left behind: $f"
+	done
+	if grep -q "^init sighup" "$log"; then r=installed; else r=kept; fi
+	eq "hook: $2: reload" "$r" "$1"
+}
+refused() { grep -q "^logger .*daemon.err" "$log" || bad "hook: $1: no error in the log"; }
+
+# Layouts that have to go on working.
+fresh
+hook_case installed "links in /etc/ssl/acme"
+eq "hook: key mode" "$(mode_of "$h/etc/luci-rs/key.pem")" "-rw-r-----"
+eq "hook: certificate mode" "$(mode_of "$h/etc/luci-rs/cert.pem")" "-rw-r--r--"
+grep -q "^chown root:luci-rs" "$log" || bad "hook: the pair is not re-owned"
+fresh
+action=issued
+hook_case installed "first issue"
+fresh
+no_links
+hook_case installed "ECC state directory"
+fresh
+no_links
+mv "$issued" "$state/r.example"
+hook_case installed "RSA state directory"
+fresh
+no_links
+cat "$issued/fullchain.cer" >"$h/etc/ssl/acme/r.example.fullchain.crt"
+cat "$issued/r.example.key" >"$h/etc/ssl/acme/r.example.key"
+rm -rf "$issued"
+hook_case installed "plain files in /etc/ssl/acme"
+# uacme has other names below state_dir: only the links lead there.
+fresh
+no_links
+mkdir -p "$state/private/r.example" "$state/r.example"
+mv "$issued/fullchain.cer" "$state/r.example/cert.pem"
+mv "$issued/r.example.key" "$state/private/r.example/key.pem"
+ln -s "$state/r.example/cert.pem" "$h/etc/ssl/acme/r.example.fullchain.crt"
+ln -s "$state/private/r.example/key.pem" "$h/etc/ssl/acme/r.example.key"
+hook_case installed "uacme"
+fresh
+T_STATE="$state/"
+hook_case installed "the default state_dir, written out"
+moved_out
+T_STATE="$h/outside"
+hook_case installed "own state_dir"
+ln -s "$h/outside" "$h/statelink"
+hook_old_pair
+T_STATE="$h/statelink"
+hook_case installed "linked state_dir"
+fresh
+T_CERT="$h/etc/luci-rs/my.crt" T_KEY="$h/etc/luci-rs/my.key"
+run_hook
+eq "hook: own file names" "$(cat "$T_CERT" "$T_KEY" 2>/dev/null)" "$cert_pem
+$key_pem"
+
+# What must not lead to a new pair.
+for a in prepare renew-failed issue-failed; do
+	fresh
+	action="$a"
+	hook_case kept "ACTION=$a"
+done
+for m in 0777 0775 1777 0757; do
+	moved_out
+	chmod "$m" "$h/outside"
+	T_STATE="$h/outside"
+	hook_case kept "state_dir with mode $m"
+	refused "state_dir with mode $m"
+done
+# The refused directory has the new certificate; an old one in the default
+# place is no substitute.
+fresh
+mkdir "$h/shared"
+chmod 0777 "$h/shared"
+T_STATE="$h/shared"
+hook_case kept "an older pair in /etc/acme beside a refused state_dir"
+moved_out
+T_STATE="$state/../../outside"
+hook_case kept "state_dir with .."
+moved_out
+T_STATE=/
+hook_case kept "state_dir /"
+moved_out
+hook_case kept "state_dir from the environment"
+# Links that lead out of the ACME directories.
+fresh
+echo "$key_pem" >"$h/outside/k"
+ln -sf "$h/outside/k" "$issued/r.example.key"
+hook_case kept "key that links out of state_dir"
+fresh
+echo "$cert_pem" >"$h/outside/c"
+ln -sf "$h/outside/c" "$issued/fullchain.cer"
+hook_case kept "certificate that links out of state_dir"
+# Such links are passed over, not the end: the new pair is in state_dir.
+fresh
+echo "$cert_pem former" >"$h/outside/c"
+echo "$key_pem former" >"$h/outside/k"
+ln -sf "$h/outside/c" "$h/etc/ssl/acme/r.example.fullchain.crt"
+ln -sf "$h/outside/k" "$h/etc/ssl/acme/r.example.key"
+hook_case installed "links to a former state_dir"
+# Contents.
+fresh
+echo "$key_pem" >>"$issued/fullchain.cer"
+hook_case kept "certificate with a private key"
+fresh
+echo "-----BEGIN ENCRYPTED PRIVATE KEY-----" >"$issued/r.example.key"
+hook_case kept "encrypted PKCS#8 key"
+fresh
+printf '%s\n' "-----BEGIN RSA PRIVATE KEY-----" "Proc-Type: 4,ENCRYPTED" >"$issued/r.example.key"
+hook_case kept "encrypted RSA key"
+fresh
+echo "$cert_pem" >"$issued/r.example.key"
+hook_case kept "certificate in place of the key"
+fresh
+: >"$issued/fullchain.cer"
+hook_case kept "empty certificate"
+fresh
+head -c 262145 /dev/zero | tr '\0' x >>"$issued/fullchain.cer"
+hook_case kept "certificate that is too large"
+fresh
+rm "$issued/r.example.key"
+mkdir "$issued/r.example.key"
+hook_case kept "directory in place of the key"
+fresh
+mv "$h/etc/ssl/acme/r.example.fullchain.crt" "$h/etc/ssl/acme/.r.example.fullchain.crt"
+mv "$h/etc/ssl/acme/r.example.key" "$h/etc/ssl/acme/.r.example.key"
+T_DOMAIN=.r.example
+hook_case kept "domain with a leading dot"
+refused "domain with a leading dot"
+
+# The two files that are replaced.
+fresh
+T_CERT="$h/etc/luci-rs/cert.pem" T_KEY="$h/etc/luci-rs/cert.pem"
+hook_case kept "one file for both"
+refused "one file for both"
+fresh
+T_CERT="$h/etc/luci-rs/cert.pem" T_KEY="$h/etc/luci-rs/cert.pem.new"
+echo old >"$T_KEY"
+run_hook
+eq "hook: pair x, x.new" "$(cat "$T_CERT" "$T_KEY" 2>/dev/null)" "$cert_pem
+$key_pem"
+fresh
+rm "$h/etc/luci-rs/key.pem"
+mkdir "$h/etc/luci-rs/key.pem"
+run_hook
+eq "hook: directory in place of tls_key" "$(ls -A "$h/etc/luci-rs/key.pem")$(cat "$h/etc/luci-rs/cert.pem")" "old"
+fresh
+ln -sf "$h/outside/k" "$h/etc/luci-rs/key.pem"
+run_hook
+[ -e "$h/outside/k" ] && bad "hook: wrote through a link"
+eq "hook: link in place of tls_key" "$(cat "$h/etc/luci-rs/cert.pem")" "old"
+# The gateway has to be able to enter the directory.
+fresh
+rm -r "$h/etc/luci-rs"
+( umask 077; hook_case installed "umask 077"; exit "$fail" ) || fail=1
+eq "hook: mode of a new TLS_DIR" "$(mode_of "$h/etc/luci-rs")" "drwxr-xr-x"
+# A second run for the same renewal reloads, but writes nothing.
+fresh
+run_hook
+hook_case installed "same pair again"
+grep -q "^chown" "$log" && bad "hook: the same pair was written again"
+# What a power cut left goes, a directory that may still be in use stays.
+fresh
+mkdir "$h/etc/luci-rs/.new.stale" "$h/etc/luci-rs/.new.busy"
+touch -t 202001010000 "$h/etc/luci-rs/.new.stale"
+run_hook
+eq "hook: temporary directories" "$(cd "$h/etc/luci-rs" && ls -d .new.*)" ".new.busy"
+# The log does not claim a reload that did not happen.
+fresh
+printf '#!/bin/sh\nexit 1\n' >"$h/etc/init.d/luci-rs"
+run_hook
+grep -q "and reloaded" "$log" && bad "hook: reports a reload of a stopped gateway"
 
 [ "$fail" = 0 ] && echo "path checks: all pass"
 exit $fail
