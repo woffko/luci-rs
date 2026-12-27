@@ -497,9 +497,10 @@ mod server_mode {
                     .unwrap_or(PortOwner::Free)
             })
         }
-        fn restore_mode(&self, _mode: ServerMode) -> BoxFuture<'_, ()> {
+        fn restore_mode(&self, _mode: ServerMode) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
                 self.log.lock().unwrap().push("uci restore".into());
+                Ok(())
             })
         }
         /// Every address is the device's own but the documentation range
@@ -1405,8 +1406,8 @@ async fn round2_self_signed_regeneration_reports_the_outcome() {
         fn port_owner(&self, _port: u16) -> BoxFuture<'_, PortOwner> {
             Box::pin(async { PortOwner::Free })
         }
-        fn restore_mode(&self, _mode: ServerMode) -> BoxFuture<'_, ()> {
-            Box::pin(async {})
+        fn restore_mode(&self, _mode: ServerMode) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
         }
     }
 
