@@ -254,38 +254,6 @@ impl CapabilityFirewall {
         self
     }
 
-    /// Returns `true` when `app_id` (or its base/status-include grants) holds
-    /// at least one `FilePerm::Exec` grant, used to gate executable path lookup
-    /// before authorization.
-    pub fn may_probe_file_exec(&self, app_id: &str) -> bool {
-        if self.mode_for(app_id) != PolicyMode::Enforcing {
-            return true;
-        }
-        if self.has_any_file_grant(app_id, FilePerm::Exec) {
-            return true;
-        }
-        if BASE_GROUPS
-            .iter()
-            .filter_map(|name| self.acls.group(name))
-            .any(|g| g.read.file.values().any(|p| p.contains(&FilePerm::Exec)))
-        {
-            return true;
-        }
-        if app_id == DASHBOARD_APP_ID
-            && self.status_include_apps.iter().any(|inc| {
-                self.app_groups.get(inc).is_some_and(|groups| {
-                    groups
-                        .iter()
-                        .filter_map(|n| self.acls.group(n))
-                        .any(|g| g.read.file.values().any(|p| p.contains(&FilePerm::Exec)))
-                })
-            })
-        {
-            return true;
-        }
-        false
-    }
-
     /// `depends` of every menu entry that declares any, keyed by route.
     pub fn menu_depends(&self) -> &BTreeMap<String, crate::menu::MenuDepends> {
         &self.menu_depends
@@ -502,23 +470,46 @@ impl CapabilityFirewall {
             })
     }
 
-    /// Executables that an `exec` file grant of any ACL group names
-    /// literally: the text before the first space of the pattern, when it is
-    /// an absolute path without glob characters. The broker uses the list to
-    /// recognise a command that reaches a granted program through the target
-    /// of a symlink; the decision itself is always made by [`Self::evaluate`].
-    pub fn exec_grant_executables(&self) -> Vec<String> {
-        let mut out = std::collections::BTreeSet::new();
-        for group in self.acls.groups.values() {
-            for scope in [&group.read, &group.write] {
-                for (pat, perms) in &scope.file {
-                    if !perms.contains(&FilePerm::Exec) {
-                        continue;
-                    }
-                    let exe = pat.split(' ').next().unwrap_or("");
-                    if exe.starts_with('/') && !exe.contains(['*', '?', '[', '\\']) {
-                        out.insert(exe.to_owned());
-                    }
+    /// Executables that an `exec` file grant names literally: the text before
+    /// the first space of the pattern, when it is an absolute path without
+    /// glob characters. Only the grants [`Self::evaluate`] goes by for
+    /// `app_id` count: its own ACL groups, the read section of the base groups
+    /// and, for the dashboard, the read sections of the status card packages.
+    /// The grants of other packages say nothing about what this page may run.
+    /// The broker uses the list to recognise a granted program that a page
+    /// names by the target of a symlink; the decision itself is always made by
+    /// [`Self::evaluate`].
+    pub fn exec_grant_executables(&self, app_id: &str) -> Vec<String> {
+        let groups_of = |app: &str| {
+            self.app_groups
+                .get(app)
+                .into_iter()
+                .flatten()
+                .filter_map(|name| self.acls.group(name))
+        };
+        let mut scopes: Vec<&ScopeGrants> = groups_of(app_id)
+            .flat_map(|g| [&g.read, &g.write])
+            .chain(
+                BASE_GROUPS
+                    .iter()
+                    .filter_map(|name| self.acls.group(name))
+                    .map(|g| &g.read),
+            )
+            .collect();
+        if app_id == DASHBOARD_APP_ID {
+            for app in &self.status_include_apps {
+                scopes.extend(groups_of(app).map(|g| &g.read));
+            }
+        }
+        let mut out = BTreeSet::new();
+        for scope in scopes {
+            for (pat, perms) in &scope.file {
+                if !perms.contains(&FilePerm::Exec) {
+                    continue;
+                }
+                let exe = pat.split(' ').next().unwrap_or("");
+                if exe.starts_with('/') && !exe.contains(['*', '?', '[', '\\']) {
+                    out.insert(exe.to_owned());
                 }
             }
         }
@@ -1039,6 +1030,55 @@ mod tests {
         ] {
             assert!(!requires_shell_confirm(&write(path)), "{path}");
         }
+    }
+
+    /// The programs a page may name by another path are its own ones, never
+    /// those of another installed package.
+    #[test]
+    fn exec_grant_executables_lists_the_grants_of_the_app_only() {
+        let mut acls = AclSet::default();
+        for (stem, json) in [
+            (
+                "luci-app-unbound",
+                r#"{ "luci-app-unbound": {
+                    "read": { "file": { "/sbin/logread -e unbound:": ["exec"],
+                        "/usr/lib/unbound/*": ["exec"], "/etc/unbound/x": ["read"] } },
+                    "write": { "file": { "/etc/init.d/unbound restart": ["exec"] } } } }"#,
+            ),
+            (
+                "luci-app-advanced-reboot",
+                r#"{ "luci-app-advanced-reboot": {
+                    "read": { "file": { "/usr/sbin/fw_printenv": ["exec"] } },
+                    "write": { "file": { "/sbin/poweroff": ["exec"] } } } }"#,
+            ),
+            (
+                "luci-base",
+                r#"{ "luci-base": {
+                    "read": { "file": { "/usr/bin/base-read": ["exec"] } },
+                    "write": { "file": { "/usr/bin/base-write": ["exec"] } } } }"#,
+            ),
+            (
+                "luci-mod-status-index",
+                r#"{ "luci-mod-status-index": { "read": { "uci": ["dhcp"] } } }"#,
+            ),
+        ] {
+            acls.merge_file(AclSet::parse_str(stem, json).expect("acl"));
+        }
+        let fw = CapabilityFirewall::new(acls, &MenuIndex::default(), PolicyMode::Enforcing)
+            .with_status_includes(["advanced-reboot".to_owned()]);
+        assert_eq!(
+            fw.exec_grant_executables("luci-app-unbound"),
+            ["/etc/init.d/unbound", "/sbin/logread", "/usr/bin/base-read"]
+        );
+        // A status card brings the read grants of its package.
+        assert_eq!(
+            fw.exec_grant_executables(DASHBOARD_APP_ID),
+            ["/usr/bin/base-read", "/usr/sbin/fw_printenv"]
+        );
+        assert_eq!(
+            fw.exec_grant_executables("luci-app-other"),
+            ["/usr/bin/base-read"]
+        );
     }
 
     #[test]

@@ -1571,3 +1571,268 @@ async fn round2_file_write_is_judged_where_it_lands() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Round 3: an engine over a directory of its own, for tests of what a path
+/// or a program name leads to. The ACLs come from a function of that
+/// directory; nothing is granted besides.
+struct Fixture {
+    root: std::path::PathBuf,
+    calls: Calls,
+    eng: BrokerEngine<FakeUbus>,
+    cookie: String,
+    csrf: String,
+}
+
+impl Fixture {
+    async fn new(tag: &str, access: AccessFn, acl: impl Fn(&str) -> Value) -> Self {
+        Self::in_mode(PolicyMode::Enforcing, tag, access, acl).await
+    }
+
+    async fn in_mode(
+        mode: PolicyMode,
+        tag: &str,
+        access: AccessFn,
+        acl: impl Fn(&str) -> Value,
+    ) -> Self {
+        // The answers are compared with resolved paths.
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "luci-rs-audit-regression-{}-{tag}",
+                std::process::id()
+            ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut acls = AclSet::default();
+        for (app, spec) in acl(root.to_str().unwrap()).as_object().unwrap() {
+            let text = json!({ app: spec }).to_string();
+            acls.merge_file(AclSet::parse_str(app, &text).unwrap());
+        }
+        let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+        let eng = BrokerEngine::new(
+            FakeUbus {
+                access,
+                calls: Arc::clone(&calls),
+                command_template: "true",
+                luci_rs_main: "{}",
+            },
+            CapabilityFirewall::new(acls, &MenuIndex::default(), mode),
+            root.join("staging"),
+            None,
+        );
+        let (cookie, csrf) = login(&eng).await;
+        Self {
+            root,
+            calls,
+            eng,
+            cookie,
+            csrf,
+        }
+    }
+
+    fn p(&self, rel: &str) -> String {
+        format!("{}/{rel}", self.root.display())
+    }
+
+    /// `file.<method>` as the page of `app` calls it.
+    async fn rpc(
+        &self,
+        app: &str,
+        method: &str,
+        params: Value,
+        confirm_id: Option<String>,
+    ) -> luci_rs_broker::protocol::BrokerResponse {
+        self.eng
+            .handle(BrokerRequest::AppRpc {
+                cookie: self.cookie.clone(),
+                csrf: self.csrf.clone(),
+                app_id: app.into(),
+                object: "file".into(),
+                method: method.into(),
+                params: obj(params),
+                confirm_id,
+            })
+            .await
+    }
+
+    async fn exec(&self, app: &str, command: &str) -> luci_rs_broker::protocol::BrokerResponse {
+        let params = json!({ "command": command });
+        self.rpc(app, "exec", params, None).await
+    }
+
+    async fn cgi(
+        &self,
+        app: &str,
+        command: &str,
+        args: &[&str],
+    ) -> luci_rs_broker::protocol::BrokerResponse {
+        self.eng
+            .handle(BrokerRequest::CgiExec {
+                cookie: self.cookie.clone(),
+                csrf: self.csrf.clone(),
+                app_id: app.into(),
+                command: command.into(),
+                args: args.iter().map(|s| (*s).to_owned()).collect(),
+                timeout_secs: Some(5),
+            })
+            .await
+    }
+
+    /// Parameters of the `file.<method>` calls that reached rpcd.
+    fn sent(&self, method: &str) -> Vec<Map<String, Value>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.0 == "file" && c.1 == method)
+            .map(|c| c.2.clone())
+            .collect()
+    }
+
+    fn file(&self, rel: &str, body: &str) {
+        let path = self.root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+    }
+
+    fn program(&self, rel: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        self.file(rel, body);
+        let path = self.root.join(rel);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn link(&self, target: &str, rel: &str) {
+        let path = self.root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// R3-B2: a link to a directory below a granted one leads `file.exec` out of
+/// the grant no more than it does `cgi-exec`.
+#[tokio::test]
+async fn round3_file_exec_is_judged_by_the_real_directory() {
+    let t = Fixture::new("r3-b2", allow_all, |r| {
+        json!({ "luci-app-own": { "read": { "cgi-io": ["exec"],
+            "file": { format!("{r}/own/*"): ["exec"] } } } })
+    })
+    .await;
+    t.program("bin/sh", "#!/bin/sh\necho out\n");
+    t.program("own/real/tool", "#!/bin/sh\necho in\n");
+    t.link(&t.p("bin"), "own/sub");
+    t.link("real", "own/dir");
+    for (rel, want) in [("own/sub/sh", 403), ("own/dir/tool", 200)] {
+        let r = t.exec("luci-app-own", &t.p(rel)).await;
+        assert_eq!(r.status, want, "rpc {rel}: {r:?}");
+        let r = t.cgi("luci-app-own", &t.p(rel), &[]).await;
+        assert_eq!(r.status, want, "cgi {rel}: {r:?}");
+        if want == 403 {
+            // The page shows the reason; the path as written is granted.
+            let reason = r.audit_violation.expect("violation").reason;
+            assert!(reason.ends_with(&t.p("bin/sh")), "{reason}");
+        }
+    }
+    let sent = t.sent("exec");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["command"], json!(t.p("own/real/tool")));
+}
+
+/// R3-B2: the session of the operator is asked about the real directory too.
+#[tokio::test]
+async fn round3_rpcd_is_asked_about_the_real_directory_of_a_program() {
+    fn not_below_bin(scope: &str, object: &str, _: &str) -> bool {
+        scope != "file" || !object.contains("/closed/")
+    }
+    let t = Fixture::new("r3-b2-rpcd", not_below_bin, |_| {
+        json!({ "luci-app-any": { "read": { "cgi-io": ["exec"],
+            "file": { "/*": ["exec"] } } } })
+    })
+    .await;
+    t.program("closed/sh", "#!/bin/sh\n");
+    t.link("../closed", "own/sub");
+    let r = t.exec("luci-app-any", &t.p("own/sub/sh")).await;
+    assert_eq!(r.status, 403, "{r:?}");
+    let r = t.cgi("luci-app-any", &t.p("own/sub/sh"), &[]).await;
+    assert_eq!(r.status, 403, "{r:?}");
+    assert!(t.sent("exec").is_empty());
+}
+
+/// R3-B5: a page that may not run a program is not told whether it exists.
+#[tokio::test]
+async fn round3_ungranted_exec_does_not_reveal_what_exists() {
+    let t = Fixture::new("r3-b5-exec", allow_all, |r| {
+        json!({ "luci-app-one": { "read": { "cgi-io": ["exec"], "file": {
+            format!("{r}/own/tool"): ["exec"], format!("{r}/own/gone"): ["exec"],
+            "/usr/bin/luci-rs-no-such-program": ["exec"] } } } })
+    })
+    .await;
+    t.program("own/tool", "#!/bin/sh\n");
+    t.program("closed/there", "#!/bin/sh\n");
+    t.file("closed/plain", "x");
+    for cmd in [
+        t.p("closed/there"),
+        t.p("closed/absent"),
+        t.p("closed/plain"),
+        t.p("closed"),
+        t.p("closed/there/x"),
+        "true".into(),
+        "luci-rs-no-such-program-2".into(),
+    ] {
+        let r = t.exec("luci-app-one", &cmd).await;
+        assert_eq!(r.status, 403, "rpc {cmd}: {r:?}");
+        let r = t.cgi("luci-app-one", &cmd, &[]).await;
+        assert_eq!(r.status, 403, "cgi {cmd}: {r:?}");
+    }
+    assert!(t.sent("exec").is_empty());
+    // A granted program that is not installed: ubus status 4, as rpcd says.
+    for cmd in [t.p("own/gone"), "luci-rs-no-such-program".into()] {
+        let r = t.exec("luci-app-one", &cmd).await;
+        assert_eq!(r.status, 200, "{cmd}: {r:?}");
+        assert_eq!(r.result, Some(json!({"ubus_status": 4})), "{cmd}");
+        let r = t.cgi("luci-app-one", &cmd, &[]).await;
+        assert_eq!(r.status, 404, "{cmd}: {r:?}");
+    }
+    // Without a command there is nothing to judge it by.
+    let r = t
+        .rpc("luci-app-one", "exec", json!({"command": 1}), None)
+        .await;
+    assert_eq!(r.status, 403, "{r:?}");
+}
+
+/// R3-B5: the target of a granted link stands for that link; another applet
+/// of the same multi-call binary does not.
+#[tokio::test]
+async fn round3_a_sibling_applet_does_not_run_the_granted_one() {
+    let t = Fixture::new("r3-b5-alias", allow_all, |r| {
+        json!({
+            "luci-app-sys": { "read": { "cgi-io": ["exec"], "file": {
+                format!("{r}/sbin/reboot"): ["exec"] } } },
+            "luci-app-two": { "read": { "cgi-io": ["exec"], "file": {
+                format!("{r}/sbin/reboot"): ["exec"], format!("{r}/bin/ping"): ["exec"] } } } })
+    })
+    .await;
+    t.program("bin/busybox", "#!/bin/sh\necho ran as ${0##*/}\n");
+    t.link("../bin/busybox", "sbin/reboot");
+    t.link("busybox", "bin/ping");
+    t.link("busybox", "bin/sync");
+    t.program("bin/other", "#!/bin/sh\n");
+    for rel in ["bin/sync", "bin/other", "bin/absent"] {
+        let r = t.cgi("luci-app-sys", &t.p(rel), &[]).await;
+        assert_eq!(r.status, 403, "{rel}: {r:?}");
+        let r = t.exec("luci-app-sys", &t.p(rel)).await;
+        assert_eq!(r.status, 403, "{rel}: {r:?}");
+    }
+    let r = t.cgi("luci-app-sys", &t.p("bin/busybox"), &[]).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(r.result.unwrap()["stdout"], json!("ran as reboot\n"));
+    // Two granted applets of one file: which one was meant is unknown.
+    let r = t.cgi("luci-app-two", &t.p("bin/busybox"), &[]).await;
+    assert_eq!(r.status, 403, "{r:?}");
+}

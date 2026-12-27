@@ -88,49 +88,73 @@ const UBUS_STATUS_NOT_FOUND: i32 = 4;
 /// path: the `PATH` procd gives its services.
 const RPCD_EXEC_PATH: &[&str] = &["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
 
-/// What `rpcd` would run for the `command` of `file.exec`
-/// (`rpc_file_exec_lookup`): the string itself when it is the absolute path
-/// of an executable regular file, else the first such file of that name in
-/// the search path. `None` is rpcd's "not found".
-/// The granted spelling of a command whose executable is not granted itself.
+/// Programs that stock views run under a name their ACL does not grant,
+/// with the granted name of the same program. Status > Firewall runs
+/// `iptables-legacy-save`; where only the legacy tools are installed,
+/// `iptables-save` is that very file.
+const PROGRAM_SYNONYMS: &[(&str, &str)] = &[
+    ("/usr/sbin/iptables-legacy-save", "/usr/sbin/iptables-save"),
+    (
+        "/usr/sbin/ip6tables-legacy-save",
+        "/usr/sbin/ip6tables-save",
+    ),
+];
+
+/// The names `app_id` may run with `args` and that could stand for
+/// `command`: executables its own ACL groups name literally. Reads no file.
+fn alias_candidates(
+    fw: &CapabilityFirewall,
+    app_id: &str,
+    command: &str,
+    args: &[&str],
+) -> Vec<String> {
+    fw.exec_grant_executables(app_id)
+        .into_iter()
+        .filter(|name| {
+            name != command
+                && matches!(
+                    fw.evaluate(app_id, &exec_check(name, args)),
+                    Decision::Allow
+                )
+        })
+        .collect()
+}
+
+/// The granted spelling of `command`, an executable that is not granted
+/// itself.
 ///
 /// rpcd's `file.stat` reports the target of a symlink as `path`
 /// (`/sbin/logread` -> `/usr/libexec/logread-ubox`), and views run the
 /// program under that name, while the ACL of their package grants the link.
 /// Stock LuCI gets away with it only where some other package holds a
-/// catch-all grant. When `exe` is the same file as an executable that an ACL
-/// names, and the firewall allows `app_id` that executable with the same
-/// arguments, the granted name is returned. The caller must run the granted
-/// name, not `exe`: only command lines the ACL grants are ever executed, and a
-/// multi-call binary still sees the applet name that was granted.
-#[cfg(test)]
+/// catch-all grant. The caller must run the returned name, not `command`:
+/// only command lines the ACL grants are ever executed, and a multi-call
+/// binary still sees the applet name that was granted.
+///
+/// `command` must be the file a granted link leads to. Another link to the
+/// same file is another program (`/bin/sync` and `/sbin/reboot` are both
+/// BusyBox). For the same reason two different applets leave the question
+/// open, and nothing is returned. Only the links of `candidates` are looked
+/// up, never `command`, so the answer says nothing about other files.
 fn granted_spelling(
-    fw: &CapabilityFirewall,
-    app_id: &str,
-    exe: &str,
-    args: &[&str],
+    command: &str,
+    candidates: Vec<String>,
+    synonyms: &[(&str, &str)],
 ) -> Option<String> {
-    same_file_names(exe, fw.exec_grant_executables())
+    if let Some((_, granted)) = synonyms.iter().find(|(name, _)| *name == command) {
+        let same = std::fs::canonicalize(command)
+            .and_then(|a| std::fs::canonicalize(granted).map(|b| a == b))
+            .unwrap_or(false);
+        return (same && candidates.iter().any(|c| c == granted)).then(|| (*granted).to_owned());
+    }
+    let mut names = candidates
         .into_iter()
-        .find(|granted| {
-            matches!(
-                fw.evaluate(app_id, &exec_check(granted, args)),
-                Decision::Allow
-            )
-        })
-}
-
-/// The names in `candidates` that are another path to the file `exe` is.
-fn same_file_names(exe: &str, candidates: Vec<String>) -> Vec<String> {
-    let Ok(real) = std::fs::canonicalize(exe) else {
-        return Vec::new();
-    };
-    candidates
-        .into_iter()
-        .filter(|granted| {
-            granted != exe && std::fs::canonicalize(granted).ok().as_deref() == Some(real.as_path())
-        })
-        .collect()
+        .filter(|name| std::fs::canonicalize(name).is_ok_and(|real| real == Path::new(command)));
+    let first = names.next()?;
+    let applet = Path::new(&first).file_name();
+    names
+        .all(|name| Path::new(&name).file_name() == applet)
+        .then_some(first)
 }
 
 /// The firewall check for running `exe` with `args`, as rpcd spells it.
@@ -146,6 +170,10 @@ fn exec_check(exe: &str, args: &[&str]) -> RpcCheck {
     }
 }
 
+/// What `rpcd` would run for the `command` of `file.exec`
+/// (`rpc_file_exec_lookup`): the string itself when it is the absolute path
+/// of an executable regular file, else the first such file of that name in
+/// the search path. `None` is rpcd's "not found".
 fn resolve_executable(command: &str, search: &[&str]) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -250,6 +278,46 @@ fn rpcd_exec_question(full_cmd: &str) -> (&'static str, &str, &'static str) {
     } else {
         ("file", full_cmd, "exec")
     }
+}
+
+/// Who starts the program once [`BrokerEngine::authorize_exec`] let it pass,
+/// and in whose terms a program that is not there is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecVia {
+    /// The broker itself, for `cgi-exec` (HTTP 400 / 404).
+    CgiIo,
+    /// rpcd, for `file.exec` (ubus status 4).
+    Rpcd,
+}
+
+impl ExecVia {
+    fn not_found(self) -> BrokerResponse {
+        match self {
+            Self::CgiIo => BrokerResponse::err(404, "command not found"),
+            Self::Rpcd => ubus_status_response(UBUS_STATUS_NOT_FOUND),
+        }
+    }
+
+    /// `command` is no program name at all. rpcd finds no file of that name.
+    fn malformed(self) -> BrokerResponse {
+        match self {
+            Self::CgiIo => BrokerResponse::err(
+                400,
+                "command must be a program name or a clean absolute path",
+            ),
+            Self::Rpcd => ubus_status_response(UBUS_STATUS_NOT_FOUND),
+        }
+    }
+}
+
+/// A command line that policy and rpcd let pass.
+struct AuthorizedExec {
+    /// The name to give to rpcd: a granted spelling, or the resolved path
+    /// when a directory link that is no OS alias is on the way.
+    program: String,
+    /// The same file with every directory link followed.
+    resolved: String,
+    audit: Option<Violation>,
 }
 
 /// RAII guard ensuring `RateLimiter::inflight` is always decremented even if
@@ -2058,53 +2126,38 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::ok(json!({"access": rpcd_ok}));
         }
 
-        // `rpcd` resolves the executable of `file.exec` before it looks at
-        // the ACL. Only apps holding at least one `file:exec` grant may probe
-        // executable presence (preventing root-FS existence oracles from
-        // zero-grant apps); the resolved path is forwarded to both ACL checks
-        // and `ubus.call` so checked and executed binaries never diverge.
+        let mut audit_violation: Option<Violation> = None;
+        let mut checks = extract_rpc_checks(object, method, &params);
+        // `file.exec` names a program, not a path. `authorize_exec` is the
+        // whole answer for it, and says which file rpcd is to run.
         if object == "file" && method == "exec" {
             if let Err(msg) = validate_file_exec_env(&params) {
                 return BrokerResponse::err(403, msg);
             }
-            let may_probe = self.firewall.read().await.may_probe_file_exec(app_id);
-            if may_probe {
-                if let Some(cmd) = params.get("command").and_then(Value::as_str) {
-                    let cmd_owned = cmd.to_owned();
-                    let resolved = tokio::task::spawn_blocking(move || {
-                        resolve_executable(&cmd_owned, RPCD_EXEC_PATH)
-                    })
+            if let Some(cmd) = params.get("command").and_then(Value::as_str) {
+                // rpcd skips arguments that are no strings.
+                let argv: Vec<String> = params
+                    .get("params")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                match self
+                    .authorize_exec(&sess.rpcd_sid, app_id, cmd, &argv, ExecVia::Rpcd)
                     .await
-                    .ok()
-                    .flatten();
-                    let Some(resolved) = resolved else {
-                        return ubus_status_response(UBUS_STATUS_NOT_FOUND);
-                    };
-                    // A program named by the target of a granted symlink runs
-                    // under the granted name (see `granted_spelling`); rpcd
-                    // gets the command in that spelling too.
-                    let argv: Vec<String> = params
-                        .get("params")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let alias = self.granted_alias(app_id, &resolved, &argv).await;
-                    if let Some(granted) = alias {
-                        params.insert("command".into(), Value::String(granted));
-                    } else if resolved != cmd {
-                        params.insert("command".into(), Value::String(resolved));
+                {
+                    Ok(exec) => {
+                        audit_violation = exec.audit;
+                        params.insert("command".into(), Value::String(exec.program));
                     }
+                    Err(resp) => return *resp,
                 }
+                checks.clear();
             }
         }
 
-        // 1. Evaluate Per-App Capability Firewall on all extracted checks.
-        let mut checks = extract_rpc_checks(object, method, &params);
         // rpcd opens the path it is given and follows every link on the way.
         // For a write or a removal the place the request really reaches is
         // judged as well: by the policy and rpcd's ACL when a link other than
@@ -2146,47 +2199,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 }
             }
         }
-        let mut audit_violation: Option<Violation> = None;
-        {
-            let fw = self.firewall.read().await;
-            for check in &checks {
-                match fw.evaluate(app_id, check) {
-                    Decision::Allow => {}
-                    Decision::AllowWithAudit(v) => {
-                        warn!(
-                            app = %v.app_id,
-                            reason = %v.reason,
-                            snippet = %v.suggested_acl_snippet,
-                            "learning-mode ACL audit violation"
-                        );
-                        if audit_violation.is_none() {
-                            audit_violation = Some(v);
-                        }
-                    }
-                    Decision::Deny(v) => {
-                        warn!(
-                            app = %v.app_id,
-                            check = ?v.check,
-                            reason = %v.reason,
-                            "blocked by Capability Firewall"
-                        );
-                        return BrokerResponse::denied_policy(v);
-                    }
-                }
+
+        // 1. Evaluate Per-App Capability Firewall on all extracted checks.
+        for check in &checks {
+            match self.ask_policy(app_id, check).await {
+                Ok(found) => audit_violation = audit_violation.or(found),
+                Err(resp) => return *resp,
             }
         }
 
         // 2. Independently verify every check against the operator's `rpcd` session ACL.
         for check in &checks {
             let (scope, obj, func) = rpcd_access_triple(check);
-            match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, &obj, &func).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return BrokerResponse::err(403, format!("rpcd denied {scope}:{obj}.{func}"));
-                }
-                Err(_) => {
-                    return BrokerResponse::err(503, "rpcd authorization check failed");
-                }
+            if let Err(resp) = self.ask_rpcd(&sess.rpcd_sid, scope, &obj, &func).await {
+                return *resp;
             }
         }
 
@@ -2502,65 +2528,140 @@ impl<T: UbusTransport> BrokerEngine<T> {
         BrokerResponse::ok(json!({ "reverted": configs }))
     }
 
-    /// The granted name of `command` when the firewall does not allow it as
-    /// asked but allows the same file under a name that an ACL grants
-    /// (see [`granted_spelling`]). The symlink lookups run off the runtime.
-    async fn granted_alias(&self, app_id: &str, command: &str, args: &[String]) -> Option<String> {
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    /// Asks the policy about one check. Returns the violation to report in
+    /// learning mode.
+    async fn ask_policy(
+        &self,
+        app_id: &str,
+        check: &RpcCheck,
+    ) -> Result<Option<Violation>, Box<BrokerResponse>> {
+        match self.firewall.read().await.evaluate(app_id, check) {
+            Decision::Allow => Ok(None),
+            Decision::AllowWithAudit(v) => {
+                warn!(
+                    app = %v.app_id,
+                    reason = %v.reason,
+                    snippet = %v.suggested_acl_snippet,
+                    "learning-mode ACL audit violation"
+                );
+                Ok(Some(v))
+            }
+            Decision::Deny(v) => {
+                warn!(
+                    app = %v.app_id,
+                    check = ?v.check,
+                    reason = %v.reason,
+                    "blocked by Capability Firewall"
+                );
+                Err(Box::new(BrokerResponse::denied_policy(v)))
+            }
+        }
+    }
+
+    /// Asks rpcd whether the operator's session holds a grant.
+    async fn ask_rpcd(
+        &self,
+        rpcd_sid: &str,
+        scope: &str,
+        object: &str,
+        function: &str,
+    ) -> Result<(), Box<BrokerResponse>> {
+        match rpcd_access(&self.ubus, rpcd_sid, scope, object, function).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Box::new(BrokerResponse::err(
+                403,
+                format!("rpcd denied {scope}:{object}.{function}"),
+            ))),
+            Err(_) => Err(Box::new(BrokerResponse::err(
+                503,
+                "rpcd authorization check failed",
+            ))),
+        }
+    }
+
+    /// Asks the policy and rpcd about `check`, which is for the place `real`
+    /// that the links in the path of a request lead to. The caller was let
+    /// pass for the path as written, so a refusal says where that leads.
+    async fn authorize_real(
+        &self,
+        rpcd_sid: &str,
+        app_id: &str,
+        real: &str,
+        check: &RpcCheck,
+    ) -> Result<Option<Violation>, Box<BrokerResponse>> {
+        let audit = self.ask_policy(app_id, check).await.map_err(|resp| {
+            Box::new(match resp.audit_violation {
+                Some(mut v) => {
+                    v.reason = format!("{}: the path leads to {real}", v.reason);
+                    BrokerResponse::denied_policy(v)
+                }
+                None => *resp,
+            })
+        })?;
+        let (scope, object, function) = rpcd_access_triple(check);
+        self.ask_rpcd(rpcd_sid, scope, &object, &function).await?;
+        Ok(audit)
+    }
+
+    /// The granted name of `command` when the policy does not allow it as
+    /// asked (see [`granted_spelling`]). The symlink lookups run off the
+    /// runtime.
+    async fn granted_alias(&self, app_id: &str, command: &str, args: &[&str]) -> Option<String> {
         let candidates = {
             let fw = self.firewall.read().await;
-            let as_asked = exec_check(command, &argv);
-            if matches!(fw.evaluate(app_id, &as_asked), Decision::Allow) {
+            if matches!(
+                fw.evaluate(app_id, &exec_check(command, args)),
+                Decision::Allow
+            ) {
                 return None;
             }
-            fw.exec_grant_executables()
+            alias_candidates(&fw, app_id, command, args)
         };
-        let exe = command.to_owned();
-        let same = tokio::task::spawn_blocking(move || same_file_names(&exe, candidates))
-            .await
-            .ok()?;
-        if same.is_empty() {
+        if candidates.is_empty() {
             return None;
         }
-        let fw = self.firewall.read().await;
-        same.into_iter().find(|granted| {
-            matches!(
-                fw.evaluate(app_id, &exec_check(granted, &argv)),
-                Decision::Allow
-            )
+        let command = command.to_owned();
+        tokio::task::spawn_blocking(move || {
+            granted_spelling(&command, candidates, PROGRAM_SYNONYMS)
         })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// The program that runs for a command given without a path: the first
     /// executable file of that name in the search path, as cgi-io and rpcd
     /// find it.
     ///
-    /// A caller who may not run the name gets one refusal, whether a program
-    /// of that name exists or not. "Not found" is told only to a caller whom
-    /// the policy and rpcd would let run it from the search path.
+    /// The policy is asked before any file is looked at. A caller who may not
+    /// run the name gets one refusal, whether a program of that name exists
+    /// or not. "Not found" is told only to a caller whom the policy and rpcd
+    /// would let run it from the search path.
     async fn lookup_program(
         &self,
         rpcd_sid: &str,
         app_id: &str,
         name: &str,
-        args: &[String],
+        args: &[&str],
+        via: ExecVia,
     ) -> Result<String, Box<BrokerResponse>> {
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        let denied =
-            |decision: Decision| !matches!(decision, Decision::Allow | Decision::AllowWithAudit(_));
-        // What an app that may not run the name is told: the refusal of the
-        // name as written.
-        let refusal = |fw: &CapabilityFirewall| {
-            Box::new(match fw.evaluate(app_id, &exec_check(name, &argv)) {
-                Decision::Deny(v) => BrokerResponse::denied_policy(v),
-                _ => BrokerResponse::err(403, "command not permitted"),
-            })
-        };
-        {
+        let allowed: Vec<String> = {
             let fw = self.firewall.read().await;
-            if let Decision::Deny(v) = fw.evaluate(app_id, &RpcCheck::CgiIo { op: "exec".into() }) {
-                return Err(Box::new(BrokerResponse::denied_policy(v)));
+            RPCD_EXEC_PATH
+                .iter()
+                .map(|dir| format!("{dir}/{name}"))
+                .filter(|exe| fw.evaluate(app_id, &exec_check(exe, args)).is_allowed())
+                .collect()
+        };
+        // The refusal of the name as written.
+        let refusal = || async {
+            match self.ask_policy(app_id, &exec_check(name, args)).await {
+                Err(resp) => resp,
+                Ok(_) => Box::new(BrokerResponse::err(403, "command not permitted")),
             }
+        };
+        if allowed.is_empty() {
+            return Err(refusal().await);
         }
         let owned = name.to_owned();
         let found = tokio::task::spawn_blocking(move || resolve_executable(&owned, RPCD_EXEC_PATH))
@@ -2568,49 +2669,122 @@ impl<T: UbusTransport> BrokerEngine<T> {
             .ok()
             .flatten();
         if let Some(exe) = found {
-            let allowed = {
-                let fw = self.firewall.read().await;
-                !denied(fw.evaluate(app_id, &exec_check(&exe, &argv)))
+            return if allowed.contains(&exe) {
+                Ok(exe)
+            } else {
+                Err(refusal().await)
             };
-            if allowed || self.granted_alias(app_id, &exe, args).await.is_some() {
-                return Ok(exe);
-            }
-            let fw = self.firewall.read().await;
-            return Err(refusal(&fw));
         }
-        let candidates: Vec<String> = {
-            let fw = self.firewall.read().await;
-            let allowed: Vec<String> = RPCD_EXEC_PATH
-                .iter()
-                .map(|dir| format!("{dir}/{name}"))
-                .filter(|exe| !denied(fw.evaluate(app_id, &exec_check(exe, &argv))))
-                .collect();
-            if allowed.is_empty() {
-                return Err(refusal(&fw));
+        let mut denied = None;
+        for exe in allowed {
+            let (scope, line, function) = rpcd_access_triple(&exec_check(&exe, args));
+            match self.ask_rpcd(rpcd_sid, scope, &line, &function).await {
+                Ok(()) => return Err(Box::new(via.not_found())),
+                Err(resp) if resp.status == 403 => denied = Some(resp),
+                Err(resp) => return Err(resp),
             }
-            allowed
+        }
+        Err(match denied {
+            Some(resp) => resp,
+            None => refusal().await,
+        })
+    }
+
+    /// The one gate for running a program, for `cgi-exec` and for
+    /// `file.exec`: which file runs, and may this app and this session run it
+    /// with these arguments?
+    ///
+    /// Nothing about the file system is told before both have agreed to the
+    /// command line. Then a directory link on the way that is no OS alias has
+    /// the command line judged once more with the directory it leads to.
+    async fn authorize_exec(
+        &self,
+        rpcd_sid: &str,
+        app_id: &str,
+        command: &str,
+        args: &[String],
+        via: ExecVia,
+    ) -> Result<AuthorizedExec, Box<BrokerResponse>> {
+        // The form of the request alone decides this; it is no answer about
+        // the file system.
+        let bare = !command.contains('/');
+        if command.is_empty()
+            || command.len() >= 4096
+            || command == "."
+            || command == ".."
+            || command.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || (!bare && canonical_clean_path(command).as_deref() != Some(command))
+        {
+            return Err(Box::new(via.malformed()));
+        }
+        if args.iter().any(|a| a.contains('\0')) {
+            return Err(Box::new(BrokerResponse::err(400, "argument contains NUL")));
+        }
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut audit = None;
+        if via == ExecVia::CgiIo {
+            let transport = RpcCheck::CgiIo { op: "exec".into() };
+            audit = self.ask_policy(app_id, &transport).await?;
+        }
+
+        // cgi-io and rpcd look a command given without a path up in the search
+        // path of the service; stock views rely on it (Network > Diagnostics
+        // runs `ping`, `traceroute` and `nslookup` by name). A path may be the
+        // target of a granted link, as `file.stat` reported it to the page.
+        let mut program = if bare {
+            self.lookup_program(rpcd_sid, app_id, command, &argv, via)
+                .await?
+        } else {
+            self.granted_alias(app_id, command, &argv)
+                .await
+                .unwrap_or_else(|| command.to_owned())
         };
-        for exe in candidates {
-            let mut line = exe;
-            for arg in args {
-                line.push(' ');
-                line.push_str(arg);
+        let check = exec_check(&program, &argv);
+        let found = self.ask_policy(app_id, &check).await?;
+        audit = audit.or(found);
+        let (scope, line, function) = rpcd_access_triple(&check);
+        // rpcd authorises the configuration backup by the `cgi-io: backup`
+        // grant (see `BACKUP_COMMAND_LINE`); no ACL names its command line.
+        let (scope, object, function) = match via {
+            ExecVia::CgiIo => rpcd_exec_question(&line),
+            ExecVia::Rpcd => (scope, line.as_str(), function.as_str()),
+        };
+        self.ask_rpcd(rpcd_sid, scope, object, function).await?;
+
+        // From here on the caller may know what is there. The links of the
+        // directory are followed (HIGH-01), the last component is not: it is
+        // the applet name of a multi-call binary, and ACLs name the link.
+        let wanted = program.clone();
+        let looked_up = tokio::task::spawn_blocking(move || {
+            resolve_executable(&wanted, &[]).map(|exe| resolve_parent_realpath(&exe))
+        })
+        .await;
+        let (resolved, untrusted_link) = match looked_up {
+            Ok(Some(Ok(pair))) => pair,
+            Ok(None) => return Err(Box::new(via.not_found())),
+            Ok(Some(Err(SafeFsError::Io(e)))) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Box::new(via.not_found()))
             }
-            match rpcd_access(&self.ubus, rpcd_sid, "file", &line, "exec").await {
-                Ok(true) => return Err(Box::new(BrokerResponse::err(404, "command not found"))),
-                Ok(false) => {}
-                Err(_) => {
-                    return Err(Box::new(BrokerResponse::err(
-                        503,
-                        "rpcd authorization check failed",
-                    )))
-                }
+            Ok(Some(Err(e))) => return Err(Box::new(BrokerResponse::err(400, e.to_string()))),
+            Err(e) => {
+                return Err(Box::new(BrokerResponse::err(
+                    500,
+                    format!("path check failed: {e}"),
+                )))
             }
+        };
+        if untrusted_link {
+            let found = self
+                .authorize_real(rpcd_sid, app_id, &resolved, &exec_check(&resolved, &argv))
+                .await?;
+            audit = audit.or(found);
+            program.clone_from(&resolved);
         }
-        Err(Box::new(BrokerResponse::err(
-            403,
-            "rpcd denied command execution",
-        )))
+        Ok(AuthorizedExec {
+            program,
+            resolved,
+            audit,
+        })
     }
 
     async fn handle_cgi_exec(
@@ -2626,137 +2800,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        const BAD_COMMAND: &str = "command must be a program name or a clean absolute path";
-        if command.is_empty()
-            || command.len() >= 4096
-            || command == "."
-            || command == ".."
-            || command.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        {
-            return BrokerResponse::err(400, BAD_COMMAND);
-        }
-        // cgi-io looks a command given without a path up in the search path
-        // of the service (`lookup_executable`), as rpcd does for `file.exec`;
-        // stock views rely on it (Network > Diagnostics runs `ping`,
-        // `traceroute` and `nslookup` by name).
-        let looked_up;
-        let command = if !command.contains('/') {
-            match self
-                .lookup_program(&sess.rpcd_sid, app_id, command, args)
-                .await
-            {
-                Ok(path) => {
-                    looked_up = path;
-                    looked_up.as_str()
-                }
-                Err(resp) => return *resp,
-            }
-        } else if command.starts_with('/')
-            && canonical_clean_path(command).as_deref() == Some(command)
-        {
-            command
-        } else {
-            return BrokerResponse::err(400, BAD_COMMAND);
-        };
-        // A program named by the target of a granted symlink runs under the
-        // granted name (see `granted_spelling`).
-        let alias = self.granted_alias(app_id, command, args).await;
-        let command = alias.as_deref().unwrap_or(command);
-        let mut full_cmd = command.to_owned();
-        for a in args {
-            if a.bytes().any(|b| b == 0) {
-                return BrokerResponse::err(400, "argument contains NUL");
-            }
-            full_cmd.push(' ');
-            full_cmd.push_str(a);
-        }
-
-        // The name as the caller wrote it is authorised first. Only a caller
-        // who may run it learns from the answer whether the program exists.
-        let checks = [
-            RpcCheck::CgiIo { op: "exec".into() },
-            RpcCheck::File {
-                path: full_cmd.clone(),
-                perm: FilePerm::Exec,
-            },
-        ];
-        let mut audit = None;
-        {
-            let fw = self.firewall.read().await;
-            for check in &checks {
-                match fw.evaluate(app_id, check) {
-                    Decision::Allow => {}
-                    Decision::AllowWithAudit(v) => {
-                        if audit.is_none() {
-                            audit = Some(v);
-                        }
-                    }
-                    Decision::Deny(v) => return BrokerResponse::denied_policy(v),
-                }
-            }
-        }
-        // rpcd authorises the configuration backup by the `cgi-io: backup`
-        // grant (see `BACKUP_COMMAND_LINE`); no ACL names its command line.
-        let (scope, object, function) = rpcd_exec_question(&full_cmd);
-        match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, object, function).await {
-            Ok(true) => {}
-            Ok(false) => return BrokerResponse::err(403, "rpcd denied command execution"),
-            Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
-        }
-
-        // Resolve intermediate parent-directory symlinks (HIGH-01) so a symlink
-        // directory beneath an allowed prefix cannot traverse to another binary.
-        let cmd_for_resolve = command.to_owned();
-        let parent_res =
-            tokio::task::spawn_blocking(move || resolve_parent_realpath(&cmd_for_resolve)).await;
-        let (resolved_cmd, has_untrusted_symlink) = match parent_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
-                return BrokerResponse::err(404, "command not found");
-            }
-            Ok(Err(e)) => return BrokerResponse::err(400, e.to_string()),
-            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
-        };
-        let mut resolved_full_cmd = resolved_cmd.clone();
-        for a in args {
-            resolved_full_cmd.push(' ');
-            resolved_full_cmd.push_str(a);
-        }
-        if has_untrusted_symlink {
-            let resolved_check = RpcCheck::File {
-                path: resolved_full_cmd.clone(),
-                perm: FilePerm::Exec,
-            };
-            match self.firewall.read().await.evaluate(app_id, &resolved_check) {
-                Decision::Allow => {}
-                Decision::AllowWithAudit(v) => {
-                    if audit.is_none() {
-                        audit = Some(v);
-                    }
-                }
-                Decision::Deny(v) => return BrokerResponse::denied_policy(v),
-            }
-            match rpcd_access(
-                &self.ubus,
-                &sess.rpcd_sid,
-                "file",
-                &resolved_full_cmd,
-                "exec",
-            )
+        let exec = match self
+            .authorize_exec(&sess.rpcd_sid, app_id, command, args, ExecVia::CgiIo)
             .await
-            {
-                Ok(true) => {}
-                Ok(false) => return BrokerResponse::err(403, "rpcd denied resolved command"),
-                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
-            }
-        }
+        {
+            Ok(exec) => exec,
+            Err(resp) => return *resp,
+        };
 
         let timeout =
             Duration::from_secs(timeout_secs.unwrap_or(30).clamp(1, MAX_EXEC_TIMEOUT_SECS));
         let Ok(_slot) = self.command_slots.try_acquire() else {
             return BrokerResponse::err(503, TOO_MANY_COMMANDS);
         };
-        match run_bounded_command(&resolved_cmd, args, timeout, DEFAULT_MAX_EXEC_OUTPUT).await {
+        match run_bounded_command(&exec.resolved, args, timeout, DEFAULT_MAX_EXEC_OUTPUT).await {
             Ok(out) => {
                 let is_utf8 = std::str::from_utf8(&out.stdout).is_ok();
                 let mut res = json!({
@@ -2773,7 +2830,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 if !is_utf8 {
                     res["stdout_b64"] = Value::String(BASE64.encode(&out.stdout));
                 }
-                match audit {
+                match exec.audit {
                     Some(v) => BrokerResponse::ok_with_audit(res, v),
                     None => BrokerResponse::ok(res),
                 }
@@ -3924,19 +3981,26 @@ mod tests {
     fn a_symlink_target_runs_under_the_granted_name() {
         use luci_rs_policy::{AclSet, MenuIndex, PolicyMode};
 
-        let dir = std::env::temp_dir().join(format!("luci-rs-exec-alias-{}", std::process::id()));
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .expect("temp dir")
+            .join(format!("luci-rs-exec-alias-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         let target = dir.join("logread-ubox");
         let link = dir.join("logread");
+        let sibling = dir.join("sibling");
         let other = dir.join("other");
+        let missing = dir.join("missing");
         std::fs::write(&target, "#!/bin/sh\n").expect("target");
         std::fs::write(&other, "#!/bin/sh\n").expect("other");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        let (target_s, link_s, other_s) = (
+        std::os::unix::fs::symlink(&target, &sibling).expect("symlink");
+        let (target_s, link_s, sibling_s, other_s, missing_s) = (
             target.to_str().expect("utf8"),
             link.to_str().expect("utf8"),
+            sibling.to_str().expect("utf8"),
             other.to_str().expect("utf8"),
+            missing.to_str().expect("utf8"),
         );
 
         let mut acls = AclSet::default();
@@ -3963,35 +4027,33 @@ mod tests {
         }
         let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
 
+        let spelling = |app: &str, exe: &str, args: &[&str]| {
+            granted_spelling(exe, alias_candidates(&fw, app, exe, args), &[])
+        };
+        let unbound = ["-e", "unbound:"];
+
         // The target of the granted link, with the granted arguments.
         assert_eq!(
-            granted_spelling(&fw, "luci-app-unbound", target_s, &["-e", "unbound:"]),
+            spelling("luci-app-unbound", target_s, &unbound),
             Some(link_s.to_owned())
         );
         // Other arguments are not granted under either name.
-        assert_eq!(
-            granted_spelling(&fw, "luci-app-unbound", target_s, &["-f"]),
-            None
-        );
-        // Another file, another app, a missing file.
-        assert_eq!(
-            granted_spelling(&fw, "luci-app-unbound", other_s, &["-e", "unbound:"]),
-            None
-        );
-        assert_eq!(
-            granted_spelling(&fw, "luci-app-other", target_s, &["-e", "unbound:"]),
-            None
-        );
-        let missing = dir.join("missing");
-        assert_eq!(
-            granted_spelling(
-                &fw,
-                "luci-app-unbound",
-                missing.to_str().expect("utf8"),
-                &["-e", "unbound:"]
-            ),
-            None
-        );
+        assert_eq!(spelling("luci-app-unbound", target_s, &["-f"]), None);
+        assert_eq!(spelling("luci-app-other", target_s, &unbound), None);
+        // Another link to the same file is another program.
+        for exe in [sibling_s, other_s, missing_s] {
+            assert_eq!(spelling("luci-app-unbound", exe, &unbound), None, "{exe}");
+        }
+
+        // A fixed second name of a granted program, only while both are one
+        // file.
+        let second_name = |name: &str| {
+            let candidates = alias_candidates(&fw, "luci-app-unbound", name, &unbound);
+            granted_spelling(name, candidates, &[(name, link_s)])
+        };
+        assert_eq!(second_name(sibling_s), Some(link_s.to_owned()));
+        assert_eq!(second_name(other_s), None);
+        assert_eq!(second_name(missing_s), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
