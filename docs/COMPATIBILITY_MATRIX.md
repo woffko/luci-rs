@@ -18,9 +18,9 @@ OpenWrt 25.12 LuCI apps primarily depend on the following core `luci-base` modul
 
 | `luci-base` Module | Handling in `luci-rs` Sandbox |
 |---|---|
-| `ui` | Loaded from `/sandbox/mod/ui.js` (zero-eval); `ui.uploadFile` XHR routed via `postMessage` |
+| `ui` | Loaded from `/sandbox/mod/ui.js` (zero-eval); `ui.uploadFile` XHR handed to the shell over the `MessagePort` of the page |
 | `poll` | Built into `luci.js`, exposed via overridden `L.require` |
-| `rpc` | Loaded from `/sandbox/mod/rpc.js`; underlying `/ubus` XHR (single + batch) bridged via `postMessage` without real `sid` |
+| `rpc` | Loaded from `/sandbox/mod/rpc.js`; underlying `/ubus` XHR (single + batch) bridged over the `MessagePort` of the page, without the real `sid` |
 | `view` | Built into `luci.js`, exposed via overridden `L.require` |
 | `form` | Loaded from `/sandbox/mod/form.js` (zero-eval), styled by `luci-rs-compat.css` |
 | `uci` | Loaded from `/sandbox/mod/uci.js` over bridged `rpc` + Shell Pending Changes sync |
