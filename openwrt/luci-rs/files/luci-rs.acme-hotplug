@@ -15,10 +15,22 @@ case "$domain" in
 	*[!A-Za-z0-9.-]*|*..*|-*|*-) exit 0 ;;
 esac
 
+# Root replaces these two files, so only a file directly inside /etc/luci-rs
+# is accepted: a value such as /etc/luci-rs/../shadow must not get here.
+is_managed_tls_path() {
+	case "$1" in
+		*[!A-Za-z0-9._/-]*) return 1 ;;
+	esac
+	case "${1#/etc/luci-rs/}" in
+		"$1"|""|.|..|*/*) return 1 ;;
+	esac
+	return 0
+}
+
 tls_cert="$(uci -q get luci-rs.main.tls_cert 2>/dev/null || echo /etc/luci-rs/cert.pem)"
 tls_key="$(uci -q get luci-rs.main.tls_key 2>/dev/null || echo /etc/luci-rs/key.pem)"
-case "$tls_cert" in /etc/luci-rs/*) ;; *) exit 0 ;; esac
-case "$tls_key" in /etc/luci-rs/*) ;; *) exit 0 ;; esac
+is_managed_tls_path "$tls_cert" || exit 0
+is_managed_tls_path "$tls_key" || exit 0
 
 state_dir="$(uci -q get acme.@acme[0].state_dir 2>/dev/null || echo /etc/acme)"
 src_cert=""
@@ -41,20 +53,23 @@ grep -q -- "-----BEGIN CERTIFICATE-----" "$src_cert" 2>/dev/null || exit 0
 grep -q -- "PRIVATE KEY-----" "$src_key" 2>/dev/null || exit 0
 [ ! -L "$tls_cert" ] && [ ! -L "$tls_key" ] || exit 1
 
-mkdir -p "$(dirname "$tls_cert")" "$(dirname "$tls_key")"
+mkdir -p /etc/luci-rs
 rm -f "${tls_key}.new" "${tls_cert}.new"
+# Both copies are complete and on disk before either takes its final name, so
+# a power cut leaves the old pair or the new one, not an empty file.
 (
 	umask 077
 	cp "$src_key" "${tls_key}.new" &&
 		chown root:luci-rs "${tls_key}.new" &&
 		chmod 0640 "${tls_key}.new" &&
-		mv "${tls_key}.new" "$tls_key"
-) || { rm -f "${tls_key}.new"; exit 1; }
-
-cp "$src_cert" "${tls_cert}.new" &&
-	chown root:luci-rs "${tls_cert}.new" &&
-	chmod 0644 "${tls_cert}.new" &&
-	mv "${tls_cert}.new" "$tls_cert" || { rm -f "${tls_cert}.new"; exit 1; }
+		cp "$src_cert" "${tls_cert}.new" &&
+		chown root:luci-rs "${tls_cert}.new" &&
+		chmod 0644 "${tls_cert}.new" &&
+		[ -s "${tls_key}.new" ] && [ -s "${tls_cert}.new" ]
+) || { rm -f "${tls_key}.new" "${tls_cert}.new"; exit 1; }
+sync
+mv -f "${tls_key}.new" "$tls_key" && mv -f "${tls_cert}.new" "$tls_cert" ||
+	{ rm -f "${tls_key}.new" "${tls_cert}.new"; exit 1; }
 
 [ -x /etc/init.d/luci-rs ] && /etc/init.d/luci-rs sighup >/dev/null 2>&1 || true
 logger -t luci-rs "installed renewed ACME certificate for ${domain} and reloaded TLS"

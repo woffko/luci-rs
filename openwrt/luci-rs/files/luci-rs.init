@@ -22,19 +22,48 @@ is_valid_cert_name() {
 is_valid_ip_literal() {
 	case "$1" in
 		""|*[!0-9A-Fa-f:.]*) return 1 ;;
+		*:*:*) return 0 ;;
+		*:*) return 1 ;;
+		*[!0-9.]*|*.*.*.*.*) return 1 ;;
 		*.*.*.*) return 0 ;;
-		*:*) return 0 ;;
 		*) return 1 ;;
 	esac
 }
 
-append_allowed_host() {
+# A TLS path from UCI is used by root (ownership, jail mounts), so only a
+# plain absolute path is accepted: no "." or ".." component, no empty
+# component, and none of the characters that the shell or procd treat
+# specially (procd reads "SRC:DST" as a mount of SRC at DST).
+is_safe_tls_path() {
+	case "$1" in
+		/*) ;;
+		*) return 1 ;;
+	esac
+	case "$1" in
+		*[!A-Za-z0-9._/-]*|*//*|*/|*/./*|*/../*|*/.|*/..) return 1 ;;
+	esac
+	return 0
+}
+
+# True for a file directly inside /etc/luci-rs: the only place where this
+# script creates, replaces or re-owns TLS files.
+is_managed_tls_path() {
+	is_safe_tls_path "$1" || return 1
+	case "${1#/etc/luci-rs/}" in
+		"$1"|""|*/*) return 1 ;;
+	esac
+	return 0
+}
+
+collect_allowed_host() {
 	local clean="${1#[}"
 	clean="${clean%]}"
+	ALLOWED_HOST_CONFIGURED=1
 	if is_valid_cert_name "$clean"; then
-		procd_append_param command --allow-host "$clean"
+		ALLOWED_HOST_LIST="${ALLOWED_HOST_LIST}${clean}
+"
 	else
-		logger -t luci-rs -p daemon.warn "ignoring invalid allowed_host entry"
+		logger -t luci-rs -p daemon.warn "ignoring invalid allowed_host entry '$1'"
 	fi
 }
 
@@ -47,28 +76,10 @@ collect_cert_name() {
 	fi
 }
 
-# Creates the certificate and key once, so that the fingerprint the operator
-# accepted stays the same across restarts. The gateway cannot do this itself:
-# it runs unprivileged and its jail mounts /etc/luci-rs read-only.
-ensure_certificate() {
+# Writes a new self-signed certificate and key to the two given paths.
+# Needs the luci-rs config loaded (names for the certificate).
+generate_certificate() {
 	local cert="$1" key="$2" host addr name px5g=/usr/sbin/px5g openssl=/usr/bin/openssl gen=""
-	if [ -s "$cert" ] && [ -s "$key" ]; then
-		case "$key" in
-			/etc/luci-rs/*)
-				if [ ! -L "$key" ]; then
-					chown root:luci-rs "$key" 2>/dev/null || true
-					chmod 0640 "$key" 2>/dev/null || true
-				fi
-				;;
-		esac
-		return 0
-	fi
-	if [ -e "$cert" ] || [ -e "$key" ]; then
-		logger -t luci-rs -p daemon.err "only one of $cert / $key exists; refusing to overwrite existing TLS material"
-		return 1
-	fi
-
-	mkdir -p "$(dirname "$cert")" "$(dirname "$key")"
 	host="$(uci -q get system.@system[0].hostname)"
 	case "$host" in
 		""|-*|*..*|*[!A-Za-z0-9_.-]*) host="OpenWrt" ;;
@@ -116,18 +127,57 @@ ensure_certificate() {
 			return 1
 		fi
 		sync
-		mv "$key.new" "$key" && mv "$cert.new" "$cert"
+		mv "$key.new" "$key" && mv "$cert.new" "$cert" || return 1
+	fi
+	if [ ! -s "$cert" ] || [ ! -s "$key" ]; then
+		logger -t luci-rs -p daemon.err "creating the TLS certificate at $cert failed"
+		return 1
 	fi
 	# Root owns TLS key material; unprivileged luci-rs gets read-only group access.
 	chown root:luci-rs "$key" "$cert"
 	chmod 0640 "$key"
 	chmod 0644 "$cert"
+}
+
+# Creates the certificate and key once, so that the fingerprint the operator
+# accepted stays the same across restarts. The gateway cannot do this itself:
+# it runs unprivileged and its jail mounts /etc/luci-rs read-only.
+# Files are created and re-owned only directly inside /etc/luci-rs; a pair kept
+# elsewhere is the operator's and is used as it is.
+ensure_certificate() {
+	local cert="$1" key="$2"
+	if [ -s "$cert" ] && [ -s "$key" ]; then
+		if is_managed_tls_path "$key" && [ ! -L "$key" ]; then
+			chown root:luci-rs "$key" 2>/dev/null || true
+			chmod 0640 "$key" 2>/dev/null || true
+		fi
+		return 0
+	fi
+	if ! is_managed_tls_path "$cert" || ! is_managed_tls_path "$key"; then
+		logger -t luci-rs -p daemon.err "TLS certificate $cert or key $key is missing or empty; a certificate is created only directly in /etc/luci-rs"
+		return 1
+	fi
+	if [ -L "$cert" ] || [ -L "$key" ]; then
+		logger -t luci-rs -p daemon.err "refusing to replace a symlink at $cert / $key"
+		return 1
+	fi
+	# An empty file is what an interrupted write leaves behind; it holds
+	# nothing to keep.
+	[ -s "$cert" ] || rm -f "$cert"
+	[ -s "$key" ] || rm -f "$key"
+	if [ -e "$cert" ] || [ -e "$key" ]; then
+		logger -t luci-rs -p daemon.err "only one of $cert / $key exists; refusing to overwrite existing TLS material"
+		return 1
+	fi
+
+	mkdir -p /etc/luci-rs
+	generate_certificate "$cert" "$key" || return 1
 	logger -t luci-rs "created a self-signed TLS certificate at $cert"
 }
 
 start_service() {
 	local enabled coexist https_port http_port redirect_https tls_cert tls_key ttyd_upstream listen_addr
-	local cert_dir key_dir
+	local name
 	config_load luci-rs
 	config_get_bool enabled main enabled 1
 	[ "$enabled" -eq 1 ] || return 0
@@ -155,6 +205,21 @@ start_service() {
 		*:*) listen_addr="[$listen_addr]" ;;
 	esac
 
+	if ! is_safe_tls_path "$tls_cert" || ! is_safe_tls_path "$tls_key"; then
+		logger -t luci-rs -p daemon.err "refusing to start: tls_cert and tls_key must be plain absolute paths (letters, digits, '.', '_', '-' and '/', no '.' or '..' component)"
+		return 1
+	fi
+
+	# With no --allow-host the gateway accepts any Host header. A list in
+	# which every entry is invalid must not end up as that.
+	ALLOWED_HOST_LIST=""
+	ALLOWED_HOST_CONFIGURED=0
+	config_list_foreach main allowed_host collect_allowed_host
+	if [ "$ALLOWED_HOST_CONFIGURED" -eq 1 ] && [ -z "$ALLOWED_HOST_LIST" ]; then
+		logger -t luci-rs -p daemon.err "refusing to start: no valid allowed_host entry (host names and IP addresses only, no scheme, port or wildcard)"
+		return 1
+	fi
+
 	ensure_certificate "$tls_cert" "$tls_key" || return 1
 
 	procd_open_instance gateway
@@ -172,7 +237,10 @@ start_service() {
 		[ "$redirect_https" -eq 0 ] && procd_append_param command --no-redirect
 	fi
 
-	config_list_foreach main allowed_host append_allowed_host
+	# The names passed the character check: no blank and no glob character.
+	for name in $ALLOWED_HOST_LIST; do
+		procd_append_param command --allow-host "$name"
+	done
 
 	procd_set_param user luci-rs
 	procd_set_param group luci-rs
@@ -180,23 +248,30 @@ start_service() {
 	procd_set_param no_new_privs 1
 
 	# Strict mount jail: read-only LuCI assets/metadata + ONLY broker socket dir.
-	# Mount certificate directories (not single files on top of /etc/luci-rs) so
-	# atomic rename() renewals remain visible across SIGHUP hot reloads.
+	# /etc/luci-rs is mounted as a directory, not file by file: a renewed
+	# certificate is renamed into place and has to be visible to the running
+	# gateway at the next SIGHUP.
 	procd_add_jail luci-rs
 	procd_add_jail_mount /www /usr/share/luci /usr/share/rpcd/acl.d /usr/lib/lua/luci/i18n /usr/share/luci-rs
 	[ -d /etc/luci-rs ] && procd_add_jail_mount /etc/luci-rs
-	cert_dir="$(dirname "$tls_cert")"
-	key_dir="$(dirname "$tls_key")"
-	if [ "$cert_dir" != "/etc/luci-rs" ] && [ -d "$cert_dir" ]; then
-		procd_add_jail_mount "$cert_dir"
-	fi
-	if [ "$key_dir" != "/etc/luci-rs" ] && [ "$key_dir" != "$cert_dir" ] && [ -d "$key_dir" ]; then
-		procd_add_jail_mount "$key_dir"
-	fi
+	# A certificate or key kept elsewhere is mounted as a single file, so that
+	# nothing else of its directory enters the jail. The gateway sees a
+	# replaced file after a restart.
+	case "$tls_cert" in
+		/etc/luci-rs/*) ;;
+		*) procd_add_jail_mount "$tls_cert" ;;
+	esac
+	case "$tls_key" in
+		/etc/luci-rs/*) ;;
+		*) procd_add_jail_mount "$tls_key" ;;
+	esac
 	procd_add_jail_mount_rw /var/run/luci-rs-broker
 	[ -d /var/run/luci-rs-plugins ] && procd_add_jail_mount_rw /var/run/luci-rs-plugins
 
-	procd_set_param respawn 3600 5 5
+	# No retry limit: with a fixed listen_addr the address may appear after
+	# the service starts (DHCP, PPPoE, VPN), and the web interface must not
+	# stay down for good after a few early exits.
+	procd_set_param respawn 3600 5 0
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
@@ -211,24 +286,32 @@ regen_cert() {
 	config_load luci-rs
 	config_get tls_cert main tls_cert "/etc/luci-rs/cert.pem"
 	config_get tls_key main tls_key "/etc/luci-rs/key.pem"
-	case "$tls_cert" in /etc/luci-rs/*) ;; *) return 1 ;; esac
-	case "$tls_key" in /etc/luci-rs/*) ;; *) return 1 ;; esac
+	if ! is_managed_tls_path "$tls_cert" || ! is_managed_tls_path "$tls_key"; then
+		logger -t luci-rs -p daemon.err "regen_cert replaces only a certificate and key kept directly in /etc/luci-rs"
+		return 1
+	fi
 	if [ -L "$tls_cert" ] || [ -L "$tls_key" ]; then
 		logger -t luci-rs -p daemon.err "refusing to replace symlink TLS file"
 		return 1
 	fi
-	rm -f "$tls_cert" "$tls_key"
-	ensure_certificate "$tls_cert" "$tls_key" || return 1
+	# The new pair is made beside the old one and renamed over it: a failed
+	# generation leaves the old certificate in place.
+	rm -f "$tls_cert.regen" "$tls_key.regen"
+	if ! generate_certificate "$tls_cert.regen" "$tls_key.regen"; then
+		rm -f "$tls_cert.regen" "$tls_key.regen" "$tls_cert.regen.new" "$tls_key.regen.new"
+		return 1
+	fi
+	sync
+	mv -f "$tls_key.regen" "$tls_key" && mv -f "$tls_cert.regen" "$tls_cert" || return 1
+	logger -t luci-rs "created a new self-signed TLS certificate at $tls_cert"
 	sighup
 }
 
-reload_service() {
-	# Full stop+start applies changes to listen_addr, ports, coexist, and
-	# allowed_host; hot cert/menu reloads use `sighup`.
-	stop
-	start
-}
-
+# No reload_service: `reload` then re-registers the instance (rc.common runs
+# `start`), and procd restarts the gateway only when its command line or jail
+# changed. A change of the theme, of the policy mode or of acme_domain leaves
+# the running gateway and its connections alone. `sighup` reloads the
+# certificate, the menu and the catalogs without a restart.
 service_triggers() {
 	procd_add_reload_trigger "luci-rs"
 }

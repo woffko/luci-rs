@@ -43,6 +43,8 @@ jobs:
           sh -n openwrt/luci-rs/files/luci-rs.init
           sh -n openwrt/luci-rs/files/luci-rs-broker.init
           sh -n openwrt/luci-rs/files/luci-rs.uci-defaults
+          sh -n openwrt/luci-rs/files/luci-rs.acme-hotplug
+          sh openwrt/luci-rs/tests/path-checks.sh
       - name: Validate example plugin manifests JSON
         run: |
           python3 -c 'import glob, json; [json.load(open(p)) for p in glob.glob("examples/plugins/*.json")]'

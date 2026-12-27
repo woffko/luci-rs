@@ -1,6 +1,13 @@
 #!/bin/sh
 # Preserve existing `luci.main.accent` (from luci-color-patch) on first boot.
 
+# Only for a first install: an upgrade keeps what the operator chose since.
+[ "$PKG_UPGRADE" = "1" ] && exit 0
+case "$(uci -q get luci-rs.ui.accent 2>/dev/null || true)" in
+	""|blue) ;;
+	*) exit 0 ;;
+esac
+
 accent="$(uci -q get luci.main.accent 2>/dev/null || true)"
 case "$accent" in
 	blue|sky|green|red|yellow|orange|purple|teal|rose|slate)

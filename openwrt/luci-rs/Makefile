@@ -14,7 +14,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-rs
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 
 PKG_MAINTAINER:=woffko <woffko@users.noreply.github.com>
 PKG_LICENSE:=GPL-2.0-only
@@ -29,10 +29,8 @@ include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
 # and audited ring on x86_64, aarch64, arm, and riscv64.
 ifneq ($(filter mips mipsel mips64 mips64el,$(ARCH)),)
   LUCI_RS_GW_CARGO_FLAGS:=--no-default-features --features tls-rustcrypto
-  LUCI_RS_EXTRA_DEPENDS:=+px5g-mbedtls
 else
   LUCI_RS_GW_CARGO_FLAGS:=--features tls-ring
-  LUCI_RS_EXTRA_DEPENDS:=
 endif
 
 # panic=unwind comes from the workspace Cargo.toml, so an unexpected panic in
@@ -47,7 +45,7 @@ define Package/luci-rs
   TITLE:=Modern Rust WebUI gateway, sandbox runtime, and privileged broker for OpenWrt 25.12+
   URL:=https://github.com/woffko/luci-rs
   USERID:=luci-rs:luci-rs
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +luci-base +rpcd +rpcd-mod-file +rpcd-mod-ucode +rpcd-mod-luci +procd-ujail $(LUCI_RS_EXTRA_DEPENDS)
+  DEPENDS:=$(RUST_ARCH_DEPENDS) +luci-base +rpcd +rpcd-mod-file +rpcd-mod-ucode +rpcd-mod-luci +procd-ujail +(mips||mipsel||mips64||mips64el):px5g-mbedtls
 endef
 
 define Package/luci-rs/description
@@ -114,24 +112,17 @@ endef
 define Package/luci-rs/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
-fresh_install=0
-if [ -x /etc/uci-defaults/99-luci-rs ]; then
-	if [ ! -f /etc/luci-rs/.installed ]; then
-		fresh_install=1
-		mkdir -p /etc/luci-rs
-		/etc/uci-defaults/99-luci-rs && touch /etc/luci-rs/.installed
-	fi
-	rm -f /etc/uci-defaults/99-luci-rs
-fi
+# default_postinst has run before this text: it applied the uci-defaults
+# script and, on a first install, enabled and started both services. Left to
+# do: rpcd reads the new ACL file, and whatever runs or is enabled moves to
+# the new binaries, the broker first (the gateway's jail mounts the directory
+# of the broker's socket, which has to exist by then).
 if [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd running >/dev/null 2>&1; then
 	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
 fi
 for svc in luci-rs-broker luci-rs; do
 	[ -x "/etc/init.d/$${svc}" ] || continue
-	if [ "$$fresh_install" -eq 1 ]; then
-		"/etc/init.d/$${svc}" enabled >/dev/null 2>&1 || "/etc/init.d/$${svc}" enable >/dev/null 2>&1 || true
-		"/etc/init.d/$${svc}" restart >/dev/null 2>&1 || true
-	elif "/etc/init.d/$${svc}" enabled >/dev/null 2>&1; then
+	if "/etc/init.d/$${svc}" enabled >/dev/null 2>&1 || "/etc/init.d/$${svc}" running >/dev/null 2>&1; then
 		"/etc/init.d/$${svc}" restart >/dev/null 2>&1 || true
 	fi
 done
