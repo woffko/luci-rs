@@ -367,9 +367,23 @@ html, body {
   color: #f8fafc;
   box-shadow: inset 3px 0 0 var(--primary-color-high);
 }
-/* Lies under an open menu (the drawer of a narrow screen, a list of the
- * classic bar) and over the page. The page is a frame of its own: without
- * this, a pointer that moves onto it, or a tap on it, is never seen here. */
+/* The layers of the shell, from the page up. Those of the classic bar (its
+ * lists, its search hits) count inside the bar only.
+ *
+ *    20  top bar
+ *   840  catcher under an open menu
+ *   850  classic menu bar
+ *   860  search hits of the side menu
+ *   870  theme panel; the script never opens it together with a menu
+ *   880  drawer of the pending changes
+ *   900  side menu as a drawer, on a narrow screen
+ *   950  dialogs over everything: search, confirmation, redirect, in the order
+ *        of the document
+ *
+ * The catcher lies under an open menu (the drawer of a narrow screen, a list
+ * of the classic bar) and over the page. The page is a frame of its own:
+ * without this, a pointer that moves onto it, or a tap on it, is never seen
+ * here. */
 .nav-catcher {
   position: fixed;
   inset: 0;
@@ -752,7 +766,7 @@ a.btn-primary { text-decoration: none; }
   border-radius: 18px;
   padding: 18px;
   box-shadow: var(--shadow-lg);
-  z-index: 800;
+  z-index: 870;
   display: flex;
   flex-direction: column;
   gap: 15px;
@@ -856,7 +870,7 @@ a.btn-primary { text-decoration: none; }
   background: var(--bg-surface);
   border-left: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-lg);
-  z-index: 850;
+  z-index: 880;
   display: flex;
   flex-direction: column;
 }
@@ -1180,6 +1194,14 @@ a.btn-primary { text-decoration: none; }
   }
   html:not([data-menu="classic"]) .sidebar.open { transform: translateX(0); }
   html:not([data-menu="classic"]) .btn-icon { display: inline-flex; }
+  /* The search hits lie inside the drawer: its transform makes it their frame
+   * of reference, and what is wider is cut off. */
+  html:not([data-menu="classic"]) .sidebar-search-results {
+    right: 12px;
+    width: auto;
+    max-width: none;
+    max-height: min(440px, calc(100dvh - 130px));
+  }
 
   /* Narrow screens: the bar's parts shrink before anything is cut off. */
   .topbar { padding: 0 12px; gap: 8px; }

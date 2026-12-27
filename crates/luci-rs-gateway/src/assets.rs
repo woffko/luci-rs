@@ -438,3 +438,44 @@ fn guess_mime(path: &Path) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The z-index in the first rule that starts with `selector {`.
+    fn layer(selector: &str) -> u32 {
+        let start = SHELL_CSS
+            .find(&format!("\n{selector} {{"))
+            .unwrap_or_else(|| panic!("no rule for {selector}"));
+        let rule = SHELL_CSS[start..].split('}').next().unwrap_or_default();
+        rule.split("z-index:")
+            .nth(1)
+            .and_then(|v| v.split(';').next()?.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no z-index for {selector}"))
+    }
+
+    /// The theme panel used to lie under the menu bar, and nothing in the
+    /// style sheet says so at the place where one of these numbers changes.
+    #[test]
+    fn shell_layers_are_ordered() {
+        let order = [
+            ".topbar",
+            ".nav-catcher",
+            "html[data-menu=\"classic\"] .sidebar",
+            ".sidebar-search-results",
+            ".popover",
+            ".drawer",
+            ".modal-backdrop",
+        ];
+        for pair in order.windows(2) {
+            let (below, above) = (layer(pair[0]), layer(pair[1]));
+            assert!(
+                below < above,
+                "{} ({below}) must lie under {} ({above})",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+}

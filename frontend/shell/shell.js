@@ -398,13 +398,17 @@
     section.classList.toggle("open", open);
     const header = section.querySelector(".nav-group-btn");
     if (header && isClassicMenu()) header.setAttribute("aria-expanded", open ? "true" : "false");
-    if (!open) return;
-    // Keep the list inside the window: near the right edge it hangs from the
-    // right end of its entry instead of the left.
     const list = section.querySelector(".nav-children");
     if (!list) return;
+    // Side and height are measured for one opening. Left behind, the height
+    // would also hold for the side menu, where the entries of a list that is
+    // cut off lie over the next section.
     list.classList.remove("align-right");
     list.style.maxHeight = "";
+    if (!open) return;
+    closeThemePopover();
+    // Keep the list inside the window: near the right edge it hangs from the
+    // right end of its entry instead of the left.
     const rect = list.getBoundingClientRect();
     if (rect.right > document.documentElement.clientWidth - 4) list.classList.add("align-right");
     // A long list takes the height that is left below it and scrolls.
@@ -551,6 +555,8 @@
       // themes. Touch and keyboard open it with the header (click above).
       wrap.addEventListener("pointerenter", (ev) => {
         if (!isClassicMenu() || ev.pointerType !== "mouse" || !navFollowsMouse()) return;
+        // Passing over the bar does not take the theme panel away; a click does.
+        if (themePopoverOpen()) return;
         closeNavDropdowns(wrap);
         setNavDropdown(wrap, true);
       });
@@ -2252,10 +2258,7 @@
             {
               type: "button",
               class: "btn-ghost",
-              onclick: () => {
-                $("theme-popover").classList.remove("hidden");
-                placeThemePopover();
-              },
+              onclick: openThemePopover,
             },
             "Appearance & Color Accent…"
           ),
@@ -2674,10 +2677,39 @@
     }
   }
 
+  function themePopoverOpen() {
+    return !$("theme-popover").classList.contains("hidden");
+  }
+
+  // The panel is never open together with a menu, nor under the drawer of the
+  // pending changes, which takes the same corner.
+  function openThemePopover() {
+    closeNavDropdowns();
+    $("sidebar").classList.remove("open");
+    $("pending-drawer").classList.add("hidden");
+    $("theme-popover").classList.remove("hidden");
+    placeThemePopover();
+  }
+
+  function closeThemePopover() {
+    $("theme-popover").classList.add("hidden");
+  }
+
+  // Closes everything that lies over the page, except the dialogs that wait
+  // for an answer.
+  function closeOverlays() {
+    closeNavDropdowns();
+    closeThemePopover();
+    $("sidebar").classList.remove("open");
+    $("cmdk-backdrop").classList.add("hidden");
+    $("sidebar-search-results").classList.add("hidden");
+    $("pending-drawer").classList.add("hidden");
+  }
+
   // The theme panel hangs below its button, wherever the layout puts that.
   function placeThemePopover() {
+    if (!themePopoverOpen()) return;
     const pop = $("theme-popover");
-    if (pop.classList.contains("hidden")) return;
     const rect = $("theme-btn").getBoundingClientRect();
     const top = Math.round(rect.bottom + 8);
     pop.style.top = top + "px";
@@ -3299,16 +3331,15 @@
     $("cmdk-backdrop").classList.add("hidden");
     $("sidebar-search-results").classList.add("hidden");
     $("sidebar").classList.remove("open");
+    closeThemePopover();
 
     if (hit.kind === "action") {
       if (hit.target === "open:server") {
-        $("theme-popover").classList.add("hidden");
         openRoute("admin/services/luci-rs");
         return;
       }
       if (hit.target === "open:theme") {
-        $("theme-popover").classList.remove("hidden");
-        placeThemePopover();
+        openThemePopover();
         return;
       }
       if (hit.target === "open:pending") {
@@ -3396,8 +3427,9 @@
 
   async function queryFullTextSearch(rawQuery) {
     const q = rawQuery.trim();
-    if (!q) return localDefaultHits();
+    // An emptied field supersedes the question before it as well.
     const mySeq = ++searchSeq;
+    if (!q) return localDefaultHits();
     const params = new URLSearchParams({ q, lang: state.lang || "en", limit: "15" });
     const res = await apiFetch(`/api/search?${params.toString()}`);
     if (mySeq !== searchSeq) return null; // superseded by newer keystroke
@@ -3427,12 +3459,16 @@
     const update = async (forceShow) => {
       const q = inputEl.value.trim();
       if (hideWhenEmpty && !q && !forceShow) {
+        searchSeq++;
         resultsEl.classList.add("hidden");
         currentHits = [];
         return;
       }
       const hits = await queryFullTextSearch(q);
       if (hits === null) return;
+      // The list below a field belongs to it: an answer that comes after the
+      // field was left does not open it over the page again.
+      if (hideWhenEmpty && document.activeElement !== inputEl) return;
       currentHits = hits;
       selectedIdx = 0;
       renderHitList(resultsEl, currentHits, q, selectedIdx);
@@ -3485,6 +3521,7 @@
   );
 
   function openCmdk() {
+    closeThemePopover();
     $("sidebar-search-results").classList.add("hidden");
     $("cmdk-backdrop").classList.remove("hidden");
     const input = $("cmdk-input");
@@ -3630,8 +3667,8 @@
   });
 
   $("theme-btn").addEventListener("click", () => {
-    $("theme-popover").classList.toggle("hidden");
-    placeThemePopover();
+    if (themePopoverOpen()) closeThemePopover();
+    else openThemePopover();
   });
   document.querySelectorAll("#menu-group button").forEach((b) => {
     b.addEventListener("click", () => persistTheme({ menu: b.dataset.menu }));
@@ -3642,6 +3679,10 @@
   });
   window.addEventListener("resize", () => {
     closeNavDropdowns();
+    // A wide window has no drawer. In a narrow one the drawer stays: there the
+    // change may be the keyboard of a phone, opened by the drawer's own search
+    // field.
+    if (navFollowsMouse()) $("sidebar").classList.remove("open");
     placeThemePopover();
   });
   // A click or tap inside the page frame never reaches this document; the
@@ -3649,7 +3690,28 @@
   window.addEventListener("blur", () => {
     closeNavDropdowns();
     $("sidebar").classList.remove("open");
+    // The panel and the hits stay when the focus goes elsewhere: the colour
+    // field may open a window of its own.
+    const closeForFrame = () => {
+      if (document.activeElement !== $("sandbox-frame")) return;
+      closeThemePopover();
+      $("sidebar-search-results").classList.add("hidden");
+    };
+    closeForFrame();
+    // Firefox names the frame as the active element only after this event.
+    setTimeout(closeForFrame, 0);
   });
+  // In the capture phase, so before the click reaches its target: a button or
+  // a search hit that opens the panel opens it after this has closed it.
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (themePopoverOpen() && !(e.target instanceof Element && e.target.closest("#theme-popover, #theme-btn"))) {
+        closeThemePopover();
+      }
+    },
+    true
+  );
   $("nav-catcher").addEventListener("click", () => {
     closeNavDropdowns();
     $("sidebar").classList.remove("open");
@@ -3727,12 +3789,7 @@
       e.preventDefault();
       if (!$("app-shell").classList.contains("hidden")) openCmdk();
     } else if (e.key === "Escape") {
-      closeNavDropdowns();
-      $("sidebar").classList.remove("open");
-      $("cmdk-backdrop").classList.add("hidden");
-      $("sidebar-search-results").classList.add("hidden");
-      $("theme-popover").classList.add("hidden");
-      $("pending-drawer").classList.add("hidden");
+      closeOverlays();
     }
   });
 
