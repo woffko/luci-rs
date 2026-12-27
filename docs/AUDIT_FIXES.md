@@ -14,6 +14,8 @@ each finding, how the change was checked, and what is still open.
 | Save & Apply from a page, apply and revert from the pending-changes drawer, rollback when the confirmation does not arrive, one confirmation dialog for a save that changes `dropbear` (decline and accept) | QEMU | 25 of 25 checks pass |
 | A sandboxed page cannot act under another app's identity | QEMU | 9 of 9 checks pass |
 | Certificate created once and kept across restarts | QEMU | same fingerprint after restart |
+| Clean install of the SDK-built package, and upgrade from the previous package with a changed config | QEMU | services start, config kept, certificate created, all walks and tests above repeated on the packaged build |
+| Upgrade from the previous package on a router (x86_64, OpenWrt 25.12.7, 25 LuCI apps) | router | services start, certificate stored, shell and assets served, stock LuCI untouched; the page walk on this device is still to do |
 
 State-changing tests ran in the QEMU lab only.
 
@@ -94,6 +96,8 @@ Found by walking every page next to stock LuCI and fixed in this branch:
 
 - The Custom Commands page refuses command templates that need a shell
   (pipes, redirections).
+- The pages of packages that exist only on the target router (not in the
+  official feeds) have not been walked yet.
 - MED-10 (port takeover) was not run on a device.
 - No MIPS build was made. Without the ring provider the binary cannot create
   certificates; the init script then needs `px5g` or `openssl`.
