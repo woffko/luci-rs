@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+const NOT_FOUND: i32 = 4;
 const PERMISSION_DENIED: i32 = 6;
 
 type Options = BTreeMap<String, String>;
@@ -70,6 +71,15 @@ impl UbusTransport for FakeRpcd {
                     .map(|config| (config.clone(), json!([["set", "x"]])))
                     .collect();
                 Ok(json!({ "changes": changed }))
+            }
+            ("uci", "set") if !s.stored.contains_key(&config) => Err(NOT_FOUND),
+            ("uci", "add") => {
+                assert_eq!((text("type"), text("name")), ("ui", "ui"));
+                let values = args["values"].as_object().unwrap();
+                let text = |v: &Value| v.as_str().unwrap().to_owned();
+                let values = values.iter().map(|(k, v)| (k.clone(), text(v)));
+                s.staged.insert(config, values.collect());
+                Ok(json!({ "section": "ui" }))
             }
             ("uci", "set") => {
                 let staged = s.staged.entry(config).or_default();
@@ -146,13 +156,13 @@ impl Fixture {
     }
 
     async fn accent(&self) -> String {
-        let r = self
-            .eng
-            .handle(BrokerRequest::GetTheme {
-                cookie: self.cookie.clone(),
-            })
-            .await;
+        let r = self.get().await;
         r.result.unwrap()["accent_token"].as_str().unwrap().into()
+    }
+
+    async fn get(&self) -> BrokerResponse {
+        let cookie = self.cookie.clone();
+        self.eng.handle(BrokerRequest::GetTheme { cookie }).await
     }
 
     async fn set(&self, accent: &str) -> BrokerResponse {
@@ -254,4 +264,32 @@ async fn a_theme_that_was_not_stored_is_no_success() {
         assert_eq!(t.set("orange").await.status, 403, "{config}");
         assert!(!t.rpcd.state().calls.iter().any(|c| c.starts_with("set:")));
     }
+}
+
+/// The shell sends all options with every change, so defaults that stand for
+/// options nobody could read would be stored.
+#[tokio::test]
+async fn a_theme_that_cannot_be_read_is_not_shown_as_the_default() {
+    for config in ["luci", "luci-rs"] {
+        let t = Fixture::new(Some("teal"), Some("teal")).await;
+        let get = format!("get:{config}");
+        t.rpcd.state().fail.insert(get.clone(), 9);
+        assert_eq!(t.get().await.status, 502, "{config}");
+        // Refused, or not there: the defaults, for an account without the
+        // grant as well.
+        for code in [PERMISSION_DENIED, NOT_FOUND] {
+            t.rpcd.state().fail.insert(get.clone(), code);
+            assert!(t.get().await.ok, "{config} {code}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_configuration_without_the_section_gets_one() {
+    let t = Fixture::new(Some("blue"), None).await;
+    t.rpcd.state().stored.remove("luci-rs");
+    let r = t.set("orange").await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(t.rpcd.option("luci-rs", "accent").unwrap(), "orange");
+    assert_eq!(t.rpcd.option("luci", "accent").unwrap(), "orange");
 }

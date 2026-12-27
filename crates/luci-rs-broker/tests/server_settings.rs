@@ -32,6 +32,8 @@ struct Rpcd {
     fail: HashMap<&'static str, i32>,
     /// ACL questions (`scope:object:function`) that are answered with no.
     denied: Vec<&'static str>,
+    /// How long a commit takes. rpcd finishes it also when nobody waits.
+    commit_takes: Duration,
     /// Answer of procd's `service list`.
     services: Value,
     calls: Vec<String>,
@@ -55,7 +57,7 @@ impl UbusTransport for FakeRpcd {
         object: &'a str,
         method: &'a str,
         args: Map<String, Value>,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> BoxFuture<'a, Result<Map<String, Value>, UbusError>> {
         let mut s = self.state();
         s.calls.push(format!("{object}.{method}"));
@@ -112,9 +114,11 @@ impl UbusTransport for FakeRpcd {
             ("service", "list") if text("name") == "uhttpd" => Ok(s.services.clone()),
             _ => Ok(json!({})),
         };
+        let late = method == "commit" && s.commit_takes > timeout;
         let call = format!("{object}.{method}");
         Box::pin(async move {
             match answer {
+                _ if late => Err(UbusError::Timeout),
                 Ok(Value::Object(map)) => Ok(map),
                 Ok(_) => Ok(Map::new()),
                 Err(code) => Err(UbusError::Status(StatusError {
@@ -610,4 +614,15 @@ async fn round3_server_mode_asks_procd_for_uhttpd() {
         assert_eq!(mode["uhttpd_running"], json!(running), "{services}");
     }
     assert!(t.router.log.lock().unwrap().is_empty(), "no script was run");
+}
+
+/// A commit on a slow flash was reported as failed after 3 s and happened all
+/// the same: the port mode was then stored without a switch.
+#[tokio::test]
+async fn round3_a_slow_commit_is_waited_for() {
+    let t = Fixture::new(json!({})).await;
+    t.rpcd.state().commit_takes = Duration::from_secs(12);
+    let r = t.confirmed(|id| t.config("0.0.0.0", "learning", id)).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(t.rpcd.state().stored["policy_mode"], json!("learning"));
 }

@@ -375,7 +375,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             "luci-rs / Pending UCI Changes",
             &[
                 "Review uncommitted UCI changes",
-                "Apply changes with 30s rollback",
+                "Apply changes with 90s rollback",
                 "Revert all pending changes",
                 "Несохранённые изменения UCI",
             ],

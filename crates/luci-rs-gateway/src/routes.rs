@@ -966,7 +966,8 @@ async fn api_bootstrap<B: BrokerClient>(
         Ok(r) => r,
         Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     };
-    if !theme_resp.ok {
+    // Without a theme the interface still starts, in its usual colours.
+    if !theme_resp.ok && theme_resp.status != 502 {
         return broker_json_response(theme_resp);
     }
 

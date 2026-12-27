@@ -1363,6 +1363,47 @@ async fn round3_search_follows_the_present_rights_of_the_session() {
     assert!(!targets(get("/api/search?q=uhttpd").await).contains(&server));
 }
 
+/// A broker client that has no theme to give.
+#[derive(Debug)]
+struct ThemelessBroker(Arc<AppState<InProcessBrokerClient<MockUbus>>>);
+
+impl BrokerClient for ThemelessBroker {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> luci_rs_gateway::broker_client::BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>
+    {
+        Box::pin(async move {
+            if matches!(req, BrokerRequest::GetTheme { .. }) {
+                return Ok(BrokerResponse::err(502, "rpcd did not answer"));
+            }
+            self.0.broker.send(req).await
+        })
+    }
+}
+
+/// A theme that cannot be read is no reason to have no interface, and the
+/// shell is told that it does not know the stored one.
+#[tokio::test]
+async fn round3_the_interface_starts_without_a_theme() {
+    let env = setup("r3-themeless");
+    let (cookie, _) = login(&env).await;
+    let broker = ThemelessBroker(Arc::clone(&env.state));
+    let config = env.state.config.clone();
+    let app = build_router(Arc::new(AppState::new(config, broker, None)));
+    let req = Request::builder()
+        .uri("/api/bootstrap")
+        .header(header::HOST, "router.lan")
+        .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let result = body_json(resp).await["result"].clone();
+    assert_eq!(result["theme"], Value::Null);
+    assert!(result["menu"].is_array() || result["menu"].is_object());
+}
+
 /// A body that counts how often it is read and never ends.
 fn counted_body(read: &Arc<AtomicUsize>) -> Body {
     let read = Arc::clone(read);

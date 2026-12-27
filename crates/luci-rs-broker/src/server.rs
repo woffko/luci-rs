@@ -58,6 +58,8 @@ const TOO_MANY_COMMANDS: &str = "too many commands are running; try again when o
 /// Time rpcd waits for `uci confirm` before it restores the configuration
 /// (the default of LuCI's `luci.apply.rollback`).
 const UCI_ROLLBACK_SECS: u64 = 90;
+/// Time for `uci commit` and `uci revert`, which write to the flash.
+const UCI_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `UBUS_STATUS_NO_DATA`: rpcd has no apply waiting for a confirmation.
 const UBUS_STATUS_NO_DATA: i32 = 5;
 
@@ -76,6 +78,8 @@ fn ubus_failure(what: &str, e: &luci_rs_ubus::UbusError) -> BrokerResponse {
 
 /// The section where stock LuCI keeps the colour of its interface.
 const LUCI_MAIN: (&str, &str) = ("luci", "main");
+/// The section with the settings of the web server.
+const LUCI_RS_MAIN: (&str, &str) = ("luci-rs", "main");
 /// The section with the theme of luci-rs.
 const LUCI_RS_UI: (&str, &str) = ("luci-rs", "ui");
 
@@ -1215,7 +1219,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         method: &str,
         extra: Option<(&str, Value)>,
     ) -> Result<Map<String, Value>, luci_rs_ubus::UbusError> {
-        self.call_uci_section(rpcd_sid, method, ("luci-rs", "main"), extra)
+        self.call_uci_section(rpcd_sid, method, LUCI_RS_MAIN, extra)
             .await
     }
 
@@ -1237,9 +1241,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if let Some((name, value)) = extra {
             args.insert(name.to_owned(), value);
         }
-        self.ubus
-            .call("uci", method, args, Duration::from_secs(3))
-            .await
+        // rpcd finishes a commit that nobody waits for any more. One that is
+        // slow (worn flash, a lock on the file) must not be reported as
+        // failed and be stored all the same.
+        let limit = if matches!(method, "commit" | "revert") {
+            UCI_WRITE_TIMEOUT
+        } else {
+            Duration::from_secs(3)
+        };
+        self.ubus.call("uci", method, args, limit).await
     }
 
     /// The options of `luci-rs.main`. Whoever writes settings has to know
@@ -1258,16 +1268,21 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
     }
 
-    /// [`Self::read_main_options`] for a view. rpcd refuses the read to an
-    /// operator without the `luci-rs` grant, and the section may be missing:
-    /// both get the defaults. Any other failure is reported, because the
-    /// operator saves what the view shows.
+    /// The options of a section for a view. rpcd refuses the read to an
+    /// operator without the grant, and the section may be missing: both mean
+    /// the defaults. Any other failure is reported, because the operator
+    /// saves what the view shows.
     async fn read_options_to_show(
         &self,
         rpcd_sid: &str,
+        section: (&str, &str),
     ) -> Result<Map<String, Value>, Box<BrokerResponse>> {
-        match self.read_main_options(rpcd_sid).await {
-            Ok(options) => Ok(options),
+        match self.call_uci_section(rpcd_sid, "get", section, None).await {
+            // rpcd answers a missing section with success and no values.
+            Ok(mut reply) => match reply.remove("values") {
+                Some(Value::Object(options)) => Ok(options),
+                _ => Ok(Map::new()),
+            },
             Err(luci_rs_ubus::UbusError::Status(se))
                 if se.phase == luci_rs_ubus::Phase::Invoke
                     && [
@@ -1279,10 +1294,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Ok(Map::new())
             }
             Err(e) => {
-                warn!("reading luci-rs.main failed: {e}");
+                warn!("reading {}.{} failed: {e}", section.0, section.1);
                 Err(Box::new(BrokerResponse::err(
                     502,
-                    "rpcd did not answer with the server settings",
+                    "rpcd did not answer with the settings",
                 )))
             }
         }
@@ -1419,7 +1434,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        let options = match self.read_options_to_show(&sess.rpcd_sid).await {
+        let options = match self
+            .read_options_to_show(&sess.rpcd_sid, LUCI_RS_MAIN)
+            .await
+        {
             Ok(options) => options,
             Err(resp) => return *resp,
         };
@@ -1771,7 +1789,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
             tls_cert,
             tls_key,
             acme_domain,
-        } = match self.read_options_to_show(&sess.rpcd_sid).await {
+        } = match self
+            .read_options_to_show(&sess.rpcd_sid, LUCI_RS_MAIN)
+            .await
+        {
             Ok(options) => parse_tls_options(&options),
             Err(resp) => return *resp,
         };
@@ -3689,8 +3710,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        let shared = self.read_theme_options(&sess.rpcd_sid, LUCI_MAIN).await;
-        let own = self.read_theme_options(&sess.rpcd_sid, LUCI_RS_UI).await;
+        let mut read = [Map::new(), Map::new()];
+        for (options, section) in read.iter_mut().zip([LUCI_MAIN, LUCI_RS_UI]) {
+            *options = match self.read_options_to_show(&sess.rpcd_sid, section).await {
+                Ok(options) => options,
+                Err(resp) => return *resp,
+            };
+        }
+        let [shared, own] = read;
         fn text<'a>(options: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
             options.get(name).and_then(Value::as_str)
         }
@@ -3710,22 +3737,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
         };
         let ha_role = self.probe_ha_role(&sess.rpcd_sid).await;
         theme_response(&cfg, ha_role)
-    }
-
-    /// The options of a section that holds a part of the theme; none when it
-    /// cannot be read.
-    async fn read_theme_options(
-        &self,
-        rpcd_sid: &str,
-        section: (&str, &str),
-    ) -> Map<String, Value> {
-        match self.call_uci_section(rpcd_sid, "get", section, None).await {
-            Ok(mut reply) => match reply.remove("values") {
-                Some(Value::Object(options)) => options,
-                _ => Map::new(),
-            },
-            Err(_) => Map::new(),
-        }
     }
 
     /// The role of this device in an `ha-cluster`, if there is one.
@@ -3795,13 +3806,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
         // browser) leaves the stored one alone.
         let menu = match menu_new {
             Some(layout) => layout,
-            None => self
-                .read_theme_options(&sess.rpcd_sid, LUCI_RS_UI)
-                .await
-                .get("menu")
-                .and_then(Value::as_str)
-                .map(MenuLayout::parse)
-                .unwrap_or_default(),
+            None => match self.read_options_to_show(&sess.rpcd_sid, LUCI_RS_UI).await {
+                Ok(own) => own
+                    .get("menu")
+                    .and_then(Value::as_str)
+                    .map(MenuLayout::parse)
+                    .unwrap_or_default(),
+                Err(resp) => return *resp,
+            },
         };
         let cfg = ThemeConfig {
             mode: ThemeMode::parse(mode_raw),
@@ -3847,10 +3859,30 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
         let shared = json!({ "accent": cfg.accent.nearest_preset().as_str() });
         let result = async {
-            for (section, values) in [(LUCI_RS_UI, own), (LUCI_MAIN, shared)] {
-                self.call_uci_section(rpcd_sid, "set", section, Some(("values", values)))
-                    .await?;
+            match self
+                .call_uci_section(rpcd_sid, "set", LUCI_RS_UI, Some(("values", own.clone())))
+                .await
+            {
+                // A configuration from before the section existed.
+                Err(luci_rs_ubus::UbusError::Status(se)) if se.code == UBUS_STATUS_NOT_FOUND => {
+                    let args = json!({
+                        "ubus_rpc_session": rpcd_sid,
+                        "config": LUCI_RS_UI.0,
+                        "type": LUCI_RS_UI.1,
+                        "name": LUCI_RS_UI.1,
+                        "values": own,
+                    });
+                    let args = args.as_object().cloned().unwrap_or_default();
+                    self.ubus
+                        .call("uci", "add", args, Duration::from_secs(3))
+                        .await?;
+                }
+                other => {
+                    other?;
+                }
             }
+            self.call_uci_section(rpcd_sid, "set", LUCI_MAIN, Some(("values", shared)))
+                .await?;
             for section in [LUCI_RS_UI, LUCI_MAIN] {
                 self.call_uci_section(rpcd_sid, "commit", section, None)
                     .await?;
