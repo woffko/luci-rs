@@ -66,6 +66,16 @@ browserTest("R3-S9 the keyboard of a phone does not close the drawer under its s
   assert.equal(await focused(h), "sidebar-search");
 });
 
+for (const segment of ["constructor", "__proto__"]) {
+  browserTest(`R3-S13 a menu section named ${segment} does not stop the shell`, {
+    gateway: { menu: buildMenu([entry(segment, "Odd", first, [entry("page", "Page", view("odd/page", "luci-app-odd"))])]) },
+  }, async (h) => {
+    await h.start();
+    assert.equal(await h.page.textContent(".nav-section .nav-group-btn"), "Odd");
+    assert.equal(await h.page.$$eval(".nav-group-btn .nav-ico:not(.nav-chevron) path", (paths) => paths.length), 3);
+  });
+}
+
 // ---- the theme panel -------------------------------------------------------
 
 browserTest("R3-S10 a mouse that passes over the classic bar opens no list next to the theme panel", { gateway: classic }, async (h) => {

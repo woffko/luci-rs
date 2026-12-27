@@ -46,7 +46,9 @@
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
     svg.setAttribute("aria-hidden", "true");
-    const paths = NAV_ICON_PATHS[name] || NAV_ICON_PATHS.default;
+    // The name comes from a menu file: "constructor" is no icon.
+    const known = Object.prototype.hasOwnProperty.call(NAV_ICON_PATHS, name);
+    const paths = NAV_ICON_PATHS[known ? name : "default"];
     for (const d of paths) {
       const p = document.createElementNS(SVG_NS, "path");
       p.setAttribute("d", d);
