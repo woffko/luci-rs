@@ -23,6 +23,12 @@ async fn main() {
         )
         .init();
 
+    // Take over SIGTERM before anything else. The service runs as PID 1 of
+    // its jail, where a signal without a handler is ignored: a stop that
+    // arrived during start-up used to be lost and procd had to kill the
+    // process after its timeout.
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+
     let cfg = match GatewayConfig::from_args(std::env::args()) {
         Ok(c) => c,
         Err(msg) => {
@@ -131,7 +137,6 @@ async fn main() {
 
     // Wait for Ctrl-C / SIGTERM cleanly. A listener task never returns on its
     // own; if one ends (panic), exit non-zero instead of running without it.
-    let mut sigterm = signal(SignalKind::terminate()).ok();
     tokio::select! {
         _ = tokio::signal::ctrl_c() => { info!("shutting down on SIGINT"); }
         _ = async {
