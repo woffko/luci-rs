@@ -844,7 +844,10 @@ Decisions for the owner:
    Adding `firewall` or `uhttpd` to the confirmed configs would raise a
    dialog at every staging of a firewall change.
 2. **Terminal (R2-G5).** Native page over the proxy, or frame with scheme and
-   port from the `ttyd` config.
+   port from the `ttyd` config. Postponed by the owner on 2026-12-27 (see
+   section 9): the terminal page works neither in stock LuCI nor in luci-rs
+   on the owner's routers, and the terminal probably has to be started
+   inside a fuller isolation (some kind of virtualisation) first.
 3. **Log-in budget (R2-B12).** Lock-out against distributed guessing, or
    availability for the administrator.
 4. **`luci-rs-admin` (R2-B10).** Document its reach or split it.
@@ -868,3 +871,51 @@ Work left:
 
 Not verified in this round: any architecture but x86-64, real ACME issuance,
 memory and CPU under attack traffic on small hardware.
+
+## 9. Addendum: found after the report
+
+Added on 2026-12-27, on the branch `feature-classic-menu-20261227` (it is
+based on the fix branch of section 7).
+
+**R2-B17 (Medium, function) A command without a path is refused; Network >
+Diagnostics does not run anything.** `B/server.rs:2546-2551` at `a776d13`
+(since `d165aa2`). The Diagnostics page of OpenWrt 25.12 runs `ping`,
+`ping6`, `traceroute`, `traceroute6`, `nslookup` and `arp-scan` by name with
+`fs.exec_direct()`. cgi-io looks such a command up in the search path of the
+service (`lookup_executable`), as rpcd does for `file.exec`. The broker
+answered 400 "command must be a clean absolute path", and the page showed
+"InvalidArgumentError: Error" for every button. Reported by the owner from a
+router; reproduced in the lab. The page and dialog comparison of section 6
+missed it: the walkers open pages and dialogs but press no button that runs
+a command.
+
+Fixed: the broker resolves a name without a path as cgi-io does (the first
+executable file of that name in `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`) and
+then authorises the resolved path as before. A caller who may not run the
+name gets one refusal whether a program of that name exists or not; "not
+found" is told only to a caller whom the policy and rpcd would let run it
+from the search path. Test
+`cgi_exec_looks_a_bare_program_name_up_in_the_search_path`. Lab: ping,
+traceroute and nslookup give the same output in luci-rs and in stock LuCI.
+One difference stays: stock LuCI shows the output while the command runs,
+luci-rs shows it when the command has ended.
+
+**R2-U12 (Low, function) The upgrade question of the Dashboard cannot be
+answered.** `P/firewall.rs:783-789` at `a776d13`. The card
+`11_upgrades.js` of luci-app-attendedsysupgrade asks once whether to look
+for new firmware and stores the answer with `uci set
+attendedsysupgrade.client.login_check_for_upgrades`. The compatibility
+overlay gave the Dashboard read access to that config only, so the answer
+was refused ("Permission denied" in the page) and the question came back
+with every visit, on a device where the option is not set yet. Found while
+testing the menu. Fixed: the overlay also lets the Dashboard stage a change
+to `attendedsysupgrade`, and to no other config. The change is staged, as in
+stock LuCI: the operator applies it. Test
+`dashboard_may_store_the_answer_of_the_upgrade_question_only`. Lab: after
+the answer the page shows the staged change, as stock LuCI does.
+
+**Terminal page, note of the owner.** The terminal (ttyd) page works neither
+in stock LuCI nor in luci-rs on the owner's routers. It is left for later
+on the owner's instruction, with their note that the terminal probably has
+to be started inside a fuller isolation (some kind of virtualisation). R2-G5
+stays open with that note; nothing was changed for it.
