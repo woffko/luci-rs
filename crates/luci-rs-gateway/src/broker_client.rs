@@ -1,6 +1,6 @@
 //! Async client to the privileged `luci-rs-broker` Unix domain socket.
 
-use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse, MAX_IPC_REQUEST_BYTES};
 use luci_rs_broker::server::BrokerEngine;
 use luci_rs_broker::ubus_bridge::UbusTransport;
 use std::future::Future;
@@ -67,6 +67,18 @@ impl UnixBrokerClient {
     async fn exchange(&self, req: BrokerRequest) -> Result<BrokerResponse, BrokerClientError> {
         let mut line = serde_json::to_vec(&req)?;
         line.push(b'\n');
+        // The broker refuses such a line as well, but it stops reading then:
+        // the rest of the line fails with a broken pipe before the answer is
+        // read.
+        if line.len() > MAX_IPC_REQUEST_BYTES {
+            return Ok(BrokerResponse::err(
+                413,
+                format!(
+                    "the request is larger than {} KiB",
+                    MAX_IPC_REQUEST_BYTES / 1024
+                ),
+            ));
+        }
 
         // Held until the answer is read. The wait counts against the
         // caller's deadline. The semaphore is never closed.

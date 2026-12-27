@@ -11,7 +11,9 @@ use http_body_util::BodyExt;
 use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
 use luci_rs_broker::server::BrokerEngine;
 use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
-use luci_rs_gateway::broker_client::{BrokerClient, BrokerClientError, InProcessBrokerClient};
+use luci_rs_gateway::broker_client::{
+    BrokerClient, BrokerClientError, InProcessBrokerClient, UnixBrokerClient,
+};
 use luci_rs_gateway::budget::{BodyBudgetConfig, BODY_COST_FACTOR};
 use luci_rs_gateway::config::GatewayConfig;
 use luci_rs_gateway::routes::{build_router, build_router_with_budget, AppState};
@@ -1623,6 +1625,56 @@ async fn round3_a_batch_ends_in_time() {
     let resp = app.oneshot(batch(&calls[..2])).await.unwrap();
     let body = body_json(resp).await;
     assert_eq!(body["results"][1]["status"], json!(200));
+}
+
+/// Round 3: a request line that is too long for the broker answers 413 however
+/// long it is. The broker stops reading at its limit, so sending more ended in
+/// a broken pipe.
+#[tokio::test]
+async fn round3_a_request_too_large_for_the_broker_is_a_413() {
+    use luci_rs_broker::protocol::MAX_IPC_REQUEST_BYTES;
+    use std::os::unix::fs::MetadataExt;
+
+    let env = setup("r3-ipc");
+    let socket = env.dir.join("b.sock");
+    let uid = fs::metadata(&env.dir).unwrap().uid();
+    let ubus = MockUbus {
+        access: Arc::clone(&env.access),
+        calls: Arc::clone(&env.calls),
+        groups: Arc::clone(&env.groups),
+    };
+    let fw = CapabilityFirewall::new(
+        AclSet::default(),
+        &MenuIndex::default(),
+        PolicyMode::Enforcing,
+    );
+    let engine = Arc::new(BrokerEngine::new(ubus, fw, env.dir.join("staging2"), None));
+    let served = socket.clone();
+    let broker = tokio::spawn(async move {
+        luci_rs_broker::server::serve(&served, vec![uid], None, engine).await
+    });
+    while !socket.exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let client = UnixBrokerClient::new(&socket);
+    let call = |padding: usize| BrokerRequest::AppRpc {
+        cookie: "0".repeat(64),
+        csrf: "0".repeat(64),
+        app_id: "luci-app-demo".into(),
+        object: "luci.demo".into(),
+        method: "status".into(),
+        params: Map::from_iter([("text".into(), "x".repeat(padding).into())]),
+        confirm_id: None,
+    };
+    // The line ends with a newline, which counts.
+    let rest = serde_json::to_vec(&call(0)).unwrap().len() + 1;
+    let fits = MAX_IPC_REQUEST_BYTES - rest;
+    for (padding, status) in [(0, 401), (fits, 401), (fits + 1, 413), (1536 * 1024, 413)] {
+        let resp = client.send(call(padding)).await;
+        assert_eq!(resp.expect("an answer").status, status, "{padding}");
+    }
+    broker.abort();
 }
 
 /// Reads one HTTP/1.1 answer with a declared length and returns its status.
