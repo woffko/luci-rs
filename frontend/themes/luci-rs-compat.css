@@ -1179,6 +1179,10 @@ input[type="radio"] {
  * keeps a width on which two small buttons fit side by side below it. */
 .td > select:has(~ .btn, ~ .cbi-button, ~ button) { min-width: 150px; }
 
+/* A read-only value shown with <output> (a topic, a path) breaks where it
+ * must instead of widening its section. */
+.cbi-value-field output { overflow-wrap: anywhere; }
+
 /* The filter row of a table section (System -> System -> "Table Filters").
  * A text field is about twenty characters wide by itself; left alone, the
  * fields set the width of every column and the table leaves its card. Here
@@ -1761,7 +1765,13 @@ body.modal-overlay-active #modal_overlay {
   gap: 12px;
 }
 .network-status-table > .ifacebox {
-  flex: 1 1 300px;
+  flex: 1 1 220px;
+  /* A box is at least as wide as its longest line (the lines do not wrap),
+   * but never wider than the card. "auto" brings back the least width that a
+   * flex item takes from its content; the 96 px of a plain box would let the
+   * line run out of it. */
+  min-width: auto;
+  max-width: 100%;
   margin: 0;
   text-align: left;
 }
@@ -1774,11 +1784,6 @@ body.modal-overlay-active #modal_overlay {
   padding: 10px 12px;
 }
 .network-status-table > .ifacebox > .ifacebox-body > * { margin: 0; }
-/* A long address breaks inside its box; a box is never wider than the card
- * (a flex item does not shrink below its longest word by itself). */
-.network-status-table > .ifacebox,
-.network-status-table > .ifacebox > .ifacebox-body > * { min-width: 0; }
-.network-status-table > .ifacebox > .ifacebox-body { overflow-wrap: anywhere; }
 .network-status-table > .ifacebox > .ifacebox-body > span { flex: 1; }
 .network-status-table > .ifacebox > .ifacebox-body > div {
   display: flex;
@@ -1858,18 +1863,48 @@ svg { max-width: 100%; }
     font-weight: 700;
     line-height: 1.5;
     color: var(--text-muted);
+    /* A cell may be set right (a number column): its name still starts left. */
+    text-align: left;
     overflow-wrap: break-word;
   }
   .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::after { content: ""; display: block; clear: both; }
   .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]:empty { display: none; }
   .table:not(:is(:has(.tr > :nth-child(3)), :has([data-title]))) .td { padding-left: 6px; padding-right: 6px; }
-  .td.cbi-section-actions { width: auto; text-align: left; white-space: normal; }
+  /* Such a table is never wider than its box: the last column gives way and
+   * may break a long value. The first column keeps its words whole. */
+  .table:not(:is(:has(.tr > :nth-child(3)), :has([data-title]))) { width: 100%; }
+  .table:not(:is(:has(.tr > :nth-child(3)), :has([data-title]))) .tr > :is(.td, .th):last-child:not(:first-child) { overflow-wrap: anywhere; }
+  /* A section that an application lays out as columns side by side (an
+   * inline "display: flex") puts them below each other here. */
+  .cbi-section[style*="display: flex"],
+  .cbi-section[style*="display:flex"] { flex-wrap: wrap; }
+  .cbi-section[style*="display: flex"] > .cbi-section-node,
+  .cbi-section[style*="display:flex"] > .cbi-section-node { flex: 1 1 100% !important; min-width: 0; }
+  /* LuCI sets the width of the action column in pixels on each cell, from the
+   * widest row. Measured in a wider window (a phone turned upright
+   * afterwards), that width does not fit; here the cell takes the row. */
+  .td.cbi-section-actions { width: auto !important; min-width: 0 !important; text-align: left; white-space: normal; }
   .td.cbi-section-actions > div,
   .td.cbi-section-actions > * > div { flex-wrap: wrap; justify-content: flex-start; }
 
   /* Firewall zones: the forwards go below their zone when the two do not fit
    * beside each other. */
   .zone-forwards { flex-wrap: wrap; }
+
+  /* A line that LuCI keeps whole (class "nowrap": a name with its value) may
+   * be longer than the screen here: an IPv6 address with its prefix. On a
+   * phone it wraps, first after the name, then inside the value. */
+  :is(.td, td).nowrap,
+  :is(.td, td) :is(.nowrap, .label),
+  .ifacebox .nowrap { white-space: normal; overflow-wrap: anywhere; }
+  /* MultiWAN status: the head line of an interface (name, state, tracking,
+   * score) goes on to a second line instead of running out of its frame. */
+  .mwan3-detail-header,
+  .mwan3-iface-header { flex-wrap: wrap; row-gap: 2px; }
+  /* The boxes of the Network card are never wider than the card. */
+  .network-status-table > .ifacebox,
+  .network-status-table > .ifacebox > .ifacebox-body > * { min-width: 0; }
+  .network-status-table > .ifacebox > .ifacebox-body { overflow-wrap: anywhere; }
 
   /* Lease lists (the Dashboard, DHCP pages): a lease is two short lines, not
    * one line per field. Host name, interface and the button come first; the
