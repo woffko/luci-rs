@@ -139,6 +139,8 @@ $$\text{Allowed}(sid, app, scope, obj, fn) = \text{rpcd.session.access}(sid, sco
 - **Backup Inspection (`inspect_backup_tar_gz`):** Streaming decompression cap against gzip bombs (checking both declared tar sizes and actual decompressed byte limit + gzip CRC32 trailer) and strict rejection of absolute paths, `..`, devices, FIFOs, and unsafe symlinks/hardlinks.
 - **Subprocess Execution (`run_bounded_command`):** Direct `exec` without shell (or broker-fetched UCI command for `RunConfiguredCommand`), `env_clear()`, fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `process_group(0)` with `SIGKILL` of the entire process group on timeout, on output cap overflow, and when the client is gone. Output is cut (`truncated` in the answer of `RunConfiguredCommand`) or sent as base64 (`CgiExec`) when its JSON text would not fit the 24 MiB that the gateway takes.
 - **WebSocket Proxy (`/ws/app/{app_id}`):** Requires valid `HttpOnly` session cookie, mandatory same-origin `Origin` header (anti-CSWSH), and broker `AuthorizeWs` write-level ACL verification before `101 Switching Protocols` to local `ttyd` (`Sec-WebSocket-Protocol: tty`).
+- **Subprocess Execution (`run_bounded_command`):** Direct `exec` without shell (or broker-fetched UCI command for `RunConfiguredCommand`), `env_clear()`, fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `process_group(0)` with `SIGKILL` of the entire process group on timeout or output cap overflow.
+- **WebSocket Proxy (`/ws/app/{app_id}`):** Requires valid `HttpOnly` session cookie, mandatory same-origin `Origin` header (anti-CSWSH), and broker `AuthorizeWs` write-level ACL verification before `101 Switching Protocols` to local `ttyd` (`Sec-WebSocket-Protocol: tty`). The proxy speaks plain `ws://`, so it connects only to a loopback address; `localhost` is mapped, not looked up. Another `ttyd_upstream` in an older configuration is logged at start and refused with 403, while the web interface itself still starts. At most 8 sessions, 4 per address; a message or frame above 1 MiB in either direction ends the session.
 - **Unified `Host` Validation:** Enforced before `:80 -> :443` redirect and on every request, blocking host-header injection and open redirects.
 
 ### 3.5. Changing the Listener Settings
@@ -159,7 +161,7 @@ What a request may cost the gateway before it is refused is decided in `gate.rs`
 - **Uploads** (64 MiB) are streamed and take nothing from the budget, but the session is checked first as well.
 - An HTTP/1 peer that is refused while it still sends gets 10 s to finish, so that it sees the answer.
 
-### 3.6. Connections
+### 3.7. Connections
 
 Each listener (`serve.rs`) has 128 places, at most 32 for one address:
 
@@ -169,7 +171,7 @@ Each listener (`serve.rs`) has 128 places, at most 32 for one address:
 - Of a connection with requests in flight, something has to move within 150 s. Each HTTP/2 stream has its own limit of 160 s, which runs only while the peer has to act: a stream whose peer sends no more, or takes no more of its answer, is reset, and the others go on. A handler that works is not cut.
 - Not covered: a flood of connections from ever new addresses.
 
-### 3.7. Responses in Flight
+### 3.8. Responses in Flight
 
 Static files, wrapped modules and catalogs need no session, and a peer may ask for them many times without reading an answer. What that can cost is bounded by what is installed, not by the number of requests:
 

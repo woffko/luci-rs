@@ -3,29 +3,71 @@
 //!
 //! Verifies `HttpOnly` session cookie, mandatory `Origin` header (anti-CSWSH),
 //! and broker ACL authorization (`BrokerRequest::AuthorizeWs`) BEFORE switching protocols.
+//! The upstream is on this device: the proxy speaks plain `ws://`.
 
 use crate::broker_client::BrokerClient;
-use crate::routes::AppState;
+use crate::routes::{peer_ip_from_ext, AppState};
 use crate::security::{
     extract_session_cookie, is_valid_app_id, validate_same_origin, RequestScheme,
 };
+use crate::slots::SlotLimits;
 use axum::extract::ws::{Message as AxumMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
 use luci_rs_broker::protocol::BrokerRequest;
 use serde_json::json;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tracing::warn;
 
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Sessions at the same time. An upgraded connection has left the connection
+/// limits of its listener. Only somebody who may use the terminal gets here,
+/// so a network has no share of its own.
+pub(crate) const WS_SESSIONS: SlotLimits = SlotLimits {
+    total: 8,
+    per_net: 8,
+    per_addr: 4,
+};
+
+/// The addresses behind a `ws://` URL on this device, or `None` for any other
+/// URL. The broker accepts the same set as a new value of `ttyd_upstream`, but
+/// an older configuration may hold something else.
+///
+/// `localhost` is not looked up: the gateway's jail has no hosts file, so a
+/// name server would decide where the keystrokes go.
+pub fn loopback_ws_addrs(url: &str) -> Option<Vec<SocketAddr>> {
+    let uri: Uri = url.parse().ok()?;
+    let authority = uri.authority()?;
+    if uri.scheme_str() != Some("ws") || authority.as_str().contains('@') {
+        return None;
+    }
+    let port = match authority.port_u16() {
+        Some(0) => return None,
+        Some(port) => port,
+        None if authority.as_str() == authority.host() => 80,
+        // There is something behind the colon, or nothing, but no port.
+        None => return None,
+    };
+    let host = authority.host().trim_matches(['[', ']']);
+    let ips: Vec<IpAddr> = if host.eq_ignore_ascii_case("localhost") {
+        vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+    } else {
+        vec![host.parse().ok().filter(IpAddr::is_loopback)?]
+    };
+    let addrs = ips.into_iter().map(|ip| SocketAddr::new(ip, port));
+    Some(addrs.collect())
+}
 
 pub async fn ws_app_handler<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
@@ -33,6 +75,7 @@ pub async fn ws_app_handler<B: BrokerClient>(
     headers: HeaderMap,
     uri: Uri,
     scheme: RequestScheme,
+    ext: Extensions,
     ws: WebSocketUpgrade,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
@@ -93,23 +136,49 @@ pub async fn ws_app_handler<B: BrokerClient>(
         }
     };
 
+    let Some(upstream_addrs) = loopback_ws_addrs(&upstream_url) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "error":
+                "ttyd_upstream must be a ws:// URL on 127.0.0.1, [::1] or localhost"})),
+        )
+            .into_response();
+    };
+    let Some(slot) = state.ws_slots.try_acquire(peer_ip_from_ext(&ext)) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            Json(json!({"ok": false, "error": "too many open terminal sessions"})),
+        )
+            .into_response();
+    };
+
     let requested_tty = headers
         .get("sec-websocket-protocol")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|p| p.split(',').any(|s| s.trim() == "tty"));
 
     let negotiated_subproto = requested_tty.then(|| "tty".to_owned());
+    // The size of a message is checked when it is complete, that of a frame
+    // when its header arrives.
+    let ws = ws
+        .max_message_size(MAX_WS_FRAME_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES);
     let ws_configured = if requested_tty {
-        ws.protocols(["tty"]).max_message_size(MAX_WS_FRAME_BYTES)
+        ws.protocols(["tty"])
     } else {
-        ws.max_message_size(MAX_WS_FRAME_BYTES)
+        ws
     };
 
     let state_for_ws = Arc::clone(&state);
     ws_configured.on_upgrade(move |client_socket| async move {
+        // Held until the session has ended. If the upgrade fails, this
+        // closure is dropped, and the place with it.
+        let _slot = slot;
         if let Err(err) = proxy_bidirectional(
             client_socket,
             &upstream_url,
+            &upstream_addrs,
             negotiated_subproto,
             state_for_ws,
             cookie,
@@ -124,6 +193,7 @@ pub async fn ws_app_handler<B: BrokerClient>(
 async fn proxy_bidirectional<B: BrokerClient>(
     client_ws: WebSocket,
     upstream_url: &str,
+    upstream_addrs: &[SocketAddr],
     subprotocol: Option<String>,
     state: Arc<AppState<B>>,
     cookie: String,
@@ -137,10 +207,13 @@ async fn proxy_bidirectional<B: BrokerClient>(
         }
     }
 
-    let (upstream_ws, _resp) = tokio::time::timeout(
-        UPSTREAM_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(req),
-    )
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_FRAME_BYTES))
+        .max_frame_size(Some(MAX_WS_FRAME_BYTES));
+    let (upstream_ws, _resp) = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
+        let tcp = TcpStream::connect(upstream_addrs).await?;
+        tokio_tungstenite::client_async_with_config(req, tcp, Some(limits)).await
+    })
     .await
     .map_err(|_| "upstream WebSocket connect timed out".to_owned())?
     .map_err(|e| format!("upstream connect failed: {e}"))?;
@@ -232,4 +305,43 @@ async fn proxy_bidirectional<B: BrokerClient>(
         _ = session_watchdog => {},
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_urls_on_this_device() {
+        let v4 = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let v6 = |port: u16| SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        for (url, want) in [
+            (crate::config::DEFAULT_TTYD_UPSTREAM, vec![v4(7681)]),
+            ("ws://[::1]:7681/ws", vec![v6(7681)]),
+            ("ws://LocalHost:7681/ws", vec![v4(7681), v6(7681)]),
+            ("ws://127.0.0.1/ws", vec![v4(80)]),
+            ("ws://127.0.0.1", vec![v4(80)]),
+        ] {
+            assert_eq!(loopback_ws_addrs(url), Some(want), "{url}");
+        }
+        for url in [
+            "",
+            "127.0.0.1:7681",
+            "http://127.0.0.1:7681/ws",
+            "wss://127.0.0.1:7681/ws",
+            "ws://192.0.2.44:7681/ws",
+            "ws://[2001:db8::1]:7681/ws",
+            "ws://[::ffff:192.0.2.1]:7681/ws",
+            "ws://0.0.0.0:7681/ws",
+            "ws://example.com/ws",
+            "ws://localhost.example.com:7681/ws",
+            "ws://127.0.0.1@192.0.2.44/ws",
+            "ws://192.0.2.44@127.0.0.1/ws",
+            "ws://127.0.0.1:99999/ws",
+            "ws://127.0.0.1:0/ws",
+            "ws://127.0.0.1:/ws",
+        ] {
+            assert_eq!(loopback_ws_addrs(url), None, "{url}");
+        }
+    }
 }

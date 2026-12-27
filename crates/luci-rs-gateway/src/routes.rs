@@ -24,8 +24,9 @@ use crate::security::{
     validate_host_header, validate_same_origin, DownloadTicketStore, RequestScheme,
 };
 use crate::shared_buf::{FileStamp, SharedBuffers};
+use crate::slots::ClientSlots;
 use crate::tls::CertMeta;
-use crate::ws_proxy::ws_app_handler;
+use crate::ws_proxy::{ws_app_handler, WS_SESSIONS};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode, Uri};
@@ -75,6 +76,8 @@ pub struct AppState<B: BrokerClient> {
     pub i18n_json: SharedBuffers<String>,
     pub js_wrapper: ModuleWrapper,
     pub static_cache: StaticCache,
+    /// Places for proxied WebSocket sessions.
+    pub ws_slots: Arc<ClientSlots>,
     /// Sessions the broker has confirmed lately. The handlers that log in,
     /// log out or show the session keep it up to date.
     pub proofs: SessionProofs,
@@ -107,6 +110,7 @@ impl<B: BrokerClient> AppState<B> {
             i18n_json: SharedBuffers::new(MAX_CACHED_CATALOGS, MAX_CACHED_I18N_BYTES),
             js_wrapper,
             static_cache: StaticCache::default(),
+            ws_slots: ClientSlots::new(WS_SESSIONS),
             proofs: SessionProofs::default(),
             tickets: Mutex::new(DownloadTicketStore::default()),
             cert_meta: RwLock::new(cert_meta),

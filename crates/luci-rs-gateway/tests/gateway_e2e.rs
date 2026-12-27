@@ -1127,6 +1127,157 @@ async fn idle_websocket_session_is_closed_although_pings_flow() {
     ttyd_task.abort();
 }
 
+/// Serves the gateway of `env`; returns its address and a session cookie.
+async fn start_ws_gateway(env: &TestEnv) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
+    let router = build_router(Arc::clone(&env.state)).layer(axum::Extension(
+        luci_rs_gateway::security::RequestScheme::Http,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let login = env
+        .state
+        .broker
+        .send(luci_rs_broker::protocol::BrokerRequest::Login {
+            username: "root".into(),
+            password: "secret123".into(),
+            client_ip: "127.0.0.1".into(),
+            user_agent: "WsRound3".into(),
+        })
+        .await
+        .unwrap();
+    let cookie = login.result.unwrap()["cookie"].as_str().unwrap().to_owned();
+    (addr, cookie, task)
+}
+
+type WsClient =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a terminal session; `Err` is the status of a refusal.
+async fn open_terminal(addr: SocketAddr, cookie: &str) -> Result<WsClient, u16> {
+    let mut req = format!("ws://{addr}/ws/app/luci-app-ttyd")
+        .into_client_request()
+        .unwrap();
+    let h = req.headers_mut();
+    h.insert("Origin", format!("http://{addr}").parse().unwrap());
+    h.insert("Cookie", format!("luci_rs_sid={cookie}").parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Waits until a session that was refused for want of a place is admitted.
+async fn open_when_free(addr: SocketAddr, cookie: &str) -> WsClient {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match open_terminal(addr, cookie).await {
+            Ok(ws) => return ws,
+            Err(status) => assert_eq!(status, 503),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the place never came back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Round 3 (G6): the proxy relays keystrokes in clear text, so it connects to
+/// this device only. An older configuration may name another host; the refusal
+/// comes before the upgrade.
+#[tokio::test]
+async fn round3_terminal_proxy_stays_on_this_device() {
+    for upstream in [
+        "ws://192.0.2.1:7681/ws",
+        "ws://router.lan:7681/ws",
+        "wss://127.0.0.1:7681/ws",
+        "ws://127.0.0.1@192.0.2.1:7681/ws",
+    ] {
+        let env = setup_env("ws-r3-remote", upstream.to_owned());
+        let (addr, cookie, gw) = start_ws_gateway(&env).await;
+        let refused = open_terminal(addr, &cookie).await.err();
+        assert_eq!(refused, Some(403), "{upstream}");
+        assert_eq!(env.state.ws_slots.in_use(), 0);
+        gw.abort();
+    }
+}
+
+/// Round 3 (G6): an upgraded connection has left the connection limits of its
+/// listener, so terminal sessions have a limit of their own. What is above the
+/// message limit, in either direction, ends the session without being buffered.
+#[tokio::test]
+async fn round3_terminal_sessions_and_messages_are_bounded() {
+    // A mock ttyd that answers a number with a message of that length.
+    let ttyd = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ttyd_addr = ttyd.local_addr().unwrap();
+    let ttyd_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = ttyd.accept().await {
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let WsMsg::Text(t) = msg {
+                        let n: usize = t.parse().unwrap();
+                        let _ = ws.send(WsMsg::Binary(vec![1u8; n].into())).await;
+                    }
+                }
+            });
+        }
+    });
+    let env = setup_env("ws-r3-cap", format!("ws://{ttyd_addr}/ws"));
+    let (addr, cookie, gw) = start_ws_gateway(&env).await;
+
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        open.push(open_terminal(addr, &cookie).await.expect("session"));
+    }
+    assert_eq!(open_terminal(addr, &cookie).await.err(), Some(503));
+
+    let ended = |next: Result<Option<_>, _>| match next {
+        Ok(None | Some(Err(_)) | Some(Ok(WsMsg::Close(_)))) => true,
+        Ok(Some(Ok(_))) | Err::<_, tokio::time::error::Elapsed>(_) => false,
+    };
+    let wait = Duration::from_secs(3);
+
+    // From ttyd: a message of an allowed size passes, a larger one does not.
+    let mut ws = open.remove(0);
+    ws.send(WsMsg::Text("100000".into())).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap().len(), 100_000);
+    ws.send(WsMsg::Text("2000000".into())).await.unwrap();
+    assert!(ended(tokio::time::timeout(wait, ws.next()).await), "ttyd");
+    // The session has given its place back, and there is only that one.
+    open.push(open_when_free(addr, &cookie).await);
+    assert_eq!(open_terminal(addr, &cookie).await.err(), Some(503));
+
+    // From the browser: the header of a frame of 2 MB is enough.
+    let mut ws = open.remove(0);
+    let mut head = vec![0x82, 0x80 | 127];
+    head.extend_from_slice(&2_000_000u64.to_be_bytes());
+    head.extend_from_slice(&[0; 4]);
+    tokio::io::AsyncWriteExt::write_all(ws.get_mut(), &head)
+        .await
+        .unwrap();
+    assert!(
+        ended(tokio::time::timeout(wait, ws.next()).await),
+        "browser"
+    );
+    // A browser that just goes away frees its place as well.
+    drop(open.remove(0));
+    for _ in 0..2 {
+        open.push(open_when_free(addr, &cookie).await);
+    }
+    assert_eq!(env.state.ws_slots.in_use(), 4);
+    gw.abort();
+    ttyd_task.abort();
+}
+
 /// Optional real-world JS wrapper verification: set `LUCI_RS_JS_CORPUS_DIRS` to
 /// colon-separated roots containing real OpenWrt `luci-static/resources/**/*.js`
 /// files; wraps every file with `wrap_luci_module` and checks JS syntax via `node`!
