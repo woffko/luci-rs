@@ -246,6 +246,17 @@
     });
   }
 
+  // Characters that a reader does not see, or that turn the direction of the
+  // text around them: a page could name one file and show another. They are
+  // written out where the shell shows what a page or the device said.
+  const HIDDEN_CHARS = /[\u00AD\u061C\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF]/g;
+  function plainText(text) {
+    return String(text).replace(
+      HIDDEN_CHARS,
+      (c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`
+    );
+  }
+
   function showPolicyBanner(msg) {
     const banner = $("policy-banner");
     if (!msg) {
@@ -253,7 +264,7 @@
       banner.textContent = "";
       return;
     }
-    banner.textContent = msg;
+    banner.textContent = plainText(msg);
     banner.classList.remove("hidden");
   }
 
@@ -1457,11 +1468,13 @@
     confirmOpen = true;
 
     const backdrop = $("confirm-backdrop");
-    $("confirm-title").textContent = next.title || "Confirm Privileged Action";
-    $("confirm-message").textContent =
-      next.message || "A sandboxed app requested a high-risk router operation.";
-    $("confirm-detail").textContent =
-      typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj, null, 2);
+    $("confirm-title").textContent = plainText(next.title || "Confirm Privileged Action");
+    $("confirm-message").textContent = plainText(
+      next.message || "A sandboxed app requested a high-risk router operation."
+    );
+    $("confirm-detail").textContent = plainText(
+      typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj, null, 2)
+    );
     backdrop.classList.remove("hidden");
 
     const okBtn = $("confirm-ok");
@@ -3369,7 +3382,7 @@
         trail: "luci-rs / Appearance & Theme",
         snippets: ["Dark / Light", "Tokyo Night", "luci.main.accent"],
       },
-    ];
+    ].filter((hit) => hit.target !== "open:server" || resolveRouteEntry("admin/services/luci-rs"));
     const routes = state.flatRoutes.slice(0, 12).map((r) => ({
       kind: "route",
       target: r.route,

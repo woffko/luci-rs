@@ -2,7 +2,7 @@
 /* No browser: what the shell does for a page without asking the device. */
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { flush, startShell } = require("./lib/shell-vm");
+const { MENU, defaultApi, flush, need, startShell } = require("./lib/shell-vm");
 
 const DEMO = "https://router.lan/#/admin/services/demo";
 const unauth = { status: 401, json: { ok: false, status: 401, error: "not authenticated" } };
@@ -120,5 +120,46 @@ test("R3-S3 services on other ports, and stock LuCI next to luci-rs, still open"
     ["https://router.lan/cgi-bin/luci", shell],
   ]) {
     assert.deepEqual(await link(url, options), [url]);
+  }
+});
+
+// ---- text that is not what it looks like ------------------------------------
+
+test("characters that hide or turn text are written out in the dialog and in the banner", async () => {
+  const chars = [0x200b, 0x200f, 0x202a, 0x202e, 0x2060, 0x2066, 0x2069, 0xfeff];
+  const nasty = String.fromCharCode(...chars);
+  const shown = chars.map((c) => `\\u${c.toString(16).toUpperCase().padStart(4, "0")}`).join("");
+  const sh = await demo({
+    api: (p, b) => {
+      if (!p.endsWith("/rpc")) return undefined;
+      if (b.method === "write") return need("id1", `writing ${nasty}`, { path: `/etc/${nasty}txt` });
+      return { status: 403, json: { ok: false, status: 403, error: "no", audit_violation: { reason: `no ${nasty}` } } };
+    },
+  });
+  sh.send({ type: "rpc.call", object: "file", method: "write", params: { path: `/tmp/${nasty}` } });
+  const { message, detail } = await sh.waitDialog();
+  assert.equal(message, `writing ${shown}`);
+  assert.ok(detail.includes(`"/etc/${shown}txt"`) && detail.includes(`"/tmp/${shown}"`), detail);
+  sh.send({ type: "rpc.call", object: "a", method: "b", params: {} });
+  await flush();
+  assert.equal(sh.$("policy-banner").textContent, `Capability Firewall blocked luci-app-demo: no ${shown}`);
+});
+
+// ---- search -----------------------------------------------------------------
+
+test("the empty search field offers the Web Server page only to who has it", async () => {
+  const [services] = MENU;
+  const without = [{ ...services, children: services.children.filter((c) => c.route !== "admin/services/luci-rs") }];
+  for (const [menu, offered] of [
+    [MENU, true],
+    [without, false],
+  ]) {
+    const boot = defaultApi("/api/bootstrap").json.result;
+    const sh = await demo({ api: (p) => (p === "/api/bootstrap" ? { status: 200, json: { ok: true, result: { ...boot, menu } } } : undefined) });
+    await sh.$("cmdk-open").click();
+    await flush();
+    const text = sh.$("cmdk-results").textContent;
+    assert.match(text, /Appearance & Color Accent/);
+    assert.equal(/Web Server & Port 443/.test(text), offered);
   }
 });
