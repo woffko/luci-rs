@@ -1328,8 +1328,19 @@
     if (!path && state.channelAppId) showPageUnavailable(route);
   }
 
-  // Opens an address of another host in a new tab for a page. Never an
-  // address of this interface: a page must not get a document of its choice
+  // Whether an address leads to luci-rs itself. Next to stock LuCI, port 80 of
+  // this host belongs to that. In its place luci-rs has the HTTP port too, and
+  // sends a browser on to the origin of the shell.
+  function isThisInterface(url) {
+    if (url.origin === window.location.origin) return true;
+    if (url.hostname !== window.location.hostname) return false;
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    const mode = state.serverMode;
+    return port === mode.httpsPort || (!mode.coexist && port === mode.httpPort);
+  }
+
+  // Opens an address of another host or service in a new tab for a page. Never
+  // an address of this interface: a page must not get a document of its choice
   // opened in the origin of the shell.
   function openExternalLink(raw) {
     let url;
@@ -1339,7 +1350,7 @@
       return;
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") return;
-    if (url.origin === window.location.origin) return;
+    if (isThisInterface(url)) return;
     window.open(url.href, "_blank", "noopener,noreferrer");
   }
 

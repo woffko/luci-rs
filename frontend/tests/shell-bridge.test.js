@@ -88,3 +88,37 @@ for (const [name, sessionStorage] of [
     assert.equal(set.reply().ok, false);
   });
 }
+
+// ---- links to other hosts ---------------------------------------------------
+
+const PRIMARY = { coexist: false, live_coexist: false, live_https_port: 443, http_port: 80 };
+const COEXIST = { coexist: true, live_coexist: true, live_https_port: 8443, http_port: 80 };
+
+async function link(url, { mode = PRIMARY, href = DEMO } = {}) {
+  const sh = startShell({ href, api: (p) => (p === "/api/server/mode" ? { status: 200, json: { ok: true, result: mode } } : undefined) });
+  await flush();
+  sh.send({ type: "nav.external", url });
+  await flush();
+  return sh.opened.filter((o) => o[0] === "open").map((o) => o[1]);
+}
+
+test("R3-S3 a port that only leads back to the shell is no outside address", async () => {
+  assert.deepEqual(await link("http://router.lan/luci-static/x.html"), []);
+  assert.deepEqual(await link("http://ROUTER.lan:80/"), []);
+  assert.deepEqual(await link("http://router.lan:8080/", { mode: { ...PRIMARY, http_port: 8080 } }), []);
+  assert.deepEqual(await link("https://router.lan/", { href: DEMO.replace("https:", "http:") }), []);
+});
+
+test("R3-S3 services on other ports, and stock LuCI next to luci-rs, still open", async () => {
+  const shell = { mode: COEXIST, href: DEMO.replace("router.lan", "router.lan:8443") };
+  for (const [url, options] of [
+    ["http://router.lan:9091/"],
+    // The preview of luci-app-ustreamer.
+    ["http://user:pw@router.lan:8080/"],
+    ["http://192.168.1.2/cgi-bin/luci"],
+    ["http://router.lan/cgi-bin/luci", shell],
+    ["https://router.lan/cgi-bin/luci", shell],
+  ]) {
+    assert.deepEqual(await link(url, options), [url]);
+  }
+});
