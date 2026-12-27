@@ -2,6 +2,7 @@
 //! metadata (zero per-request crypto), self-signed bootstrap, and SIGHUP reload.
 
 use crate::security::sha256_hex;
+use crate::shared_buf::read_bounded;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use serde::Serialize;
@@ -111,21 +112,27 @@ impl TlsManager {
     /// Hot-reloads TLS cert/key from disk (e.g. on `SIGHUP` after `acme` renewal).
     ///
     /// A reload never creates a certificate. When a file is missing, unreadable
-    /// or invalid, the running certificate stays in use: an error is returned
-    /// if it came from disk (the pair may be in the middle of being replaced),
-    /// and the temporary self-signed certificate of this process is kept
-    /// silently across unrelated reloads (such as `uci commit luci`).
+    /// or invalid, the running certificate stays in use and an error is
+    /// returned (the pair may be in the middle of being replaced). Only when
+    /// both are missing is the temporary self-signed certificate of this
+    /// process kept silently: that is its normal state, and reloads have other
+    /// reasons as well (such as `uci commit luci`). With one of the two on
+    /// disk, somebody has tried to install a pair and must learn what is
+    /// missing.
     pub fn reload(&self) -> Result<CertMeta, TlsError> {
-        if !(self.cert_path.exists() && self.key_path.exists()) {
-            let current = self.meta();
-            if current.self_signed {
-                return Ok(current);
+        let missing = match (self.cert_path.try_exists()?, self.key_path.try_exists()?) {
+            (true, true) => None,
+            (true, false) => Some(&self.key_path),
+            (false, true) => Some(&self.cert_path),
+            (false, false) => {
+                let current = self.meta();
+                if current.self_signed {
+                    return Ok(current);
+                }
+                Some(&self.cert_path)
             }
-            let missing = if self.cert_path.exists() {
-                &self.key_path
-            } else {
-                &self.cert_path
-            };
+        };
+        if let Some(missing) = missing {
             return Err(TlsError::Missing(missing.display().to_string()));
         }
         // Not `build_tls_state`: that one generates a certificate when a file
@@ -204,11 +211,30 @@ fn tls_state_from_pair(
     })
 }
 
+/// Largest certificate or key file; a chain of ten certificates has 20 KiB.
+const MAX_PEM_BYTES: u64 = 256 * 1024;
+
+/// A reload runs on the only thread of the gateway: a FIFO at the configured
+/// path would stop it, a huge file would take its memory.
+fn read_pem_file(path: &Path) -> Result<Vec<u8>, TlsError> {
+    match read_bounded(path, MAX_PEM_BYTES)? {
+        Some((_, data)) => Ok(data),
+        None => Err(TlsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} is not a regular file of at most {} KiB",
+                path.display(),
+                MAX_PEM_BYTES / 1024
+            ),
+        ))),
+    }
+}
+
 fn load_cert_key_pair(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
-    let cert_bytes = std::fs::read(cert_path)?;
+    let cert_bytes = read_pem_file(cert_path)?;
     let certs: Vec<CertificateDer<'static>> = if cert_bytes.windows(11).any(|w| w == b"-----BEGIN ")
     {
         let mut reader = BufReader::new(cert_bytes.as_slice());
@@ -223,7 +249,7 @@ fn load_cert_key_pair(
         return Err(TlsError::NoCertificate);
     }
 
-    let key_bytes = std::fs::read(key_path)?;
+    let key_bytes = read_pem_file(key_path)?;
     let key = if key_bytes.windows(11).any(|w| w == b"-----BEGIN ") {
         let mut reader = BufReader::new(key_bytes.as_slice());
         rustls_pemfile::private_key(&mut reader)?.ok_or(TlsError::NoPrivateKey)?
@@ -619,6 +645,84 @@ mod tests {
                 .meta()
                 .self_signed
         );
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Round 3 (G7): with one file of the pair on disk, a gateway that serves
+    /// a temporary certificate kept it without a word.
+    #[cfg(feature = "tls-ring")]
+    #[test]
+    fn reload_with_half_a_pair_reports_the_missing_file() {
+        let dir = std::env::temp_dir().join(format!("luci-rs-tls-half-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let mgr = TlsManager::load_or_generate(&cert, &key).expect("temporary");
+        let temporary = mgr.meta();
+        assert!(temporary.self_signed);
+
+        let made = generate_persistent(&cert, &key, &["router.lan".to_owned()]).expect("generate");
+        for (gone, name) in [(&key, "key.pem"), (&cert, "cert.pem")] {
+            let away = dir.join("away");
+            std::fs::rename(gone, &away).expect("away");
+            match mgr.reload() {
+                Err(TlsError::Missing(path)) => assert!(path.ends_with(name), "{path}"),
+                other => panic!("{name}: {other:?}"),
+            }
+            assert_eq!(mgr.meta().sha256_fingerprint, temporary.sha256_fingerprint);
+            std::fs::rename(&away, gone).expect("back");
+        }
+        let loaded = mgr.reload().expect("whole pair");
+        assert_eq!(loaded.sha256_fingerprint, made.sha256_fingerprint);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Round 3 (G7): what is not a regular file of a sane size is refused
+    /// without being read; the running certificate stays.
+    #[cfg(feature = "tls-ring")]
+    #[test]
+    fn reload_refuses_what_is_no_small_regular_file() {
+        let dir = std::env::temp_dir().join(format!("luci-rs-tls-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("directory")).expect("dir");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let made = generate_persistent(&cert, &key, &["router.lan".to_owned()]).expect("generate");
+        let mgr = TlsManager::load_or_generate(&cert, &key).expect("load");
+
+        // The certificate itself, followed by more than the limit.
+        let mut large = std::fs::read(&cert).expect("cert");
+        large.resize(300 * 1024, b'\n');
+        std::fs::write(dir.join("large"), &large).expect("large");
+        let fifo = std::process::Command::new("mkfifo")
+            .arg(dir.join("fifo"))
+            .status()
+            .expect("mkfifo");
+        assert!(fifo.success());
+
+        for path in [&cert, &key] {
+            let away = dir.join("away");
+            std::fs::rename(path, &away).expect("away");
+            for kind in ["large", "directory", "fifo"] {
+                std::os::unix::fs::symlink(dir.join(kind), path).expect("link");
+                // In a thread: opening the FIFO would wait for a writer.
+                let (tx, rx) = std::sync::mpsc::channel();
+                let reload = mgr.clone();
+                std::thread::spawn(move || tx.send(reload.reload().map_err(|e| e.to_string())));
+                let result = rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(|_| panic!("{kind}: the reload hangs"));
+                let error = result.expect_err(kind);
+                assert!(error.contains("not a regular file"), "{kind}: {error}");
+                assert_eq!(mgr.meta().sha256_fingerprint, made.sha256_fingerprint);
+                std::fs::remove_file(path).expect("unlink");
+            }
+            std::fs::rename(&away, path).expect("back");
+        }
+        mgr.reload().expect("the good pair again");
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
