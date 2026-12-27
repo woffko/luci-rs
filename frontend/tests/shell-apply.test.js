@@ -61,6 +61,21 @@ test("an apply that nobody can vouch for is not shown as applied, nor as rolled 
   assert.equal(again.reply().ok, true);
 });
 
+test("an apply that ends after its session opens nothing over the log-in form", async () => {
+  const slow = deferred();
+  const sh = await start({ apply: lost, confirm: () => slow.promise });
+  sh.$("pending-drawer").classList.add("hidden");
+  sh.send({ type: "uci.apply", rollback: true });
+  for (let i = 0; i < 100 && !confirms(sh); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(confirms(sh), 1);
+  await sh.$("logout-btn").click();
+  assert.equal(sh.hidden("login-view"), false);
+  slow.resolve(ok({ confirmed: false }));
+  await flush();
+  assert.match(status(sh), UNKNOWN);
+  assert.equal(sh.hidden("pending-drawer"), true);
+});
+
 test("an apply without rollback whose answer was lost waits for no confirmation", async () => {
   const sh = await start({ apply: lost });
   const said = await answer(sh.send({ type: "uci.apply", rollback: false }));

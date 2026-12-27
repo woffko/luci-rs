@@ -275,6 +275,10 @@
     pageStore.clear("luci-rs:");
     // Its page too: behind the login form it would keep running and polling.
     unmountSandbox();
+    // And what lies over the page, outside #app-shell. The list of the pending
+    // changes may show passwords: it goes from the document as well.
+    closeOverlays();
+    $("pending-body").textContent = "";
     $("app-shell").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     const err = $("login-error");
@@ -2438,8 +2442,11 @@
   }
 
   async function refreshPending() {
+    const csrf = state.csrf;
     const { ok, json } = await apiFetch("/api/uci/pending");
-    if (!ok || !json || !json.ok) return;
+    // The changes belong to the session that asked: showLogin() has removed
+    // them if it is over.
+    if (!ok || !json || !json.ok || csrf !== state.csrf) return;
     const changes = (json.result && json.result.changes && json.result.changes.changes) || {};
     const stagedBy = (json.result && json.result.staged_by_app) || {};
     const count = Object.values(changes).reduce(
@@ -2478,6 +2485,13 @@
     }
     $("pending-apply").disabled = count === 0 || applyState.phase === "confirming";
     $("pending-revert").disabled = count === 0 || applyState.phase === "confirming";
+  }
+
+  function openPendingDrawer() {
+    // An apply may end after its session: nothing opens over the log-in form.
+    if (!state.csrf) return;
+    closeThemePopover();
+    $("pending-drawer").classList.remove("hidden");
   }
 
   // -------------------------------------------------------------------------
@@ -2554,7 +2568,7 @@
       } else if (unknown) {
         applyState.phase = "idle";
         setPendingStatus("err", unknown);
-        $("pending-drawer").classList.remove("hidden");
+        openPendingDrawer();
       } else {
         // Not confirmed in time, or rpcd no longer waits for a confirmation:
         // rpcd has restored the previous configuration.
@@ -2565,7 +2579,7 @@
             "previous configuration was restored. The changes are still pending: edit them, " +
             "apply again, or revert."
         );
-        $("pending-drawer").classList.remove("hidden");
+        openPendingDrawer();
       }
       refreshPending();
       return outcome === "confirmed";
@@ -3359,7 +3373,7 @@
       }
       if (hit.target === "open:pending") {
         refreshPending();
-        $("pending-drawer").classList.remove("hidden");
+        openPendingDrawer();
         return;
       }
     }
@@ -3760,7 +3774,7 @@
 
   $("pending-btn").addEventListener("click", () => {
     refreshPending();
-    $("pending-drawer").classList.remove("hidden");
+    openPendingDrawer();
   });
   $("pending-close").addEventListener("click", () => {
     $("pending-drawer").classList.add("hidden");

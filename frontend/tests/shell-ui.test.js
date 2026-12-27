@@ -227,6 +227,48 @@ for (const width of [390, 320]) {
   });
 }
 
+// ---- the end of the session ------------------------------------------------
+
+const SECRET = "wpa-key-of-the-test";
+const WIFI_CHANGE = { wireless: [["set", "default_radio0", "key", SECRET]] };
+
+browserTest("the pending changes do not outlive the session", async (h) => {
+  h.gw.state.pending = WIFI_CHANGE;
+  await h.start();
+  await h.page.click("#pending-btn");
+  await h.until(async () => (await h.page.textContent("#pending-body")).includes(SECRET), "the change is listed");
+  // One more answer with the list, which arrives when the session is over.
+  const hold = h.gw.hold("GET /api/uci/pending");
+  await h.page.evaluate(() => document.getElementById("pending-btn").click());
+  await hold.arrived;
+  await h.page.click("#logout-btn");
+  await h.until(() => h.visible("#login-view"), "the log-in form");
+  assert.equal(await h.visible("#pending-drawer"), false);
+  assert.equal(await h.page.textContent("#pending-body"), "");
+  hold.release();
+  await h.page.waitForTimeout(150);
+  assert.equal(await h.page.textContent("#pending-body"), "");
+  await h.login();
+  await h.until(async () => (await h.page.textContent("#pending-body")).includes(SECRET), "the next session reads the list again");
+  assert.equal(await h.visible("#pending-drawer"), false);
+});
+
+for (const [what, open, layer] of [
+  ["theme panel", (h) => h.page.click("#theme-btn"), "#theme-popover"],
+  ["search", (h) => h.page.keyboard.press("Control+k"), "#cmdk-backdrop"],
+]) {
+  browserTest(`the ${what} does not stay open over the log-in form`, async (h) => {
+    const frame = await h.start("admin/system/flash");
+    await open(h);
+    assert.equal(await h.visible(layer), true);
+    h.gw.expireSessions();
+    h.bridge(frame, { type: "rpc.call", object: "a", method: "b", params: {} }, { reply: false });
+    await h.until(() => h.visible("#login-view"), "the log-in form");
+    assert.equal(await h.visible(layer), false);
+    assert.equal(await focused(h), "login-pass");
+  });
+}
+
 // ---- the confirmation dialog -----------------------------------------------
 
 // A call of the page that brings up a dialog; the promise is its answer.
