@@ -30,8 +30,8 @@ use base64::Engine as _;
 use luci_rs_policy::accent::{Accent, HaRole, MenuLayout, Surface, ThemeConfig, ThemeMode};
 use luci_rs_policy::acl::canonical_clean_path;
 use luci_rs_policy::{
-    requires_shell_confirm, CapabilityFirewall, CspProfile, Decision, FilePerm, RpcCheck,
-    Violation, BACKUP_COMMAND_LINE,
+    is_upgrade_question_answer, requires_shell_confirm, CapabilityFirewall, CspProfile, Decision,
+    FilePerm, RpcCheck, Violation, BACKUP_COMMAND_LINE,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -2221,11 +2221,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        // 1. Evaluate Per-App Capability Firewall on all extracted checks.
-        for check in &checks {
-            match self.ask_policy(app_id, check).await {
-                Ok(found) => audit_violation = audit_violation.or(found),
-                Err(resp) => return *resp,
+        // 1. Evaluate Per-App Capability Firewall on all extracted checks. The
+        //    one exception depends on the parameters, which a check does not
+        //    carry.
+        if !is_upgrade_question_answer(app_id, object, method, &params) {
+            for check in &checks {
+                match self.ask_policy(app_id, check).await {
+                    Ok(found) => audit_violation = audit_violation.or(found),
+                    Err(resp) => return *resp,
+                }
             }
         }
 

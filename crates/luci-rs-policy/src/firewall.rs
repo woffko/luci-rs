@@ -4,7 +4,7 @@
 use crate::acl::{canonical_clean_path, glob_match, AclGroup, AclSet, FilePerm, ScopeGrants};
 use crate::menu::MenuIndex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Policy enforcement mode per app or globally.
@@ -799,20 +799,49 @@ fn app_compat_overlay(app_id: &str, check: &RpcCheck) -> bool {
                 write: false,
             },
         ) => matches!(config.as_str(), "dhcp" | "attendedsysupgrade" | "firewall"),
-        // The upgrade card of luci-app-attendedsysupgrade asks once whether to
-        // look for new firmware and stores the answer in its package's config
-        // (`login_check_for_upgrades`). Without this the question could never
-        // be answered and came back with every visit. The answer is a staged
-        // change: the operator still applies it.
-        (
-            "luci-mod-status-index",
-            RpcCheck::Uci {
-                config,
-                write: true,
-            },
-        ) => config == "attendedsysupgrade",
         _ => false,
     }
+}
+
+/// `true` for the one write to another package's config that the Dashboard may
+/// make besides its own grants.
+///
+/// The upgrade card of luci-app-attendedsysupgrade asks once whether to look
+/// for new firmware and stages the answer (`uci.set` of
+/// `attendedsysupgrade.client.login_check_for_upgrades`). Without this the
+/// question could never be answered and came back with every visit. The config
+/// also names the server that firmware images come from, so exactly this call
+/// is let through: no other option or section, and no other method. The
+/// operator still applies the change.
+pub fn is_upgrade_question_answer(
+    app_id: &str,
+    object: &str,
+    method: &str,
+    params: &Map<String, Value>,
+) -> bool {
+    let text = |name: &str| params.get(name).and_then(Value::as_str);
+    app_id == DASHBOARD_APP_ID
+        && (object, method) == ("uci", "set")
+        && text("config") == Some("attendedsysupgrade")
+        && text("section") == Some("client")
+        // `type` and `match` would reach other sections.
+        && params.keys().all(|name| {
+            matches!(
+                name.as_str(),
+                "config" | "section" | "values" | "ubus_rpc_session"
+            )
+        })
+        && params
+            .get("values")
+            .and_then(Value::as_object)
+            .is_some_and(|values| {
+                values.len() == 1
+                    && match values.get("login_check_for_upgrades") {
+                        Some(Value::Bool(_)) => true,
+                        Some(Value::String(v)) => v == "0" || v == "1",
+                        _ => false,
+                    }
+            })
 }
 
 fn group_allows(group: &AclGroup, check: &RpcCheck) -> bool {
@@ -1467,23 +1496,69 @@ mod tests {
             &MenuIndex::default(),
             PolicyMode::Enforcing,
         );
-        let write = |config: &str| RpcCheck::Uci {
+        let check = |config: &str, write: bool| RpcCheck::Uci {
             config: config.into(),
-            write: true,
+            write,
         };
         assert!(fw
-            .evaluate(DASHBOARD_APP_ID, &write("attendedsysupgrade"))
+            .evaluate(DASHBOARD_APP_ID, &check("attendedsysupgrade", false))
             .is_allowed());
-        for other in ["firewall", "network", "system", "luci"] {
+        // The config as a whole is not writable, like any other.
+        for config in [
+            "attendedsysupgrade",
+            "firewall",
+            "network",
+            "system",
+            "luci",
+        ] {
             assert!(
-                !fw.evaluate(DASHBOARD_APP_ID, &write(other)).is_allowed(),
-                "{other}"
+                !fw.evaluate(DASHBOARD_APP_ID, &check(config, true))
+                    .is_allowed(),
+                "{config}"
             );
         }
-        // Another app gets nothing from this rule.
-        assert!(!fw
-            .evaluate("luci-app-demo", &write("attendedsysupgrade"))
-            .is_allowed());
+
+        let answer = |app: &str, object: &str, method: &str, params: Value| {
+            is_upgrade_question_answer(app, object, method, params.as_object().unwrap())
+        };
+        let set = |params: Value| answer(DASHBOARD_APP_ID, "uci", "set", params);
+        let with_values = |values: Value| json!({ "config": "attendedsysupgrade", "section": "client", "values": values });
+        // The card sends a boolean, which rpcd stores as "1" or "0".
+        for value in [json!(true), json!(false), json!("0"), json!("1")] {
+            let params = with_values(json!({ "login_check_for_upgrades": value }));
+            assert!(set(params.clone()), "{params}");
+            assert!(!answer("luci-app-demo", "uci", "set", params.clone()));
+            for method in ["add", "delete", "rename", "order", "commit", "revert"] {
+                assert!(
+                    !answer(DASHBOARD_APP_ID, "uci", method, params.clone()),
+                    "{method}"
+                );
+            }
+        }
+        for values in [
+            json!({ "login_check_for_upgrades": "2" }),
+            json!({ "login_check_for_upgrades": ["1"] }),
+            json!({ "login_check_for_upgrades": null }),
+            json!({ "login_check_for_upgrades": 1 }),
+            json!({ "login_check_for_upgrades": true, "url": "https://sysupgrade.example.com" }),
+            json!({ "url": "https://sysupgrade.example.com" }),
+            json!({}),
+            json!("login_check_for_upgrades"),
+        ] {
+            assert!(!set(with_values(values.clone())), "{values}");
+        }
+        let good = json!({ "login_check_for_upgrades": true });
+        for params in [
+            json!({ "config": "attendedsysupgrade", "section": "server", "values": good }),
+            json!({ "config": "system", "section": "client", "values": good }),
+            json!({ "config": "attendedsysupgrade", "values": good }),
+            json!({ "config": "attendedsysupgrade", "section": "client", "values": good,
+                    "type": "server" }),
+            json!({ "config": "attendedsysupgrade", "section": "client", "values": good,
+                    "match": { "url": "x" } }),
+        ] {
+            assert!(!set(params.clone()), "{params}");
+        }
     }
 
     #[test]

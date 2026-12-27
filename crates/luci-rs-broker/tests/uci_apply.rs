@@ -93,7 +93,8 @@ impl UbusTransport for FakeRpcd {
 
 const ACL: &str = r#"{
   "luci-app-demo":   { "write": { "uci": ["demo"] } },
-  "luci-app-viewer": { "read":  { "uci": ["demo"] } }
+  "luci-app-viewer": { "read":  { "uci": ["demo"] } },
+  "luci-mod-status-index": { "write": { "uci": ["dhcp"] } }
 }"#;
 
 fn engine(tag: &str, staged: &[&str]) -> (BrokerEngine<FakeRpcd>, Calls) {
@@ -104,6 +105,7 @@ fn engine(tag: &str, staged: &[&str]) -> (BrokerEngine<FakeRpcd>, Calls) {
     for (app, route) in [
         ("luci-app-demo", "admin/services/demo"),
         ("luci-app-viewer", "admin/services/viewer"),
+        ("luci-mod-status-index", "admin/status/overview"),
     ] {
         let spec = format!(
             r#"{{ "{route}": {{ "title": "T",
@@ -308,4 +310,110 @@ async fn apply_needs_the_csrf_token() {
         .await;
     assert_eq!(r.status, 403, "{r:?}");
     assert!(uci_calls(&calls).is_empty());
+}
+
+/// R3-B6: the Dashboard writes one option of another package's config, the
+/// answer of the upgrade card, and nothing else of it.
+#[tokio::test]
+async fn round3_dashboard_stages_only_the_answer_of_the_upgrade_question() {
+    let (eng, calls) = engine("upgrade-answer", &[]);
+    let (cookie, csrf) = login(&eng).await;
+    let call = |app: &str, method: &str, params: Value| BrokerRequest::AppRpc {
+        cookie: cookie.clone(),
+        csrf: csrf.clone(),
+        app_id: app.into(),
+        object: "uci".into(),
+        method: method.into(),
+        params: obj(params),
+        confirm_id: None,
+    };
+    let dashboard = "luci-mod-status-index";
+    let client = |values: Value| json!({ "config": "attendedsysupgrade", "section": "client", "values": values });
+
+    for answer in [json!(true), json!(false), json!("1")] {
+        let params = client(json!({ "login_check_for_upgrades": answer }));
+        let r = eng.handle(call(dashboard, "set", params)).await;
+        assert!(r.ok, "{answer}: {r:?}");
+        assert!(r.audit_violation.is_none());
+    }
+    let seen = uci_calls(&calls);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        seen[0].1["values"],
+        json!({ "login_check_for_upgrades": true })
+    );
+
+    let yes = json!({ "login_check_for_upgrades": true });
+    let other_server = json!({ "url": "https://sysupgrade.example.com" });
+    for (app, method, params) in [
+        (
+            dashboard,
+            "set",
+            client(json!({ "login_check_for_upgrades": true, "url": "x" })),
+        ),
+        (
+            dashboard,
+            "set",
+            client(json!({ "login_check_for_upgrades": ["1"] })),
+        ),
+        (
+            dashboard,
+            "set",
+            json!({ "config": "attendedsysupgrade", "section": "server", "values": other_server }),
+        ),
+        (
+            dashboard,
+            "set",
+            json!({ "config": "attendedsysupgrade", "section": "client", "type": "server",
+                    "values": yes }),
+        ),
+        (
+            dashboard,
+            "add",
+            json!({ "config": "attendedsysupgrade", "type": "server", "values": other_server }),
+        ),
+        (
+            dashboard,
+            "delete",
+            json!({ "config": "attendedsysupgrade", "section": "server" }),
+        ),
+        (
+            dashboard,
+            "rename",
+            json!({ "config": "attendedsysupgrade", "section": "client", "name": "x" }),
+        ),
+        (
+            dashboard,
+            "order",
+            json!({ "config": "attendedsysupgrade", "sections": ["client"] }),
+        ),
+        (
+            dashboard,
+            "commit",
+            json!({ "config": "attendedsysupgrade" }),
+        ),
+        ("luci-app-demo", "set", client(yes.clone())),
+    ] {
+        let r = eng.handle(call(app, method, params.clone())).await;
+        assert_eq!(r.status, 403, "{app} {method} {params}: {r:?}");
+        assert!(r.audit_violation.is_some());
+    }
+    assert_eq!(uci_calls(&calls).len(), 3);
+}
+
+/// The staged answer is applied from the Dashboard like its own changes.
+#[tokio::test]
+async fn round3_dashboard_can_apply_the_staged_answer() {
+    let (eng, _) = engine("upgrade-apply", &["attendedsysupgrade"]);
+    let (cookie, csrf) = login(&eng).await;
+    let r = eng
+        .handle(BrokerRequest::UciApply {
+            cookie,
+            csrf,
+            app_id: "luci-mod-status-index".into(),
+            rollback: true,
+        })
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result.unwrap()["applied"], json!(true));
 }
