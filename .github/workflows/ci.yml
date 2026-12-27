@@ -35,8 +35,12 @@ jobs:
           fi
       - name: Validate frontend JS syntax
         run: |
-          node --check frontend/shell/shell.js
-          node --check frontend/sandbox/shim.js
+          # One file per call: node checks only the first one it is given.
+          for f in frontend/shell/*.js frontend/sandbox/*.js frontend/tests/*.js frontend/tests/lib/*.js; do
+            node --check "$f"
+          done
+      - name: Frontend tests that need no browser
+        run: node frontend/tests/run.js --no-browser
       - name: Validate OpenWrt & Docker POSIX shell scripts
         run: |
           sh -n docker/entrypoint.sh
