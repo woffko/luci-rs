@@ -107,3 +107,18 @@ browserTest("R3-B3 one save has one dialog, and it names the real files", async 
   assert.deepEqual(written, ["/tmp/link/a", "/tmp/link/b"]);
   assert.equal(await h.noDialog(300), true);
 });
+
+browserTest("an apply whose answer was lost is confirmed all the same", async (h) => {
+  h.allow(/Failed to fetch/);
+  h.gw.state.pending = { network: [["set", "lan", "mtu", "1500"]] };
+  await h.start("admin/network/network");
+  // The device applied the changes and waits for the confirmation.
+  h.gw.on("POST /api/uci/apply", () => {
+    h.gw.state.pending = {};
+    return reply.drop();
+  });
+  await h.page.click("#pending-btn");
+  await h.page.click("#pending-apply:enabled");
+  await h.until(async () => (await h.page.textContent("#pending-status")) === "Configuration changes applied.", "the apply is confirmed", 10000);
+  assert.equal(h.gw.calls("POST /api/uci/confirm").length, 1);
+});

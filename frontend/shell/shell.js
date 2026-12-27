@@ -179,6 +179,11 @@
   }
 
   const NO_ANSWER = "The device did not answer. Check the connection and try again.";
+  // Why a request failed, for the middle of a sentence.
+  function whyFailed(res) {
+    if (!res.status) return "the device did not answer";
+    return (res.json && res.json.error) || `HTTP ${res.status}`;
+  }
 
   // Never rejects: a request without an answer (network down, server
   // restarting, aborted) has status 0, so that no caller is left half-way.
@@ -2474,13 +2479,16 @@
     }
   }
 
-  function startConfirmLoop(rollbackSecs) {
+  // `unknown`: the text for an apply whose answer was lost, when no
+  // confirmation goes through either.
+  function startConfirmLoop(rollbackSecs, unknown) {
     applyState.phase = "confirming";
     applyState.deadline = Date.now() + rollbackSecs * 1000;
     const tick = setInterval(() => {
       if (applyState.phase !== "confirming") return;
       const left = Math.max(0, Math.ceil((applyState.deadline - Date.now()) / 1000));
-      setPendingStatus("", `Applying configuration changes… ${left}s`);
+      const doing = unknown ? "No answer yet, checking whether the changes were applied" : "Applying configuration changes";
+      setPendingStatus("", `${doing}… ${left}s`);
     }, 500);
     applyState.promise = (async () => {
       await sleep(APPLY_HOLDOFF_MS);
@@ -2501,6 +2509,10 @@
       if (outcome === "confirmed") {
         applyState.phase = "confirmed";
         setPendingStatus("ok", "Configuration changes applied.");
+      } else if (unknown) {
+        applyState.phase = "idle";
+        setPendingStatus("err", unknown);
+        $("pending-drawer").classList.remove("hidden");
       } else {
         // Not confirmed in time, or rpcd no longer waits for a confirmation:
         // rpcd has restored the previous configuration.
@@ -2534,6 +2546,22 @@
     if (res.status === 401) {
       setPendingStatus("", "");
       return res;
+    }
+    // The device may have applied the changes all the same, and would then
+    // restore the previous configuration unless somebody confirms.
+    if (res.status === 0 || res.status === 502 || res.status === 504) {
+      const unknown =
+        `It is not known whether the changes were applied: ${whyFailed(res)}. ` +
+        "Changes that are still listed here are not in force: apply them again or revert them.";
+      if (rollback && (await startConfirmLoop(90, unknown))) {
+        return { ok: true, status: 200, json: { ok: true, result: { applied: true, rollback: true } } };
+      }
+      if (!rollback) {
+        applyState.phase = "idle";
+        setPendingStatus("err", unknown);
+        refreshPending();
+      }
+      return { ok: false, status: res.status, json: { ok: false, error: unknown } };
     }
     if (!result) {
       applyState.phase = "idle";
@@ -3572,9 +3600,8 @@
     if (res.ok || res.status === 401) {
       showLogin(null);
     } else if (state.csrf) {
-      const why = res.status ? (res.json && res.json.error) || `HTTP ${res.status}` : "the device did not answer";
       $("sidebar").classList.remove("open");
-      showPolicyBanner(`The log-out was not confirmed (${why}). The session may still be open: log out again.`);
+      showPolicyBanner(`The log-out was not confirmed (${whyFailed(res)}). The session may still be open: log out again.`);
     }
   });
 
