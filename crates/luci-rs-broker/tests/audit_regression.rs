@@ -1168,6 +1168,89 @@ async fn round2_high03_cgi_exec_rejects_spaces_and_maps_enoent_to_404() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Network > Diagnostics runs `ping`, `traceroute` and `nslookup` by name
+/// (`fs.exec_direct()`): cgi-io looks such a command up in the search path.
+/// The broker does the same, and a caller who may not run the name cannot
+/// tell from the answer whether a program of that name exists.
+#[tokio::test]
+async fn cgi_exec_looks_a_bare_program_name_up_in_the_search_path() {
+    let root = std::env::temp_dir().join(format!(
+        "luci-rs-audit-regression-{}-bare-exec",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // `true` and the missing name are granted in every directory of the
+    // search path, as the ACL of the diagnostics page grants `ping`.
+    let acl_json = json!({
+        "luci-app-diag": {
+            "read": {
+                "file": {
+                    "/usr/sbin/true": ["exec"], "/usr/bin/true": ["exec"],
+                    "/sbin/true": ["exec"], "/bin/true": ["exec"],
+                    "/usr/bin/luci-rs-no-such-program": ["exec"]
+                },
+                "cgi-io": ["exec"]
+            }
+        },
+        "luci-app-other": {
+            "read": { "file": { "/usr/bin/id": ["exec"] }, "cgi-io": ["exec"] }
+        }
+    })
+    .to_string();
+    let mut acls = AclSet::default();
+    acls.merge_file(AclSet::parse_str("luci-app-diag", &acl_json).unwrap());
+    let eng = BrokerEngine::new(
+        FakeUbus {
+            access: allow_all,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            command_template: "true",
+            luci_rs_main: "{}",
+        },
+        CapabilityFirewall::new(acls, &MenuIndex::default(), PolicyMode::Enforcing),
+        root.join("staging"),
+        None,
+    );
+    let (cookie, csrf) = login(&eng).await;
+    let run = |app: &str, command: &str| {
+        eng.handle(BrokerRequest::CgiExec {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            app_id: app.into(),
+            command: command.into(),
+            args: vec![],
+            timeout_secs: Some(5),
+        })
+    };
+
+    let ok = run("luci-app-diag", "true").await;
+    assert!(ok.ok, "{ok:?}");
+    assert_eq!(ok.result.as_ref().expect("result")["code"], json!(0));
+
+    // Granted, but no such program: the caller may know.
+    let missing = run("luci-app-diag", "luci-rs-no-such-program").await;
+    assert_eq!(missing.status, 404, "{missing:?}");
+
+    // Not granted: the same refusal for a name that exists and one that does not.
+    let there = run("luci-app-other", "true").await;
+    let absent = run("luci-app-other", "luci-rs-no-such-program-2").await;
+    assert_eq!(there.status, 403, "{there:?}");
+    assert_eq!(absent.status, 403, "{absent:?}");
+    let reason = |r: &luci_rs_broker::protocol::BrokerResponse| {
+        r.audit_violation
+            .as_ref()
+            .map(|v| v.reason.replace("luci-rs-no-such-program-2", "true"))
+    };
+    assert_eq!(reason(&there), reason(&absent));
+
+    // A relative path is not a program name.
+    for bad in ["../bin/true", "bin/true", ".", "..", "tr ue", ""] {
+        let resp = run("luci-app-diag", bad).await;
+        assert_eq!(resp.status, 400, "{bad:?}: {resp:?}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Round 2 HIGH-04: `file.exec` rejects dangerous `params.env` variables
 /// (`LD_PRELOAD`, `PATH`, `ENV`, `IFS`) while permitting benign `LANG`/`TZ`.
 #[tokio::test]

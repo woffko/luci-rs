@@ -2522,6 +2522,88 @@ impl<T: UbusTransport> BrokerEngine<T> {
         })
     }
 
+    /// The program that runs for a command given without a path: the first
+    /// executable file of that name in the search path, as cgi-io and rpcd
+    /// find it.
+    ///
+    /// A caller who may not run the name gets one refusal, whether a program
+    /// of that name exists or not. "Not found" is told only to a caller whom
+    /// the policy and rpcd would let run it from the search path.
+    async fn lookup_program(
+        &self,
+        rpcd_sid: &str,
+        app_id: &str,
+        name: &str,
+        args: &[String],
+    ) -> Result<String, Box<BrokerResponse>> {
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let denied =
+            |decision: Decision| !matches!(decision, Decision::Allow | Decision::AllowWithAudit(_));
+        // What an app that may not run the name is told: the refusal of the
+        // name as written.
+        let refusal = |fw: &CapabilityFirewall| {
+            Box::new(match fw.evaluate(app_id, &exec_check(name, &argv)) {
+                Decision::Deny(v) => BrokerResponse::denied_policy(v),
+                _ => BrokerResponse::err(403, "command not permitted"),
+            })
+        };
+        {
+            let fw = self.firewall.read().await;
+            if let Decision::Deny(v) = fw.evaluate(app_id, &RpcCheck::CgiIo { op: "exec".into() }) {
+                return Err(Box::new(BrokerResponse::denied_policy(v)));
+            }
+        }
+        let owned = name.to_owned();
+        let found = tokio::task::spawn_blocking(move || resolve_executable(&owned, RPCD_EXEC_PATH))
+            .await
+            .ok()
+            .flatten();
+        if let Some(exe) = found {
+            let allowed = {
+                let fw = self.firewall.read().await;
+                !denied(fw.evaluate(app_id, &exec_check(&exe, &argv)))
+            };
+            if allowed || self.granted_alias(app_id, &exe, args).await.is_some() {
+                return Ok(exe);
+            }
+            let fw = self.firewall.read().await;
+            return Err(refusal(&fw));
+        }
+        let candidates: Vec<String> = {
+            let fw = self.firewall.read().await;
+            let allowed: Vec<String> = RPCD_EXEC_PATH
+                .iter()
+                .map(|dir| format!("{dir}/{name}"))
+                .filter(|exe| !denied(fw.evaluate(app_id, &exec_check(exe, &argv))))
+                .collect();
+            if allowed.is_empty() {
+                return Err(refusal(&fw));
+            }
+            allowed
+        };
+        for exe in candidates {
+            let mut line = exe;
+            for arg in args {
+                line.push(' ');
+                line.push_str(arg);
+            }
+            match rpcd_access(&self.ubus, rpcd_sid, "file", &line, "exec").await {
+                Ok(true) => return Err(Box::new(BrokerResponse::err(404, "command not found"))),
+                Ok(false) => {}
+                Err(_) => {
+                    return Err(Box::new(BrokerResponse::err(
+                        503,
+                        "rpcd authorization check failed",
+                    )))
+                }
+            }
+        }
+        Err(Box::new(BrokerResponse::err(
+            403,
+            "rpcd denied command execution",
+        )))
+    }
+
     async fn handle_cgi_exec(
         &self,
         cookie: &str,
@@ -2535,12 +2617,38 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        if !command.starts_with('/')
+        const BAD_COMMAND: &str = "command must be a program name or a clean absolute path";
+        if command.is_empty()
+            || command.len() >= 4096
+            || command == "."
+            || command == ".."
             || command.bytes().any(|b| b <= 0x20 || b == 0x7f)
-            || canonical_clean_path(command).as_deref() != Some(command)
         {
-            return BrokerResponse::err(400, "command must be a clean absolute path");
+            return BrokerResponse::err(400, BAD_COMMAND);
         }
+        // cgi-io looks a command given without a path up in the search path
+        // of the service (`lookup_executable`), as rpcd does for `file.exec`;
+        // stock views rely on it (Network > Diagnostics runs `ping`,
+        // `traceroute` and `nslookup` by name).
+        let looked_up;
+        let command = if !command.contains('/') {
+            match self
+                .lookup_program(&sess.rpcd_sid, app_id, command, args)
+                .await
+            {
+                Ok(path) => {
+                    looked_up = path;
+                    looked_up.as_str()
+                }
+                Err(resp) => return *resp,
+            }
+        } else if command.starts_with('/')
+            && canonical_clean_path(command).as_deref() == Some(command)
+        {
+            command
+        } else {
+            return BrokerResponse::err(400, BAD_COMMAND);
+        };
         // A program named by the target of a granted symlink runs under the
         // granted name (see `granted_spelling`).
         let alias = self.granted_alias(app_id, command, args).await;
