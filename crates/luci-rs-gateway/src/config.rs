@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub const DEFAULT_BROKER_SOCK: &str = "/var/run/luci-rs-broker/broker.sock";
 pub const DEFAULT_WWW_ROOT: &str = "/www";
@@ -42,6 +43,12 @@ pub struct GatewayConfig {
     pub generate_cert: bool,
     /// `--cert-name`: host names and addresses for the generated certificate.
     pub cert_names: Vec<String>,
+    /// A proxied WebSocket session without payload in either direction for
+    /// this long is closed. Not a command-line option.
+    pub ws_idle_timeout: Duration,
+    /// How often a proxied WebSocket session checks its idle time and whether
+    /// its login session still exists. Not a command-line option.
+    pub ws_session_check_interval: Duration,
 }
 
 impl Default for GatewayConfig {
@@ -65,6 +72,8 @@ impl Default for GatewayConfig {
             redirect_http_to_https: true,
             generate_cert: false,
             cert_names: Vec::new(),
+            ws_idle_timeout: Duration::from_secs(30 * 60),
+            ws_session_check_interval: Duration::from_secs(30),
         }
     }
 }
