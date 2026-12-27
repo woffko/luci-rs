@@ -5,7 +5,7 @@ use axum::http::{header, HeaderMap, Uri};
 use luci_rs_policy::CspProfile;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE_NAME: &str = "luci_rs_sid";
@@ -17,6 +17,22 @@ const MAX_ACTIVE_TICKETS: usize = 512;
 /// once: the statistics pages read some fifty plugin definitions in parallel
 /// with `fs.read_direct()`.
 pub const MAX_TICKETS_PER_SESSION: usize = 128;
+
+/// The address that per-client limits are counted against: an IPv4 address
+/// as it is, an IPv6 address reduced to its /64 (one host usually owns the
+/// whole prefix). IPv4-mapped IPv6 addresses count as IPv4.
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
 
 /// Generates 256 bits of CSPRNG hex via `getrandom`.
 pub fn random_hex_256() -> Result<String, getrandom::Error> {
@@ -481,6 +497,20 @@ impl DownloadTicketStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_key_keeps_ipv4_and_reduces_ipv6_to_its_64() {
+        let v4: IpAddr = "192.0.2.7".parse().unwrap();
+        assert_eq!(client_key(v4), v4);
+        let a: IpAddr = "2001:db8:1:2:aaaa:bbbb:cccc:dddd".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(client_key(a), client_key(b));
+        assert_eq!(client_key(a), "2001:db8:1:2::".parse::<IpAddr>().unwrap());
+        assert_ne!(client_key(a), client_key(other));
+        let mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert_eq!(client_key(mapped), v4);
+    }
 
     #[test]
     fn host_validator_accepts_valid_and_blocks_open_redirect_payloads() {

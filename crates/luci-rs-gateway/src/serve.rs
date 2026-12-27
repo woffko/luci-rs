@@ -2,21 +2,31 @@
 //!
 //! Both the TLS listener and the plain-HTTP listener go through the same loop:
 //!
-//! - the number of live connections per listener is capped;
+//! - the number of live connections per listener is capped, in total and per
+//!   client (an IPv4 address or an IPv6 /64);
 //! - a failed `accept()` (for example `EMFILE`) is logged and retried after a
 //!   short pause; it never ends the listener;
 //! - a connection has to send a first request within a bounded time, HTTP/1
 //!   request heads have a read timeout, and HTTP/2 connections are probed with
-//!   keep-alive pings, so silent peers cannot hold connection slots.
+//!   keep-alive pings, so silent peers cannot hold connection slots;
+//! - a request counts as in flight until its response body has ended, and a
+//!   connection with requests in flight is closed only when no request or
+//!   response body has moved for a bounded time. Frames that carry no body
+//!   data (HTTP/2 PING, SETTINGS, WINDOW_UPDATE) do not count as movement.
 
-use crate::security::RequestScheme;
+use crate::security::{client_key, RequestScheme};
 use crate::tls::TlsManager;
+use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
+use axum::http::{Request, Response};
 use axum::Router;
+use bytes::Bytes;
+use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use hyper_util::service::TowerToHyperService;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
@@ -27,7 +37,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
-use tower::{Service, ServiceExt};
+use tower::Service;
 use tracing::{debug, warn};
 
 /// Limits applied to every accepted connection of one listener.
@@ -35,7 +45,8 @@ use tracing::{debug, warn};
 pub struct ConnLimits {
     /// Live connections per listener; further peers wait in the accept queue.
     pub max_connections: usize,
-    /// Maximum concurrent live connections from a single client IP.
+    /// Maximum concurrent live connections from a single client (an IPv4
+    /// address or an IPv6 /64).
     pub max_connections_per_ip: usize,
     /// Time allowed for the TLS handshake.
     pub tls_handshake_timeout: Duration,
@@ -45,11 +56,15 @@ pub struct ConnLimits {
     /// an idle keep-alive connection is kept).
     pub header_read_timeout: Duration,
     /// Maximum idle time between requests (catches idle HTTP/2 peers that keep
-    /// answering PINGs without issuing requests).
+    /// answering PINGs without issuing requests). A request is over when its
+    /// response body has ended.
     pub idle_timeout: Duration,
-    /// Maximum time an in-flight request may sit with zero I/O progress
-    /// (bounds stalled HTTP request bodies; stays above the 120s exec limit).
+    /// Maximum time a connection with requests in flight may go without any
+    /// request or response body moving (bounds stalled request bodies and
+    /// peers that stop reading a response; stays above the 120s exec limit).
     pub active_io_timeout: Duration,
+    /// Requests one HTTP/2 connection may have in flight at the same time.
+    pub h2_max_concurrent_streams: u32,
     /// Interval of HTTP/2 keep-alive pings.
     pub h2_keepalive_interval: Duration,
     /// An HTTP/2 connection whose ping is not answered in this time is closed.
@@ -66,13 +81,15 @@ impl Default for ConnLimits {
             header_read_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(60),
             active_io_timeout: Duration::from_secs(150),
+            h2_max_concurrent_streams: 32,
             h2_keepalive_interval: Duration::from_secs(20),
             h2_keepalive_timeout: Duration::from_secs(20),
         }
     }
 }
 
-/// Per-IP live connection counter with RAII release.
+/// Per-client live connection counter with RAII release. The caller passes
+/// the key of the client ([`client_key`]), not the raw peer address.
 #[derive(Debug, Default)]
 struct PerIpLimiter {
     counts: Mutex<HashMap<IpAddr, usize>>,
@@ -114,122 +131,198 @@ impl Drop for IpPermit {
     }
 }
 
-/// Tracks I/O progress on a connection so stalled request bodies cannot hold
-/// a slot indefinitely.
-struct ActivityIo<I> {
-    inner: I,
+/// Response data is handed to hyper in pieces of at most this size, so that
+/// "the body has ended" stays close to "the peer has received it" even for a
+/// response that the handler produced as one large buffer.
+const RESPONSE_PIECE_BYTES: usize = 64 * 1024;
+
+/// After an idle connection was asked to shut down gracefully (HTTP/2 GOAWAY),
+/// it gets this long to finish before it is dropped.
+const GRACEFUL_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// What the watchdog of one connection looks at.
+#[derive(Debug)]
+struct ConnActivity {
     origin: Instant,
-    last_io_ms: Arc<AtomicU64>,
+    /// Requests whose response body has not ended yet.
+    in_flight: AtomicUsize,
+    /// Start of the last request or end of the last response body.
+    last_req_ms: AtomicU64,
+    /// Last time a request started, a response head was ready, or a request
+    /// or response body frame moved.
+    last_progress_ms: AtomicU64,
+    saw_request: AtomicBool,
 }
 
-impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for ActivityIo<I> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(&res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            let ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            self.last_io_ms.store(ms, Ordering::Relaxed);
-        }
-        res
-    }
-}
-
-impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ActivityIo<I> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(&res, Poll::Ready(Ok(n)) if *n > 0) {
-            let ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            self.last_io_ms.store(ms, Ordering::Relaxed);
-        }
-        res
+impl ConnActivity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            origin: Instant::now(),
+            in_flight: AtomicUsize::new(0),
+            last_req_ms: AtomicU64::new(0),
+            last_progress_ms: AtomicU64::new(0),
+            saw_request: AtomicBool::new(false),
+        })
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        if matches!(&res, Poll::Ready(Ok(n)) if *n > 0) {
-            let ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            self.last_io_ms.store(ms, Ordering::Relaxed);
-        }
-        res
+    fn progress(&self) {
+        self.last_progress_ms
+            .store(self.now_ms(), Ordering::Relaxed);
     }
 }
 
-/// Wraps a Tower service to count in-flight requests and timestamp the last
-/// request start/finish (independent of HTTP/2 keepalive PING frames).
-#[derive(Clone)]
-struct ActivityService<S> {
-    inner: S,
-    origin: Instant,
-    in_flight: Arc<AtomicUsize>,
-    last_req_ms: Arc<AtomicU64>,
-    saw_request: Arc<AtomicBool>,
-}
-
+/// Counts one request as in flight until it is dropped.
+#[derive(Debug)]
 struct InFlightGuard {
-    in_flight: Arc<AtomicUsize>,
-    origin: Instant,
-    last_req_ms: Arc<AtomicU64>,
+    activity: Arc<ConnActivity>,
+}
+
+impl InFlightGuard {
+    fn new(activity: &Arc<ConnActivity>) -> Self {
+        activity.saw_request.store(true, Ordering::Relaxed);
+        activity.in_flight.fetch_add(1, Ordering::Relaxed);
+        let now = activity.now_ms();
+        activity.last_req_ms.store(now, Ordering::Relaxed);
+        activity.last_progress_ms.store(now, Ordering::Relaxed);
+        Self {
+            activity: Arc::clone(activity),
+        }
+    }
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.in_flight.fetch_sub(1, Ordering::Relaxed);
-        let ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        self.last_req_ms.store(ms, Ordering::Relaxed);
+        self.activity.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.activity
+            .last_req_ms
+            .store(self.activity.now_ms(), Ordering::Relaxed);
     }
 }
 
-impl<S, Req> Service<Req> for ActivityService<S>
-where
-    S: Service<Req>,
-    S::Future: Send + 'static,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+/// A request or response body that reports every frame that moves through it.
+///
+/// Around a response body it also owns the request's [`InFlightGuard`], which
+/// is released when the body ends, fails or is dropped, and it hands large
+/// data frames out in pieces of [`RESPONSE_PIECE_BYTES`].
+#[derive(Debug)]
+struct TrackedBody<B> {
+    inner: B,
+    activity: Arc<ConnActivity>,
+    guard: Option<InFlightGuard>,
+    /// Rest of a data frame that is being handed out in pieces.
+    rest: Bytes,
+    /// Largest data frame handed out; 0 leaves frames as they are.
+    piece: usize,
+}
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
+impl<B> HttpBody for TrackedBody<B>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = &mut *self;
+        if !this.rest.is_empty() {
+            let n = this.rest.len().min(this.piece.max(1));
+            this.activity.progress();
+            return Poll::Ready(Some(Ok(Frame::data(this.rest.split_to(n)))));
+        }
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                this.activity.progress();
+                match frame.into_data() {
+                    Ok(mut data) => {
+                        if this.piece > 0 && data.len() > this.piece {
+                            this.rest = data.split_off(this.piece);
+                        }
+                        Poll::Ready(Some(Ok(Frame::data(data))))
+                    }
+                    Err(other) => Poll::Ready(Some(Ok(other))),
+                }
+            }
+            Poll::Ready(Some(Err(e))) => {
+                this.guard = None;
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(None) => {
+                this.guard = None;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 
-    fn call(&mut self, req: Req) -> Self::Future {
-        self.saw_request.store(true, Ordering::Relaxed);
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let ms = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        self.last_req_ms.store(ms, Ordering::Relaxed);
-        let guard = InFlightGuard {
-            in_flight: Arc::clone(&self.in_flight),
-            origin: self.origin,
-            last_req_ms: Arc::clone(&self.last_req_ms),
-        };
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let inner = self.inner.size_hint();
+        let rest = self.rest.len() as u64;
+        let mut hint = SizeHint::new();
+        hint.set_lower(inner.lower().saturating_add(rest));
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(upper.saturating_add(rest));
+        }
+        hint
+    }
+}
+
+/// Marks every request with its peer and scheme, counts it as in flight until
+/// its response body has ended, and reports body movement to the watchdog.
+#[derive(Clone)]
+struct ActivityService {
+    inner: Router,
+    peer: SocketAddr,
+    scheme: RequestScheme,
+    activity: Arc<ConnActivity>,
+}
+
+impl Service<Request<Incoming>> for ActivityService {
+    type Response = Response<TrackedBody<Body>>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Infallible>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // An axum `Router` is always ready.
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request<Incoming>) -> Self::Future {
+        let guard = InFlightGuard::new(&self.activity);
+        let activity = Arc::clone(&self.activity);
+        let mut req = req.map(|body| TrackedBody {
+            inner: body,
+            activity: Arc::clone(&activity),
+            guard: None,
+            rest: Bytes::new(),
+            piece: 0,
+        });
+        req.extensions_mut().insert(ConnectInfo(self.peer));
+        req.extensions_mut().insert(self.scheme);
         let fut = self.inner.call(req);
         Box::pin(async move {
-            let _guard = guard;
-            fut.await
+            // If hyper drops this future (the peer went away), the guard goes
+            // with it.
+            let guard = guard;
+            let resp = fut.await?;
+            activity.progress();
+            Ok(resp.map(|body| TrackedBody {
+                inner: body,
+                activity,
+                guard: Some(guard),
+                rest: Bytes::new(),
+                piece: RESPONSE_PIECE_BYTES,
+            }))
         })
     }
 }
@@ -302,8 +395,10 @@ pub async fn serve_accept_loop<F, Fut>(
             }
         };
 
-        let Some(ip_permit) = per_ip.try_acquire(peer.ip(), limits.max_connections_per_ip) else {
-            debug!(%peer, "per-IP connection cap reached; dropping connection");
+        let Some(ip_permit) =
+            per_ip.try_acquire(client_key(peer.ip()), limits.max_connections_per_ip)
+        else {
+            debug!(%peer, "per-client connection cap reached; dropping connection");
             drop(tcp);
             drop(permit);
             continue;
@@ -341,29 +436,12 @@ async fn serve_connection<I>(
 ) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let origin = Instant::now();
-    let saw_request = Arc::new(AtomicBool::new(false));
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let last_req_ms = Arc::new(AtomicU64::new(0));
-    let last_io_ms = Arc::new(AtomicU64::new(0));
-
-    let tracked_io = TokioIo::new(ActivityIo {
-        inner: io,
-        origin,
-        last_io_ms: Arc::clone(&last_io_ms),
-    });
-
-    let mapped = app.map_request(move |mut req: axum::http::Request<hyper::body::Incoming>| {
-        req.extensions_mut().insert(ConnectInfo(peer));
-        req.extensions_mut().insert(scheme);
-        req
-    });
+    let activity = ConnActivity::new();
     let svc = TowerToHyperService::new(ActivityService {
-        inner: mapped,
-        origin,
-        in_flight: Arc::clone(&in_flight),
-        last_req_ms: Arc::clone(&last_req_ms),
-        saw_request: Arc::clone(&saw_request),
+        inner: app,
+        peer,
+        scheme,
+        activity: Arc::clone(&activity),
     });
 
     let mut builder = AutoHttpBuilder::new(TokioExecutor::new());
@@ -374,10 +452,11 @@ async fn serve_connection<I>(
     builder
         .http2()
         .timer(TokioTimer::new())
+        .max_concurrent_streams(limits.h2_max_concurrent_streams.max(1))
         .keep_alive_interval(limits.h2_keepalive_interval)
         .keep_alive_timeout(limits.h2_keepalive_timeout);
 
-    let conn = builder.serve_connection_with_upgrades(tracked_io, svc);
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), svc);
     tokio::pin!(conn);
     let first_request = tokio::time::sleep(limits.first_request_timeout);
     tokio::pin!(first_request);
@@ -390,6 +469,8 @@ async fn serve_connection<I>(
         .clamp(Duration::from_millis(50), Duration::from_secs(5));
     let mut watchdog = tokio::time::interval(check_period);
     watchdog.tick().await;
+    // Set once the idle connection was asked to shut down gracefully.
+    let mut close_by_ms: Option<u64> = None;
 
     loop {
         tokio::select! {
@@ -401,25 +482,34 @@ async fn serve_connection<I>(
             }
             () = first_request.as_mut(), if waiting_for_first => {
                 waiting_for_first = false;
-                if !saw_request.load(Ordering::Relaxed) {
+                if !activity.saw_request.load(Ordering::Relaxed) {
                     debug!(%peer, "closing connection: no request received in time");
                     return;
                 }
             }
             _ = watchdog.tick() => {
-                let now_ms = origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                let active = in_flight.load(Ordering::Relaxed);
-                if active == 0 && saw_request.load(Ordering::Relaxed) {
-                    let idle_ms = now_ms.saturating_sub(last_req_ms.load(Ordering::Relaxed));
-                    if Duration::from_millis(idle_ms) >= limits.idle_timeout {
-                        debug!(%peer, "closing idle keep-alive/HTTP2 connection");
+                let now_ms = activity.now_ms();
+                let active = activity.in_flight.load(Ordering::Relaxed);
+                if active > 0 {
+                    let last = activity.last_progress_ms.load(Ordering::Relaxed);
+                    if Duration::from_millis(now_ms.saturating_sub(last)) >= limits.active_io_timeout {
+                        debug!(%peer, "closing connection: request or response body stalled");
                         return;
                     }
-                } else if active > 0 {
-                    let stalled_ms = now_ms.saturating_sub(last_io_ms.load(Ordering::Relaxed));
-                    if Duration::from_millis(stalled_ms) >= limits.active_io_timeout {
-                        debug!(%peer, "closing stalled active connection");
+                } else if let Some(deadline) = close_by_ms {
+                    if now_ms >= deadline {
+                        debug!(%peer, "closing idle connection that did not shut down");
                         return;
+                    }
+                } else if activity.saw_request.load(Ordering::Relaxed) {
+                    let last = activity.last_req_ms.load(Ordering::Relaxed);
+                    if Duration::from_millis(now_ms.saturating_sub(last)) >= limits.idle_timeout {
+                        debug!(%peer, "closing idle keep-alive/HTTP2 connection");
+                        // HTTP/2 peers get GOAWAY and may finish a request that
+                        // is already on its way; HTTP/1 closes at once.
+                        conn.as_mut().graceful_shutdown();
+                        let wait = GRACEFUL_CLOSE_WAIT.as_millis().min(u64::MAX as u128) as u64;
+                        close_by_ms = Some(now_ms.saturating_add(wait));
                     }
                 }
             }
