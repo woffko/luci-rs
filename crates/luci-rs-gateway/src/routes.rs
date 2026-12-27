@@ -438,6 +438,15 @@ async fn shell_index<B: BrokerClient>(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    // The interface never runs inside a frame. A page whose frame went to the
+    // start page (LuCI does that after a restart) gets the stub, which asks
+    // the shell to open it.
+    if headers
+        .get("sec-fetch-dest")
+        .is_some_and(|v| v.as_bytes() == b"iframe")
+    {
+        return render_nav_stub();
+    }
     let host = extract_request_host(&headers, &uri)
         .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts));
     let mut resp = (StatusCode::OK, SHELL_HTML).into_response();
@@ -543,6 +552,11 @@ async fn sandbox_app_handler<B: BrokerClient>(
     scheme: RequestScheme,
     Query(q): Query<SandboxQuery>,
 ) -> Response {
+    // Every page the shell mounts has these three. Without them the address is
+    // one a page sent its own frame to ("collectd", "?x=y").
+    if q.nonce.is_empty() && q.view.is_empty() && q.route.is_empty() {
+        return render_nav_stub();
+    }
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
     }

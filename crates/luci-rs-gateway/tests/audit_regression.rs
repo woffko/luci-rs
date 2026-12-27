@@ -2847,3 +2847,52 @@ async fn round3_page_address_is_bounded() {
         );
     }
 }
+
+/// Round 3 (R3-S12): an address below "/sandbox/app/" that no page has, and
+/// the start page inside a frame, are answered with the stub that asks the
+/// shell for the page.
+#[tokio::test]
+async fn round3_frame_addresses_without_a_page_get_the_stub() {
+    let env = setup("r3-stub");
+    let app = build_router(Arc::clone(&env.state));
+    let get = |uri: &'static str, dest: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::HOST, "router.lan")
+                        .header("sec-fetch-dest", dest)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let csp = resp.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (csp, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    for uri in [
+        "/sandbox/app/collectd",
+        "/sandbox/app/luci-app-demo?server=x",
+        "/sandbox/app/a:b",
+        "/",
+    ] {
+        let (csp, html) = get(uri, "iframe").await;
+        assert!(html.contains("/assets/sandbox/nav.js"), "{uri}");
+        assert!(
+            !html.contains("shim.js") && !html.contains("shell.js"),
+            "{uri}"
+        );
+        assert!(csp.contains("frame-ancestors 'self'"), "{uri}: {csp}");
+    }
+    let (csp, html) = get("/", "document").await;
+    assert!(html.contains("/assets/shell/shell.js"));
+    assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+}
