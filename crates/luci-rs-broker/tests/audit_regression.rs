@@ -200,6 +200,51 @@ async fn high01_commands_require_the_acl_group_not_uci_luci_write() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Round 2: the request for confirmation names the command line the broker
+/// is about to run, read at that moment. The dialog of the shell shows it; a
+/// definition the page loaded earlier may be a different one by then.
+#[tokio::test]
+async fn round2_command_confirmation_names_the_command_line() {
+    fn commands_group(scope: &str, object: &str, func: &str) -> bool {
+        scope == "access-group" && object == "luci-app-commands" && func == "read"
+    }
+    let (eng, _, dir) = engine("r2-cmdline", commands_group, "echo 'two words' ping");
+    let (cookie, csrf) = login(&eng).await;
+    let first = eng
+        .handle(BrokerRequest::RunConfiguredCommand {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            section_id: "cmd_ping".into(),
+            extra_args: "-c1 host".into(),
+            confirm_id: None,
+        })
+        .await;
+    assert_eq!(first.status, 428, "{first:?}");
+    assert!(first.requires_confirm);
+    let shown = first
+        .result
+        .as_ref()
+        .and_then(|r| r.get("command"))
+        .and_then(Value::as_str)
+        .expect("command line in the confirmation request");
+    assert!(shown.starts_with("echo "), "{shown}");
+    assert!(shown.contains("two words"), "{shown}");
+    assert!(shown.ends_with("ping -c1 host"), "{shown}");
+    // A refusal carries no such detail.
+    let denied = eng
+        .handle(BrokerRequest::RunConfiguredCommand {
+            cookie,
+            csrf,
+            section_id: "cmd_fixed".into(),
+            extra_args: "x".into(),
+            confirm_id: None,
+        })
+        .await;
+    assert_eq!(denied.status, 403, "{denied:?}");
+    assert!(denied.result.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// HIGH-01: shell metacharacters in the extra arguments are plain argument
 /// text; nothing is interpreted by a shell.
 #[tokio::test]

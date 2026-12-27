@@ -547,22 +547,23 @@
           class: "btn-primary btn-sm",
           onclick: async () => {
             const extra = argInput ? argInput.value : "";
-            const confirmed = await requestShellConfirm(
-              `Run Custom Command: ${spec.name || secId}`,
-              "This executes the configured command on the router via luci-rs-broker.",
-              { section: secId, command: spec.command, args: extra }
-            );
-            if (!confirmed) return;
-            const { res: out } = await withBrokerConfirm(
+            // One dialog, with the command line as the broker reads it now.
+            // The definition on this page may be older than that.
+            const { res: out, cancelled } = await withBrokerConfirm(
               (confirmId) =>
                 apiFetch("/api/native/commands/run", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ section_id: secId, extra_args: extra, confirm_id: confirmId }),
                 }),
-              null,
-              true
+              {
+                title: `Run Custom Command: ${spec.name || secId}`,
+                message: "This executes the configured command on the router via luci-rs-broker.",
+                detail: { section: secId, args: extra },
+              },
+              false
             );
+            if (cancelled) return;
             if (out.ok && out.json && out.json.ok && out.json.result) {
               const r = out.json.result;
               statusBanner.textContent = `Exit code: ${r.exitcode} (${r.command})`;
@@ -1151,10 +1152,20 @@
       if (gone()) return { res, cancelled: true };
       const confirmId = String(res.json.confirm_id);
       if (!preApproved) {
+        // What the broker says about the action wins over what the caller
+        // said: it is what the confirmation is bound to.
+        const fromBroker =
+          res.json.result && typeof res.json.result === "object" && !Array.isArray(res.json.result)
+            ? res.json.result
+            : null;
+        const detail =
+          fromBroker && prompt.detail && typeof prompt.detail === "object"
+            ? { ...prompt.detail, ...fromBroker }
+            : prompt.detail;
         const accepted = await requestShellConfirm(
           prompt.title,
           res.json.error || prompt.message,
-          prompt.detail,
+          detail,
           alive
         );
         if (!accepted || gone()) return { res, cancelled: true };
@@ -1665,6 +1676,29 @@
             .split(/[\s,]+/)
             .map((x) => x.trim())
             .filter(Boolean);
+          // Two ways to lock oneself out. The server refuses them as well;
+          // here the operator learns why before anything is sent.
+          const bare = (h) => {
+            const t = String(h).trim().toLowerCase();
+            if (t.startsWith("[")) return t.slice(1).replace(/\](?::\d+)?$/, "");
+            return t.split(":").length === 2 ? t.replace(/:\d+$/, "") : t;
+          };
+          const here = bare(window.location.hostname);
+          const loopback = (h) => h === "localhost" || h === "::1" || /^127\./.test(h);
+          let refusal = "";
+          if (hosts.length && !hosts.map(bare).includes(here)) {
+            refusal =
+              `The allowed hosts must include the name this page is open under (${here}). ` +
+              "Without it the gateway would refuse this browser's next request.";
+          } else if (loopback(bare(listenInput.value)) && !loopback(here)) {
+            refusal =
+              "A loopback listen address would make the interface unreachable from this browser.";
+          }
+          if (refusal) {
+            cfgErr.textContent = refusal;
+            cfgErr.classList.remove("hidden");
+            return;
+          }
           saveCfgBtn.disabled = true;
           const { res, cancelled } = await withBrokerConfirm(
             (confirmId) =>

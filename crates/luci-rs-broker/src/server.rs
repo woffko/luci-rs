@@ -225,6 +225,16 @@ fn validate_file_exec_env(params: &Map<String, Value>) -> Result<(), &'static st
     Ok(())
 }
 
+/// Adds to a request for confirmation what the broker itself knows about the
+/// action, for the dialog of the Trusted Shell. Any other response is
+/// returned unchanged.
+fn with_confirm_detail(mut resp: BrokerResponse, detail: Value) -> BrokerResponse {
+    if resp.requires_confirm {
+        resp.result = Some(detail);
+    }
+    resp
+}
+
 /// What rpcd is asked before the command line `full_cmd` runs: the file grant
 /// on that line, or, for the configuration backup, the `cgi-io: backup` grant
 /// that stands for it in stock LuCI.
@@ -2991,7 +3001,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 )
                 .await
             {
-                return resp;
+                // The file the confirmation is bound to, not the caller's
+                // spelling of it ("/tmp/x/../../etc/...", a linked directory).
+                return with_confirm_detail(resp, json!({ "path": resolved }));
             }
         }
 
@@ -3483,6 +3495,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
         // The confirmation covers the configured command as it is right now and
         // the exact arguments: a template edited after the approval invalidates it.
+        // The request for it carries the command line as the broker reads it,
+        // so the dialog shows what will run and not what a page loaded earlier.
+        let shown = display_command_line(&argv);
         if let Some(resp) = self
             .confirmation_gate(
                 cookie,
@@ -3492,10 +3507,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
             )
             .await
         {
-            return resp;
+            return with_confirm_detail(resp, json!({ "command": shown }));
         }
 
-        let shown = display_command_line(&argv);
         let program = argv.remove(0);
         match run_bounded_command(
             &program,
