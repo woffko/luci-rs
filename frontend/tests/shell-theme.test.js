@@ -69,8 +69,22 @@ browserTest("the Design field says what it is for and leads to the theme panel",
   await h.until(() => panelOpen(h), "the panel opens");
   assert.equal(await h.onTop("#theme-popover"), true);
   // The focus was in the frame all the time: a click there must close it too.
+  // (Within half a second it could still be the first click.)
+  await h.page.waitForTimeout(600);
   await frame.click(".cbi-value-title");
   await h.until(async () => !(await panelOpen(h)), "a click into the page closes it");
+});
+
+browserTest("the panel stays when the click that opened it is told late", {}, async (h) => {
+  const frame = await openTab(h);
+  await h.bridge(frame, { type: "theme.open" }, { reply: false });
+  await h.until(() => panelOpen(h), "the panel opens");
+  await h.page.evaluate(() => document.getElementById("sandbox-frame").focus());
+  await h.page.waitForTimeout(100);
+  assert.equal(await panelOpen(h), true);
+  await h.page.waitForTimeout(600);
+  await frame.click(".cbi-value-title");
+  await h.until(async () => !(await panelOpen(h)), "a later click into the page closes it");
 });
 
 browserTest("no other page can open the theme panel", {}, async (h) => {

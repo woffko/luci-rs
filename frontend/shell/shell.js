@@ -2881,6 +2881,11 @@
     $("theme-popover").classList.add("hidden");
   }
 
+  let themeKeepUntil = 0;
+  function focusThemePopover() {
+    $("theme-popover").querySelector("button").focus();
+  }
+
   // Closes everything that lies over the page, except the dialogs that wait
   // for an answer.
   function closeOverlays() {
@@ -3510,10 +3515,13 @@
         return;
       }
       if (msg.type === "theme.open" && state.activeRoute === "admin/system/system") {
-        openThemePopover();
         // The panel closes when the focus goes to the page frame, so it must
-        // not be there now.
-        $("theme-popover").querySelector("button").focus();
+        // not be there now. The message can arrive before the news that the
+        // click on the page's button has moved the focus there.
+        const newsToCome = document.activeElement !== $("sandbox-frame");
+        themeKeepUntil = newsToCome ? Date.now() + 500 : 0;
+        openThemePopover();
+        focusThemePopover();
         return;
       }
       if (msg.type === "uci.dirty") {
@@ -3916,14 +3924,17 @@
     $("sidebar").classList.remove("open");
     // The panel and the hits stay when the focus goes elsewhere: the colour
     // field may open a window of its own.
-    const closeForFrame = () => {
+    const closeForFrame = (settled) => {
       if (document.activeElement !== $("sandbox-frame")) return;
-      closeThemePopover();
       $("sidebar-search-results").classList.add("hidden");
+      if (!themePopoverOpen() || Date.now() >= themeKeepUntil) closeThemePopover();
+      // Taken back during the event, the focus would be in both documents, and
+      // the next click into the page would not be noticed.
+      else if (settled) focusThemePopover();
     };
-    closeForFrame();
+    closeForFrame(false);
     // Firefox names the frame as the active element only after this event.
-    setTimeout(closeForFrame, 0);
+    setTimeout(closeForFrame, 0, true);
   });
   // In the capture phase, so before the click reaches its target: a button or
   // a search hit that opens the panel opens it after this has closed it.
