@@ -1321,7 +1321,14 @@ html[data-menu="classic"] .nav-section.collapsed > .nav-children {
   padding: 6px;
   border: 1px solid var(--sidebar-border);
   border-radius: 12px;
-  background: var(--sidebar-bg);
+  /* The two shades at the edges show only where the list goes on beyond
+   * the edge: covers that scroll with the entries hide them at its ends. */
+  background:
+    linear-gradient(var(--sidebar-bg) 40%, transparent) top / 100% 26px no-repeat local,
+    linear-gradient(transparent, var(--sidebar-bg) 60%) bottom / 100% 26px no-repeat local,
+    linear-gradient(rgba(255, 255, 255, 0.2), transparent) top / 100% 12px no-repeat scroll,
+    linear-gradient(transparent, rgba(255, 255, 255, 0.2)) bottom / 100% 12px no-repeat scroll,
+    var(--sidebar-bg);
   box-shadow: var(--shadow-lg);
   scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
   scrollbar-width: thin;

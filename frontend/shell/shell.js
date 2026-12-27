@@ -351,8 +351,12 @@
     const list = section.querySelector(".nav-children");
     if (!list) return;
     list.classList.remove("align-right");
+    list.style.maxHeight = "";
     const rect = list.getBoundingClientRect();
     if (rect.right > document.documentElement.clientWidth - 4) list.classList.add("align-right");
+    // A long list takes the height that is left below it and scrolls.
+    list.style.maxHeight = Math.max(120, Math.floor(window.innerHeight - rect.top - 10)) + "px";
+    list.scrollTop = 0;
   }
 
   // Shows the layer under an open menu; see `.nav-catcher` in the style sheet.
