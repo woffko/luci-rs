@@ -165,6 +165,7 @@ Each listener (`serve.rs`) has 128 places, at most 32 for one address:
 - A peer never waits for a place, because it would hold up everybody behind it. When all places are taken, a newcomer gets the place of the oldest connection without a session of whoever holds most of them, counted per network (IPv4 address, IPv6 /64) and then per address. A host with many addresses gains nothing, and hosts of one LAN do not share a cap.
 - A connection on which a live session was seen is never closed for a newcomer. That covers uploads and downloads. A WebSocket leaves the table at the upgrade.
 - A connection without a session is shut down gracefully after 10 minutes. Requests in flight finish; an open log-in page simply connects again.
+- Of a connection with requests in flight, something has to move within 150 s. Each HTTP/2 stream has its own limit of 160 s, which runs only while the peer has to act: a stream whose peer sends no more, or takes no more of its answer, is reset, and the others go on. A handler that works is not cut.
 - Not covered: a flood of connections from ever new addresses.
 
 ---

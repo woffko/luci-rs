@@ -31,7 +31,7 @@ use axum::Router;
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use hyper_util::service::TowerToHyperService;
 use std::cmp::Reverse;
@@ -75,6 +75,11 @@ pub struct ConnLimits {
     /// request or response body moving (bounds stalled request bodies and
     /// peers that stop reading a response; stays above the 120s exec limit).
     pub active_io_timeout: Duration,
+    /// Maximum time one HTTP/2 stream may wait for its peer without a body
+    /// frame moving, whatever the other streams of the connection do. Longer
+    /// than `active_io_timeout`, so that a connection of which nothing moves
+    /// is still closed as a whole, and than the wait for the broker.
+    pub stream_io_timeout: Duration,
     /// Time an HTTP/1 peer gets to finish sending a body that its request's
     /// handler did not read.
     pub unread_body_timeout: Duration,
@@ -99,6 +104,7 @@ impl Default for ConnLimits {
             header_read_timeout: Duration::from_secs(15),
             idle_timeout: Duration::from_secs(60),
             active_io_timeout: Duration::from_secs(150),
+            stream_io_timeout: Duration::from_secs(160),
             unread_body_timeout: Duration::from_secs(10),
             max_unproven_age: Duration::from_secs(600),
             h2_max_concurrent_streams: 32,
@@ -278,6 +284,97 @@ impl ConnTable {
     }
 }
 
+tokio::task_local! {
+    /// The HTTP/2 stream whose task is running. Not set for HTTP/1, where the
+    /// connection has one request at a time and its watchdog is enough.
+    static STREAM: Arc<StreamWatch>;
+}
+
+/// Progress of one HTTP/2 stream.
+#[derive(Debug)]
+struct StreamWatch {
+    origin: Instant,
+    /// The stream waits for its peer: for request data, or for room to send
+    /// response data. Not set while the handler works.
+    waiting: AtomicBool,
+    last_ms: AtomicU64,
+}
+
+impl StreamWatch {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            origin: Instant::now(),
+            waiting: AtomicBool::new(false),
+            last_ms: AtomicU64::new(0),
+        })
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    /// Something moved; `waiting` tells whether the peer has to act next.
+    fn moved(&self, waiting: bool) {
+        self.last_ms.store(self.now_ms(), Ordering::Relaxed);
+        self.waiting.store(waiting, Ordering::Relaxed);
+    }
+
+    /// Nothing moved, and it is the peer's turn.
+    fn wait(&self) {
+        if !self.waiting.load(Ordering::Relaxed) {
+            self.moved(true);
+        }
+    }
+
+    /// Completes when the peer has kept the stream waiting for `limit`.
+    async fn stalled(&self, limit: Duration) {
+        loop {
+            let idle = if self.waiting.load(Ordering::Relaxed) {
+                let last = self.last_ms.load(Ordering::Relaxed);
+                Duration::from_millis(self.now_ms().saturating_sub(last))
+            } else {
+                Duration::ZERO
+            };
+            let Some(left) = limit.checked_sub(idle).filter(|d| !d.is_zero()) else {
+                return;
+            };
+            tokio::time::sleep(left).await;
+        }
+    }
+}
+
+fn with_stream(f: impl FnOnce(&StreamWatch)) {
+    let _ = STREAM.try_with(|w| f(w));
+}
+
+/// Runs the task of each HTTP/2 stream and ends it when the peer stalls it.
+///
+/// hyper does not poll a response body while the peer gives no window, so the
+/// body itself cannot notice. Dropping the stream's future drops the handler
+/// or the response body, and h2 then resets that stream only.
+#[derive(Debug, Clone)]
+struct StreamExecutor {
+    limit: Duration,
+    peer: SocketAddr,
+}
+
+impl<F> hyper::rt::Executor<F> for StreamExecutor
+where
+    F: Future + Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        let watch = StreamWatch::new();
+        let Self { limit, peer } = *self;
+        tokio::spawn(STREAM.scope(Arc::clone(&watch), async move {
+            tokio::select! {
+                biased;
+                _ = fut => {}
+                () = watch.stalled(limit) => debug!(%peer, "ending a stalled HTTP/2 stream"),
+            }
+        }));
+    }
+}
+
 /// Response data is handed to hyper in pieces of at most this size, so that
 /// "the body has ended" stays close to "the peer has received it" even for a
 /// response that the handler produced as one large buffer.
@@ -387,11 +484,16 @@ where
         if !this.rest.is_empty() {
             let n = this.rest.len().min(this.piece.max(1));
             this.activity.progress();
+            with_stream(|s| s.moved(true));
             return Poll::Ready(Some(Ok(Frame::data(this.rest.split_to(n)))));
         }
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 this.activity.progress();
+                // A request frame is now the handler's to work on, a response
+                // frame is the peer's to take.
+                let is_response = this.piece > 0;
+                with_stream(|s| s.moved(is_response));
                 match frame.into_data() {
                     Ok(mut data) => {
                         if this.piece > 0 && data.len() > this.piece {
@@ -403,14 +505,19 @@ where
                 }
             }
             Poll::Ready(Some(Err(e))) => {
+                with_stream(|s| s.moved(false));
                 this.guard = None;
                 Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(None) => {
+                with_stream(|s| s.moved(false));
                 this.guard = None;
                 Poll::Ready(None)
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                with_stream(StreamWatch::wait);
+                Poll::Pending
+            }
         }
     }
 
@@ -549,6 +656,7 @@ impl Service<Request<Incoming>> for ActivityService {
             let guard = guard;
             let resp = fut.await?;
             activity.progress();
+            with_stream(|s| s.moved(true));
             Ok(resp.map(|body| TrackedBody {
                 inner: body,
                 activity,
@@ -679,7 +787,10 @@ async fn serve_connection<I>(
         unread_body_timeout: limits.unread_body_timeout,
     });
 
-    let mut builder = AutoHttpBuilder::new(TokioExecutor::new());
+    let mut builder = AutoHttpBuilder::new(StreamExecutor {
+        limit: limits.stream_io_timeout,
+        peer,
+    });
     builder
         .http1()
         .timer(TokioTimer::new())
@@ -689,6 +800,9 @@ async fn serve_connection<I>(
         .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(limits.h2_max_concurrent_streams.max(1))
+        // What is queued here is out of sight of the time limits above;
+        // hyper's default is 400 KiB for each stream.
+        .max_send_buf_size(RESPONSE_PIECE_BYTES)
         .keep_alive_interval(limits.h2_keepalive_interval)
         .keep_alive_timeout(limits.h2_keepalive_timeout);
 

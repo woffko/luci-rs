@@ -60,6 +60,14 @@ fn router() -> Router {
             "/echo",
             post(|body: Bytes| async move { format!("got {}", body.len()) }),
         )
+        // Reads its body, then works for longer than the peer may stall.
+        .route(
+            "/work",
+            post(|_: Bytes| async {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                "done"
+            }),
+        )
         // Answers without a look at the body, like a refusal.
         .route("/refuse", post(|| async { StatusCode::UNAUTHORIZED }))
         .route("/empty", get(|| async { StatusCode::NO_CONTENT }))
@@ -102,6 +110,7 @@ fn limits() -> ConnLimits {
         header_read_timeout: Duration::from_secs(30),
         idle_timeout: Duration::from_secs(30),
         active_io_timeout: Duration::from_secs(30),
+        stream_io_timeout: Duration::from_secs(40),
         unread_body_timeout: Duration::from_secs(10),
         max_unproven_age: Duration::from_secs(60),
         h2_max_concurrent_streams: 32,
@@ -442,6 +451,137 @@ async fn round3_a_websocket_does_not_have_to_make_room() {
     .unwrap();
     let reply = ws.next().await.unwrap().unwrap();
     assert_eq!(reply.into_text().unwrap(), "echo:still");
+    server.abort();
+}
+
+/// Opens an HTTP/2 connection that gives each response `window` bytes at first.
+async fn h2_with_window(
+    addr: SocketAddr,
+    window: u32,
+) -> (h2::client::SendRequest<Bytes>, tokio::task::JoinHandle<()>) {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (client, conn) = h2::client::Builder::new()
+        .initial_window_size(window)
+        .handshake(tcp)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    (client, driver)
+}
+
+fn h2_get(uri: &str) -> Request<()> {
+    Request::get(format!("http://test{uri}")).body(()).unwrap()
+}
+
+/// Round 3 (G3): a stream that its peer stalls ends alone and in time,
+/// although other requests keep the connection busy. A handler that works
+/// longer than that is not cut.
+#[tokio::test]
+async fn round3_a_stalled_http2_stream_ends_alone() {
+    let (addr, server) = start(ConnLimits {
+        active_io_timeout: Duration::from_millis(300),
+        stream_io_timeout: Duration::from_millis(400),
+        ..limits()
+    })
+    .await;
+    let (mut client, driver) = h2_with_window(addr, 0).await;
+    // One stream takes nothing of its answer, one stops in the middle of its
+    // request, one has a handler that works.
+    let (response, _) = client.send_request(h2_get("/big"), true).unwrap();
+    let mut parked = response.await.unwrap().into_body();
+    let post = |uri: &str| Request::post(format!("http://test{uri}")).body(()).unwrap();
+    let (stalled, mut tx) = client.send_request(post("/echo"), false).unwrap();
+    tx.send_data(Bytes::from_static(b"part"), false).unwrap();
+    let (working, mut done) = client.send_request(post("/work"), false).unwrap();
+    done.send_data(Bytes::from_static(b"all"), true).unwrap();
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(1200) {
+        let (response, _) = client.send_request(h2_get("/empty"), true).unwrap();
+        assert_eq!(response.await.unwrap().status(), 204);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let soon = Duration::from_millis(100);
+    let parked = tokio::time::timeout(soon, parked.data()).await;
+    let parked = parked.expect("the parked stream must have ended").unwrap();
+    assert_eq!(
+        parked.unwrap_err().reason(),
+        Some(h2::Reason::CANCEL),
+        "answer not taken"
+    );
+    let stalled = tokio::time::timeout(soon, stalled).await;
+    let stalled = stalled.expect("the stalled request must have ended");
+    assert_eq!(
+        stalled.unwrap_err().reason(),
+        Some(h2::Reason::CANCEL),
+        "request not finished"
+    );
+    assert_eq!(working.await.unwrap().status(), 200);
+    driver.abort();
+    server.abort();
+}
+
+/// Round 3 (G3): a peer that takes its answer slowly, but takes it, is not
+/// stalled.
+#[tokio::test]
+async fn round3_a_slow_http2_reader_keeps_its_stream() {
+    let (addr, server) = start(ConnLimits {
+        active_io_timeout: Duration::from_millis(300),
+        stream_io_timeout: Duration::from_millis(400),
+        ..limits()
+    })
+    .await;
+    let (mut client, driver) = h2_with_window(addr, 65_535).await;
+    let (response, _) = client.send_request(h2_get("/big"), true).unwrap();
+    let mut body = response.await.unwrap().into_body();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(1500) {
+        // About 64 KiB in each 100 ms.
+        let mut taken = 0;
+        while taken < 60_000 {
+            let piece = body.data().await.unwrap().expect("still being read");
+            taken += piece.len();
+            body.flow_control().release_capacity(piece.len()).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    driver.abort();
+    server.abort();
+}
+
+/// Round 3 (G3): the last piece of an answer may stay queued in h2, where the
+/// stream's limit does not see it. The age limit ends that.
+#[tokio::test]
+async fn round3_answers_that_nobody_takes_do_not_stay_for_ever() {
+    let (addr, server) = start(ConnLimits {
+        active_io_timeout: Duration::from_millis(300),
+        stream_io_timeout: Duration::from_millis(400),
+        max_unproven_age: Duration::from_millis(600),
+        ..limits()
+    })
+    .await;
+    let (mut client, driver) = h2_with_window(addr, 1).await;
+    let mut parked = Vec::new();
+    for _ in 0..20 {
+        let (response, _) = client.send_request(h2_get("/"), true).unwrap();
+        parked.push(response.await.unwrap());
+    }
+    // Other requests go on until the server takes no more.
+    let started = Instant::now();
+    while let Ok((response, _)) = client.send_request(h2_get("/empty"), true) {
+        if response.await.is_err() {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(3), "still served");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(8), driver)
+        .await
+        .expect("the connection must be closed")
+        .unwrap();
+    drop(parked);
     server.abort();
 }
 
