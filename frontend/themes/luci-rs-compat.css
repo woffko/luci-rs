@@ -1874,6 +1874,29 @@ svg { max-width: 100%; }
    * may break a long value. The first column keeps its words whole. */
   .table:not(:is(:has(.tr > :nth-child(3)), :has([data-title]))) { width: 100%; }
   .table:not(:is(:has(.tr > :nth-child(3)), :has([data-title]))) .tr > :is(.td, .th):last-child:not(:first-child) { overflow-wrap: anywhere; }
+  /* The least widths that keep a column of a wide table readable are too much
+   * here: two columns of long values, or one cell with a select in it, may be
+   * narrower than that. */
+  :is(.td, td)[data-luci-rs-long],
+  .td > select:has(~ .btn, ~ .cbi-button, ~ button) { min-width: 0; }
+  /* The filter row is hidden with the column names, as in stock LuCI. It comes
+   * back while a filter is set, for example before the phone was turned
+   * upright: rows that are missing need a visible reason, and a way back. */
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.cbi-section-table-filter:has(input:is(:not(:placeholder-shown), :focus)) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.cbi-section-table-filter > .th {
+    flex: 1 1 40%;
+    display: block;
+    /* Over the widths that LuCI measured in the wider window. */
+    width: auto !important;
+    min-width: 0 !important;
+    padding: 0;
+    background: none;
+    border-bottom: none;
+  }
   /* A section that an application lays out as columns side by side (an
    * inline "display: flex") puts them below each other here. */
   .cbi-section[style*="display: flex"],
@@ -1906,12 +1929,14 @@ svg { max-width: 100%; }
   .network-status-table > .ifacebox > .ifacebox-body > * { min-width: 0; }
   .network-status-table > .ifacebox > .ifacebox-body { overflow-wrap: anywhere; }
 
-  /* Lease lists (the Dashboard, DHCP pages): a lease is two short lines, not
-   * one line per field. Host name, interface and the button come first; the
-   * addresses and the time left follow. The values of a lease explain
-   * themselves, so their names are left out where the column is known by its
-   * English name; in another language, or for another column (DUID, IAID),
-   * the name stays, small, in front of the value. */
+  /* Lease lists (the Dashboard, the pages of Kea): a lease is two short lines,
+   * not one line per field. Host name, interface and the button come first;
+   * the addresses and the time left follow. The frame script knows the columns
+   * in every language and marks their cells (data-luci-rs-lease). The values
+   * of these explain themselves, so their names are left out; another column
+   * (DUID, IAID) keeps its name, small, in front of the value. Without a
+   * marked host name the fields follow each other in the order of the table,
+   * and the button closes the last line. */
   .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:not(.table-titles):not(.placeholder) {
     display: flex;
     flex-wrap: wrap;
@@ -1920,7 +1945,7 @@ svg { max-width: 100%; }
     padding: 8px 6px;
   }
   /* The first line ends here. */
-  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:not(.table-titles):not(.placeholder)::after {
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:not(.table-titles):not(.placeholder):has(> [data-luci-rs-lease="host"])::after {
     content: "";
     order: -1;
     flex: 0 0 100%;
@@ -1944,8 +1969,8 @@ svg { max-width: 100%; }
     letter-spacing: 0.03em;
   }
   .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::after { content: none; }
-  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-title="Hostname"], [data-title="Host"], [data-title="IPv4 address"], [data-title="IPv6 addresses"], [data-title="MAC address"], [data-title="Interface"], [data-title="Remaining time"], [data-title="Lease time remaining"], [data-title="Static Lease"])::before { content: none; }
-  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-title="Hostname"], [data-title="Host"]) {
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-luci-rs-lease], .cbi-section-actions)::before { content: none; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-luci-rs-lease="host"] {
     order: -4;
     flex: 1 1 0;
     /* A long name wraps beside the button; it is not squeezed to a few letters. */
@@ -1954,14 +1979,24 @@ svg { max-width: 100%; }
     font-weight: 650;
     color: var(--text-primary);
   }
-  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title="Interface"] { order: -3; flex: 0 0 auto; font-size: 12px; }
-  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td.cbi-section-actions { order: -2; flex: 0 0 auto; width: auto; margin-left: auto; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-luci-rs-lease="interface"] { flex: 0 0 auto; font-size: 12px; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td.cbi-section-actions { flex: 0 1 auto; width: auto; margin-left: auto; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:has(> [data-luci-rs-lease="host"]) > .td[data-luci-rs-lease="interface"] { order: -3; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:has(> [data-luci-rs-lease="host"]) > .td.cbi-section-actions {
+    order: -2;
+    flex-shrink: 0;
+    /* What the host name (its least width) and a short interface name leave.
+     * The label of the button wraps before the button leaves the line. */
+    max-width: calc(100% - min(105px, 28vw) - 59px);
+  }
   .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td.cbi-section-actions :is(.btn, .cbi-button) {
     min-height: 26px;
     padding: 3px 10px;
     font-size: 12px;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
-  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-title="IPv4 address"], [data-title="IPv6 addresses"]) { color: var(--text-primary); }
-  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title="IPv6 addresses"] { flex: 1 1 100%; }
-  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-title="Remaining time"], [data-title="Lease time remaining"]) { margin-left: auto; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-luci-rs-lease="ipv4"], [data-luci-rs-lease="ipv6"]) { color: var(--text-primary); }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-luci-rs-lease="ipv6"] { flex: 1 1 100%; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-luci-rs-lease="time"] { margin-left: auto; }
 }

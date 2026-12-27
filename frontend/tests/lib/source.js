@@ -207,6 +207,16 @@ function activeDocumentCsp() {
   return literalAfter(`${GATEWAY}/assets.rs`, /const ACTIVE_DOCUMENT_CSP: &str =/, "ACTIVE_DOCUMENT_CSP");
 }
 
+/** A catalog as `/api/bootstrap` sends it (`i18n`), from { text: translation }.
+ * The key is the hash LuCI files a text under, by the function of shim.js. */
+function catalog(translations) {
+  const rel = "frontend/sandbox/shim.js";
+  const m = /\n {2}function sfhHash\(str\) \{[\s\S]*?\n {2}\}\n/.exec(rust(rel));
+  if (!m) throw missing("sfhHash()", rel);
+  const hash = new Function(`${m[0]}; return sfhHash;`)();
+  return Object.fromEntries(Object.entries(translations).map(([text, own]) => [hash(text), own]));
+}
+
 const MIME = {
   js: "application/javascript; charset=utf-8",
   mjs: "application/javascript; charset=utf-8",
@@ -262,6 +272,7 @@ function hookLuciRuntime(source) {
 module.exports = {
   ROOT,
   activeDocumentCsp,
+  catalog,
   cspProfile,
   embeddedAssets,
   frameRules,

@@ -1117,11 +1117,46 @@
     if (long !== cell.hasAttribute("data-luci-rs-long")) cell.toggleAttribute("data-luci-rs-long", long);
   }
 
-  function watchLongCells(root) {
+  // ---- lease lists ----
+  // On a phone the theme shows a DHCP lease in two lines, so it has to know
+  // which cell holds what. Only the name of its column tells, in the language
+  // of the page. LuCI reads that name off the table head: in capitals, as the
+  // theme draws them, when the table is filled again on a wide screen.
+  const LEASE_TABLES = ".leases, .leases6, .kea-active-leases";
+  const LEASE_COLUMNS = [
+    ["Hostname", "host"],
+    ["Host", "host"],
+    ["Interface", "interface"],
+    ["IPv4 address", "ipv4"],
+    ["IPv6 addresses", "ipv6"],
+    ["MAC address", "mac"],
+    ["Remaining time", "time"],
+    ["Lease time remaining", "time"],
+  ];
+  const columnKey = (name) => name.trim().toUpperCase();
+  const leaseColumns = new Map();
+
+  function markLeaseCell(cell) {
+    const title = cell.getAttribute("data-title");
+    const field = title && cell.closest(LEASE_TABLES) ? leaseColumns.get(columnKey(title)) : undefined;
+    if (field) cell.setAttribute("data-luci-rs-lease", field);
+  }
+
+  function markCell(cell) {
+    markLongCell(cell);
+    markLeaseCell(cell);
+  }
+
+  // Called once the catalog of the language is there.
+  function watchCells(root) {
     if (!root || typeof MutationObserver !== "function") return;
+    for (const [name, field] of LEASE_COLUMNS) {
+      leaseColumns.set(columnKey(name), field);
+      leaseColumns.set(columnKey(translate(name)), field);
+    }
     try {
-      for (const cell of root.querySelectorAll(CELL_SELECTOR)) markLongCell(cell);
-      // The mark is an attribute, and attributes are not observed: no loop.
+      for (const cell of root.querySelectorAll(CELL_SELECTOR)) markCell(cell);
+      // The marks are attributes, and attributes are not observed: no loop.
       new MutationObserver((records) => {
         try {
           const cells = new Set();
@@ -1136,7 +1171,7 @@
               for (const cell of node.querySelectorAll(CELL_SELECTOR)) cells.add(cell);
             }
           }
-          for (const cell of cells) if (cell.isConnected) markLongCell(cell);
+          for (const cell of cells) if (cell.isConnected) markCell(cell);
         } catch (_err) {
           /* a layout aid: never in the way of the page */
         }
@@ -1250,7 +1285,7 @@
     }
 
     const mount = document.getElementById("view");
-    watchLongCells(document.body);
+    watchCells(document.body);
     if (!VIEW_PATH) {
       mount.textContent = `App '${APP_ID}' mounted (${ROUTE}).`;
       return;
