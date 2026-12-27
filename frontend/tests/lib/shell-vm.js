@@ -441,6 +441,7 @@ const MENU = [
       nativePage("admin/services/commands", "Commands", "luci-app-commands", "commands"),
       nativePage("admin/services/openvpn", "OpenVPN", "luci-app-openvpn", "openvpn"),
       nativePage("admin/services/luci-rs", "Web Server", "luci-rs-admin", "luci-rs"),
+      nativePage("admin/services/uhttpd", "uHTTPd", "luci-app-uhttpd", "uhttpd-notice"),
       nativePage("admin/services/wol", "WoL", "luci-app-wol", "plugin:wol"),
     ],
   },

@@ -763,6 +763,51 @@
   }
 
   // -------------------------------------------------------------------------
+  // What the native pages below share
+  // -------------------------------------------------------------------------
+
+  // Why a request failed, or "" when it did not. A ubus status comes with
+  // HTTP 200 and `ok: false`.
+  function failure(res) {
+    if (res.ok && res.json && res.json.ok) return "";
+    return (res.json && res.json.error) || `HTTP ${res.status}`;
+  }
+
+  // Reads with ubus: `{ result, error }`. What does not exist, for example a
+  // configuration file of a package that nobody has set up yet, is empty.
+  async function nativeRead(appId, object, method, params) {
+    const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ object, method, params: params || {} }),
+    });
+    const result = (res.json && res.json.result) || {};
+    if (result.ubus_status === 4) return { result: {}, error: "" };
+    return { result, error: failure(res) };
+  }
+
+  // Whether a write is done, given the outcome of withBrokerConfirm(). The
+  // operator is told when it was refused, failed, or dropped with its page.
+  function writeDone(what, { res, cancelled }, alive) {
+    const error = cancelled ? "" : failure(res);
+    if (cancelled) {
+      // Without a token the session is over, which the log-in form says.
+      if (!alive() && state.csrf) showPolicyBanner(`${what}: not carried out, because the page was left first.`);
+    } else if (error) {
+      if (!endsSession(res.status, error, null)) showPolicyBanner(`${what}: ${error}`);
+    } else if (alive()) {
+      showPolicyBanner(null);
+    }
+    return !cancelled && !error;
+  }
+
+  async function nativeWrite(what, appId, object, method, params, alive, accepted = null) {
+    const outcome = await brokerRpcCall(appId, object, method, params, accepted, alive);
+    if (stagesChanges({ object, method })) refreshPending();
+    return writeDone(what, outcome, alive);
+  }
+
+  // -------------------------------------------------------------------------
   // Native Module 2: Custom Commands Dashboard (`replaces` legacy commands.ut)
   // -------------------------------------------------------------------------
   async function openNativeCommands() {
@@ -775,20 +820,21 @@
     const outputPre = el("pre", { class: "confirm-detail hidden" }, "");
     const statusBanner = el("div", { class: "banner banner-warn hidden" }, "");
 
-    const res = await apiFetch("/api/app/luci-app-commands/rpc", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ object: "uci", method: "get", params: { config: "luci", type: "command" } }),
-    });
+    const read = await nativeRead("luci-app-commands", "uci", "get", { config: "luci", type: "command" });
     if (!alive()) return;
-    const values = (res.json && res.json.result && res.json.result.values) || {};
-    const cmds = Object.entries(values);
+    const cmds = Object.entries(read.result.values || {});
 
     if (!cmds.length) {
       host.appendChild(
         el("div", { class: "card" }, [
           el("h3", {}, "Custom Commands"),
-          el("p", { class: "muted" }, "No custom commands configured in UCI (`luci.@command[*]`)."),
+          el(
+            "p",
+            { class: "muted" },
+            read.error
+              ? `The custom commands could not be read: ${read.error}`
+              : "No custom commands configured in UCI (`luci.@command[*]`)."
+          ),
         ])
       );
       return;
@@ -822,6 +868,10 @@
               null,
               alive
             );
+            if (!alive()) {
+              writeDone(`Command ${spec.name || secId}`, { res: out, cancelled }, alive);
+              return;
+            }
             if (cancelled) return;
             if (out.ok && out.json && out.json.ok && out.json.result) {
               const r = out.json.result;
@@ -861,22 +911,16 @@
     host.classList.remove("hidden");
     host.textContent = "";
 
-    const [instRes, recRes] = await Promise.all([
-      apiFetch("/api/app/luci-app-openvpn/rpc", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ object: "uci", method: "get", params: { config: "openvpn" } }),
-      }),
-      apiFetch("/api/app/luci-app-openvpn/rpc", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ object: "uci", method: "get", params: { config: "openvpn_recipes" } }),
-      }),
+    const [instRead, recRead] = await Promise.all([
+      nativeRead("luci-app-openvpn", "uci", "get", { config: "openvpn" }),
+      nativeRead("luci-app-openvpn", "uci", "get", { config: "openvpn_recipes" }),
     ]);
     if (!alive()) return;
 
-    const instances = (instRes.json && instRes.json.result && instRes.json.result.values) || {};
-    const recipes = (recRes.json && recRes.json.result && recRes.json.result.values) || {};
+    const instances = instRead.result.values || {};
+    const recipes = recRead.result.values || {};
+    const write = (what, object, method, params) =>
+      nativeWrite(what, "luci-app-openvpn", object, method, params, alive);
 
     const listCard = el("div", { class: "card", style: "grid-column: 1 / -1" }, [
       el("h3", {}, "OpenVPN Instances (Native luci-rs — zero Lua)"),
@@ -884,7 +928,15 @@
 
     const entries = Object.entries(instances).filter(([, v]) => v && v[".type"] === "openvpn");
     if (!entries.length) {
-      listCard.appendChild(el("p", { class: "muted" }, "No OpenVPN instances configured yet."));
+      listCard.appendChild(
+        el(
+          "p",
+          { class: "muted" },
+          instRead.error
+            ? `The OpenVPN instances could not be read: ${instRead.error}`
+            : "No OpenVPN instances configured yet."
+        )
+      );
     } else {
       for (const [name, cfg] of entries) {
         const enabled = cfg.enabled === "1";
@@ -894,17 +946,12 @@
             type: "button",
             class: enabled ? "btn-ghost btn-sm" : "btn-primary btn-sm",
             onclick: async () => {
-              await apiFetch("/api/app/luci-app-openvpn/rpc", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  object: "uci",
-                  method: "set",
-                  params: { config: "openvpn", section: name, values: { enabled: enabled ? "0" : "1" } },
-                }),
+              const done = await write(`${enabled ? "Disable" : "Enable"} ${name}`, "uci", "set", {
+                config: "openvpn",
+                section: name,
+                values: { enabled: enabled ? "0" : "1" },
               });
-              refreshPending();
-              openNativeOpenVpn();
+              if (done && alive()) openNativeOpenVpn();
             },
           },
           enabled ? "Disable" : "Enable"
@@ -914,13 +961,7 @@
           {
             type: "button",
             class: "btn-ghost btn-sm",
-            onclick: async () => {
-              await apiFetch("/api/app/luci-app-openvpn/rpc", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ object: "rc", method: "init", params: { name: "openvpn", action: "restart" } }),
-              });
-            },
+            onclick: () => write("Restart OpenVPN", "rc", "init", { name: "openvpn", action: "restart" }),
           },
           "Restart Service"
         );
@@ -959,27 +1000,31 @@
                 return;
               }
               const dest = `/etc/openvpn/${name}.ovpn`;
-              const fd = new FormData();
-              fd.append("filename", dest);
-              fd.append("chmod", "0600");
-              fd.append("filedata", file);
-              const up = await apiFetch("/api/app/luci-app-openvpn/upload", { method: "POST", body: fd });
-              if (!up.ok) {
-                uploadMsg.textContent = (up.json && up.json.error) || "Upload failed";
-                return;
-              }
-              await apiFetch("/api/app/luci-app-openvpn/rpc", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  object: "uci",
-                  method: "add",
-                  params: { config: "openvpn", type: "openvpn", name, values: { config: dest, enabled: "0" } },
-                }),
+              const uploaded = await withBrokerConfirm(
+                (confirmId) => {
+                  const fd = new FormData();
+                  fd.append("filename", dest);
+                  fd.append("chmod", "0600");
+                  if (confirmId) fd.append("confirm_id", confirmId);
+                  fd.append("filedata", file);
+                  return apiFetch("/api/app/luci-app-openvpn/upload", { method: "POST", body: fd });
+                },
+                {
+                  title: "Confirm file upload (luci-app-openvpn)",
+                  message: "Writing this file requires confirmation.",
+                  detail: { path: dest, bytes: file.size },
+                },
+                null,
+                alive
+              );
+              if (!writeDone(`Upload of ${dest}`, uploaded, alive)) return;
+              const added = await write(`${dest} is uploaded, but its instance was not created`, "uci", "add", {
+                config: "openvpn",
+                type: "openvpn",
+                name,
+                values: { config: dest, enabled: "0" },
               });
-              uploadMsg.textContent = `Uploaded ${dest} and staged UCI instance '${name}'.`;
-              refreshPending();
-              openNativeOpenVpn();
+              if (added && alive()) openNativeOpenVpn();
             },
           },
           "Upload & Create Instance"
@@ -1016,17 +1061,13 @@
                     if (k.startsWith(".") || k.startsWith("_")) delete tpl[k];
                   }
                   tpl.enabled = "0";
-                  await apiFetch("/api/app/luci-app-openvpn/rpc", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      object: "uci",
-                      method: "add",
-                      params: { config: "openvpn", type: "openvpn", name: n, values: tpl },
-                    }),
+                  const added = await write(`Create ${n}`, "uci", "add", {
+                    config: "openvpn",
+                    type: "openvpn",
+                    name: n,
+                    values: tpl,
                   });
-                  refreshPending();
-                  openNativeOpenVpn();
+                  if (added && alive()) openNativeOpenVpn();
                 },
               },
               "Create Instance"
@@ -1050,7 +1091,7 @@
     const res = await apiFetch(`/api/plugins/${encodeURIComponent(pluginId)}/manifest`);
     if (!alive()) return;
     if (!res.ok || !res.json || !res.json.ok || !res.json.result) {
-      host.appendChild(el("div", { class: "card" }, "Failed to load native plugin manifest."));
+      host.appendChild(el("div", { class: "card" }, `Failed to load native plugin manifest: ${failure(res)}`));
       return;
     }
     const m = res.json.result;
@@ -1068,14 +1109,11 @@
     for (const sec of (m.sections || [])) {
       if (sec.kind === "ubus-summary") {
         const card = el("div", { class: "card" }, [el("h3", {}, sec.title)]);
-        const r = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ object: sec.ubus_object, method: sec.ubus_method, params: sec.params || {} }),
-        });
+        const read = await nativeRead(appId, sec.ubus_object, sec.ubus_method, sec.params);
         if (!alive()) return;
-        const data = (r.json && r.json.result) || {};
-        for (const f of (sec.fields || [])) {
+        const data = read.result;
+        if (read.error) card.appendChild(el("p", { class: "muted" }, `This could not be read: ${read.error}`));
+        for (const f of read.error ? [] : sec.fields || []) {
           card.appendChild(
             el("div", { style: "display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-subtle)" }, [
               el("span", { class: "muted" }, f.label),
@@ -1086,13 +1124,15 @@
         host.appendChild(card);
       } else if (sec.kind === "uci-form") {
         const card = el("div", { class: "card" }, [el("h3", {}, sec.title)]);
-        const r = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ object: "uci", method: "get", params: { config: sec.config, section: sec.section } }),
-        });
+        const read = await nativeRead(appId, "uci", "get", { config: sec.config, section: sec.section });
         if (!alive()) return;
-        const vals = (r.json && r.json.result && r.json.result.values) || {};
+        if (read.error) {
+          // No form: saving it would replace the unknown values with blanks.
+          card.appendChild(el("p", { class: "muted" }, `The settings could not be read: ${read.error}`));
+          host.appendChild(card);
+          continue;
+        }
+        const vals = read.result.values || {};
         const inputs = {};
         for (const f of (sec.fields || [])) {
           const cur = vals[f.option] ?? "";
@@ -1129,16 +1169,14 @@
                   if (info.type === "toggle") nextVals[k] = info.ctrl.checked ? "1" : "0";
                   else if (info.type !== "secret" || info.ctrl.value) nextVals[k] = info.ctrl.value;
                 }
-                await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    object: "uci",
-                    method: "set",
-                    params: { config: sec.config, section: sec.section, values: nextVals },
-                  }),
-                });
-                refreshPending();
+                await nativeWrite(
+                  sec.title,
+                  appId,
+                  "uci",
+                  "set",
+                  { config: sec.config, section: sec.section, values: nextVals },
+                  alive
+                );
               },
             },
             "Stage Changes"
@@ -1159,25 +1197,14 @@
                     const ok = await requestShellConfirm(b.label, `Execute ${b.ubus_object}.${b.ubus_method}?`, b.params || {}, alive);
                     if (!ok) return;
                   }
-                  await withBrokerConfirm(
-                    (confirmId) =>
-                      apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                          object: b.ubus_object,
-                          method: b.ubus_method,
-                          params: b.params || {},
-                          confirm_id: confirmId,
-                        }),
-                      }),
-                    {
-                      title: b.label,
-                      message: `Execute ${b.ubus_object}.${b.ubus_method}?`,
-                      detail: b.params || {},
-                    },
-                    b.confirm ? OWN_DIALOG : null,
-                    alive
+                  await nativeWrite(
+                    b.label,
+                    appId,
+                    b.ubus_object,
+                    b.ubus_method,
+                    b.params,
+                    alive,
+                    b.confirm ? OWN_DIALOG : null
                   );
                 },
               },
@@ -1657,7 +1684,10 @@
       alive
     );
     if (btn) btn.disabled = false;
-    if (cancelled) return;
+    if (cancelled) {
+      writeDone("Switch of the server port", { res, cancelled }, alive);
+      return;
+    }
 
     if (!res.ok || !res.json || !res.json.ok) {
       fail((res.json && res.json.error) || "Failed to switch server port");
@@ -1870,6 +1900,7 @@
         null,
         alive
       );
+      if (!alive()) writeDone("TLS certificate", { res, cancelled }, alive);
       if (cancelled) return;
       if (!res.ok || !res.json || !res.json.ok) {
         tlsErr.textContent = (res.json && res.json.error) || "TLS update failed";
@@ -2133,6 +2164,7 @@
             alive
           );
           saveCfgBtn.disabled = false;
+          if (!alive()) writeDone("Web Server settings", { res, cancelled }, alive);
           if (cancelled) return;
           if (!res.ok || !res.json || !res.json.ok) {
             cfgErr.textContent = (res.json && res.json.error) || "Failed to save settings";
@@ -2225,12 +2257,13 @@
                   type: "button",
                   class: "btn-danger btn-sm",
                   onclick: async () => {
-                    const r = await apiFetch("/api/auth/sessions/revoke", {
+                    const res = await apiFetch("/api/auth/sessions/revoke", {
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ mgmt_id: item.mgmt_id }),
                     });
-                    if (r.ok && alive()) openNativeLuciRsSettings();
+                    const done = writeDone("Revoke session", { res, cancelled: false }, alive);
+                    if (done && alive()) openNativeLuciRsSettings();
                   },
                 },
                 "Revoke"
