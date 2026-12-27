@@ -742,6 +742,13 @@ async fn med12_i18n_serves_installed_languages_only_and_bounds_the_cache() {
 #[tokio::test]
 async fn round2_csp_logout_csrf_and_search_acl_filtering() {
     let env = setup("r2-gw");
+    fs::write(
+        env.dir.join("menu.d/luci-app-ttyd.json"),
+        r#"{ "admin/services/ttyd/ttyd": { "title": "Terminal",
+             "action": { "type": "view", "path": "ttyd/term" } } }"#,
+    )
+    .unwrap();
+    env.state.reload_metadata(None);
     let app = build_router(Arc::clone(&env.state));
 
     // 1. ttyd sandbox permits framing the validated same-host ttyd port (not `*`).
@@ -749,7 +756,7 @@ async fn round2_csp_logout_csrf_and_search_acl_filtering() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/sandbox/app/luci-app-ttyd?route=admin/services/ttyd/term&view=ttyd/term&nonce=abc")
+                .uri("/sandbox/app/luci-app-ttyd?route=admin/services/ttyd/ttyd&view=ttyd/term&nonce=abc")
                 .header(header::HOST, "router.lan:8443")
                 .body(Body::empty())
                 .unwrap(),
@@ -773,7 +780,7 @@ async fn round2_csp_logout_csrf_and_search_acl_filtering() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/sandbox/app/luci-mod-status-index?route=overview&view=overview&nonce=abc")
+                .uri("/sandbox/app/luci-mod-status-index?route=admin/status/overview&view=status/index&nonce=abc")
                 .header(header::HOST, "router.lan:8443")
                 .body(Body::empty())
                 .unwrap(),
@@ -797,7 +804,7 @@ async fn round2_csp_logout_csrf_and_search_acl_filtering() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/sandbox/app/luci-mod-status-index?route=overview&view=overview&nonce=abc")
+                .uri("/sandbox/app/luci-mod-status-index?route=admin/status/overview&view=status/index&nonce=abc")
                 .header(header::HOST, "router.lan:8443")
                 .body(Body::empty())
                 .unwrap(),
@@ -2409,7 +2416,9 @@ async fn round2_navigation_stub_and_static_documents() {
     let nav = get("/assets/sandbox/nav.js").await;
     assert_eq!(nav.status(), StatusCode::OK);
     // The page document of an app is still the page document.
-    let page = get("/sandbox/app/luci-app-demo").await;
+    let page =
+        get("/sandbox/app/luci-app-demo?route=admin/services/demo&view=demo/overview&nonce=n")
+            .await;
     let body = page.into_body().collect().await.unwrap().to_bytes();
     let html = String::from_utf8_lossy(&body);
     assert!(html.contains("/assets/sandbox/shim.js"));
@@ -2694,5 +2703,147 @@ async fn round2_native_page_routes_check_origin_and_csrf_token() {
             "{uri} with a wrong token"
         );
         assert_eq!(broker_calls(), before, "{uri}: nothing may reach rpcd");
+    }
+}
+
+/// Round 3 (R3-S2): the policy of a page document follows from the app in its
+/// address, so the address must name a view of that app. Otherwise a page
+/// sends its own frame there and runs its own code under the wider policy of
+/// another app.
+#[tokio::test]
+async fn round3_page_address_must_name_a_view_of_its_app() {
+    let env = setup("r3-view");
+    for (file, menu) in [
+        (
+            "luci-app-attendedsysupgrade.json",
+            r#"{ "admin/system/attendedsysupgrade": { "title": "ASU", "action": { "type": "firstchild" } },
+                 "admin/system/attendedsysupgrade/overview": { "title": "Overview",
+                   "action": { "type": "view", "path": "attendedsysupgrade/overview" } } }"#,
+        ),
+        (
+            "luci-app-uhttpd.json",
+            r#"{ "admin/services/uhttpd": { "title": "uHTTPd",
+                   "action": { "type": "view", "path": "uhttpd/uhttpd" } } }"#,
+        ),
+    ] {
+        fs::write(env.dir.join("menu.d").join(file), menu).unwrap();
+    }
+    env.state.reload_metadata(None);
+    let app = build_router(Arc::clone(&env.state));
+    let get = |app_id: &str, route: &str, view: &str| {
+        let app = app.clone();
+        let uri = format!("/sandbox/app/{app_id}?route={route}&view={view}&lang=en&nonce=n");
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::HOST, "router.lan")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let csp = resp.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, csp, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    const ASU: &str = "luci-app-attendedsysupgrade";
+    const ASU_ROUTE: &str = "admin/system/attendedsysupgrade/overview";
+
+    // What the shell mounts, the page behind the uHTTPd notice included.
+    for (app_id, route, view) in [
+        ("luci-app-demo", "admin/services/demo", "demo/overview"),
+        (ASU, ASU_ROUTE, "attendedsysupgrade/overview"),
+        ("luci-app-uhttpd", "admin/services/uhttpd", "uhttpd/uhttpd"),
+        (
+            "luci-mod-status-index",
+            "admin/status/overview",
+            "status/index",
+        ),
+    ] {
+        let (status, _, html) = get(app_id, route, view).await;
+        assert_eq!(status, StatusCode::OK, "{app_id} {route} {view}");
+        assert!(html.contains("/assets/sandbox/shim.js"), "{app_id}");
+    }
+
+    // Any other mix is refused, with a document that may do nothing.
+    for (app_id, route, view) in [
+        (ASU, "admin/services/demo", "demo/overview"),
+        (ASU, ASU_ROUTE, "demo/overview"),
+        (ASU, "system/system", "system/system"),
+        (ASU, "", "demo/overview"),
+        (ASU, ASU_ROUTE, ""),
+        (
+            "luci-mod-status-index",
+            "admin/status/overview",
+            "demo/overview",
+        ),
+        ("luci-app-ttyd", "admin/services/demo", "demo/overview"),
+        (
+            "luci-app-demo",
+            "admin/system/attendedsysupgrade",
+            "demo/overview",
+        ),
+    ] {
+        let (status, csp, html) = get(app_id, route, view).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{app_id} {route} {view}");
+        assert!(!html.contains("<script"), "{html}");
+        assert!(!html.contains("demo/overview"), "{html}");
+        assert!(csp.contains("default-src 'none'"), "{csp}");
+        assert!(!csp.contains("connect-src https:"), "{csp}");
+    }
+}
+
+/// Round 3 (R3-S2): the page document repeats route, view and nonce of its
+/// address and needs no session, so they are bounded.
+#[tokio::test]
+async fn round3_page_address_is_bounded() {
+    let env = setup("r3-long");
+    let app = build_router(Arc::clone(&env.state));
+    let demo = [
+        ("route", "admin/services/demo".to_owned()),
+        ("view", "demo/overview".to_owned()),
+        ("nonce", "f".repeat(128)),
+    ];
+    let status = |over: Option<(&'static str, usize)>| {
+        let app = app.clone();
+        // "%22" is one byte that the document would hold as six.
+        let query: Vec<String> = demo
+            .iter()
+            .map(|(name, value)| match over {
+                Some((n, len)) if n == *name => format!("{name}={}", "%22".repeat(len)),
+                _ => format!("{name}={value}"),
+            })
+            .collect();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/sandbox/app/luci-app-demo?{}", query.join("&")))
+                        .header(header::HOST, "router.lan")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert!(body.len() < 2048, "{over:?}: {} bytes", body.len());
+            status
+        }
+    };
+    assert_eq!(status(None).await, StatusCode::OK);
+    for (name, limit) in [("route", 1024), ("view", 256), ("nonce", 128)] {
+        assert_eq!(
+            status(Some((name, limit + 1))).await,
+            StatusCode::BAD_REQUEST,
+            "{name}"
+        );
     }
 }

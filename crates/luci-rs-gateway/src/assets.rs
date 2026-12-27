@@ -369,6 +369,31 @@ pub fn render_nav_stub() -> Response {
         .into_response()
 }
 
+/// The answer to a page address that no menu entry has: an app, a route and a
+/// view that do not belong together. A plain document without script, because
+/// it is shown inside the page frame.
+pub fn render_unknown_page() -> Response {
+    const HTML: &str = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  \
+<title>luci-rs</title>\n</head>\n<body>\n  \
+<p>This page is not installed on this device. If a package was changed, reload the browser tab.</p>\n\
+</body>\n</html>\n";
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; \
+                 frame-ancestors 'self'",
+            ),
+        ],
+        HTML,
+    )
+        .into_response()
+}
+
 fn guess_mime(path: &Path) -> &'static str {
     match path
         .extension()

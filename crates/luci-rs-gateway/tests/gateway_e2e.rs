@@ -203,6 +203,16 @@ fn setup_env(tag: &str, ttyd_upstream: String) -> TestEnv {
     )
     .expect("write menu");
     fs::write(
+        menu_dir.join("luci-app-attendedsysupgrade.json"),
+        r#"{
+            "admin/system/attendedsysupgrade/overview": {
+                "title": "Overview",
+                "action": { "type": "view", "path": "attendedsysupgrade/overview" }
+            }
+        }"#,
+    )
+    .expect("write asu menu");
+    fs::write(
         menu_dir.join("luci-app-tcpdump.json"),
         r#"{
             "admin/services/tcpdump": {
@@ -522,7 +532,7 @@ async fn end_to_end_gateway_security_rpc_sandbox_download_upload_and_themes() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/sandbox/app/luci-app-attendedsysupgrade?route=admin/system/asu&view=asu/overview&nonce=abc")
+                .uri("/sandbox/app/luci-app-attendedsysupgrade?route=admin/system/attendedsysupgrade/overview&view=attendedsysupgrade/overview&nonce=abc")
                 .header(header::HOST, "router.lan")
                 .body(Body::empty())
                 .unwrap(),

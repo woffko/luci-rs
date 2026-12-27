@@ -6,8 +6,8 @@
 //! - Authenticated WebSocket proxy (`/ws/app/{app_id}`)
 
 use crate::assets::{
-    discover_status_cards, render_nav_stub, render_sandbox_html, serve_embedded_asset,
-    serve_luci_static, StaticCache, SHELL_HTML,
+    discover_status_cards, render_nav_stub, render_sandbox_html, render_unknown_page,
+    serve_embedded_asset, serve_luci_static, StaticCache, SHELL_HTML,
 };
 use crate::broker_client::BrokerClient;
 use crate::budget::{BodyBudget, BodyBudgetConfig};
@@ -42,6 +42,7 @@ use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
 use luci_rs_lmo::negotiate::negotiate as negotiate_language;
 use luci_rs_lmo::{discover_languages, Catalog};
 use luci_rs_plugin_sdk::{PluginKind, PluginRegistry, SocketPluginRequest, SocketPluginResponse};
+use luci_rs_policy::firewall::DASHBOARD_APP_ID;
 use luci_rs_policy::{AclSet, MenuIndex};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -498,6 +499,17 @@ async fn luci_static_handler<B: BrokerClient>(
     serve_luci_static(&state.static_cache, client, &state.config.www_root, &path)
 }
 
+/// Bounds for what the page document repeats from its address. The routes and
+/// views of LuCI are far below them; the nonce of the shell has 64 characters.
+const MAX_PAGE_ROUTE_BYTES: usize = 1024;
+const MAX_PAGE_VIEW_BYTES: usize = 256;
+const MAX_PAGE_NONCE_BYTES: usize = 128;
+
+/// What the shell mounts for its Dashboard (`openOverview()` in `shell.js`):
+/// LuCI's own overview view, which stock LuCI reaches through a template.
+const DASHBOARD_ROUTE: &str = "admin/status/overview";
+const DASHBOARD_VIEW: &str = "status/index";
+
 #[derive(Debug, Deserialize)]
 struct SandboxQuery {
     #[serde(default)]
@@ -533,6 +545,26 @@ async fn sandbox_app_handler<B: BrokerClient>(
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    // The address needs no session, and each answer holds a copy of these.
+    if q.route.len() > MAX_PAGE_ROUTE_BYTES
+        || q.view.len() > MAX_PAGE_VIEW_BYTES
+        || q.nonce.len() > MAX_PAGE_NONCE_BYTES
+    {
+        return api_error(StatusCode::BAD_REQUEST, "page address is too long");
+    }
+    // The policy below follows from the app alone, so the app must be the one
+    // the view belongs to: otherwise a page could have its own code run under
+    // the wider policy of another app.
+    let known =
+        (app_id == DASHBOARD_APP_ID && q.route == DASHBOARD_ROUTE && q.view == DASHBOARD_VIEW)
+            || state
+                .menu
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_app_view(&app_id, &q.route, &q.view);
+    if !known {
+        return render_unknown_page();
     }
     let has_luci_base = state
         .config

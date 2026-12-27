@@ -489,6 +489,16 @@ impl MenuIndex {
         Some(entry)
     }
 
+    /// `true` when the menu entry `route` belongs to `app_id` and opens the
+    /// LuCI view `view`. Asks the entry itself, not the native module that may
+    /// replace it: the uHTTPd notice opens the page it stands in for.
+    pub fn is_app_view(&self, app_id: &str, route: &str, view: &str) -> bool {
+        self.entries.get(route.trim_matches('/')).is_some_and(|e| {
+            e.app_id == app_id
+                && matches!(&e.action, Some(MenuAction::View { path }) if path == view)
+        })
+    }
+
     /// Builds a sorted navigation tree under `root_prefix` (typically `"admin"`).
     pub fn build_tree(&self, root_prefix: &str) -> Vec<NavNode> {
         self.build_tree_excluding(root_prefix, &HashSet::new())
@@ -890,6 +900,59 @@ mod tests {
         let titles: Vec<&str> = app.children.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(titles, ["Overview", "Incidents", "No Order"]);
         assert_eq!(app.target.as_deref(), Some("admin/services/app/overview"));
+    }
+
+    #[test]
+    fn is_app_view_asks_the_entry_itself() {
+        let mut idx = MenuIndex::default();
+        for (app_id, raw) in [
+            (
+                "luci-app-uhttpd",
+                r#"{ "admin/services/uhttpd": { "title": "uHTTPd",
+                       "action": { "type": "view", "path": "uhttpd/uhttpd" } } }"#,
+            ),
+            (
+                "luci-app-demo",
+                r#"{ "admin/services/demo": { "title": "Demo", "action": { "type": "firstchild" } },
+                     "admin/services/demo/overview": { "title": "Overview",
+                       "action": { "type": "view", "path": "demo/overview" } },
+                     "admin/services/demo/old": { "title": "Old",
+                       "action": { "type": "alias", "path": "admin/services/demo/overview" } },
+                     "admin/services/demo/index": { "title": "Index",
+                       "action": { "type": "template", "path": "demo/overview" } } }"#,
+            ),
+        ] {
+            for e in MenuIndex::parse_str(app_id, raw).expect("parse") {
+                idx.insert(e);
+            }
+        }
+        let demo = |route: &str, view: &str| idx.is_app_view("luci-app-demo", route, view);
+        assert!(demo("admin/services/demo/overview", "demo/overview"));
+        assert!(demo("/admin/services/demo/overview/", "demo/overview"));
+        assert!(!demo("admin/services/demo/overview", "demo/other"));
+        assert!(!demo("admin/services/demo/overview", ""));
+        assert!(!demo("admin/services/demo/missing", "demo/overview"));
+        assert!(!idx.is_app_view(
+            "luci-app-other",
+            "admin/services/demo/overview",
+            "demo/overview"
+        ));
+        // Entries that lead to a view are not that view.
+        for route in ["demo", "demo/old", "demo/index"] {
+            assert!(!demo(&format!("admin/services/{route}"), "demo/overview"));
+        }
+
+        // A native page in place of a view does not hide the view.
+        let uhttpd = |idx: &MenuIndex| {
+            idx.is_app_view("luci-app-uhttpd", "admin/services/uhttpd", "uhttpd/uhttpd")
+        };
+        assert!(uhttpd(&idx));
+        idx.register_builtin_native_modules(&crate::AclSet::default());
+        assert!(matches!(
+            idx.resolve("admin/services/uhttpd").and_then(|e| e.action),
+            Some(MenuAction::Native { .. })
+        ));
+        assert!(uhttpd(&idx));
     }
 
     #[test]
