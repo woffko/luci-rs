@@ -17,7 +17,7 @@ use luci_rs_gateway::broker_client::{
 use luci_rs_gateway::budget::{BodyBudgetConfig, BODY_COST_FACTOR};
 use luci_rs_gateway::config::GatewayConfig;
 use luci_rs_gateway::routes::{build_router, build_router_with_budget, AppState};
-use luci_rs_gateway::serve::{serve_accept_loop, serve_listener, ConnLimits};
+use luci_rs_gateway::serve::{serve_accept_loop, serve_listener, ConnLimits, PeerConn};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::UbusError;
 use serde_json::{json, Map, Value};
@@ -1675,6 +1675,87 @@ async fn round3_a_request_too_large_for_the_broker_is_a_413() {
         assert_eq!(resp.expect("an answer").status, status, "{padding}");
     }
     broker.abort();
+}
+
+/// Round 3 (G1): a connection counts as one of a session only when the broker
+/// knows the session. Otherwise a peer could make its connections immune
+/// against giving way to others.
+#[tokio::test]
+async fn round3_only_a_live_session_protects_a_connection() {
+    const READ_ROUTES: [&str; 12] = [
+        "/api/auth/session",
+        "/api/auth/sessions",
+        "/api/bootstrap",
+        "/api/search?q=demo",
+        "/api/uci/pending",
+        "/api/plugins",
+        "/api/plugins/native-demo/manifest",
+        "/api/download/0000",
+        "/ws/app/luci-app-demo",
+        "/api/theme",
+        "/api/server/mode",
+        "/api/server/tls",
+    ];
+    let env = setup("r3-protected");
+    let (cookie, csrf) = login(&env).await;
+    let app = build_router(spy(&env, no_delay));
+    let proven_by = |method: &str, uri: &str, cookie: Option<&str>, body: Value| {
+        let conn = PeerConn::default();
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "router.lan")
+            .header(header::ORIGIN, "https://router.lan")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-CSRF-Token", &csrf)
+            .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 9], 1000))))
+            .extension(conn.clone());
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, format!("luci_rs_sid={cookie}"));
+        }
+        let answer = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap());
+        async move {
+            let status = answer.await.unwrap().status();
+            (conn.is_proven(), status)
+        }
+    };
+
+    let forged = "0".repeat(64);
+    let open_routes = ["/", "/api/health", "/api/i18n/en", "/nope"];
+    for uri in READ_ROUTES.iter().chain(&open_routes) {
+        for cookie in [None, Some(forged.as_str())] {
+            for method in ["GET", "HEAD", "OPTIONS", "POST"] {
+                let (proven, status) = proven_by(method, uri, cookie, json!({})).await;
+                assert!(!proven, "{method} {uri} {cookie:?}: {status}");
+            }
+        }
+    }
+    let log_in = |password: &str| {
+        let body = json!({"username": "root", "password": password});
+        proven_by("POST", "/api/auth/login", None, body)
+    };
+    assert!(!log_in("wrong").await.0);
+    assert!(log_in("pw").await.0);
+
+    // The gateway has not met this session before; afterwards even a request
+    // that needs none is recognised by its cookie.
+    assert!(
+        !proven_by("GET", "/api/health", Some(&cookie), json!({}))
+            .await
+            .0
+    );
+    assert!(
+        proven_by("GET", "/api/auth/session", Some(&cookie), json!({}))
+            .await
+            .0
+    );
+    assert!(
+        proven_by("GET", "/api/health", Some(&cookie), json!({}))
+            .await
+            .0
+    );
 }
 
 /// Reads one HTTP/1.1 answer with a declared length and returns its status.
