@@ -1025,7 +1025,16 @@ card, with or without the filter row. Stock LuCI is wider there by the
 width of the side menu; the classic menu layout gives luci-rs the same
 width.
 
-### 9.2 Terminal
+### 9.2 Top bar
+
+At the owner's request the port chip ("Port 8443") is gone from the top
+right corner. The same settings are on the page Services > luci-rs (Web
+Server), which the menu and the search (Ctrl+K, "port 443") open. The top
+bar keeps the pending-changes button and the theme chip. The shell no
+longer asks for the TLS status at start-up; the settings page asks for it
+when it opens.
+
+### 9.3 Terminal
 
 **Terminal page, note of the owner.** The terminal (ttyd) page works neither
 in stock LuCI nor in luci-rs on the owner's routers. It is left for later
