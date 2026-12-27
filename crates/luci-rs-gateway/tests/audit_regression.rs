@@ -1172,6 +1172,108 @@ fn no_delay(_: &BrokerRequest) -> Duration {
     Duration::ZERO
 }
 
+/// A broker client that tells when it has the answer to a request of interest,
+/// and can keep that answer back.
+#[derive(Debug)]
+struct HoldingBroker {
+    via: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
+    watched: fn(&BrokerRequest) -> bool,
+    answered: Arc<tokio::sync::Notify>,
+    /// `None`: the answer is passed on at once.
+    release: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl BrokerClient for HoldingBroker {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> luci_rs_gateway::broker_client::BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>
+    {
+        Box::pin(async move {
+            let watched = (self.watched)(&req);
+            let answer = self.via.broker.send(req).await;
+            if watched {
+                self.answered.notify_one();
+                if let Some(release) = &self.release {
+                    release.notified().await;
+                }
+            }
+            answer
+        })
+    }
+}
+
+/// Round 3 (G7): the server drops a request whose client has left, at
+/// whatever point it is. The staged upload, one of the few places the broker
+/// has, must not stay behind.
+#[tokio::test]
+async fn round3_upload_is_aborted_when_its_request_is_dropped() {
+    let env = setup("r3-abort");
+    let (cookie, csrf) = login(&env).await;
+    let dest = env.dest.display().to_string();
+    let begin: fn(&BrokerRequest) -> bool = |r| matches!(r, BrokerRequest::UploadBegin { .. });
+    let chunk = |r: &BrokerRequest| matches!(r, BrokerRequest::UploadChunk { .. });
+    let finish = |r: &BrokerRequest| matches!(r, BrokerRequest::UploadFinish { .. });
+    for (waits_for, watched, held) in [
+        ("the answer to the begin", begin, true),
+        ("the answer to a chunk", chunk, true),
+        ("the rest of the body", chunk, false),
+        ("the answer to the finish", finish, true),
+    ] {
+        let answered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let broker = HoldingBroker {
+            via: Arc::clone(&env.state),
+            watched,
+            answered: Arc::clone(&answered),
+            release: held.then(|| Arc::clone(&release)),
+        };
+        let app = build_router(Arc::new(AppState::new(
+            env.state.config.clone(),
+            broker,
+            None,
+        )));
+        let finishes = waits_for.ends_with("finish");
+        // One chunk for the broker, and a rest that stays in the gateway.
+        let mut parts = vec![
+            text_part("filename", &dest) + &file_part_head(),
+            "A".repeat(200 * 1024),
+        ];
+        if finishes {
+            parts.push(format!("\r\n--{BOUNDARY}--\r\n"));
+        }
+        let mut parts = parts.into_iter();
+        let body = Body::from_stream(futures_util::stream::poll_fn(move |_| match parts.next() {
+            Some(part) => Poll::Ready(Some(Ok::<_, std::io::Error>(Bytes::from(part)))),
+            None if finishes => Poll::Ready(None),
+            None => Poll::Pending,
+        }));
+        let request = tokio::spawn(app.oneshot(upload_request(&cookie, &csrf, body)));
+        tokio::time::timeout(Duration::from_secs(5), answered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("never waits for {waits_for}"));
+        assert_eq!(
+            staged_files(&env).len(),
+            usize::from(!finishes),
+            "{waits_for}"
+        );
+
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled(), "{waits_for}");
+        release.notify_one();
+        let gone_by = Instant::now() + Duration::from_secs(3);
+        while !staged_files(&env).is_empty() {
+            assert!(
+                Instant::now() < gone_by,
+                "left behind while waiting for {waits_for}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Only a complete file is ever put in place.
+        assert_eq!(env.dest.exists(), finishes, "{waits_for}");
+    }
+}
+
 /// A body that counts how often it is read and never ends.
 fn counted_body(read: &Arc<AtomicUsize>) -> Body {
     let read = Arc::clone(read);

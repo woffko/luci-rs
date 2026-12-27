@@ -2011,45 +2011,127 @@ async fn api_app_upload<B: BrokerClient>(
 
     // Everything that can fail while the body is being received goes through
     // `receive_upload`; one place below then either commits the complete file
-    // or aborts the staged upload. A broken or malformed body is never committed.
-    let mut upload_id: Option<String> = None;
-    let received = receive_upload(
-        &state,
-        &app_id,
-        &cookie,
-        &csrf,
-        &mut multipart,
-        &mut upload_id,
-    )
-    .await;
+    // or aborts the staged upload. A broken or malformed body is never
+    // committed. If this handler is dropped half-way, because the client has
+    // left or its stream was cut, the guard in `staged` aborts the upload.
+    let mut staged: Option<StagedUpload<B>> = None;
+    let received =
+        receive_upload(&state, &app_id, &cookie, &csrf, &mut multipart, &mut staged).await;
 
-    let failure = match (received, upload_id.clone()) {
-        (Ok(()), Some(uid)) => {
-            return match state
+    match (received, staged) {
+        (Ok(()), Some(upload)) => {
+            let finished = state
                 .broker
                 .send(BrokerRequest::UploadFinish {
                     cookie,
-                    upload_id: uid,
+                    upload_id: upload.id().to_owned(),
                 })
-                .await
-            {
-                Ok(r) => broker_json_response(r),
+                .await;
+            match finished {
+                Ok(r) => {
+                    upload.settled();
+                    broker_json_response(r)
+                }
                 Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
-            };
+            }
         }
         (Ok(()), None) => api_error(StatusCode::BAD_REQUEST, "no `filedata` field received"),
-        (Err(resp), _) => resp,
-    };
-    if let Some(uid) = upload_id {
-        let _ = state
+        (Err(resp), Some(upload)) => {
+            upload.abort().await;
+            resp
+        }
+        (Err(resp), None) => resp,
+    }
+}
+
+/// An upload that the broker has staged. Unless it was finished or aborted,
+/// dropping this aborts it: the broker has few places for uploads and would
+/// keep this one, with its file, until the upload times out.
+struct StagedUpload<B: BrokerClient> {
+    state: Arc<AppState<B>>,
+    cookie: String,
+    upload_id: Option<String>,
+}
+
+impl<B: BrokerClient> StagedUpload<B> {
+    /// Asks the broker for an upload. The request has a task of its own: if
+    /// the client leaves before the answer is here, the task still receives
+    /// it, and with it the id that the abort needs.
+    async fn begin(
+        state: &Arc<AppState<B>>,
+        cookie: &str,
+        req: BrokerRequest,
+    ) -> Result<Self, Response> {
+        let state = Arc::clone(state);
+        let cookie = cookie.to_owned();
+        let task = tokio::spawn(async move {
+            let begin = match state.broker.send(req).await {
+                Ok(r) => r,
+                Err(e) => return Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())),
+            };
+            if !begin.ok {
+                return Err(broker_json_response(begin));
+            }
+            let upload_id = begin
+                .result
+                .as_ref()
+                .and_then(|v| v.get("upload_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if upload_id.is_none() {
+                return Err(api_error(StatusCode::BAD_GATEWAY, "missing upload_id"));
+            }
+            Ok(Self {
+                state,
+                cookie,
+                upload_id,
+            })
+        });
+        task.await
+            .unwrap_or_else(|e| Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())))
+    }
+
+    fn id(&self) -> &str {
+        self.upload_id.as_deref().unwrap_or_default()
+    }
+
+    /// The broker has answered the request to finish: nothing is left to abort.
+    fn settled(mut self) {
+        self.upload_id = None;
+    }
+
+    async fn abort(mut self) {
+        let _ = self
+            .state
             .broker
             .send(BrokerRequest::UploadAbort {
-                cookie,
-                upload_id: uid,
+                cookie: self.cookie.clone(),
+                upload_id: self.id().to_owned(),
             })
             .await;
+        // Not before the answer: this may be dropped while it waits.
+        self.upload_id = None;
     }
-    failure
+}
+
+impl<B: BrokerClient> Drop for StagedUpload<B> {
+    fn drop(&mut self) {
+        let Some(upload_id) = self.upload_id.take() else {
+            return;
+        };
+        // Without a runtime the process is on its way out.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = Arc::clone(&self.state);
+        let cookie = std::mem::take(&mut self.cookie);
+        runtime.spawn(async move {
+            let _ = state
+                .broker
+                .send(BrokerRequest::UploadAbort { cookie, upload_id })
+                .await;
+        });
+    }
 }
 
 /// Largest accepted text field (`filename`, `mode`, `confirm_id`) of an upload form.
@@ -2091,15 +2173,15 @@ async fn read_upload_text_field(
 }
 
 /// Receives the multipart body of an upload and streams the single file part
-/// to the broker. `upload_id` is set as soon as the broker has staged a file,
+/// to the broker. `staged` is set as soon as the broker has staged a file,
 /// so the caller can abort it whenever this returns an error.
 async fn receive_upload<B: BrokerClient>(
-    state: &AppState<B>,
+    state: &Arc<AppState<B>>,
     app_id: &str,
     cookie: &str,
     csrf: &str,
     multipart: &mut Multipart,
-    upload_id: &mut Option<String>,
+    staged: &mut Option<StagedUpload<B>>,
 ) -> Result<(), Response> {
     let mut dest_path: Option<String> = None;
     let mut mode: Option<u32> = None;
@@ -2114,7 +2196,7 @@ async fn receive_upload<B: BrokerClient>(
         let name = field.name().unwrap_or("").to_owned();
         match name.as_str() {
             "filename" | "path" | "chmod" | "mode" | "confirm_id" => {
-                if upload_id.is_some() {
+                if staged.is_some() {
                     return Err(api_error(
                         StatusCode::BAD_REQUEST,
                         "upload form fields must precede `filedata`",
@@ -2128,7 +2210,7 @@ async fn receive_upload<B: BrokerClient>(
                 }
             }
             "filedata" | "file" => {
-                if upload_id.is_some() {
+                if staged.is_some() {
                     return Err(api_error(
                         StatusCode::BAD_REQUEST,
                         "exactly one `filedata` part is allowed",
@@ -2140,34 +2222,17 @@ async fn receive_upload<B: BrokerClient>(
                         "multipart form must provide `filename`/`path` before `filedata`",
                     ));
                 };
-                let begin = match state
-                    .broker
-                    .send(BrokerRequest::UploadBegin {
-                        cookie: cookie.to_owned(),
-                        csrf: csrf.to_owned(),
-                        app_id: app_id.to_owned(),
-                        dest_path: dest,
-                        mode,
-                        confirm_id: confirm_id.clone(),
-                    })
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => return Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())),
+                let begin = BrokerRequest::UploadBegin {
+                    cookie: cookie.to_owned(),
+                    csrf: csrf.to_owned(),
+                    app_id: app_id.to_owned(),
+                    dest_path: dest,
+                    mode,
+                    confirm_id: confirm_id.clone(),
                 };
-                if !begin.ok {
-                    return Err(broker_json_response(begin));
-                }
-                let Some(uid) = begin
-                    .result
-                    .as_ref()
-                    .and_then(|v| v.get("upload_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                else {
-                    return Err(api_error(StatusCode::BAD_GATEWAY, "missing upload_id"));
-                };
-                *upload_id = Some(uid.clone());
+                let upload = StagedUpload::begin(state, cookie, begin).await?;
+                let uid = upload.id().to_owned();
+                *staged = Some(upload);
 
                 // Stream chunks directly to broker without buffering the full file in RAM.
                 let mut buf = Vec::with_capacity(UPLOAD_CHUNK_BYTES);
