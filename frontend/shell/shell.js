@@ -147,17 +147,27 @@
     return node;
   }
 
+  const NO_ANSWER = "The device did not answer. Check the connection and try again.";
+
+  // Never rejects: a request without an answer (network down, server
+  // restarting, aborted) has status 0, so that no caller is left half-way.
   async function apiFetch(url, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
     if (state.csrf && opts.method && opts.method !== "GET") {
       headers["X-CSRF-Token"] = state.csrf;
     }
-    const resp = await fetch(url, {
-      credentials: "same-origin",
-      ...opts,
-      headers,
-    });
-    const text = await resp.text();
+    let resp;
+    let text;
+    try {
+      resp = await fetch(url, {
+        credentials: "same-origin",
+        ...opts,
+        headers,
+      });
+      text = await resp.text();
+    } catch (_) {
+      return { status: 0, ok: false, json: { ok: false, error: NO_ANSWER } };
+    }
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
@@ -220,15 +230,19 @@
     $("login-view").classList.remove("hidden");
     const err = $("login-error");
     if (errorMsg) {
-      err.textContent = errorMsg;
+      // Unchanged text stays as it is: a screen reader reads out every change.
+      if (err.textContent !== errorMsg) err.textContent = errorMsg;
       err.classList.remove("hidden");
     } else {
       err.classList.add("hidden");
     }
-    $("login-pass").focus();
+    // Not away from somebody who is typing the name.
+    if (document.activeElement !== $("login-user")) $("login-pass").focus();
   }
 
   function showShell() {
+    // Half typed while the start was tried again.
+    $("login-pass").value = "";
     $("login-view").classList.add("hidden");
     $("app-shell").classList.remove("hidden");
   }
@@ -2326,9 +2340,7 @@
       if (res.ok && res.json && res.json.result) {
         return res.json.result.confirmed === true ? "confirmed" : "nothing";
       }
-      return "retry";
-    } catch (_) {
-      return "retry"; // device not reachable (yet)
+      return "retry"; // for one, the device is not reachable (yet)
     } finally {
       clearTimeout(timer);
     }
@@ -2653,23 +2665,23 @@
         // One result per call, in order. A chunk that fails as a whole gives
         // its own calls an error; the calls of the other chunks keep theirs.
         const rawResults = [];
-        let transportDown = false;
+        let unanswered = null;
         for (let off = 0; off < calls.length; off += RPC_BATCH_CHUNK) {
           if (!alive()) return;
           const slice = calls.slice(off, off + RPC_BATCH_CHUNK);
-          const res = transportDown
-            ? { ok: false, status: 0, json: null }
-            : await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ calls: slice }),
-              });
+          const res =
+            unanswered ||
+            (await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ calls: slice }),
+            }));
           if (res.status === 401) {
             showLogin("Session expired. Please sign in again.");
             return;
           }
           // No answer at all: the remaining chunks are not sent.
-          if (!res.status) transportDown = true;
+          if (!res.status) unanswered = res;
           const chunkRes =
             res.ok && res.json && res.json.ok && Array.isArray(res.json.results)
               ? res.json.results
@@ -3263,10 +3275,37 @@
     input.focus();
   }
 
-  async function bootstrap() {
-    const sess = await apiFetch("/api/auth/session");
-    if (!sess.ok || !sess.json || !sess.json.ok) {
+  // While the device does not answer, the shell asks again after this time.
+  const START_RETRY_MS = 3000;
+  let startTimer = null;
+  // Counts the starts and the log-ins: only the latest may change the screen.
+  let startSeq = 0;
+  function supersedeStart() {
+    clearTimeout(startTimer);
+    return ++startSeq;
+  }
+
+  // The log-in form in place of the shell, with the reason. "Not signed in"
+  // needs none.
+  function startFailed(res) {
+    if (res.status === 401) {
       showLogin(null);
+      return;
+    }
+    const why = res.status
+      ? `The interface could not start: ${(res.json && res.json.error) || `HTTP ${res.status}`}.`
+      : "The device did not answer.";
+    const again = !res.status || res.status >= 500;
+    showLogin(again ? `${why} Trying again…` : why);
+    if (again) startTimer = setTimeout(bootstrap, START_RETRY_MS);
+  }
+
+  async function bootstrap() {
+    const mine = supersedeStart();
+    const sess = await apiFetch("/api/auth/session");
+    if (mine !== startSeq) return;
+    if (!sess.ok || !sess.json || !sess.json.ok) {
+      startFailed(sess);
       return;
     }
     state.csrf = sess.json.result.csrf;
@@ -3276,34 +3315,38 @@
     if (av && state.username) av.textContent = state.username.charAt(0).toUpperCase();
 
     const boot = await apiFetch("/api/bootstrap");
-    if (boot.ok && boot.json && boot.json.ok) {
-      const data = boot.json.result;
-      state.navTree = data.menu || [];
-      state.flatRoutes = [];
-      state.hiddenPages = new Map();
-      state.routeIndex = new Map();
-      flattenNav(state.navTree);
-      state.statusCards = data.status_cards || [];
-      state.lang = data.lang || "en";
-      state.i18n = data.i18n || {};
-      if (data.theme) {
-        const cfg = data.theme.config || {};
-        state.theme = {
-          mode: cfg.mode || "auto",
-          surface: cfg.surface || "neutral",
-          accent: data.theme.accent_token || "blue",
-          effectiveAccent: data.theme.effective_accent || "blue",
-          palette: data.theme.palette || null,
-          haRoleAccent: Boolean(cfg.ha_role_accent),
-          haRole: data.theme.ha_role || null,
-          menu: cfg.menu === "classic" ? "classic" : "sidebar",
-        };
-        applyThemeToDoc(document.documentElement, state.theme);
-        if (state.theme.haRole) {
-          const badge = $("ha-badge");
-          badge.textContent = state.theme.haRole;
-          badge.classList.remove("hidden");
-        }
+    if (mine !== startSeq) return;
+    if (!boot.ok || !boot.json || !boot.json.ok) {
+      state.csrf = null;
+      startFailed(boot);
+      return;
+    }
+    const data = boot.json.result;
+    state.navTree = data.menu || [];
+    state.flatRoutes = [];
+    state.hiddenPages = new Map();
+    state.routeIndex = new Map();
+    flattenNav(state.navTree);
+    state.statusCards = data.status_cards || [];
+    state.lang = data.lang || "en";
+    state.i18n = data.i18n || {};
+    if (data.theme) {
+      const cfg = data.theme.config || {};
+      state.theme = {
+        mode: cfg.mode || "auto",
+        surface: cfg.surface || "neutral",
+        accent: data.theme.accent_token || "blue",
+        effectiveAccent: data.theme.effective_accent || "blue",
+        palette: data.theme.palette || null,
+        haRoleAccent: Boolean(cfg.ha_role_accent),
+        haRole: data.theme.ha_role || null,
+        menu: cfg.menu === "classic" ? "classic" : "sidebar",
+      };
+      applyThemeToDoc(document.documentElement, state.theme);
+      if (state.theme.haRole) {
+        const badge = $("ha-badge");
+        badge.textContent = state.theme.haRole;
+        badge.classList.remove("hidden");
       }
     }
 
@@ -3314,12 +3357,10 @@
     refreshPending();
     refreshServerMode();
 
+    // An address without a page opens the Dashboard, here as in openRoute().
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
-    if (hashRoute && resolveRouteEntry(hashRoute)) {
-      openRoute(hashRoute);
-    } else {
-      openOverview();
-    }
+    if (hashRoute) openRoute(hashRoute);
+    else openOverview();
   }
 
   // Back / forward buttons and hand-edited links.
@@ -3338,6 +3379,7 @@
     e.preventDefault();
     const btn = $("login-submit");
     btn.disabled = true;
+    supersedeStart();
     const res = await apiFetch("/api/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
