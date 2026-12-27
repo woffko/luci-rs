@@ -141,6 +141,12 @@ $$\text{Allowed}(sid, app, scope, obj, fn) = \text{rpcd.session.access}(sid, sco
 - **WebSocket Proxy (`/ws/app/{app_id}`):** Requires valid `HttpOnly` session cookie, mandatory same-origin `Origin` header (anti-CSWSH), and broker `AuthorizeWs` write-level ACL verification before `101 Switching Protocols` to local `ttyd` (`Sec-WebSocket-Protocol: tty`).
 - **Unified `Host` Validation:** Enforced before `:80 -> :443` redirect and on every request, blocking host-header injection and open redirects.
 
+### 3.5. Changing the Listener Settings
+
+- **One change at a time.** Requests that change `luci-rs.main` hold one flag from the first look at the present settings until the gateway has restarted; another one gets `409`. A request also ends with `409` when the session has other staged `luci-rs` changes, which the commit would save unseen, or when an apply waits for its confirmation. If a step of the change fails, what was staged for it is reverted.
+- **A listen address must be able to take connections.** The broker binds a TCP listener to it and refuses multicast and broadcast addresses, which Linux would bind as well. An address that stays the same is not tested again: it may belong to an interface that is down or to the other node of a pair. The init script accepts such an address and `procd` retries without limit.
+- **Mode switch (`cutover.rs`).** The ports are checked before anything changes. After the restart the old gateway process has to be gone and the new one has to own every port of the mode; otherwise the old settings are written back. `uhttpd` never retries a port it could not bind, so it is started only when the gateway has left the web ports.
+
 ---
 
 ## 4. On-the-Fly Compatibility, `.lmo` i18n, and Built-in Native Modules

@@ -37,6 +37,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::IpAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -405,6 +406,108 @@ fn attempt_outcome<T>(res: &Result<T, LoginError>) -> AttemptOutcome {
         Ok(_) => AttemptOutcome::Success,
         Err(LoginError::InvalidCredentials) => AttemptOutcome::BadCredentials,
         Err(LoginError::BackendUnavailable) => AttemptOutcome::BackendError,
+    }
+}
+
+/// Held while the listener settings are written and the gateway moves. One
+/// change at a time: a second one would take the half-finished state of the
+/// first for the one to return to, and restart the gateway in the middle of
+/// its port checks.
+#[derive(Debug)]
+struct ServerChangeGuard(Arc<AtomicBool>);
+
+impl Drop for ServerChangeGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn server_change_in_progress() -> BrokerResponse {
+    BrokerResponse::err(
+        409,
+        "another change of the server settings is in progress; try again in a few seconds",
+    )
+}
+
+/// Listener settings from the options of `luci-rs.main`. A missing or
+/// unusable option has the default of the init script.
+fn parse_server_mode(options: &Map<String, Value>) -> ServerMode {
+    let text = |name: &str| options.get(name).and_then(Value::as_str);
+    let flag = |name: &str| text(name).is_none_or(|v| matches!(v, "1" | "true" | "yes" | "on"));
+    let port = |name: &str, default: u16| {
+        text(name)
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(default)
+    };
+    ServerMode {
+        coexist: flag("coexist"),
+        https_port: port("https_port", 8443),
+        http_port: port("http_port", 80),
+        redirect_https: flag("redirect_https"),
+    }
+}
+
+/// The settings of `luci-rs.main` that `SetServerConfig` changes.
+#[derive(Debug)]
+struct ServerConfig {
+    listen_addr: String,
+    policy_mode: String,
+    allowed_hosts: Vec<String>,
+    ttyd_upstream: String,
+}
+
+fn parse_server_config(options: &Map<String, Value>) -> ServerConfig {
+    let text = |name: &str| {
+        options
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let hosts: Vec<&str> = match options.get("allowed_host") {
+        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
+        Some(Value::String(line)) => line.split_whitespace().collect(),
+        _ => Vec::new(),
+    };
+    ServerConfig {
+        listen_addr: text("listen_addr").unwrap_or("0.0.0.0").to_owned(),
+        policy_mode: options
+            .get("policy_mode")
+            .and_then(Value::as_str)
+            .filter(|v| matches!(*v, "enforcing" | "learning" | "admin-unrestricted"))
+            .unwrap_or("enforcing")
+            .to_owned(),
+        allowed_hosts: hosts
+            .into_iter()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        ttyd_upstream: text("ttyd_upstream")
+            .unwrap_or("ws://127.0.0.1:7681/ws")
+            .to_owned(),
+    }
+}
+
+/// A `listen_addr`, with or without brackets. A mapped IPv4 address becomes
+/// the IPv4 address it is.
+fn parse_listen_addr(text: &str) -> Option<IpAddr> {
+    let ip: IpAddr = text.trim().trim_matches(['[', ']']).parse().ok()?;
+    Some(ip.to_canonical())
+}
+
+/// Why `ip` cannot be the address of the listener, once the host said so.
+fn unusable_listen_addr(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V6(v6) if v6.is_unspecified() => {
+            "IPv6 is not available on this device; use 0.0.0.0".to_owned()
+        }
+        // fe80::/10: it means nothing without the interface.
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => {
+            "a link-local IPv6 address cannot be used as listen_addr".to_owned()
+        }
+        _ => format!("listen_addr {ip} is not an address of this device"),
     }
 }
 
@@ -993,50 +1096,142 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }))
     }
 
-    async fn read_server_mode_uci(&self, rpcd_sid: &str) -> (bool, u16, u16, bool) {
-        let mut coexist = true;
-        let mut https_port: u16 = 8443;
-        let mut http_port: u16 = 80;
-        let mut redirect_https = true;
+    /// Taken by every request that may change `luci-rs.main`, before it looks
+    /// at the present state. A request that ends with a question to the
+    /// operator gives it back at once.
+    fn try_begin_server_change(&self) -> Option<ServerChangeGuard> {
+        self.cutover_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            .then(|| ServerChangeGuard(Arc::clone(&self.cutover_in_progress)))
+    }
 
+    /// A `uci` call on `luci-rs.main` in the operator's rpcd session.
+    async fn call_uci_main(
+        &self,
+        rpcd_sid: &str,
+        method: &str,
+        extra: Option<(&str, Value)>,
+    ) -> Result<Map<String, Value>, luci_rs_ubus::UbusError> {
         let mut args = Map::new();
-        args.insert(
-            "ubus_rpc_session".into(),
-            Value::String(rpcd_sid.to_owned()),
-        );
-        args.insert("config".into(), Value::String("luci-rs".into()));
-        args.insert("section".into(), Value::String("main".into()));
-        if let Ok(map) = self
-            .ubus
-            .call("uci", "get", args, Duration::from_secs(2))
+        args.insert("ubus_rpc_session".into(), Value::from(rpcd_sid));
+        args.insert("config".into(), Value::from("luci-rs"));
+        // `commit` and `revert` act on the whole config.
+        if !matches!(method, "commit" | "revert") {
+            args.insert("section".into(), Value::from("main"));
+        }
+        if let Some((name, value)) = extra {
+            args.insert(name.to_owned(), value);
+        }
+        self.ubus
+            .call("uci", method, args, Duration::from_secs(3))
             .await
-        {
-            if let Some(vals) = map.get("values").and_then(Value::as_object) {
-                if let Some(c) = vals.get("coexist").and_then(Value::as_str) {
-                    coexist = matches!(c, "1" | "true" | "yes" | "on");
-                }
-                if let Some(p) = vals
-                    .get("https_port")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .filter(|&p| p > 0)
+    }
+
+    /// The options of `luci-rs.main`. Whoever writes settings has to know
+    /// the present ones: a failed read must not pass for a device with the
+    /// defaults. Views that only show them use the defaults instead, because
+    /// rpcd refuses the read to an operator without the `luci-rs` grant.
+    async fn read_main_options(&self, rpcd_sid: &str) -> Result<Map<String, Value>, String> {
+        let mut reply = self
+            .call_uci_main(rpcd_sid, "get", None)
+            .await
+            .map_err(|e| e.to_string())?;
+        match reply.remove("values") {
+            Some(Value::Object(options)) => Ok(options),
+            _ => Err("the reply has no values".to_owned()),
+        }
+    }
+
+    /// [`Self::read_main_options`] for a handler that is about to change
+    /// something.
+    async fn read_baseline(
+        &self,
+        rpcd_sid: &str,
+    ) -> Result<Map<String, Value>, Box<BrokerResponse>> {
+        self.read_main_options(rpcd_sid).await.map_err(|e| {
+            warn!("reading luci-rs.main failed: {e}");
+            Box::new(BrokerResponse::err(
+                502,
+                "cannot read the current server settings; nothing was changed",
+            ))
+        })
+    }
+
+    /// Checks, before anything is asked or changed, that a change of
+    /// `luci-rs.main` can be stored and undone on its own.
+    ///
+    /// The commit covers whatever the session has staged for `luci-rs`. A
+    /// change some page left there must neither be saved unseen nor be lost
+    /// when this one is undone. While an apply waits for its confirmation,
+    /// rpcd refuses every commit and every revert; the revert, which has
+    /// nothing to do here, tells that in time.
+    async fn ensure_luci_rs_is_free(&self, rpcd_sid: &str) -> Result<(), Box<BrokerResponse>> {
+        let staged = self.staged_configs(rpcd_sid).await?;
+        if staged.iter().any(|config| config == "luci-rs") {
+            return Err(Box::new(BrokerResponse::err(
+                409,
+                "there are other changes of the luci-rs settings that are not saved yet; \
+                 apply or revert the pending changes first",
+            )));
+        }
+        match self.call_uci_main(rpcd_sid, "revert", None).await {
+            Ok(_) => Ok(()),
+            Err(luci_rs_ubus::UbusError::Status(se))
+                if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED =>
+            {
+                Err(Box::new(BrokerResponse::err(
+                    409,
+                    "applied changes are still waiting to be confirmed; try again in a minute or two",
+                )))
+            }
+            Err(e) => Err(Box::new(ubus_failure("uci revert", &e))),
+        }
+    }
+
+    /// Stores `values` in `luci-rs.main`, removes the option `remove`, and
+    /// commits. After a failed step nothing stays staged in the session, where
+    /// a later apply would save it with something else.
+    async fn store_main_options(
+        &self,
+        rpcd_sid: &str,
+        values: Map<String, Value>,
+        remove: Option<&str>,
+    ) -> Result<(), String> {
+        let result = async {
+            let mut staged = false;
+            if !values.is_empty() {
+                self.call_uci_main(rpcd_sid, "set", Some(("values", Value::Object(values))))
+                    .await
+                    .map_err(|e| format!("failed to update luci-rs UCI: {e}"))?;
+                staged = true;
+            }
+            if let Some(option) = remove {
+                match self
+                    .call_uci_main(rpcd_sid, "delete", Some(("option", Value::from(option))))
+                    .await
                 {
-                    https_port = p;
-                }
-                if let Some(p) = vals
-                    .get("http_port")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .filter(|&p| p > 0)
-                {
-                    http_port = p;
-                }
-                if let Some(r) = vals.get("redirect_https").and_then(Value::as_str) {
-                    redirect_https = matches!(r, "1" | "true" | "yes" | "on");
+                    Ok(_) => staged = true,
+                    // It was not set.
+                    Err(luci_rs_ubus::UbusError::Status(se))
+                        if se.code == UBUS_STATUS_NOT_FOUND => {}
+                    Err(e) => return Err(format!("failed to update luci-rs UCI: {e}")),
                 }
             }
+            if staged {
+                self.call_uci_main(rpcd_sid, "commit", None)
+                    .await
+                    .map_err(|e| format!("failed to commit luci-rs UCI: {e}"))?;
+            }
+            Ok(())
         }
-        (coexist, https_port, http_port, redirect_https)
+        .await;
+        if result.is_err() {
+            if let Err(e) = self.call_uci_main(rpcd_sid, "revert", None).await {
+                warn!("a luci-rs change that was not stored stays in the session: {e}");
+            }
+        }
+        result
     }
 
     async fn handle_get_server_mode(&self, cookie: &str) -> BrokerResponse {
@@ -1044,10 +1239,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        let (coexist, https_port, http_port, redirect_https) =
-            self.read_server_mode_uci(&sess.rpcd_sid).await;
-        let (listen_addr, policy_mode, allowed_hosts, ttyd_upstream) =
-            self.read_server_extra_uci(&sess.rpcd_sid).await;
+        let options = self
+            .read_main_options(&sess.rpcd_sid)
+            .await
+            .unwrap_or_default();
+        let mode = parse_server_mode(&options);
+        let config = parse_server_config(&options);
         let uhttpd_path = Path::new("/etc/init.d/uhttpd");
         let uhttpd_installed = uhttpd_path.is_file();
         let uhttpd_running = if uhttpd_installed {
@@ -1063,73 +1260,18 @@ impl<T: UbusTransport> BrokerEngine<T> {
             false
         };
         BrokerResponse::ok(json!({
-            "coexist": coexist,
-            "https_port": https_port,
-            "http_port": http_port,
-            "redirect_https": redirect_https,
-            "listen_addr": listen_addr,
-            "policy_mode": policy_mode,
-            "allowed_hosts": allowed_hosts,
-            "ttyd_upstream": ttyd_upstream,
+            "coexist": mode.coexist,
+            "https_port": mode.https_port,
+            "http_port": mode.http_port,
+            "redirect_https": mode.redirect_https,
+            "listen_addr": config.listen_addr,
+            "policy_mode": config.policy_mode,
+            "allowed_hosts": config.allowed_hosts,
+            "ttyd_upstream": config.ttyd_upstream,
             "uhttpd_installed": uhttpd_installed,
             "uhttpd_running": uhttpd_running,
             "cutover_in_progress": self.cutover_in_progress.load(Ordering::Acquire),
         }))
-    }
-
-    async fn read_server_extra_uci(&self, rpcd_sid: &str) -> (String, String, Vec<String>, String) {
-        let mut listen_addr = "0.0.0.0".to_owned();
-        let mut policy_mode = "enforcing".to_owned();
-        let mut allowed_hosts = Vec::new();
-        let mut ttyd_upstream = "ws://127.0.0.1:7681/ws".to_owned();
-
-        let mut args = Map::new();
-        args.insert(
-            "ubus_rpc_session".into(),
-            Value::String(rpcd_sid.to_owned()),
-        );
-        args.insert("config".into(), Value::String("luci-rs".into()));
-        args.insert("section".into(), Value::String("main".into()));
-        if let Ok(map) = self
-            .ubus
-            .call("uci", "get", args, Duration::from_secs(2))
-            .await
-        {
-            if let Some(vals) = map.get("values").and_then(Value::as_object) {
-                if let Some(v) = vals.get("listen_addr").and_then(Value::as_str) {
-                    if !v.trim().is_empty() {
-                        listen_addr = v.trim().to_owned();
-                    }
-                }
-                if let Some(v) = vals.get("policy_mode").and_then(Value::as_str) {
-                    if matches!(v, "enforcing" | "learning" | "admin-unrestricted") {
-                        policy_mode = v.to_owned();
-                    }
-                }
-                if let Some(v) = vals.get("ttyd_upstream").and_then(Value::as_str) {
-                    if !v.trim().is_empty() {
-                        ttyd_upstream = v.trim().to_owned();
-                    }
-                }
-                match vals.get("allowed_host") {
-                    Some(Value::Array(arr)) => {
-                        for h in arr.iter().filter_map(Value::as_str) {
-                            let clean = h.trim();
-                            if !clean.is_empty() {
-                                allowed_hosts.push(clean.to_owned());
-                            }
-                        }
-                    }
-                    Some(Value::String(s)) => {
-                        for h in s.split_whitespace() {
-                            allowed_hosts.push(h.to_owned());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        (listen_addr, policy_mode, allowed_hosts, ttyd_upstream)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1160,22 +1302,29 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        let listen_clean = listen_addr_raw.trim().trim_matches(['[', ']']);
-        let Ok(listen_ip) = listen_clean.parse::<std::net::IpAddr>() else {
+        let Some(guard) = self.try_begin_server_change() else {
+            return server_change_in_progress();
+        };
+        let prev = match self.read_baseline(&sess.rpcd_sid).await {
+            Ok(options) => parse_server_config(&options),
+            Err(resp) => return *resp,
+        };
+
+        let Some(listen_ip) = parse_listen_addr(listen_addr_raw) else {
             return BrokerResponse::err(
                 400,
                 "listen_addr must be a valid IPv4 or IPv6 address (e.g. 0.0.0.0, ::, 192.168.1.1)",
             );
         };
         let listen_addr = listen_ip.to_string();
-        // An address that no interface of the device carries cannot be bound:
-        // the gateway would exit at every start and the interface would be
-        // gone until someone repairs the config over SSH.
-        if !listen_ip.is_unspecified() && !self.cutover_host.address_is_local(listen_ip).await {
-            return BrokerResponse::err(
-                400,
-                format!("listen_addr {listen_addr} is not an address of this device"),
-            );
+        let new_listen_addr = parse_listen_addr(&prev.listen_addr) != Some(listen_ip);
+        // An address the gateway cannot bind makes it exit at every start,
+        // and the interface is gone until someone repairs the config over
+        // SSH. The present address may be one that is not up at the moment
+        // (the standby node of a pair, an interface that is down): that must
+        // not keep the other settings from being saved.
+        if new_listen_addr && !self.cutover_host.address_is_local(listen_ip).await {
+            return BrokerResponse::err(400, unusable_listen_addr(listen_ip));
         }
 
         let policy_mode = policy_mode_raw.trim();
@@ -1209,7 +1358,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             if h.is_empty() {
                 continue;
             }
-            let valid_ip = h.parse::<std::net::IpAddr>().is_ok();
+            let valid_ip = h.parse::<IpAddr>().is_ok();
             let valid_dns = is_valid_acme_domain(h);
             if !valid_ip && !valid_dns {
                 return BrokerResponse::err(
@@ -1225,16 +1374,17 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        let (prev_listen, prev_policy, prev_hosts, prev_ttyd) =
-            self.read_server_extra_uci(&sess.rpcd_sid).await;
         // The gateway relays terminal WebSockets to this address. A new value
         // set through the web interface has to stay on the device itself; a
         // value an administrator wrote into the config is kept as it is.
-        if ttyd_upstream != prev_ttyd && !is_loopback_ws_url(ttyd_upstream) {
+        if ttyd_upstream != prev.ttyd_upstream && !is_loopback_ws_url(ttyd_upstream) {
             return BrokerResponse::err(
                 400,
                 "ttyd_upstream must be a ws:// URL on 127.0.0.1, [::1] or localhost",
             );
+        }
+        if let Err(resp) = self.ensure_luci_rs_is_free(&sess.rpcd_sid).await {
+            return *resp;
         }
 
         if let Some(resp) = self
@@ -1255,62 +1405,27 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return resp;
         }
 
-        let mut set_args = Map::new();
-        set_args.insert(
-            "ubus_rpc_session".into(),
-            Value::String(sess.rpcd_sid.clone()),
-        );
-        set_args.insert("config".into(), Value::String("luci-rs".into()));
-        set_args.insert("section".into(), Value::String("main".into()));
         let mut values = Map::new();
-        values.insert("listen_addr".into(), Value::String(listen_addr.clone()));
-        values.insert("policy_mode".into(), Value::String(policy_mode.to_owned()));
-        values.insert(
-            "ttyd_upstream".into(),
-            Value::String(ttyd_upstream.to_owned()),
-        );
-        if !allowed_hosts.is_empty() {
-            values.insert(
-                "allowed_host".into(),
-                Value::Array(allowed_hosts.iter().cloned().map(Value::String).collect()),
-            );
-        }
-        set_args.insert("values".into(), Value::Object(values));
+        values.insert("listen_addr".into(), Value::from(listen_addr.as_str()));
+        values.insert("policy_mode".into(), Value::from(policy_mode));
+        values.insert("ttyd_upstream".into(), Value::from(ttyd_upstream));
+        let remove = if allowed_hosts.is_empty() {
+            Some("allowed_host")
+        } else {
+            values.insert("allowed_host".into(), Value::from(allowed_hosts.clone()));
+            None
+        };
         if let Err(e) = self
-            .ubus
-            .call("uci", "set", set_args, Duration::from_secs(3))
+            .store_main_options(&sess.rpcd_sid, values, remove)
             .await
         {
-            return BrokerResponse::err(502, format!("failed to update luci-rs UCI: {e}"));
-        }
-        if allowed_hosts.is_empty() {
-            let mut del_args = Map::new();
-            del_args.insert(
-                "ubus_rpc_session".into(),
-                Value::String(sess.rpcd_sid.clone()),
-            );
-            del_args.insert("config".into(), Value::String("luci-rs".into()));
-            del_args.insert("section".into(), Value::String("main".into()));
-            del_args.insert("option".into(), Value::String("allowed_host".into()));
-            let _ = self
-                .ubus
-                .call("uci", "delete", del_args, Duration::from_secs(3))
-                .await;
-        }
-        let mut commit_args = Map::new();
-        commit_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
-        commit_args.insert("config".into(), Value::String("luci-rs".into()));
-        if let Err(e) = self
-            .ubus
-            .call("uci", "commit", commit_args, Duration::from_secs(3))
-            .await
-        {
-            return BrokerResponse::err(502, format!("failed to commit luci-rs UCI: {e}"));
+            return BrokerResponse::err(502, e);
         }
 
-        let need_broker_reload = prev_policy != policy_mode;
-        let need_gateway_restart =
-            prev_listen != listen_addr || prev_hosts != allowed_hosts || prev_ttyd != ttyd_upstream;
+        let need_broker_reload = prev.policy_mode != policy_mode;
+        let need_gateway_restart = new_listen_addr
+            || prev.allowed_hosts != allowed_hosts
+            || prev.ttyd_upstream != ttyd_upstream;
 
         if need_broker_reload && self.cutover_host.has_service("luci-rs-broker") {
             let _ = self
@@ -1321,6 +1436,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if need_gateway_restart && self.cutover_host.has_service("luci-rs") {
             let host = Arc::clone(&self.cutover_host);
             tokio::spawn(async move {
+                // A switch of the mode that began in between would take the
+                // restart for one of its own.
+                let _guard = guard;
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let _ = host.service_action("luci-rs", "restart").await;
             });
@@ -1375,15 +1493,18 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if let Err(msg) = target.validate() {
             return BrokerResponse::err(400, msg);
         }
+        // Before the look at the ports, whose owners change during a switch.
+        let Some(guard) = self.try_begin_server_change() else {
+            return server_change_in_progress();
+        };
         // Refuse before anything is changed (and before the operator is asked
         // to confirm) when a port luci-rs is to listen on belongs to another
         // program.
         if let Err(msg) = precheck(self.cutover_host.as_ref(), &target).await {
             return BrokerResponse::err(409, msg);
         }
-
-        if self.cutover_in_progress.load(Ordering::Acquire) {
-            return BrokerResponse::err(409, "port cutover is already in progress");
+        if let Err(resp) = self.ensure_luci_rs_is_free(&sess.rpcd_sid).await {
+            return *resp;
         }
         if let Some(resp) = self
             .confirmation_gate(
@@ -1402,86 +1523,29 @@ impl<T: UbusTransport> BrokerEngine<T> {
         {
             return resp;
         }
-
-        if self
-            .cutover_in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return BrokerResponse::err(409, "port cutover is already in progress");
-        }
-
-        let (prev_coexist, prev_https, prev_http, prev_redirect) =
-            self.read_server_mode_uci(&sess.rpcd_sid).await;
-        let prev = ServerMode {
-            coexist: prev_coexist,
-            https_port: prev_https,
-            http_port: prev_http,
-            redirect_https: prev_redirect,
+        // What a rollback returns to.
+        let prev = match self.read_baseline(&sess.rpcd_sid).await {
+            Ok(options) => parse_server_mode(&options),
+            Err(resp) => return *resp,
         };
 
-        let mut set_args = Map::new();
-        set_args.insert(
-            "ubus_rpc_session".into(),
-            Value::String(sess.rpcd_sid.clone()),
-        );
-        set_args.insert("config".into(), Value::String("luci-rs".into()));
-        set_args.insert("section".into(), Value::String("main".into()));
-        set_args.insert(
-            "values".into(),
-            json!({
-                "coexist": if target.coexist { "1" } else { "0" },
-                "https_port": target.https_port.to_string(),
-                "http_port": target.http_port.to_string(),
-                "redirect_https": if target.redirect_https { "1" } else { "0" },
-            }),
-        );
-        if let Err(e) = self
-            .ubus
-            .call("uci", "set", set_args, Duration::from_secs(3))
-            .await
-        {
-            self.cutover_in_progress.store(false, Ordering::Release);
-            return BrokerResponse::err(502, format!("failed to update luci-rs UCI: {e}"));
-        }
-
-        let mut commit_args = Map::new();
-        commit_args.insert(
-            "ubus_rpc_session".into(),
-            Value::String(sess.rpcd_sid.clone()),
-        );
-        commit_args.insert("config".into(), Value::String("luci-rs".into()));
-        if let Err(e) = self
-            .ubus
-            .call("uci", "commit", commit_args, Duration::from_secs(3))
-            .await
-        {
-            // Clean up staged `luci-rs` changes so they are not left dangling.
-            let mut rev_args = Map::new();
-            rev_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
-            rev_args.insert("config".into(), Value::String("luci-rs".into()));
-            let _ = self
-                .ubus
-                .call("uci", "revert", rev_args, Duration::from_secs(3))
-                .await;
-            self.cutover_in_progress.store(false, Ordering::Release);
-            return BrokerResponse::err(502, format!("failed to commit luci-rs UCI: {e}"));
+        let flag = |on: bool| Value::from(if on { "1" } else { "0" });
+        let mut values = Map::new();
+        values.insert("coexist".into(), flag(target.coexist));
+        values.insert("https_port".into(), target.https_port.to_string().into());
+        values.insert("http_port".into(), target.http_port.to_string().into());
+        values.insert("redirect_https".into(), flag(target.redirect_https));
+        if let Err(e) = self.store_main_options(&sess.rpcd_sid, values, None).await {
+            return BrokerResponse::err(502, e);
         }
 
         // Perform the actual service restart & rollback check in a detached task AFTER
         // returning 200 OK so the browser receives the redirect instructions cleanly.
         if self.cutover_host.has_service("luci-rs") {
-            let flag = Arc::clone(&self.cutover_in_progress);
             let host = Arc::clone(&self.cutover_host);
             let timings = self.cutover_timings;
             tokio::spawn(async move {
-                struct FlagGuard(Arc<AtomicBool>);
-                impl Drop for FlagGuard {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _guard = FlagGuard(flag);
+                let _guard = guard;
                 match run_cutover(host.as_ref(), prev, target, timings).await {
                     CutoverOutcome::Switched => info!(
                         coexist = target.coexist,
@@ -1494,8 +1558,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     ),
                 }
             });
-        } else {
-            self.cutover_in_progress.store(false, Ordering::Release);
         }
 
         BrokerResponse::ok(json!({
@@ -4190,6 +4252,9 @@ mod tests {
                     }
                 }
                 ("session", "access") => json!({"access": true}).as_object().cloned().unwrap(),
+                ("uci", "get") if args.get("config") == Some(&json!("luci-rs")) => {
+                    json!({"values": {}}).as_object().cloned().unwrap()
+                }
                 ("luci.kea", "getStatus") => json!({
                     "running": true,
                     "ubus_rpc_session": "must-be-scrubbed"
