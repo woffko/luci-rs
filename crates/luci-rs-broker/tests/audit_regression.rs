@@ -2071,3 +2071,66 @@ async fn round3_upload_to_no_regular_file_is_refused_at_the_start() {
     let kept = std::fs::read(t.root.join("own/dir/file")).unwrap();
     assert_eq!(kept, b"x");
 }
+
+/// R3-B9: the gateway takes no answer over 24 MiB. 16 MiB of output are three
+/// times that when every byte is replaced by U+FFFD, and six times when every
+/// byte is a control character.
+#[tokio::test]
+async fn round3_command_output_always_fits_the_answer() {
+    const GATEWAY_LIMIT: usize = 24 * 1024 * 1024;
+    let zeros = "head -c 16777216 /dev/zero";
+    let ones = r#"sh -c 'head -c 16777216 /dev/zero | tr "\000" "\377"'"#;
+    for (tag, tpl, cut) in [
+        ("r3-out-nul", zeros, true),
+        ("r3-out-ff", ones, true),
+        ("r3-out-text", "echo ok", false),
+    ] {
+        let (eng, _, dir) = engine(tag, allow_all, tpl);
+        let (cookie, csrf) = login(&eng).await;
+        let r = run_command_confirmed(&eng, &cookie, &csrf, "cmd_fixed", "").await;
+        assert_eq!(r.status, 200, "{tag}: {:?}", r.error);
+        let size = serde_json::to_vec(&r).unwrap().len();
+        assert!(size < GATEWAY_LIMIT, "{tag}: {size}");
+        let result = r.result.unwrap();
+        assert_eq!(result["exitcode"], json!(0), "{tag}");
+        assert_eq!(result["truncated"] == json!(true), cut, "{tag}");
+        assert!(result["stdout"].as_str().unwrap().len() > 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // The output of a program that a page runs is complete: what does not fit
+    // as text is sent as bytes.
+    let (eng, _, dir) = engine("r3-out-cgi", allow_all, "true");
+    let mut acls = AclSet::default();
+    let acl = r#"{ "luci-app-demo": { "read": {
+        "cgi-io": ["exec"], "file": { "/usr/bin/head": ["exec"] } } } }"#;
+    acls.merge_file(AclSet::parse_str("luci-app-demo", acl).unwrap());
+    let menu = MenuIndex::default();
+    eng.reload_firewall(CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing))
+        .await;
+    let (cookie, csrf) = login(&eng).await;
+    for (bytes, as_bytes) in [(16 * 1024 * 1024, true), (100, false)] {
+        let r = eng
+            .handle(BrokerRequest::CgiExec {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: "luci-app-demo".into(),
+                command: "/usr/bin/head".into(),
+                args: vec!["-c".into(), bytes.to_string(), "/dev/zero".into()],
+                timeout_secs: Some(20),
+            })
+            .await;
+        assert_eq!(r.status, 200, "{bytes}: {:?}", r.error);
+        let size = serde_json::to_vec(&r).unwrap().len();
+        assert!(size < GATEWAY_LIMIT, "{bytes}: {size}");
+        let result = r.result.unwrap();
+        assert_eq!(result.get("stdout_b64").is_some(), as_bytes, "{bytes}");
+        let (field, len) = if as_bytes {
+            ("stdout_b64", usize::div_ceil(bytes, 3) * 4)
+        } else {
+            ("stdout", bytes)
+        };
+        assert_eq!(result[field].as_str().unwrap().len(), len);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

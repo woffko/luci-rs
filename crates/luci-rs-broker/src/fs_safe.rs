@@ -367,7 +367,6 @@ pub async fn run_bounded_command(
         let stdout = out_res?;
         let stderr = err_res?;
         if stdout.len() > max_stdout {
-            kill_process_group(pgid);
             return Err(SafeFsError::OutputTooLarge(max_stdout));
         }
         let status = status_res?;
@@ -386,8 +385,10 @@ pub async fn run_bounded_command(
             Err(SafeFsError::Timeout)
         }
     };
-    // The command has ended and was waited for: its group id may belong to
-    // another process from here on.
+    // Only now: the end of the first process is not the end of the command.
+    // A child that it left behind still holds the pipes, and is stopped with
+    // the group when the caller gives up. The id cannot be reused as long as
+    // a member of the group lives; from here on it may belong to another one.
     on_drop.0 = 0;
     result
 }
@@ -682,18 +683,19 @@ mod tests {
         assert!(matches!(res, Err(SafeFsError::Timeout)));
     }
 
-    /// A caller that gives up takes the command and its children with it.
-    #[tokio::test]
-    async fn dropping_the_call_kills_the_whole_process_group() {
-        let dir = std::env::temp_dir().join(format!("luci-rs-dropkill-{}", std::process::id()));
+    /// Runs `script` (which writes the pid of a background child to `$1`),
+    /// gives the call up while it runs, and expects the child to end.
+    async fn assert_child_dies_with_the_call(tag: &str, script: &str) {
+        let dir = std::env::temp_dir().join(format!("luci-rs-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("dir");
         let pidfile = dir.join("child.pid");
-        let script = format!(
-            "sleep 60 & echo $! > {}; sleep 60",
-            pidfile.to_str().expect("utf-8")
-        );
-        let args = ["-c".to_owned(), script];
+        let args = [
+            "-c".to_owned(),
+            script.to_owned(),
+            "sh".to_owned(),
+            pidfile.to_str().expect("utf-8").to_owned(),
+        ];
         let call = run_bounded_command("/bin/sh", &args, Duration::from_secs(60), 1024);
         assert!(
             tokio::time::timeout(Duration::from_millis(400), call)
@@ -720,6 +722,19 @@ mod tests {
         }
         assert!(gone(child), "the background child {child} is still alive");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A caller that gives up takes the command and its children with it.
+    #[tokio::test]
+    async fn dropping_the_call_kills_the_whole_process_group() {
+        assert_child_dies_with_the_call("dropkill", "sleep 60 & echo $! > \"$1\"; sleep 60").await;
+    }
+
+    /// The first process has ended and was waited for, but its child still
+    /// holds the pipes: the group must stay armed until they are closed.
+    #[tokio::test]
+    async fn a_background_child_dies_with_the_dropped_call_after_the_leader_left() {
+        assert_child_dies_with_the_call("leaderleft", "sleep 60 & echo $! > \"$1\"").await;
     }
 
     fn commit_dir(tag: &str) -> std::path::PathBuf {

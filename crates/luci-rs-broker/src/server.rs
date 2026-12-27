@@ -372,6 +372,10 @@ const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CONCURRENT_UPLOADS: usize = 8;
 const UPLOAD_NOT_REGULAR: &str = "the destination is a link or not a regular file";
 const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
+/// Room for the output of a command in an answer, as JSON text. The gateway
+/// takes no answer over 24 MiB; 16 MiB of output in base64 fit as well.
+const MAX_JSON_STDOUT: usize = 16 * 1024 * 1024;
+const MAX_JSON_STDERR: usize = 2 * 1024 * 1024;
 /// ACL group that stock LuCI requires for the Custom Commands pages.
 const COMMANDS_ACL_GROUP: &str = "luci-app-commands";
 const MAX_COMMAND_ARGS: usize = 256;
@@ -490,6 +494,31 @@ fn parse_server_config(options: &Map<String, Value>) -> ServerConfig {
     }
 }
 
+/// Decodes `bytes` leniently, up to the point where the text would take more
+/// than `max_encoded` bytes in a JSON answer. `true` when something was cut.
+///
+/// The size in memory says little: a byte that is not UTF-8 becomes three,
+/// and a control character six.
+fn bounded_json_text(bytes: &[u8], max_encoded: usize) -> (String, bool) {
+    let mut text = String::with_capacity(bytes.len().min(max_encoded));
+    let mut encoded = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        let replacement = (!chunk.invalid().is_empty()).then_some(char::REPLACEMENT_CHARACTER);
+        for c in chunk.valid().chars().chain(replacement) {
+            encoded += match c {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+                c if c < ' ' => 6,
+                c => c.len_utf8(),
+            };
+            if encoded > max_encoded {
+                return (text, true);
+            }
+            text.push(c);
+        }
+    }
+    (text, false)
+}
+
 /// The TLS part of `luci-rs.main`.
 #[derive(Debug)]
 struct TlsOptions {
@@ -559,9 +588,22 @@ struct UploadRegistry {
 }
 
 impl UploadRegistry {
-    fn prune(&mut self, now: Instant) {
-        self.uploads
-            .retain(|_, u| now.saturating_duration_since(u.last_activity) < UPLOAD_TTL);
+    /// Takes out the uploads that `gone` names. Dropping one removes its file:
+    /// pass them to [`BrokerEngine::discard_uploads`] after the lock.
+    fn take(&mut self, gone: impl Fn(&StagedUpload) -> bool) -> Vec<StagedUpload> {
+        let ids: Vec<String> = self
+            .uploads
+            .iter()
+            .filter(|(_, u)| gone(u))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.iter()
+            .filter_map(|id| self.uploads.remove(id))
+            .collect()
+    }
+
+    fn take_expired(&mut self, now: Instant) -> Vec<StagedUpload> {
+        self.take(|u| now.saturating_duration_since(u.last_activity) >= UPLOAD_TTL)
     }
 }
 
@@ -655,17 +697,18 @@ impl<T: UbusTransport> BrokerEngine<T> {
     /// the periodic tick, so an abandoned upload does not stay on disk until
     /// some later upload request happens to prune it.
     pub async fn sweep_session_state(&self) {
+        self.discard_expired_uploads().await;
         let now = Instant::now();
         // Locks are taken one at a time. A session cookie is random and never
         // reused, so one that is gone when checked stays gone.
-        let mut owners: Vec<String> = {
-            let mut reg = self.uploads.lock().await;
-            reg.prune(now);
-            reg.uploads
-                .values()
-                .map(|u| u.owner_cookie.clone())
-                .collect()
-        };
+        let mut owners: Vec<String> = self
+            .uploads
+            .lock()
+            .await
+            .uploads
+            .values()
+            .map(|u| u.owner_cookie.clone())
+            .collect();
         {
             let mut confirms = self.confirms.lock().await;
             confirms.prune(now);
@@ -681,15 +724,35 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if gone.is_empty() {
             return;
         }
-        self.uploads
+        let orphans = self
+            .uploads
             .lock()
             .await
-            .uploads
-            .retain(|_, u| !gone.contains(&u.owner_cookie));
+            .take(|u| gone.contains(&u.owner_cookie));
+        self.discard_uploads(orphans).await;
         self.confirms
             .lock()
             .await
             .retain_sessions(|cookie| !gone.contains(cookie));
+    }
+
+    /// Removes the files of these uploads, off the thread that serves
+    /// everybody and without the lock: a file may have 64 MiB. When this
+    /// returns, they are gone.
+    async fn discard_uploads(&self, uploads: Vec<StagedUpload>) {
+        if !uploads.is_empty() {
+            let _ = tokio::task::spawn_blocking(move || drop(uploads)).await;
+        }
+    }
+
+    async fn discard_upload(&self, upload_id: &str) {
+        let removed = self.uploads.lock().await.uploads.remove(upload_id);
+        self.discard_uploads(removed.into_iter().collect()).await;
+    }
+
+    async fn discard_expired_uploads(&self) {
+        let expired = self.uploads.lock().await.take_expired(Instant::now());
+        self.discard_uploads(expired).await;
     }
 
     /// Removes staged upload files left behind by an earlier run of the
@@ -1257,6 +1320,22 @@ impl<T: UbusTransport> BrokerEngine<T> {
         result
     }
 
+    /// Asks procd, like `/etc/init.d/uhttpd running`, but without a process:
+    /// every session may ask, at any rate.
+    async fn uhttpd_is_running(&self) -> bool {
+        let args = Map::from_iter([("name".to_owned(), Value::from("uhttpd"))]);
+        self.ubus
+            .call("service", "list", args, Duration::from_secs(2))
+            .await
+            .is_ok_and(|services| {
+                services
+                    .get("uhttpd")
+                    .and_then(|s| s.get("instances"))
+                    .and_then(Value::as_object)
+                    .is_some_and(|i| i.values().any(|one| one["running"] == json!(true)))
+            })
+    }
+
     async fn handle_get_server_mode(&self, cookie: &str) -> BrokerResponse {
         let sess = match self.lookup_session(cookie, false).await {
             Ok(s) => s,
@@ -1268,20 +1347,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
             .unwrap_or_default();
         let mode = parse_server_mode(&options);
         let config = parse_server_config(&options);
-        let uhttpd_path = Path::new("/etc/init.d/uhttpd");
-        let uhttpd_installed = uhttpd_path.is_file();
-        let uhttpd_running = if uhttpd_installed {
-            run_bounded_command(
-                "/etc/init.d/uhttpd",
-                &["running".to_owned()],
-                Duration::from_secs(3),
-                4096,
-            )
-            .await
-            .is_ok_and(|out| out.code == Some(0))
-        } else {
-            false
-        };
+        let uhttpd_installed = self.cutover_host.has_service("uhttpd");
+        let uhttpd_running = uhttpd_installed && self.uhttpd_is_running().await;
         BrokerResponse::ok(json!({
             "coexist": mode.coexist,
             "https_port": mode.https_port,
@@ -1615,6 +1682,13 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
+        // The certificates are looked up as root. Their names are for the
+        // administrator of luci-rs, like the rest of this view.
+        match rpcd_access(&self.ubus, &sess.rpcd_sid, "uci", "luci-rs", "read").await {
+            Ok(true) => {}
+            Ok(false) => return BrokerResponse::err(403, "rpcd denied uci:luci-rs:read"),
+            Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+        }
         let TlsOptions {
             tls_cert,
             tls_key,
@@ -1908,10 +1982,24 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Err(_) => Map::new(),
         };
 
+        // Looks at the file system, off the thread that serves everybody.
+        let evaluated = tokio::task::spawn_blocking(move || {
+            let fs_ok: Vec<bool> = depends
+                .values()
+                .map(|dep| luci_rs_policy::menu::fs_clauses_satisfied(&dep.fs))
+                .collect();
+            (depends, fs_ok)
+        })
+        .await;
+        let (depends, fs_ok) = match evaluated {
+            Ok(v) => v,
+            Err(e) => return BrokerResponse::err(500, format!("menu check failed: {e}")),
+        };
+
         let mut excluded = Vec::new();
         let mut denied = Vec::new();
-        for (route, dep) in &depends {
-            let satisfied = luci_rs_policy::menu::fs_clauses_satisfied(&dep.fs)
+        for ((route, dep), fs_ok) in depends.iter().zip(fs_ok) {
+            let satisfied = fs_ok
                 && luci_rs_policy::menu::uci_alternatives_satisfied(&dep.uci, |name| {
                     configs.get(name).and_then(Option::as_ref)
                 });
@@ -1986,11 +2074,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
         self.confirms.lock().await.drop_session(cookie);
         // Staged uploads of this session are discarded with it.
-        self.uploads
+        let own = self
+            .uploads
             .lock()
             .await
-            .uploads
-            .retain(|_, u| !ct_eq(u.owner_cookie.as_bytes(), cookie.as_bytes()));
+            .take(|u| ct_eq(u.owner_cookie.as_bytes(), cookie.as_bytes()));
+        self.discard_uploads(own).await;
         BrokerResponse::ok(json!({"logged_out": true}))
     }
 
@@ -2921,19 +3010,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
         };
         match run_bounded_command(&exec.resolved, args, timeout, DEFAULT_MAX_EXEC_OUTPUT).await {
             Ok(out) => {
+                // Bytes that are not text, and text that JSON would blow up
+                // (a control character takes six bytes), go as base64. That
+                // is a third more than the output and always fits.
                 let is_utf8 = std::str::from_utf8(&out.stdout).is_ok();
+                let text = is_utf8
+                    .then(|| bounded_json_text(&out.stdout, MAX_JSON_STDOUT))
+                    .and_then(|(text, truncated)| (!truncated).then_some(text));
+                let is_text = text.is_some();
                 let mut res = json!({
                     "code": out.code,
-                    // For binary output, omit lossy UTF-8 expansion so up to
-                    // 16 MiB binary payloads never overflow the 24 MiB IPC cap.
-                    "stdout": if is_utf8 {
-                        String::from_utf8_lossy(&out.stdout).into_owned()
-                    } else {
-                        String::new()
-                    },
-                    "stderr": String::from_utf8_lossy(&out.stderr),
+                    "stdout": text.unwrap_or_default(),
+                    "stderr": bounded_json_text(&out.stderr, MAX_JSON_STDERR).0,
                 });
-                if !is_utf8 {
+                if !is_text {
                     res["stdout_b64"] = Value::String(BASE64.encode(&out.stdout));
                 }
                 match exec.audit {
@@ -3332,12 +3422,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
         };
         let staged_name = format!("upload-{upload_id}.part");
 
-        {
-            let mut reg = self.uploads.lock().await;
-            reg.prune(Instant::now());
-            if reg.uploads.len() >= MAX_CONCURRENT_UPLOADS {
-                return BrokerResponse::err(429, "too many concurrent uploads");
-            }
+        self.discard_expired_uploads().await;
+        if self.uploads.lock().await.uploads.len() >= MAX_CONCURRENT_UPLOADS {
+            return BrokerResponse::err(429, "too many concurrent uploads");
         }
         let staging_dir = self.staging_dir.clone();
         let staged_path = match tokio::task::spawn_blocking(move || {
@@ -3349,23 +3436,28 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(Err(e)) => return BrokerResponse::err(500, format!("staging failed: {e}")),
             Err(e) => return BrokerResponse::err(500, format!("staging failed: {e}")),
         };
-        let mut reg = self.uploads.lock().await;
-        if reg.uploads.len() >= MAX_CONCURRENT_UPLOADS {
-            let _ = fs::remove_file(&staged_path);
+        // From here on the file goes with the entry, whatever happens.
+        let entry = StagedUpload {
+            owner_cookie: cookie.to_owned(),
+            dest_path: PathBuf::from(&resolved),
+            staged_path,
+            mode,
+            written: 0,
+            last_activity: Instant::now(),
+            committed: false,
+        };
+        let surplus = {
+            let mut reg = self.uploads.lock().await;
+            if reg.uploads.len() >= MAX_CONCURRENT_UPLOADS {
+                Some(entry)
+            } else {
+                reg.uploads.insert(upload_id.clone(), entry)
+            }
+        };
+        if let Some(entry) = surplus {
+            self.discard_uploads(vec![entry]).await;
             return BrokerResponse::err(429, "too many concurrent uploads");
         }
-        reg.uploads.insert(
-            upload_id.clone(),
-            StagedUpload {
-                owner_cookie: cookie.to_owned(),
-                dest_path: PathBuf::from(&resolved),
-                staged_path,
-                mode,
-                written: 0,
-                last_activity: Instant::now(),
-                committed: false,
-            },
-        );
         BrokerResponse::ok(json!({
             "upload_id": upload_id,
             "max_bytes": MAX_UPLOAD_BYTES,
@@ -3391,9 +3483,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
         // Reserve bytes and extract path under the lock, then perform file I/O
         // off the single-threaded Tokio worker so other sessions never stall.
-        let (staged_path, next_total) = {
+        self.discard_expired_uploads().await;
+        let reserved = {
             let mut reg = self.uploads.lock().await;
-            reg.prune(Instant::now());
             let Some(entry) = reg.uploads.get_mut(upload_id) else {
                 return BrokerResponse::err(404, "upload session not found or expired");
             };
@@ -3402,12 +3494,16 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
             let next_total = entry.written.saturating_add(decoded.len() as u64);
             if next_total > MAX_UPLOAD_BYTES {
-                reg.uploads.remove(upload_id);
-                return BrokerResponse::err(413, "upload exceeded maximum allowed size");
+                None
+            } else {
+                entry.written = next_total;
+                entry.last_activity = Instant::now();
+                Some((entry.staged_path.clone(), next_total))
             }
-            entry.written = next_total;
-            entry.last_activity = Instant::now();
-            (entry.staged_path.clone(), next_total)
+        };
+        let Some((staged_path, next_total)) = reserved else {
+            self.discard_upload(upload_id).await;
+            return BrokerResponse::err(413, "upload exceeded maximum allowed size");
         };
 
         let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -3423,11 +3519,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
         match write_res {
             Ok(Ok(())) => BrokerResponse::ok(json!({"written": next_total})),
             Ok(Err(e)) => {
-                self.uploads.lock().await.uploads.remove(upload_id);
+                self.discard_upload(upload_id).await;
                 BrokerResponse::err(500, format!("upload write failed: {e}"))
             }
             Err(e) => {
-                self.uploads.lock().await.uploads.remove(upload_id);
+                self.discard_upload(upload_id).await;
                 BrokerResponse::err(500, format!("upload write failed: {e}"))
             }
         }
@@ -3437,9 +3533,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if let Err(resp) = self.lookup_session(cookie, true).await {
             return *resp;
         }
+        self.discard_expired_uploads().await;
         let mut entry = {
             let mut reg = self.uploads.lock().await;
-            reg.prune(Instant::now());
             let Some(existing) = reg.uploads.get(upload_id) else {
                 return BrokerResponse::err(404, "upload session not found or expired");
             };
@@ -3465,31 +3561,37 @@ impl<T: UbusTransport> BrokerEngine<T> {
             commit_staged_file(&staged, &dest, mode)
         })
         .await;
-        match commit_res {
+        let failed = match commit_res {
             Ok(Ok(size)) => {
                 entry.committed = true;
-                BrokerResponse::ok(json!({
+                return BrokerResponse::ok(json!({
                     "path": entry.dest_path.display().to_string(),
                     "size": size,
-                }))
+                }));
             }
             Ok(Err(SafeFsError::NotRegularFile)) => BrokerResponse::err(400, UPLOAD_NOT_REGULAR),
             Ok(Err(e)) => BrokerResponse::err(500, format!("upload commit failed: {e}")),
             Err(e) => BrokerResponse::err(500, format!("upload commit failed: {e}")),
-        }
+        };
+        self.discard_uploads(vec![entry]).await;
+        failed
     }
 
     async fn handle_upload_abort(&self, cookie: &str, upload_id: &str) -> BrokerResponse {
         if let Err(resp) = self.lookup_session(cookie, false).await {
             return *resp;
         }
-        let mut reg = self.uploads.lock().await;
-        if let Some(existing) = reg.uploads.get(upload_id) {
-            if !ct_eq(existing.owner_cookie.as_bytes(), cookie.as_bytes()) {
-                return BrokerResponse::err(403, "upload belongs to another session");
-            }
-            reg.uploads.remove(upload_id);
+        let foreign = self
+            .uploads
+            .lock()
+            .await
+            .uploads
+            .get(upload_id)
+            .is_some_and(|u| !ct_eq(u.owner_cookie.as_bytes(), cookie.as_bytes()));
+        if foreign {
+            return BrokerResponse::err(403, "upload belongs to another session");
         }
+        self.discard_upload(upload_id).await;
         BrokerResponse::ok(json!({"aborted": true}))
     }
 
@@ -3884,12 +3986,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
         )
         .await
         {
-            Ok(out) => BrokerResponse::ok(json!({
-                "command": shown,
-                "exitcode": out.code.unwrap_or(-1),
-                "stdout": String::from_utf8_lossy(&out.stdout),
-                "stderr": String::from_utf8_lossy(&out.stderr),
-            })),
+            Ok(out) => {
+                let (stdout, stdout_cut) = bounded_json_text(&out.stdout, MAX_JSON_STDOUT);
+                let (stderr, stderr_cut) = bounded_json_text(&out.stderr, MAX_JSON_STDERR);
+                let mut res = json!({
+                    "command": shown,
+                    "exitcode": out.code.unwrap_or(-1),
+                    "stdout": stdout,
+                    "stderr": stderr,
+                });
+                if stdout_cut || stderr_cut {
+                    res["truncated"] = Value::Bool(true);
+                }
+                BrokerResponse::ok(res)
+            }
             Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 BrokerResponse::err(404, format!("command not found: {program}"))
             }

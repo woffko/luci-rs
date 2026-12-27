@@ -30,6 +30,10 @@ struct Rpcd {
     staged_elsewhere: Vec<&'static str>,
     /// `uci` methods that end with this ubus status.
     fail: HashMap<&'static str, i32>,
+    /// ACL questions (`scope:object:function`) that are answered with no.
+    denied: Vec<&'static str>,
+    /// Answer of procd's `service list`.
+    services: Value,
     calls: Vec<String>,
 }
 
@@ -63,7 +67,10 @@ impl UbusTransport for FakeRpcd {
             ("session", "login") if text("password") == "pw" => {
                 Ok(json!({ "ubus_rpc_session": "rpcd-sid" }))
             }
-            ("session", "access") => Ok(json!({ "access": true })),
+            ("session", "access") => {
+                let asked = format!("{}:{}:{}", text("scope"), text("object"), text("function"));
+                Ok(json!({ "access": !s.denied.iter().any(|d| *d == asked) }))
+            }
             ("uci", "get") if main => Ok(json!({ "values": s.stored })),
             ("uci", "changes") => {
                 let mut changes = Map::new();
@@ -102,6 +109,7 @@ impl UbusTransport for FakeRpcd {
                 s.staged.clear();
                 Ok(json!({}))
             }
+            ("service", "list") if text("name") == "uhttpd" => Ok(s.services.clone()),
             _ => Ok(json!({})),
         };
         let call = format!("{object}.{method}");
@@ -271,6 +279,13 @@ impl Fixture {
             .await;
         assert!(approved.ok, "{approved:?}");
         self.eng.handle(req(Some(id))).await
+    }
+
+    async fn tls_status(&self) -> BrokerResponse {
+        let req = BrokerRequest::GetTlsStatus {
+            cookie: self.cookie.clone(),
+        };
+        self.eng.handle(req).await
     }
 
     async fn mode(&self) -> Value {
@@ -534,4 +549,40 @@ async fn round3_a_certificate_is_not_replaced_without_the_configured_paths() {
     let r = t.confirmed(|id| t.self_signed(id)).await;
     assert_eq!(r.status, 502, "{r:?}");
     assert!(t.router.log.lock().unwrap().is_empty());
+}
+
+/// R3-B9: the broker looks for certificates as root. A session without the
+/// luci-rs grant learned the names of all of them.
+#[tokio::test]
+async fn round3_tls_status_needs_the_luci_rs_grant() {
+    let t = Fixture::new(json!({ "acme_domain": "gw.example.com" })).await;
+    // Looking is enough for the view.
+    t.rpcd.state().denied = vec!["uci:luci-rs:write"];
+    let r = t.tls_status().await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result.unwrap()["acme_domain"], json!("gw.example.com"));
+    t.rpcd.state().denied = vec!["uci:luci-rs:read"];
+    let r = t.tls_status().await;
+    assert_eq!(r.status, 403, "{r:?}");
+    assert!(r.result.is_none());
+}
+
+/// R3-B9: every session may ask for the server mode, at any rate. Each time
+/// a shell with the init script of uhttpd was started for it.
+#[tokio::test]
+async fn round3_server_mode_asks_procd_for_uhttpd() {
+    let t = Fixture::new(json!({})).await;
+    let service = |running: bool| json!({ "uhttpd": { "instances": { "instance1": { "running": running } } } });
+    for (services, running) in [
+        (service(true), true),
+        (service(false), false),
+        (json!({ "uhttpd": {} }), false),
+        (json!({}), false),
+    ] {
+        t.rpcd.state().services = services.clone();
+        let mode = t.mode().await;
+        assert_eq!(mode["uhttpd_installed"], json!(true));
+        assert_eq!(mode["uhttpd_running"], json!(running), "{services}");
+    }
+    assert!(t.router.log.lock().unwrap().is_empty(), "no script was run");
 }
