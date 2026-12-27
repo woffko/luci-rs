@@ -72,6 +72,7 @@
     username: null,
     navTree: [],
     flatRoutes: [],
+    hiddenPages: new Map(),
     statusCards: [],
     i18n: {},
     lang: "en",
@@ -218,6 +219,12 @@
 
   function showLogin(errorMsg) {
     cancelAllShellConfirms();
+    // What the pages of the session that just ended kept in this tab.
+    for (const k of Object.keys(sessionStorage)) {
+      if (k.startsWith("luci-rs:")) sessionStorage.removeItem(k);
+    }
+    // Its page too: behind the login form it would keep running and polling.
+    if (state.channelNonce) unmountSandbox();
     $("app-shell").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     const err = $("login-error");
@@ -269,14 +276,18 @@
     for (const n of nodes) {
       const nodeTrail = [...trail, n];
       state.routeIndex.set(n.route, { node: n, trail: nodeTrail });
+      const page = {
+        route: n.route,
+        appId: n.app_id,
+        title: n.title,
+        trail: nodeTrail.map((t) => t.title || t.segment).join(" / "),
+        action: n.action,
+      };
       if (isPage(n)) {
-        state.flatRoutes.push({
-          route: n.route,
-          appId: n.app_id,
-          title: n.title,
-          trail: nodeTrail.map((t) => t.title || t.segment).join(" / "),
-          action: n.action,
-        });
+        state.flatRoutes.push(page);
+      } else if (!n.title && n.action && n.action.type === "view") {
+        // A page no menu lists. Other pages link to it.
+        state.hiddenPages.set(n.route, page);
       }
       if (n.children && n.children.length) {
         flattenNav(n.children, nodeTrail);
@@ -455,6 +466,7 @@
   // -------------------------------------------------------------------------
   function openOverview() {
     state.activeRoute = "overview";
+    state.activeArgs = [];
     state.activeAppId = "luci-mod-status-index";
     showPolicyBanner(null);
     renderBreadcrumb(["Dashboard", "Overview"]);
@@ -915,26 +927,75 @@
   // entries carry the resolved `target`).
   function resolveRouteEntry(route) {
     const clean = String(route || "").replace(/^\/+|\/+$/g, "");
-    const find = (r) => state.flatRoutes.find((e) => e.route === r);
+    const find = (r) => state.flatRoutes.find((e) => e.route === r) || state.hiddenPages.get(r);
     const direct = find(clean);
     if (direct) return direct;
     const indexed = state.routeIndex.get(clean);
     return indexed && indexed.node.target ? find(indexed.node.target) : undefined;
   }
 
+  // A page and the path segments after its route. LuCI hands those to the
+  // view as arguments: "admin/services/unbound/zone-details/<section>" is the
+  // page "…/zone-details" editing that section. Only a view takes arguments.
+  function resolveRouteWithArgs(route) {
+    const clean = String(route || "").replace(/^\/+|\/+$/g, "");
+    const entry = resolveRouteEntry(clean);
+    if (entry) return { entry, args: [] };
+    const parts = clean.split("/");
+    if (parts.length > 24 || !parts.every((p) => /^[A-Za-z0-9._~%@:+,=-]{1,128}$/.test(p))) {
+      return null;
+    }
+    for (let n = parts.length - 1; n >= 3; n--) {
+      const base = parts.slice(0, n).join("/");
+      const page = resolveRouteEntry(base);
+      if (page && page.route === base && page.action && page.action.type === "view") {
+        return { entry: page, args: parts.slice(n) };
+      }
+    }
+    return null;
+  }
+
+  function activePath() {
+    const args = state.activeArgs || [];
+    return args.length ? `${state.activeRoute}/${args.join("/")}` : state.activeRoute;
+  }
+
+  // A link inside a page asked for `route`. Unlike a hand-typed address, a
+  // link to a page this device does not have keeps the current page open.
+  function followPageLink(route) {
+    if (!resolveRouteWithArgs(route)) {
+      showPolicyBanner(`This page is not available on this device: ${String(route).slice(0, 160)}`);
+      return;
+    }
+    openRoute(route);
+  }
+
+  function openExternalLink(raw) {
+    let url;
+    try {
+      url = new URL(String(raw));
+    } catch (_) {
+      return;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return;
+    window.open(url.href, "_blank", "noopener,noreferrer");
+  }
+
   function openRoute(route, highlightTerm) {
-    const entry = resolveRouteEntry(route);
-    if (!entry) {
+    const resolved = resolveRouteWithArgs(route);
+    if (!resolved) {
       openOverview();
       return;
     }
+    const entry = resolved.entry;
     state.activeRoute = entry.route;
+    state.activeArgs = resolved.args;
     state.activeAppId = entry.appId;
     showPolicyBanner(null);
     renderBreadcrumb(entry.trail);
     renderRouteTabs(entry.route);
-    if (window.location.hash !== `#/${entry.route}`) {
-      window.location.hash = `#/${entry.route}`;
+    if (window.location.hash !== `#/${activePath()}`) {
+      window.location.hash = `#/${activePath()}`;
     }
     highlightActiveNav();
 
@@ -969,6 +1030,7 @@
       lang: state.lang,
     });
     if (highlightTerm) params.set("highlight", highlightTerm);
+    if (resolved.args.length) params.set("args", resolved.args.join("/"));
     mountSandbox(entry.appId, params);
   }
 
@@ -992,19 +1054,32 @@
     }
   }
 
-  function requestShellConfirm(title, message, detailObj) {
-    if (confirmQueue.length >= MAX_CONFIRM_QUEUE) {
+  // `alive` (optional) tells whether the page that asked is still mounted. A
+  // request of a page the operator has left is answered "no" without a
+  // dialog: its handler may still be running when the next page is up.
+  function requestShellConfirm(title, message, detailObj, alive) {
+    if (confirmQueue.length >= MAX_CONFIRM_QUEUE || (typeof alive === "function" && !alive())) {
       return Promise.resolve(false);
     }
     return new Promise((resolve) => {
-      confirmQueue.push({ title, message, detailObj, resolve });
+      confirmQueue.push({ title, message, detailObj, resolve, alive });
       showNextShellConfirm();
     });
   }
 
+  // How long "Confirm" stays disabled after a dialog appears, and the pause
+  // before the next queued one. A dialog that pops up under a double click, or
+  // right where the previous one was, must not be approved by that click.
+  const CONFIRM_ARM_MS = 600;
+  const CONFIRM_NEXT_MS = 250;
+
   function showNextShellConfirm() {
     if (confirmOpen) return;
-    const next = confirmQueue.shift();
+    let next = confirmQueue.shift();
+    while (next && typeof next.alive === "function" && !next.alive()) {
+      next.resolve(false);
+      next = confirmQueue.shift();
+    }
     if (!next) return;
     confirmOpen = true;
 
@@ -1016,20 +1091,36 @@
       typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj, null, 2);
     backdrop.classList.remove("hidden");
 
+    const okBtn = $("confirm-ok");
+    okBtn.disabled = true;
+    const armTimer = setTimeout(() => {
+      okBtn.disabled = false;
+    }, CONFIRM_ARM_MS);
+    // Enter and Space go to "Cancel" unless the operator moves the focus.
+    $("confirm-cancel").focus();
+
     let settled = false;
     const cleanup = (val) => {
       if (settled) return;
       settled = true;
+      clearTimeout(armTimer);
+      okBtn.disabled = false;
       activeConfirmCancel = null;
       backdrop.classList.add("hidden");
-      $("confirm-ok").onclick = null;
+      okBtn.onclick = null;
       $("confirm-cancel").onclick = null;
-      confirmOpen = false;
       next.resolve(val);
-      showNextShellConfirm();
+      setTimeout(() => {
+        confirmOpen = false;
+        showNextShellConfirm();
+      }, CONFIRM_NEXT_MS);
     };
     activeConfirmCancel = () => cleanup(false);
-    $("confirm-ok").onclick = () => cleanup(true);
+    okBtn.onclick = (ev) => {
+      // The second click of a double click is not an answer.
+      if (okBtn.disabled || (ev && ev.detail > 1)) return;
+      cleanup(true);
+    };
     $("confirm-cancel").onclick = () => cleanup(false);
   }
 
@@ -1047,20 +1138,26 @@
   // operation in a shell dialog.
   //
   // Returns `{ res, cancelled }`.
-  async function withBrokerConfirm(send, prompt, preApproved) {
+  //
+  // `alive` (optional) tells whether the page the request came from is still
+  // mounted. Once it is not, nothing more is asked, approved or sent for it.
+  async function withBrokerConfirm(send, prompt, preApproved, alive) {
+    const gone = () => typeof alive === "function" && !alive();
     let res = await send(null);
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!(res.status === 428 && res.json && res.json.requires_confirm && res.json.confirm_id)) {
         return { res, cancelled: false };
       }
+      if (gone()) return { res, cancelled: true };
       const confirmId = String(res.json.confirm_id);
       if (!preApproved) {
         const accepted = await requestShellConfirm(
           prompt.title,
           res.json.error || prompt.message,
-          prompt.detail
+          prompt.detail,
+          alive
         );
-        if (!accepted) return { res, cancelled: true };
+        if (!accepted || gone()) return { res, cancelled: true };
         // The operator has now seen and accepted this exact request.
         preApproved = true;
       }
@@ -1070,6 +1167,7 @@
         body: JSON.stringify({ confirm_id: confirmId }),
       });
       if (approval.ok) {
+        if (gone()) return { res, cancelled: true };
         res = await send(confirmId);
         return { res, cancelled: false };
       }
@@ -1085,7 +1183,7 @@
   // broker demands it. The dialog shows exactly the fields that are sent.
   // `preApproved`: the operator has already accepted this exact call in a
   // dialog that listed it (several calls of one batch share one dialog).
-  function brokerRpcCall(appId, object, method, params, preApproved) {
+  function brokerRpcCall(appId, object, method, params, preApproved, alive) {
     const callParams = params && typeof params === "object" ? params : {};
     return withBrokerConfirm(
       (confirmId) =>
@@ -1099,7 +1197,8 @@
         message: "This privileged action requires confirmation.",
         detail: { app: appId, object, method, params: callParams },
       },
-      Boolean(preApproved)
+      Boolean(preApproved),
+      alive
     );
   }
 
@@ -1369,7 +1468,9 @@
           ? "Self-signed certificate regenerated and reloaded."
           : "TLS certificate reloaded from disk.";
       tlsOk.classList.remove("hidden");
-      setTimeout(() => openNativeLuciRsSettings(), 900);
+      setTimeout(() => {
+        if (state.activeRoute === "admin/services/luci-rs") openNativeLuciRsSettings();
+      }, 900);
     };
 
     const acmeCerts = Array.isArray(t.acme_certs) ? t.acme_certs : [];
@@ -1685,7 +1786,9 @@
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ mgmt_id: item.mgmt_id }),
                     });
-                    if (r.ok) openNativeLuciRsSettings();
+                    if (r.ok && state.activeRoute === "admin/services/luci-rs") {
+                      openNativeLuciRsSettings();
+                    }
                   },
                 },
                 "Revoke"
@@ -2066,8 +2169,25 @@
   // Largest file a page may read into memory with `fs.read_direct()`.
   const READ_DIRECT_LIMIT = 16 * 1024 * 1024;
 
-  function storageKey(appId, k) {
-    return `luci-rs:${appId}:${k}`;
+  const STORAGE_MAX_KEYS = 64;
+  const STORAGE_MAX_KEY = 256;
+  const STORAGE_MAX_VALUE = 65536;
+
+  function storagePrefix(appId, kind) {
+    return `luci-rs:${appId}:${kind}:`;
+  }
+
+  // What a page of `appId` stored earlier in this browser tab.
+  function storedItems(appId) {
+    const out = {};
+    for (const kind of ["local", "session"]) {
+      const prefix = storagePrefix(appId, kind);
+      out[kind] = {};
+      for (const k of Object.keys(sessionStorage)) {
+        if (k.startsWith(prefix)) out[kind][k.slice(prefix.length)] = sessionStorage.getItem(k);
+      }
+    }
+    return out;
   }
 
   // postMessage Bridge from null-origin sandbox iframe
@@ -2085,6 +2205,9 @@
     const boundNonce = state.channelNonce;
     const boundWindow = ev.source;
     const appId = state.channelAppId;
+    // False once this page is unmounted. A handler that is still waiting for
+    // an answer then stops: it asks nothing, approves nothing, sends nothing.
+    const alive = () => state.channelNonce === boundNonce;
     const reply = (payload, transfer) => {
       const curFrame = $("sandbox-frame");
       if (
@@ -2106,12 +2229,19 @@
         state.channelReady = true;
         state.channelWindow = boundWindow;
         syncThemeToSandbox();
-        reply({ ok: true, i18n: state.i18n, lang: state.lang });
+        reply({ ok: true, i18n: state.i18n, lang: state.lang, storage: storedItems(appId) });
         return;
       }
 
       if (msg.type === "rpc.call") {
-        const { res, cancelled } = await brokerRpcCall(appId, msg.object, msg.method, msg.params);
+        const { res, cancelled } = await brokerRpcCall(
+          appId,
+          msg.object,
+          msg.method,
+          msg.params,
+          false,
+          alive
+        );
         if (cancelled) {
           reply({ ok: false, status: 403, error: "Cancelled by operator" });
           return;
@@ -2145,35 +2275,47 @@
           method: String((c && c.method) || ""),
           params: c && c.params && typeof c.params === "object" ? c.params : {},
         }));
+        // One result per call, in order. A chunk that fails as a whole gives
+        // its own calls an error; the calls of the other chunks keep theirs.
         const rawResults = [];
-        let batchOk = true;
-        let lastStatus = 200;
+        let transportDown = false;
         for (let off = 0; off < calls.length; off += RPC_BATCH_CHUNK) {
+          if (!alive()) return;
           const slice = calls.slice(off, off + RPC_BATCH_CHUNK);
-          const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ calls: slice }),
-          });
-          lastStatus = res.status;
+          const res = transportDown
+            ? { ok: false, status: 0, json: null }
+            : await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ calls: slice }),
+              });
           if (res.status === 401) {
             showLogin("Session expired. Please sign in again.");
             return;
           }
-          if (!res.ok || !res.json || !res.json.ok) {
-            batchOk = false;
-            for (const c of slice) {
-              rawResults.push({
-                id: c.id,
-                ok: false,
-                status: res.status,
-                error: (res.json && res.json.error) || "RPC batch failed",
-              });
-            }
-          } else {
-            const chunkRes = Array.isArray(res.json.results) ? res.json.results : [];
-            for (const r of chunkRes) rawResults.push(r);
+          // No answer at all: the remaining chunks are not sent.
+          if (!res.status) transportDown = true;
+          const chunkRes =
+            res.ok && res.json && res.json.ok && Array.isArray(res.json.results)
+              ? res.json.results
+              : null;
+          for (let i = 0; i < slice.length; i++) {
+            rawResults.push(
+              chunkRes && chunkRes[i]
+                ? chunkRes[i]
+                : {
+                    id: slice[i].id,
+                    ok: false,
+                    status: res.status || 502,
+                    error: (res.json && res.json.error) || "RPC batch failed",
+                  }
+            );
           }
+        }
+        // The batch endpoint answers 200 and reports an expired session per call.
+        if (rawResults.some((r) => r && r.status === 401)) {
+          showLogin("Session expired. Please sign in again.");
+          return;
         }
 
         const needConfirm = [];
@@ -2186,12 +2328,14 @@
           const summaryLines = needConfirm.map((i, idx) => {
             const c = calls[i];
             const reason = (rawResults[i] && rawResults[i].error) || "Requires confirmation";
-            return `${idx + 1}. ${c.object}.${c.method} — ${reason}\n   ${JSON.stringify(c.params)}`;
+            const shown = JSON.stringify(c.params, null, 2).replace(/\n/g, "\n   ");
+            return `${idx + 1}. ${c.object}.${c.method} — ${reason}\n   ${shown}`;
           });
           batchAccepted = await requestShellConfirm(
             `Confirm ${appId} actions (${needConfirm.length})`,
             `Review all ${needConfirm.length} privileged actions before confirming:`,
-            summaryLines.join("\n\n")
+            summaryLines.join("\n\n"),
+            alive
           );
         }
         const results = [];
@@ -2202,7 +2346,14 @@
             const single =
               needConfirm.length > 1 && !batchAccepted
                 ? { cancelled: true }
-                : await brokerRpcCall(appId, call.object, call.method, call.params, batchAccepted);
+                : await brokerRpcCall(
+                    appId,
+                    call.object,
+                    call.method,
+                    call.params,
+                    batchAccepted,
+                    alive
+                  );
             if (!single.cancelled && single.res && single.res.status === 401) {
               showLogin("Session expired. Please sign in again.");
               return;
@@ -2239,7 +2390,7 @@
         if (msg.calls.some((c) => c.object === "uci" && c.method !== "get" && c.method !== "changes")) {
           refreshPending();
         }
-        reply({ ok: batchOk, status: lastStatus, results });
+        reply({ ok: true, status: 200, results });
         return;
       }
 
@@ -2262,6 +2413,54 @@
         return;
       }
 
+      // "Generate archive" of System > Backup. Stock LuCI posts a form to
+      // `cgi-backup`; here the broker runs the same command for an app that
+      // holds the `cgi-io: backup` grant, and the shell saves the archive.
+      if (msg.type === "cgi.backup") {
+        const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/exec`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            command: "/sbin/sysupgrade",
+            args: ["--create-backup", "-"],
+            timeout_secs: 120,
+          }),
+        });
+        if (res.status === 401) {
+          showLogin("Session expired. Please sign in again.");
+          return;
+        }
+        const out = res.ok && res.json && res.json.ok ? res.json.result : null;
+        if (!alive()) return;
+        if (!out || out.code !== 0 || !out.stdout_b64) {
+          const why =
+            (res.json && res.json.audit_violation && res.json.audit_violation.reason) ||
+            (res.json && res.json.error) ||
+            (out && String(out.stderr || "").trim().slice(0, 200)) ||
+            `HTTP ${res.status}`;
+          showPolicyBanner(`The configuration backup could not be created: ${why}`);
+          reply({ ok: false, status: res.status, error: why });
+          return;
+        }
+        const raw = atob(out.stdout_b64);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        const url = URL.createObjectURL(new Blob([bytes], { type: "application/gzip" }));
+        const host = String(window.location.hostname || "OpenWrt").replace(
+          /[^A-Za-z0-9._-]/g,
+          "_"
+        );
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `backup-${host}-${new Date().toISOString().slice(0, 10)}.tar.gz`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        reply({ ok: true, status: 200 });
+        return;
+      }
+
       if (msg.type === "cgi.upload" && msg.buffer instanceof ArrayBuffer) {
         const doUpload = async (confirmId) => {
           const fd = new FormData();
@@ -2278,7 +2477,7 @@
           title: `Confirm sensitive file upload (${appId})`,
           message: "Overwriting this file requires confirmation.",
           detail: { app: appId, path: msg.filename, bytes: msg.buffer.byteLength },
-        });
+        }, false, alive);
         if (cancelled) {
           reply({ ok: false, status: 403, error: "Cancelled by operator" });
           return;
@@ -2298,6 +2497,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ path: msg.path, filename: msg.filename || "" }),
         });
+        if (!alive()) return;
         if (res.ok && res.json && res.json.ok && res.json.result && res.json.result.ticket) {
           const a = document.createElement("a");
           a.href = `/api/download/${encodeURIComponent(res.json.result.ticket)}`;
@@ -2339,11 +2539,29 @@
           reply({ ok: false, status: 413, error: "File too large to read into a page" });
           return;
         }
-        const buffer = await resp.arrayBuffer();
-        if (buffer.byteLength > READ_DIRECT_LIMIT) {
-          reply({ ok: false, status: 413, error: "File too large to read into a page" });
-          return;
+        // A pseudo file (/proc, /sys) comes without a length, so the limit is
+        // enforced while reading and not after the whole body is in memory.
+        const chunks = [];
+        let total = 0;
+        const reader = resp.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > READ_DIRECT_LIMIT) {
+            reader.cancel().catch(() => {});
+            reply({ ok: false, status: 413, error: "File too large to read into a page" });
+            return;
+          }
+          chunks.push(value);
         }
+        const joined = new Uint8Array(total);
+        let at = 0;
+        for (const c of chunks) {
+          joined.set(c, at);
+          at += c.byteLength;
+        }
+        const buffer = joined.buffer;
         reply({ ok: true, status: 200, buffer }, [buffer]);
         return;
       }
@@ -2385,26 +2603,43 @@
       }
 
       if (msg.type === "storage.op") {
-        const prefix = `luci-rs:${appId}:`;
+        const kind = msg.store === "local" ? "local" : "session";
+        const prefix = storagePrefix(appId, kind);
+        const key = String(msg.key == null ? "" : msg.key);
+        const own = () => Object.keys(sessionStorage).filter((k) => k.startsWith(prefix));
         if (msg.op === "get") {
-          reply({ ok: true, value: sessionStorage.getItem(storageKey(appId, msg.key)) });
+          reply({ ok: true, value: sessionStorage.getItem(prefix + key) });
         } else if (msg.op === "set") {
-          sessionStorage.setItem(storageKey(appId, msg.key), String(msg.value));
-          reply({ ok: true });
+          // A page keeps small things here. The store is shared by all apps
+          // of the shell, so one of them may not fill it.
+          const value = String(msg.value);
+          const known = sessionStorage.getItem(prefix + key) !== null;
+          if (
+            key.length > STORAGE_MAX_KEY ||
+            value.length > STORAGE_MAX_VALUE ||
+            (!known && own().length >= STORAGE_MAX_KEYS)
+          ) {
+            reply({ ok: false, error: "storage limit" });
+          } else {
+            sessionStorage.setItem(prefix + key, value);
+            reply({ ok: true });
+          }
         } else if (msg.op === "remove") {
-          sessionStorage.removeItem(storageKey(appId, msg.key));
+          sessionStorage.removeItem(prefix + key);
           reply({ ok: true });
         } else if (msg.op === "clear") {
-          Object.keys(sessionStorage)
-            .filter((k) => k.startsWith(prefix))
-            .forEach((k) => sessionStorage.removeItem(k));
+          own().forEach((k) => sessionStorage.removeItem(k));
           reply({ ok: true });
         }
         return;
       }
 
-      if (msg.type === "nav.push" && msg.route) {
-        openRoute(msg.route);
+      if (msg.type === "nav.push" && typeof msg.route === "string") {
+        followPageLink(msg.route);
+        return;
+      }
+      if (msg.type === "nav.external" && typeof msg.url === "string") {
+        openExternalLink(msg.url);
         return;
       }
       if (msg.type === "uci.dirty") {
@@ -2667,6 +2902,7 @@
       const data = boot.json.result;
       state.navTree = data.menu || [];
       state.flatRoutes = [];
+      state.hiddenPages = new Map();
       state.routeIndex = new Map();
       flattenNav(state.navTree);
       state.statusCards = data.status_cards || [];
@@ -2713,7 +2949,7 @@
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
     if (!hashRoute) {
       if (state.activeRoute !== "overview") openOverview();
-    } else if (hashRoute !== state.activeRoute) {
+    } else if (hashRoute !== activePath()) {
       openRoute(hashRoute);
     }
   });
@@ -2782,7 +3018,7 @@
   });
   // After an apply or a revert the open page shows stale values: load it again.
   function reloadOpenPage() {
-    if (state.activeRoute) openRoute(state.activeRoute);
+    if (state.activeRoute) openRoute(activePath());
   }
   $("pending-revert").addEventListener("click", async () => {
     const res = await uciRevert("luci-rs-shell");

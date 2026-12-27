@@ -30,7 +30,8 @@ use base64::Engine as _;
 use luci_rs_policy::accent::{Accent, HaRole, Surface, ThemeConfig, ThemeMode};
 use luci_rs_policy::acl::canonical_clean_path;
 use luci_rs_policy::{
-    requires_shell_confirm, CapabilityFirewall, CspProfile, Decision, FilePerm, RpcCheck, Violation,
+    requires_shell_confirm, CapabilityFirewall, CspProfile, Decision, FilePerm, RpcCheck,
+    Violation, BACKUP_COMMAND_LINE,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -222,6 +223,17 @@ fn validate_file_exec_env(params: &Map<String, Value>) -> Result<(), &'static st
         }
     }
     Ok(())
+}
+
+/// What rpcd is asked before the command line `full_cmd` runs: the file grant
+/// on that line, or, for the configuration backup, the `cgi-io: backup` grant
+/// that stands for it in stock LuCI.
+fn rpcd_exec_question(full_cmd: &str) -> (&'static str, &str, &'static str) {
+    if full_cmd == BACKUP_COMMAND_LINE {
+        ("cgi-io", "backup", "read")
+    } else {
+        ("file", full_cmd, "exec")
+    }
 }
 
 /// RAII guard ensuring `RateLimiter::inflight` is always decremented even if
@@ -2571,7 +2583,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 }
             }
         }
-        match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &full_cmd, "exec").await {
+        // rpcd authorises the configuration backup by the `cgi-io: backup`
+        // grant (see `BACKUP_COMMAND_LINE`); no ACL names its command line.
+        let (scope, object, function) = rpcd_exec_question(&full_cmd);
+        match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, object, function).await {
             Ok(true) => {}
             Ok(false) => return BrokerResponse::err(403, "rpcd denied command execution"),
             Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
@@ -3648,6 +3663,22 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpcd_is_asked_for_the_backup_grant_only_for_the_backup_command() {
+        assert_eq!(
+            rpcd_exec_question("/sbin/sysupgrade --create-backup -"),
+            ("cgi-io", "backup", "read")
+        );
+        for line in [
+            "/sbin/sysupgrade --create-backup /tmp/x",
+            "/sbin/sysupgrade --create-backup - -n",
+            "/sbin/sysupgrade",
+            "/usr/bin/id",
+        ] {
+            assert_eq!(rpcd_exec_question(line), ("file", line, "exec"));
+        }
+    }
     use crate::ubus_bridge::BoxFuture;
 
     #[test]

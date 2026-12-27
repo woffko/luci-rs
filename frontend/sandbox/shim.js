@@ -22,6 +22,12 @@
   const NONCE = params.get("nonce") || body.dataset.nonce || "";
   const LANG = params.get("lang") || "en";
   const HIGHLIGHT = (params.get("highlight") || "").trim();
+  // Path segments after the page's own route. LuCI hands them to the view as
+  // arguments (`L.env.requestpath`), e.g. the section a detail page edits.
+  const ROUTE_PARTS = ROUTE.split("/").filter(Boolean);
+  const ARGS = (params.get("args") || "").split("/").filter(Boolean);
+  // LuCI remembers the open tab per page and tells pages apart by this.
+  body.dataset.page = ROUTE_PARTS.join("-");
 
   let seq = 1;
   const pending = new Map();
@@ -71,35 +77,107 @@
     }
   });
 
-  // 1. Safe null-origin Storage & Cookie shims
-  function makeStorageProxy() {
+  // 1. Safe null-origin Storage & Cookie shims. The values live in the shell,
+  // per app, for as long as the browser tab does: the shell hands them back
+  // when the page is opened again (LuCI keeps the open tab of a page there).
+  const storageProxies = {};
+  function makeStorageProxy(kind) {
     const store = new Map();
+    storageProxies[kind] = store;
     return {
       get length() { return store.size; },
       key(i) { return Array.from(store.keys())[i] ?? null; },
       getItem(k) { return store.has(String(k)) ? store.get(String(k)) : null; },
       setItem(k, v) {
         store.set(String(k), String(v));
-        postBridge({ type: "storage.op", op: "set", key: String(k), value: String(v) });
+        postBridge({ type: "storage.op", op: "set", store: kind, key: String(k), value: String(v) });
       },
       removeItem(k) {
         store.delete(String(k));
-        postBridge({ type: "storage.op", op: "remove", key: String(k) });
+        postBridge({ type: "storage.op", op: "remove", store: kind, key: String(k) });
       },
       clear() {
         store.clear();
-        postBridge({ type: "storage.op", op: "clear" });
+        postBridge({ type: "storage.op", op: "clear", store: kind });
       },
     };
+  }
+
+  function restoreStorage(saved) {
+    if (!saved || typeof saved !== "object") return;
+    for (const kind of Object.keys(storageProxies)) {
+      const items = saved[kind];
+      if (!items || typeof items !== "object") continue;
+      for (const k of Object.keys(items)) {
+        if (!storageProxies[kind].has(k)) storageProxies[kind].set(k, String(items[k]));
+      }
+    }
   }
 
   for (const prop of ["localStorage", "sessionStorage"]) {
     try {
       void window[prop];
     } catch (_) {
-      Object.defineProperty(window, prop, { configurable: true, value: makeStorageProxy() });
+      Object.defineProperty(window, prop, {
+        configurable: true,
+        value: makeStorageProxy(prop === "localStorage" ? "local" : "session"),
+      });
     }
   }
+
+  // 1b. Links. A LuCI view links to other pages with `L.url()`
+  // ("/cgi-bin/luci/admin/...") or relative to its own page, and to
+  // documentation with target="_blank". Neither works inside the sandbox
+  // frame: the first two would load a document that does not exist here, the
+  // last needs a pop-up permission the frame does not have. The shell does
+  // both on the view's behalf.
+  const PAGE_HOST = "luci-rs.invalid";
+  const PAGE_BASE = `https://${PAGE_HOST}/cgi-bin/luci/${ROUTE_PARTS.join("/")}`;
+  function linkTarget(raw) {
+    const href = String(raw == null ? "" : raw).trim();
+    if (!href || href.startsWith("#")) return null;
+    let url;
+    try {
+      url = new URL(href, PAGE_BASE);
+    } catch (_) {
+      return null;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.host === PAGE_HOST || url.host === window.location.host) {
+      const m = /^\/cgi-bin\/luci(?:\/(.*))?$/.exec(url.pathname);
+      // Anything else is a file of this server: the browser fetches it.
+      if (!m) return null;
+      return { route: (m[1] || "").replace(/\/+$/, "") };
+    }
+    return { external: url.href };
+  }
+
+  function followLink(target) {
+    if (target.external) {
+      window.parent.postMessage({ type: "nav.external", url: target.external, nonce: NONCE }, "*");
+    } else {
+      window.parent.postMessage({ type: "nav.push", route: target.route, nonce: NONCE }, "*");
+    }
+  }
+
+  // Bubble phase on purpose: a link the view handles itself has already
+  // cancelled the default action by the time the click arrives here.
+  document.addEventListener("click", (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0) return;
+    const a = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+    if (!a || a.hasAttribute("download")) return;
+    const target = linkTarget(a.getAttribute("href"));
+    if (!target) return;
+    ev.preventDefault();
+    followLink(target);
+  });
+
+  // `window.open()` cannot open anything from this frame either.
+  window.open = function (url) {
+    const target = linkTarget(url);
+    if (target) followLink(target);
+    return null;
+  };
 
   try {
     void document.cookie;
@@ -406,13 +484,23 @@
         };
       }
       const out = res.result || {};
-      let text = String(out.stdout || "");
-      if (formParam(body, "stderr") === "1" && out.stderr) text += String(out.stderr);
+      const errText = formParam(body, "stderr") === "1" && out.stderr ? String(out.stderr) : "";
+      if (out.stdout_b64) {
+        // Output that is not valid UTF-8 comes as bytes only. A caller that
+        // wants text gets them decoded leniently, like the output of any
+        // other command, and not an empty string.
+        const raw = bytesFromBase64(out.stdout_b64);
+        const tail = new TextEncoder().encode(errText);
+        const bytes = new Uint8Array(raw.length + tail.length);
+        bytes.set(raw, 0);
+        bytes.set(tail, raw.length);
+        return { status: 200, contentType: "application/octet-stream", text: null, bytes };
+      }
       return {
         status: 200,
-        contentType: out.stdout_b64 ? "application/octet-stream" : "text/plain; charset=utf-8",
-        text,
-        bytes: out.stdout_b64 ? bytesFromBase64(out.stdout_b64) : null,
+        contentType: "text/plain; charset=utf-8",
+        text: String(out.stdout || "") + errText,
+        bytes: null,
       };
     }
 
@@ -563,16 +651,20 @@
         return st.blob;
       }
       get responseURL() { return this.__lrs ? this.__lrs.url : super.responseURL; }
+      // `dispatchEvent` also runs the `on...` handler of the same name: the
+      // object is a real XMLHttpRequest, so the handler is called once.
       abort() {
         if (this.__lrs) {
-          this.__lrs.aborted = true;
-          this.__lrs.readyState = 4;
-          const abEv = new ProgressEvent("abort");
-          if (typeof this.onabort === "function") this.onabort(abEv);
-          this.dispatchEvent(abEv);
-          const endEv = new ProgressEvent("loadend");
-          if (typeof this.onloadend === "function") this.onloadend(endEv);
-          this.dispatchEvent(endEv);
+          const st = this.__lrs;
+          const inFlight = st.sent && st.readyState !== 4;
+          st.aborted = true;
+          if (inFlight) {
+            st.readyState = 4;
+            this.dispatchEvent(new Event("readystatechange"));
+            this.dispatchEvent(new ProgressEvent("abort"));
+            this.dispatchEvent(new ProgressEvent("loadend"));
+          }
+          st.readyState = 0;
           return;
         }
         return super.abort();
@@ -580,9 +672,12 @@
       send(body) {
         if (!this.__lrs) return super.send(body);
         const st = this.__lrs;
+        st.sent = true;
+        st.aborted = false;
         handleBridgeHttp(st.method, st.url, body)
           .then((res) => {
-            if (st.aborted || !res) return;
+            if (st.aborted) return;
+            if (!res) throw new Error("no response");
             st.status = res.status;
             st.statusText = res.status === 200 ? "OK" : "Error";
             st.contentType = res.contentType || "application/json";
@@ -595,26 +690,18 @@
                   ? new TextDecoder().decode(res.bytes)
                   : "";
             st.readyState = 4;
-            const ev = new Event("readystatechange");
-            if (typeof this.onreadystatechange === "function") this.onreadystatechange(ev);
-            this.dispatchEvent(ev);
-            const loadEv = new ProgressEvent("load");
-            if (typeof this.onload === "function") this.onload(loadEv);
-            this.dispatchEvent(loadEv);
-            const endEv = new ProgressEvent("loadend");
-            if (typeof this.onloadend === "function") this.onloadend(endEv);
-            this.dispatchEvent(endEv);
+            this.dispatchEvent(new Event("readystatechange"));
+            this.dispatchEvent(new ProgressEvent("load"));
+            this.dispatchEvent(new ProgressEvent("loadend"));
           })
           .catch(() => {
             if (st.aborted) return;
             st.status = 0;
+            st.responseText = "";
             st.readyState = 4;
-            const errEv = new ProgressEvent("error");
-            if (typeof this.onerror === "function") this.onerror(errEv);
-            this.dispatchEvent(errEv);
-            const endEv = new ProgressEvent("loadend");
-            if (typeof this.onloadend === "function") this.onloadend(endEv);
-            this.dispatchEvent(endEv);
+            this.dispatchEvent(new Event("readystatechange"));
+            this.dispatchEvent(new ProgressEvent("error"));
+            this.dispatchEvent(new ProgressEvent("loadend"));
           });
       }
     }
@@ -625,7 +712,12 @@
   const origFetch = typeof window.fetch === "function" ? window.fetch.bind(window) : null;
   if (origFetch) {
     window.fetch = async function (input, init) {
-      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : (input && input.url) || "";
       if (isInterceptedUrl(url)) {
         const reqMethod =
           (init && init.method) ||
@@ -633,7 +725,9 @@
           "GET";
         const res = await handleBridgeHttp(reqMethod, url, init && init.body);
         if (res) {
-          return new Response(res.bytes || res.text || "", {
+          // A response with one of these codes may not carry a body.
+          const bodyless = [204, 205, 304].includes(res.status);
+          return new Response(bodyless ? null : res.bytes || res.text || "", {
             status: res.status,
             headers: { "Content-Type": res.contentType || "application/json" },
           });
@@ -654,15 +748,23 @@
     postBridge({ type: "cgi.download", path, filename });
     return true;
   }
+  // `<form action=".../cgi-backup">`: "Generate archive" of System > Backup.
+  function maybeInterceptBackupForm(form) {
+    const action = form.getAttribute("action") || "";
+    if (!/\/cgi-backup(?:$|[?#])/.test(action)) return false;
+    postBridge({ type: "cgi.backup" });
+    return true;
+  }
+  const interceptForm = (form) => maybeInterceptDownloadForm(form) || maybeInterceptBackupForm(form);
   const origFormSubmit = HTMLFormElement.prototype.submit;
   HTMLFormElement.prototype.submit = function () {
-    if (maybeInterceptDownloadForm(this)) return;
+    if (interceptForm(this)) return;
     return origFormSubmit.call(this);
   };
   document.addEventListener(
     "submit",
     (e) => {
-      if (e.target instanceof HTMLFormElement && maybeInterceptDownloadForm(e.target)) {
+      if (e.target instanceof HTMLFormElement && interceptForm(e.target)) {
         e.preventDefault();
       }
     },
@@ -1033,8 +1135,8 @@
       apply_holdoff: 4,
       apply_timeout: 5,
       apply_display: 1.5,
-      dispatchpath: ROUTE.split("/").filter(Boolean),
-      requestpath: ROUTE.split("/").filter(Boolean),
+      dispatchpath: ROUTE_PARTS.slice(),
+      requestpath: ROUTE_PARTS.concat(ARGS),
       sessionid: "__luci_rs_sandbox__",
       token: "__luci_rs_sandbox__",
       nodespec: { satisfied: true, readonly: false },
@@ -1050,6 +1152,7 @@
 
     const ready = await postBridge({ type: "sandbox.ready", appId: APP_ID, route: ROUTE });
     if (ready && ready.i18n) i18nMap = ready.i18n;
+    if (ready) restoreStorage(ready.storage);
 
     if (typeof window.LuCI === "function" && window.L && !window.L.loaded) {
       await new Promise((resolve) => {

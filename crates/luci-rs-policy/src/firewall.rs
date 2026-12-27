@@ -142,6 +142,10 @@ const BASE_GROUPS: [&str; 3] = ["unauthenticated", "luci-base", "luci-base-netwo
 /// The directory of LuCI's file upload field (`form.FileUpload`).
 const UPLOAD_DIR: &str = "/etc/luci-uploads/";
 
+/// The command `cgi-backup` of stock LuCI runs to produce the configuration
+/// backup. No ACL names it: the `cgi-io: backup` grant stands for it.
+pub const BACKUP_COMMAND_LINE: &str = "/sbin/sysupgrade --create-backup -";
+
 /// Identity of the network pages (interfaces, devices, wireless), whose
 /// interface dialog hosts the protocol handlers of `luci-proto-*` packages.
 pub const NETWORK_APP_ID: &str = "luci-mod-network";
@@ -355,6 +359,23 @@ impl CapabilityFirewall {
                 _ => None,
             };
             if perm.is_some_and(|perm| self.has_any_file_grant(app_id, perm)) {
+                return Decision::Allow;
+            }
+        }
+
+        // 2e. The configuration backup. Stock LuCI posts a form to
+        // `cgi-backup`, which runs this one command for a session that holds
+        // the `cgi-io: backup` grant. Here the page asks for the same command
+        // through the exec transport, so the same grant decides.
+        if let RpcCheck::File {
+            path,
+            perm: FilePerm::Exec,
+        } = check
+        {
+            let backup = RpcCheck::CgiIo {
+                op: "backup".into(),
+            };
+            if path == BACKUP_COMMAND_LINE && self.matches_app_acls(app_id, &backup) {
                 return Decision::Allow;
             }
         }
@@ -1074,6 +1095,63 @@ mod tests {
                 matches!(fw.evaluate(app, &check), Decision::Deny(_)),
                 "{app} {check:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_backup_grant_stands_for_the_backup_command() {
+        let mut acls = AclSet::default();
+        for (file, json) in [
+            (
+                "luci-mod-system",
+                r#"{ "luci-mod-system-flash": { "read": {
+                    "cgi-io": ["backup", "download", "exec"],
+                    "file": { "/sbin/sysupgrade --list-backup": ["exec"] } } } }"#,
+            ),
+            (
+                "luci-app-wol",
+                r#"{ "luci-app-wol": { "read": {
+                    "cgi-io": ["exec"],
+                    "file": { "/usr/bin/etherwake *": ["exec"] } } } }"#,
+            ),
+        ] {
+            acls.merge_file(AclSet::parse_str(file, json).expect("acl"));
+        }
+        let mut menu = MenuIndex::default();
+        for (app, json) in [
+            (
+                "luci-mod-system",
+                r#"{ "admin/system/flash": { "title": "Backup",
+                    "action": { "type": "view", "path": "system/flash" },
+                    "depends": { "acl": ["luci-mod-system-flash"] } } }"#,
+            ),
+            (
+                "luci-app-wol",
+                r#"{ "admin/services/wol": { "title": "Wake on LAN",
+                    "action": { "type": "view", "path": "wol" },
+                    "depends": { "acl": ["luci-app-wol"] } } }"#,
+            ),
+        ] {
+            for e in MenuIndex::parse_str(app, json).expect("menu") {
+                menu.insert(e);
+            }
+        }
+        let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
+        let exec = |line: &str| RpcCheck::File {
+            path: line.into(),
+            perm: FilePerm::Exec,
+        };
+        assert!(fw
+            .evaluate("luci-mod-system", &exec(BACKUP_COMMAND_LINE))
+            .is_allowed());
+        // Only this command line, and only with the grant.
+        for (app, line) in [
+            ("luci-app-wol", BACKUP_COMMAND_LINE),
+            ("luci-mod-system", "/sbin/sysupgrade --create-backup /etc/x"),
+            ("luci-mod-system", "/sbin/sysupgrade -n /tmp/firmware.bin"),
+            ("luci-mod-system", "/sbin/sysupgrade --create-backup - -v"),
+        ] {
+            assert!(!fw.evaluate(app, &exec(line)).is_allowed(), "{app}: {line}");
         }
     }
 

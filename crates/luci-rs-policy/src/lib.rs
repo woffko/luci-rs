@@ -13,6 +13,6 @@ pub use accent::{Accent, Surface, ThemeConfig, ThemeMode};
 pub use acl::{AclFile, AclGroup, AclSet, FilePerm};
 pub use firewall::{
     requires_shell_confirm, CapabilityFirewall, CspProfile, Decision, PolicyMode, RpcCheck,
-    Violation,
+    Violation, BACKUP_COMMAND_LINE,
 };
 pub use menu::{MenuAction, MenuIndex, NavNode};

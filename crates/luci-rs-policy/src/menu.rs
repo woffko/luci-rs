@@ -608,10 +608,22 @@ impl MenuIndex {
             children: self
                 .sorted_children(&entry.route, excluded_routes)
                 .into_iter()
-                .filter(|c| !c.title.is_empty())
+                .filter(|c| !c.title.is_empty() || self.is_hidden_page(c))
                 .map(|c| self.build_subtree(c, excluded_routes))
                 .collect(),
         }
+    }
+
+    /// An entry no menu lists (it has no title) that still is a page: other
+    /// pages link to it, usually with an argument after its route
+    /// (`admin/services/unbound/zone-details/<section>`). The client needs to
+    /// know it to follow such a link. It carries its empty title.
+    fn is_hidden_page(&self, entry: &MenuEntry) -> bool {
+        entry.title.is_empty()
+            && matches!(
+                self.effective_action(entry),
+                Some(MenuAction::View { .. } | MenuAction::Alias { .. })
+            )
     }
 }
 
@@ -820,6 +832,8 @@ mod tests {
             "admin/status/realtime/bandwidth": { "title": "Bandwidth", "order": 2,
                 "action": { "type": "view", "path": "status/bandwidth" } },
             "admin/status/hidden": { "action": { "type": "view", "path": "status/hidden" } },
+            "admin/status/hidden/*": { "action": { "type": "function", "module": "x" } },
+            "admin/status/nopage": { "action": { "type": "firstchild" } },
             "admin/status/zz": { "title": "Unordered Z", "action": { "type": "view", "path": "z" } },
             "admin/status/aa": { "title": "Unordered A", "action": { "type": "view", "path": "a" } }
         }"#;
@@ -834,7 +848,8 @@ mod tests {
         // The section opens its first renderable child: the template page is skipped.
         assert_eq!(status.target.as_deref(), Some("admin/status/routes"));
         let titles: Vec<&str> = status.children.iter().map(|c| c.title.as_str()).collect();
-        // Untitled entries are not listed; entries without `order` sort last, by segment.
+        // Entries without `order` sort last, by segment. The untitled page is
+        // carried without a title, so no menu lists it, and a link can open it.
         assert_eq!(
             titles,
             [
@@ -842,9 +857,13 @@ mod tests {
                 "Routing",
                 "Realtime Graphs",
                 "Unordered A",
+                "",
                 "Unordered Z"
             ]
         );
+        let hidden = &status.children[4];
+        assert_eq!(hidden.route, "admin/status/hidden");
+        assert_eq!(hidden.target.as_deref(), Some("admin/status/hidden"));
         assert_eq!(status.children[0].target, None);
         let realtime = &status.children[2];
         assert_eq!(

@@ -619,6 +619,15 @@ input[type="radio"] {
 .cbi-dropdown[multiple][empty] > ul:not(.dropdown) {
   padding: 0;
 }
+/* The chosen entries of a closed list wrap. In one line they would share the
+ * width and each lose its last letters. */
+.cbi-dropdown[multiple]:not([open]) > ul:not(.dropdown) {
+  flex-wrap: wrap;
+}
+.cbi-dropdown[multiple] > ul:not(.dropdown) > li[display] {
+  max-width: 100%;
+  min-width: 0;
+}
 .cbi-dropdown[multiple] > ul:not(.dropdown) > li[display] {
   flex: 0 1 auto;
   min-height: 24px;
@@ -932,7 +941,7 @@ input[type="radio"] {
 /* ui.FileUpload */
 .cbi-filebrowser {
   display: none;
-  width: min(100%, 520px);
+  width: min(100%, 720px);
   margin-top: 8px;
   padding: 10px 12px;
   border: 1px solid var(--border-strong);
@@ -953,11 +962,15 @@ input[type="radio"] {
   gap: 10px;
   padding: 3px 0;
 }
+/* The whole name, on as many lines as it takes: the files of a directory
+ * often differ only at the end of their names. */
 .cbi-filebrowser > ul > li > div:first-child {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+}
+.cbi-filebrowser > ul > li > div:not(:first-child) {
+  flex: none;
   white-space: nowrap;
 }
 .cbi-filebrowser .upload {
@@ -1100,6 +1113,12 @@ input[type="radio"] {
 .col-8 { width: 48%; }
 .col-9 { width: 54%; }
 .col-10 { width: 60%; }
+/* A wide column holds free text (System -> Software: package descriptions).
+ * A long address in it may break anywhere: otherwise it sets the least width
+ * of the whole table, and the last column leaves the card. */
+.td.col-7, .td.col-8, .td.col-9, .td.col-10 { overflow-wrap: anywhere; }
+/* The same for a value set in monospace: a path or an address in a cell. */
+.td var, .td code { overflow-wrap: anywhere; }
 
 /* Controls inside table cells are compact and take the cell's width,
  * EXCEPT ComboButtons (.cbi-dropdown.btn / .cbi-dropdown.cbi-button), which
