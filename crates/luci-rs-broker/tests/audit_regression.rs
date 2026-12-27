@@ -2134,3 +2134,62 @@ async fn round3_command_output_always_fits_the_answer() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+async fn login_from(eng: &BrokerEngine<FakeUbus>, ip: &str, password: &str) -> (u16, String) {
+    let r = eng
+        .handle(BrokerRequest::Login {
+            username: "operator".into(),
+            password: password.into(),
+            client_ip: ip.into(),
+            user_agent: "regression".into(),
+        })
+        .await;
+    let cookie = r.result.as_ref().and_then(|v| v["cookie"].as_str());
+    (r.status, cookie.unwrap_or_default().to_owned())
+}
+
+/// Five wrong passwords a minute from one host of the LAN kept everybody else
+/// from logging in over IPv6.
+#[tokio::test]
+async fn round3_wrong_passwords_of_a_neighbour_do_not_lock_out_the_64() {
+    let (eng, _, dir) = engine("r3-login64", allow_all, "true");
+    for _ in 0..5 {
+        assert_eq!(login_from(&eng, "2001:db8:1:2::bad", "x").await.0, 401);
+    }
+    assert_eq!(login_from(&eng, "2001:db8:1:2::bad", "pw").await.0, 429);
+    assert_eq!(login_from(&eng, "2001:db8:1:2::10", "pw").await.0, 200);
+
+    // With other addresses the host reaches the limit of the network. An
+    // address that logged in before is not held to that one.
+    for n in 0..15 {
+        let ip = format!("2001:db8:1:2::1:{n:x}");
+        assert_eq!(login_from(&eng, &ip, "x").await.0, 401, "{ip}");
+    }
+    assert_eq!(login_from(&eng, "2001:db8:1:2::2:1", "pw").await.0, 429);
+    assert_eq!(login_from(&eng, "2001:db8:1:2::10", "pw").await.0, 200);
+    assert_eq!(login_from(&eng, "2001:db8:1:3::1", "pw").await.0, 200);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// R3-B9: log-ins of others (a script that logs in and out, say) do not make
+/// the broker forget the administrator, who would then share the limit for
+/// strangers while somebody guesses passwords.
+#[tokio::test]
+async fn round3_an_administrator_with_a_live_session_stays_known() {
+    let (eng, _, dir) = engine("r3-known", allow_all, "true");
+    let admin = "192.0.2.10";
+    assert_eq!(login_from(&eng, admin, "pw").await.0, 200);
+    for n in 0..300 {
+        let ip = format!("10.0.{}.{}", n / 250, n % 250 + 1);
+        let (status, cookie) = login_from(&eng, &ip, "pw").await;
+        assert_eq!(status, 200, "{ip}");
+        eng.handle(BrokerRequest::Logout { cookie }).await;
+    }
+    for n in 0..40 {
+        let ip = format!("198.51.100.{n}");
+        assert_eq!(login_from(&eng, &ip, "x").await.0, 401, "{ip}");
+    }
+    assert_eq!(login_from(&eng, "203.0.113.1", "pw").await.0, 429);
+    assert_eq!(login_from(&eng, admin, "pw").await.0, 200);
+    let _ = std::fs::remove_dir_all(dir);
+}

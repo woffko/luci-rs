@@ -2056,12 +2056,24 @@ impl<T: UbusTransport> BrokerEngine<T> {
         for old_sid in evicted {
             rpcd_destroy(&self.ubus, &old_sid).await;
         }
+        self.remember_client(client_ip).await;
         BrokerResponse::ok(json!({
             "cookie": cookie,
             "csrf": csrf,
             "mgmt_id": mgmt_id,
             "username": username,
         }))
+    }
+
+    /// Notes a client whose password was accepted. The session store is read
+    /// before the limiter is locked; no code holds both.
+    async fn remember_client(&self, client_ip: &str) {
+        let now = Instant::now();
+        let live = self.sessions.lock().await.live_client_keys(now);
+        self.limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember_client(client_ip, &live, now);
     }
 
     async fn handle_logout(&self, cookie: &str) -> BrokerResponse {
@@ -2214,6 +2226,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         match res {
             Ok(probe_sid) => {
                 rpcd_destroy(&self.ubus, &probe_sid).await;
+                self.remember_client(client_ip).await;
                 BrokerResponse::ok(json!({"verified": true}))
             }
             Err(LoginError::InvalidCredentials) => BrokerResponse::err(401, "invalid password"),

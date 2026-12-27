@@ -84,7 +84,7 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
      - Every mutating request verifies idle timeout (30 min), absolute timeout (12 h), constant-time CSRF (`X-CSRF-Token`), and **unconditionally injects `ubus_rpc_session = rpcd_sid`** into every `ubus` call while scrubbing `ubus_rpc_session` from all responses.
      - Background renewer refreshes `rpcd_sid` every 60 s, distinguishing `Phase::Lookup` (`rpcd` restart — keep session) from `Phase::Invoke` (`STATUS_NOT_FOUND` — evict session).
      - Logout, session revocation, and password changes immediately invoke `session.destroy`.
-     - Login uses a fail-closed decoy probe against passwordless `rpcd` and a concurrency-safe rate limiter with IPv6 `/64` bucketing (applied to both login and password verification).
+     - Login uses a fail-closed decoy probe against passwordless `rpcd` and a concurrency-safe rate limiter (applied to both login and password verification). It counts wrong passwords and attempts in flight per client address (5 and 2), wrong passwords and attempts in flight together per IPv6 `/64` (20 a minute) and wrong passwords in total (40 a minute). An address that logged in within the last 7 days is exempt from the limit of its `/64` and from the total of the strangers, so nobody can lock the administrator out by guessing; known addresses share a total of their own (40 a minute).
 
 ### 3.2. Browser Per-App Sandbox
 
