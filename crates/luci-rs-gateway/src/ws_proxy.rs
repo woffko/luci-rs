@@ -26,8 +26,6 @@ use tracing::warn;
 
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const WS_SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 pub async fn ws_app_handler<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
@@ -154,7 +152,11 @@ async fn proxy_bidirectional<B: BrokerClient>(
     let act_c = Arc::clone(&last_activity);
     let c_to_u = async {
         while let Some(Ok(msg)) = client_rx.next().await {
-            *act_c.lock().await = Instant::now();
+            // Only payload is activity: ttyd and browsers exchange pings all
+            // the time, which would keep an unused terminal open for ever.
+            if matches!(msg, AxumMsg::Text(_) | AxumMsg::Binary(_)) {
+                *act_c.lock().await = Instant::now();
+            }
             let mapped = match msg {
                 AxumMsg::Text(t) => TungMsg::Text(t.to_string().into()),
                 AxumMsg::Binary(b) => TungMsg::Binary(b),
@@ -174,7 +176,9 @@ async fn proxy_bidirectional<B: BrokerClient>(
     let act_u = Arc::clone(&last_activity);
     let u_to_c = async {
         while let Some(Ok(msg)) = up_rx.next().await {
-            *act_u.lock().await = Instant::now();
+            if matches!(msg, TungMsg::Text(_) | TungMsg::Binary(_)) {
+                *act_u.lock().await = Instant::now();
+            }
             let mapped = match msg {
                 TungMsg::Text(t) => AxumMsg::Text(t.to_string().into()),
                 TungMsg::Binary(b) => AxumMsg::Binary(b),
@@ -196,11 +200,16 @@ async fn proxy_bidirectional<B: BrokerClient>(
     // Periodically verify the broker session is still alive and enforce idle timeout.
     let act_w = Arc::clone(&last_activity);
     let session_watchdog = async {
-        let mut tick = tokio::time::interval(WS_SESSION_CHECK_INTERVAL);
+        let mut tick = tokio::time::interval(
+            state
+                .config
+                .ws_session_check_interval
+                .max(Duration::from_millis(10)),
+        );
         tick.tick().await;
         loop {
             tick.tick().await;
-            if act_w.lock().await.elapsed() >= WS_IDLE_TIMEOUT {
+            if act_w.lock().await.elapsed() >= state.config.ws_idle_timeout {
                 break;
             }
             let alive = state

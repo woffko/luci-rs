@@ -6,9 +6,11 @@
 //! - Authenticated WebSocket proxy (`/ws/app/{app_id}`)
 
 use crate::assets::{
-    discover_status_cards, render_sandbox_html, serve_embedded_asset, serve_luci_static, SHELL_HTML,
+    discover_status_cards, render_sandbox_html, serve_embedded_asset, serve_luci_static,
+    StaticCache, SHELL_HTML,
 };
 use crate::broker_client::BrokerClient;
+use crate::budget::{body_budget_middleware, BodyBudget, BodyBudgetConfig};
 use crate::config::GatewayConfig;
 use crate::js_wrap::{ModuleWrapper, WrapError};
 use crate::search::SearchIndex;
@@ -60,7 +62,11 @@ pub struct AppState<B: BrokerClient> {
     pub plugins: RwLock<PluginRegistry>,
     pub languages: RwLock<Vec<String>>,
     pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
+    /// The `/api/i18n/<lang>` answer of each cached catalog, serialised once
+    /// and shared by all requests.
+    pub i18n_json: RwLock<HashMap<String, Bytes>>,
     pub js_wrapper: ModuleWrapper,
+    pub static_cache: StaticCache,
     pub tickets: Mutex<DownloadTicketStore>,
     pub cert_meta: RwLock<Option<CertMeta>>,
 }
@@ -87,7 +93,9 @@ impl<B: BrokerClient> AppState<B> {
             plugins: RwLock::new(plugins),
             languages: RwLock::new(languages),
             catalogs: RwLock::new(HashMap::new()),
+            i18n_json: RwLock::new(HashMap::new()),
             js_wrapper,
+            static_cache: StaticCache::default(),
             tickets: Mutex::new(DownloadTicketStore::default()),
             cert_meta: RwLock::new(cert_meta),
         }
@@ -110,6 +118,10 @@ impl<B: BrokerClient> AppState<B> {
         *self.plugins.write().unwrap_or_else(|e| e.into_inner()) = plugins;
         *self.languages.write().unwrap_or_else(|e| e.into_inner()) = langs;
         self.catalogs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.i18n_json
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -157,10 +169,50 @@ impl<B: BrokerClient> AppState<B> {
         cache.insert(lang.to_owned(), Arc::clone(&cat));
         cat
     }
+
+    /// The body of `GET /api/i18n/<lang>` for an installed language (or
+    /// `en`). It is built once per language; later requests share the buffer,
+    /// so requests in flight do not multiply the memory a catalog takes.
+    fn i18n_response_body(&self, lang: &str) -> Bytes {
+        if let Some(hit) = self
+            .i18n_json
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(lang)
+            .cloned()
+        {
+            return hit;
+        }
+        let map = self.load_catalog(lang).to_client_map();
+        let body = Bytes::from(json!({"ok": true, "lang": lang, "entries": map}).to_string());
+        // `en` and languages that are not installed give a tiny document that
+        // is not worth a cache entry; request input never grows the cache.
+        if lang != "en" && self.is_installed_language(lang) {
+            let mut cache = self.i18n_json.write().unwrap_or_else(|e| e.into_inner());
+            while cache.len() >= MAX_CACHED_CATALOGS {
+                let Some(victim) = cache.keys().next().cloned() else {
+                    break;
+                };
+                cache.remove(&victim);
+            }
+            cache.insert(lang.to_owned(), body.clone());
+        }
+        body
+    }
 }
 
 /// Builds the full `luci-rs` Axum router with Host validation middleware.
 pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
+    build_router_with_budget(state, BodyBudgetConfig::default())
+}
+
+/// [`build_router`] with explicit limits for buffered request bodies.
+pub fn build_router_with_budget<B: BrokerClient>(
+    state: Arc<AppState<B>>,
+    budget: BodyBudgetConfig,
+) -> Router {
+    // The upload is streamed to the broker chunk by chunk; it has its own
+    // size limit and is not buffered by the body budget.
     let upload_route = Router::new()
         .route("/api/app/{app_id}/upload", post(api_app_upload::<B>))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES));
@@ -227,6 +279,12 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
         )
         .route("/api/download/{ticket}", get(api_download_stream::<B>))
         .route("/ws/app/{app_id}", get(ws_app_handler::<B>))
+        // Every body of the routes above is read under the budget before its
+        // handler (and the handler's JSON extractor) runs.
+        .layer(middleware::from_fn_with_state(
+            BodyBudget::new(budget),
+            body_budget_middleware,
+        ))
         .merge(upload_route)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -386,7 +444,7 @@ async fn luci_static_handler<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(path): Path<String>,
 ) -> Response {
-    serve_luci_static(&state.config.www_root, &path)
+    serve_luci_static(&state.static_cache, &state.config.www_root, &path)
 }
 
 #[derive(Debug, Deserialize)]
@@ -946,11 +1004,13 @@ async fn api_i18n<B: BrokerClient>(
     if clean != "en" && !state.is_installed_language(&clean) {
         return api_error(StatusCode::NOT_FOUND, "language is not installed");
     }
-    let map = state.load_catalog(&clean).to_client_map();
     (
         StatusCode::OK,
-        [(header::CACHE_CONTROL, "public, max-age=300")],
-        Json(json!({"ok": true, "lang": clean, "entries": map})),
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        state.i18n_response_body(&clean),
     )
         .into_response()
 }
@@ -1191,6 +1251,31 @@ async fn api_set_server_config<B: BrokerClient>(
     else {
         return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
     };
+    // The gateway restarts with the new list and then refuses every request
+    // whose Host is not in it. The name this very request came in under must
+    // stay allowed, or the operator is locked out of the web interface.
+    let new_hosts: Vec<String> = body
+        .allowed_hosts
+        .iter()
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if !new_hosts.is_empty() {
+        let current = extract_request_host(&headers, &uri)
+            .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts));
+        let Some(current) = current else {
+            return api_error(StatusCode::BAD_REQUEST, "invalid or disallowed Host header");
+        };
+        if validate_host_header(&current, &new_hosts).is_none() {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "allowed_hosts must contain {current}, the name you are using now; \
+                     without it the web interface would refuse your next request"
+                ),
+            );
+        }
+    }
     match state
         .broker
         .send(BrokerRequest::SetServerConfig {

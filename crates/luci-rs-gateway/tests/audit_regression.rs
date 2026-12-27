@@ -4,21 +4,25 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{header, Request, StatusCode};
+use bytes::Bytes;
 use http_body_util::BodyExt;
 use luci_rs_broker::protocol::BrokerRequest;
 use luci_rs_broker::server::BrokerEngine;
 use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
 use luci_rs_gateway::broker_client::{BrokerClient, InProcessBrokerClient};
+use luci_rs_gateway::budget::{BodyBudgetConfig, BODY_COST_FACTOR};
 use luci_rs_gateway::config::GatewayConfig;
-use luci_rs_gateway::routes::{build_router, AppState};
+use luci_rs_gateway::routes::{build_router, build_router_with_budget, AppState};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::UbusError;
 use serde_json::{json, Map, Value};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 type AccessFn = fn(&str, &str, &str) -> bool;
@@ -27,6 +31,8 @@ type AccessFn = fn(&str, &str, &str) -> bool;
 struct MockUbus {
     access: Arc<Mutex<AccessFn>>,
     calls: Arc<Mutex<Vec<String>>>,
+    /// ACL groups that `session list` reports for every session.
+    groups: Arc<Mutex<Vec<String>>>,
 }
 
 impl UbusTransport for MockUbus {
@@ -58,6 +64,19 @@ impl UbusTransport for MockUbus {
                 let ok = access(&s("scope"), &s("object"), &s("function"));
                 json!({ "access": ok }).as_object().cloned().unwrap()
             }
+            ("session", "list") => {
+                let groups: Map<String, Value> = self
+                    .groups
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|g| (g.clone(), json!(["read", "write"])))
+                    .collect();
+                json!({ "acls": { "access-group": groups } })
+                    .as_object()
+                    .cloned()
+                    .unwrap()
+            }
             _ => Map::new(),
         };
         Box::pin(async move { Ok(out) })
@@ -69,6 +88,7 @@ struct Env {
     dest: PathBuf,
     access: Arc<Mutex<AccessFn>>,
     calls: Arc<Mutex<Vec<String>>>,
+    groups: Arc<Mutex<Vec<String>>>,
     state: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
 }
 
@@ -152,9 +172,11 @@ fn setup(tag: &str) -> Env {
     let fw = CapabilityFirewall::new(acls, &menus, PolicyMode::Enforcing);
     let access: Arc<Mutex<AccessFn>> = Arc::new(Mutex::new(allow_all));
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let groups = Arc::new(Mutex::new(Vec::new()));
     let ubus = MockUbus {
         access: Arc::clone(&access),
         calls: Arc::clone(&calls),
+        groups: Arc::clone(&groups),
     };
     let engine = Arc::new(BrokerEngine::new(ubus, fw, &staging, None));
     let cfg = GatewayConfig {
@@ -178,6 +200,7 @@ fn setup(tag: &str) -> Env {
         dest,
         access,
         calls,
+        groups,
         state,
     }
 }
@@ -833,4 +856,541 @@ async fn round2_csp_logout_csrf_and_search_acl_filtering() {
         .await
         .unwrap();
     assert_eq!(valid_logout.status(), StatusCode::OK);
+}
+
+/// Round 2 (gateway F4): the menu drops the whole subtree of a route the
+/// session may not see; search must not find the pages below it either. Stock
+/// menus put `depends.acl` on the entry point of an app only.
+#[tokio::test]
+async fn round2_search_hides_pages_below_a_route_the_session_may_not_see() {
+    let env = setup("r2-search");
+    fs::write(
+        env.dir.join("menu.d/luci-app-demo-pages.json"),
+        r#"{ "admin/services": { "title": "Services" },
+             "admin/services/demo/tuning": { "title": "Tuning",
+               "action": { "type": "view", "path": "demo/tuning" } } }"#,
+    )
+    .unwrap();
+    let view = env.dir.join("www/luci-static/resources/view/demo");
+    fs::create_dir_all(&view).unwrap();
+    fs::write(
+        view.join("tuning.js"),
+        r#"'use strict';s.option(form.Flag,'turbo',_('Enable turbo boost'));"#,
+    )
+    .unwrap();
+    env.state.reload_metadata(None);
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, _csrf) = login(&env).await;
+    let search = |q: &'static str| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/search?q={q}"))
+                        .header(header::HOST, "router.lan")
+                        .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let hits = body_json(resp).await["result"]["hits"].clone();
+            hits.as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["target"].as_str().unwrap().to_owned())
+                .collect::<Vec<String>>()
+        }
+    };
+
+    // The session holds no ACL group: `admin/services/demo` is denied, and
+    // with it the page below, by its title and by its setting label.
+    for q in ["turbo", "tuning", "demo"] {
+        let hits = search(q).await;
+        assert!(
+            !hits
+                .iter()
+                .any(|t| t == "admin/services/demo" || t.starts_with("admin/services/demo/")),
+            "{q}: {hits:?}"
+        );
+    }
+    // A sibling whose name merely starts with the same letters is not hidden.
+    assert!(search("demo")
+        .await
+        .contains(&"admin/services/demo-plugin".to_owned()));
+
+    // With the group both are found.
+    *env.groups.lock().unwrap() = vec!["luci-app-demo".to_owned()];
+    assert_eq!(search("turbo").await, ["admin/services/demo/tuning"]);
+    assert!(search("demo")
+        .await
+        .contains(&"admin/services/demo".to_owned()));
+}
+
+/// Round 2 (gateway F1, request side): a body is read under a budget before
+/// the handler sees it. Too large: 413. Not arriving: 408. More in flight than
+/// the client's share or the whole budget covers: 503, without reading.
+#[tokio::test]
+async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
+    let env = setup("r2-budget");
+    let deadline = Duration::from_millis(700);
+    let app = build_router_with_budget(
+        Arc::clone(&env.state),
+        BodyBudgetConfig {
+            global_cost: 1000 * BODY_COST_FACTOR,
+            per_client_cost: 600 * BODY_COST_FACTOR,
+            max_body_bytes: 500,
+            max_auth_body_bytes: 100,
+            read_deadline: deadline,
+        },
+    );
+    let (cookie, csrf) = login(&env).await;
+    let rpc = "/api/app/luci-app-demo/rpc";
+    let from = |client: &str, uri: &str, declared: Option<usize>, body: Body| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::HOST, "router.lan")
+            .header(header::ORIGIN, "https://router.lan")
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .header("X-CSRF-Token", &csrf)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(n) = declared {
+            req = req.header(header::CONTENT_LENGTH, n);
+        }
+        let mut req = req.body(body).unwrap();
+        let peer: SocketAddr = format!("{client}:40000").parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        req
+    };
+    // A body of which nothing ever arrives.
+    let never =
+        || Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
+    let padded = |len: usize| {
+        let mut text = json!({"username": "root", "password": "pw"}).to_string();
+        text.push_str(&" ".repeat(len.saturating_sub(text.len())));
+        text
+    };
+
+    // Size: the login route takes 100 bytes, an ordinary route 500, whether
+    // the length is declared or only found out while reading.
+    for (uri, len, declared) in [
+        ("/api/auth/login", 101, true),
+        ("/api/auth/login", 101, false),
+        (rpc, 501, true),
+        (rpc, 501, false),
+    ] {
+        let text = padded(len);
+        let resp = app
+            .clone()
+            .oneshot(from(
+                "192.0.2.1",
+                uri,
+                declared.then_some(len),
+                Body::from(text),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{uri} {len} {declared}"
+        );
+    }
+    let resp = app
+        .clone()
+        .oneshot(from(
+            "192.0.2.1",
+            "/api/auth/login",
+            Some(100),
+            Body::from(padded(100)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "a body at the limit is served"
+    );
+    let resp = app
+        .clone()
+        .oneshot(from("192.0.2.1", rpc, None, Body::from(padded(101))))
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Budget: client A parks two bodies of 300 bytes (its share is 600).
+    let started = Instant::now();
+    let mut parked = Vec::new();
+    for _ in 0..2 {
+        parked.push(tokio::spawn(app.clone().oneshot(from(
+            "192.0.2.10",
+            rpc,
+            Some(300),
+            never(),
+        ))));
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Its third is refused at once, although the whole budget has room.
+    let resp = app
+        .clone()
+        .oneshot(from("192.0.2.10", rpc, Some(300), never()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+    // Another client is still served: one body parked, the next would pass
+    // the whole budget (1000), a small one still fits.
+    parked.push(tokio::spawn(app.clone().oneshot(from(
+        "192.0.2.11",
+        rpc,
+        Some(300),
+        never(),
+    ))));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let resp = app
+        .clone()
+        .oneshot(from("192.0.2.11", rpc, Some(300), never()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let small = padded(60);
+    let resp = app
+        .clone()
+        .oneshot(from(
+            "192.0.2.12",
+            rpc,
+            Some(small.len()),
+            Body::from(small),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        !matches!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::PAYLOAD_TOO_LARGE
+        ),
+        "{}",
+        resp.status()
+    );
+    assert!(
+        started.elapsed() < deadline,
+        "checks ran while the bodies were parked"
+    );
+
+    // Deadline: the parked bodies end with 408 and give their share back.
+    for task in parked {
+        let resp = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("a parked body must be given up")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+    assert!(started.elapsed() >= deadline);
+    let body = padded(300);
+    let resp = app
+        .clone()
+        .oneshot(from("192.0.2.10", rpc, Some(300), Body::from(body)))
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // The default limits: a login body is small, a 2 MiB JSON body is not
+    // accepted on a route that needs no session.
+    let app = build_router(Arc::clone(&env.state));
+    let big = padded(20 * 1024);
+    let resp = app
+        .clone()
+        .oneshot(from(
+            "192.0.2.1",
+            "/api/auth/login",
+            Some(big.len()),
+            Body::from(big),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let resp = app
+        .clone()
+        .oneshot(from(
+            "192.0.2.1",
+            "/api/auth/verify",
+            Some(2 * 1024 * 1024),
+            never(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// Round 2 (gateway F1, response side): the responses for one static file,
+/// one wrapped module or one translation catalog share a single buffer, so
+/// requests in flight (HTTP/2 streams that the peer does not read) do not
+/// multiply the memory. A large file is read piece by piece.
+#[tokio::test]
+async fn round2_static_module_and_i18n_responses_share_one_buffer() {
+    let env = setup("r2-shared");
+    let res = env.dir.join("www/luci-static/resources");
+    fs::write(res.join("small.css"), "body { color: red }").unwrap();
+    fs::create_dir_all(res.join("demo")).unwrap();
+    fs::write(res.join("demo/mod.js"), "'use strict';return 1;").unwrap();
+    fs::write(res.join("luci.js"), "var LuCI={};window.LuCI=LuCI;").unwrap();
+    let big: Vec<u8> = (0..(1024 * 1024 + 4096)).map(|i| (i % 251) as u8).collect();
+    fs::write(res.join("big.bin"), &big).unwrap();
+    fs::write(env.dir.join("i18n/base.zh_Hans.lmo"), b"").unwrap();
+    env.state.reload_metadata(None);
+    let app = build_router(Arc::clone(&env.state));
+    let fetch = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::HOST, "router.lan")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let mut frames = Vec::new();
+            let mut body = resp.into_body();
+            while let Some(frame) = body.frame().await {
+                frames.push(frame.unwrap().into_data().unwrap());
+            }
+            frames
+        }
+    };
+
+    for uri in [
+        "/luci-static/resources/small.css",
+        "/sandbox/mod/demo/mod.js",
+        "/sandbox/luci.js",
+        "/api/i18n/zh_hans",
+    ] {
+        let first = fetch(uri).await;
+        let second = fetch(uri).await;
+        assert_eq!(first.len(), 1, "{uri}");
+        assert!(!first[0].is_empty(), "{uri}");
+        assert_eq!(first[0], second[0], "{uri}");
+        assert_eq!(
+            first[0].as_ptr(),
+            second[0].as_ptr(),
+            "{uri}: both responses must refer to the same buffer"
+        );
+    }
+    assert_eq!(env.state.static_cache.bytes(), "body { color: red }".len());
+
+    // A changed file is read again.
+    fs::write(res.join("small.css"), "body { color: blue; margin: 0 }").unwrap();
+    let changed = fetch("/luci-static/resources/small.css").await;
+    assert_eq!(&changed[0][..], b"body { color: blue; margin: 0 }");
+    assert_eq!(env.state.static_cache.bytes(), changed[0].len());
+
+    // A large file is not kept in memory: it comes in pieces of at most
+    // 64 KiB, complete and in order.
+    let pieces = fetch("/luci-static/resources/big.bin").await;
+    assert!(pieces.len() >= big.len() / (64 * 1024), "{}", pieces.len());
+    assert!(pieces.iter().all(|p| p.len() <= 64 * 1024));
+    assert_eq!(pieces.concat(), big);
+    assert_eq!(env.state.static_cache.bytes(), changed[0].len());
+
+    // A reload drops the serialised catalogs with the catalogs.
+    assert_eq!(env.state.i18n_json.read().unwrap().len(), 1);
+    env.state.reload_metadata(None);
+    assert_eq!(env.state.i18n_json.read().unwrap().len(), 0);
+}
+
+/// Round 2 (gateway F6): a new `allowed_hosts` list must still contain the
+/// name the request came in under. The gateway restarts with the new list and
+/// would refuse the operator's next request.
+#[tokio::test]
+async fn round2_server_config_must_keep_the_current_host_allowed() {
+    let env = setup("r2-hosts");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    let config = |hosts: Value| {
+        json!({
+            "listen_addr": "0.0.0.0",
+            "policy_mode": "enforcing",
+            "allowed_hosts": hosts,
+            "ttyd_upstream": "ws://127.0.0.1:7681/ws",
+        })
+    };
+    let broker_calls = || env.calls.lock().unwrap().len();
+
+    // The request uses `router.lan`; a list without it is refused before the
+    // broker is asked.
+    let before = broker_calls();
+    let resp = app
+        .clone()
+        .oneshot(post(
+            "/api/server/config",
+            &cookie,
+            &csrf,
+            config(json!(["other.lan", "192.0.2.1"])),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let error = body_json(resp).await["error"].as_str().unwrap().to_owned();
+    assert!(
+        error.contains("allowed_hosts must contain router.lan"),
+        "{error}"
+    );
+    assert_eq!(broker_calls(), before, "the broker must not be asked");
+
+    // With the name (in any letter case), or with an empty list (every name
+    // is accepted then), the request goes on to the broker.
+    for hosts in [json!(["192.0.2.1", "Router.LAN"]), json!([]), json!([" "])] {
+        let before = broker_calls();
+        let resp = app
+            .clone()
+            .oneshot(post(
+                "/api/server/config",
+                &cookie,
+                &csrf,
+                config(hosts.clone()),
+            ))
+            .await
+            .unwrap();
+        let error = body_json(resp).await["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        assert!(
+            !error.contains("allowed_hosts must contain"),
+            "{hosts}: {error}"
+        );
+        assert!(broker_calls() > before, "{hosts}: the broker decides");
+    }
+}
+
+/// Round 2 (gateway F10): a logout with a wrong CSRF token is refused and the
+/// session stays.
+#[tokio::test]
+async fn round2_logout_with_a_wrong_csrf_token_keeps_the_session() {
+    let env = setup("r2-logout");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    let logout = |token: String| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/auth/logout")
+            .header(header::HOST, "router.lan")
+            .header(header::ORIGIN, "https://router.lan")
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .header("x-csrf-token", token)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let session_alive = || {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/auth/session")
+                    .header(header::HOST, "router.lan")
+                    .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+                == StatusCode::OK
+        }
+    };
+
+    let wrong = "0".repeat(csrf.len());
+    assert_ne!(wrong, csrf);
+    let resp = app.clone().oneshot(logout(wrong)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(session_alive().await);
+
+    let resp = app.clone().oneshot(logout(csrf.clone())).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!session_alive().await);
+}
+
+/// Round 2 (gateway F10): the state-changing routes added with the native
+/// pages check the origin and need the CSRF token, like the older ones.
+#[tokio::test]
+async fn round2_native_page_routes_check_origin_and_csrf_token() {
+    let env = setup("r2-csrf");
+    let app = build_router(Arc::clone(&env.state));
+    let (cookie, csrf) = login(&env).await;
+    let routes = [
+        ("/api/auth/sessions/revoke", json!({"mgmt_id": "00"})),
+        ("/api/auth/verify", json!({"password": "pw"})),
+        (
+            "/api/app/luci-app-demo/inspect-backup",
+            json!({"staged_path": "/tmp/x"}),
+        ),
+        ("/api/server/tls", json!({"source": "self-signed"})),
+        (
+            "/api/server/config",
+            json!({"listen_addr": "0.0.0.0", "policy_mode": "enforcing",
+                   "allowed_hosts": [], "ttyd_upstream": "ws://127.0.0.1:7681/ws"}),
+        ),
+        ("/api/server/mode", json!({"replace_luci": false})),
+    ];
+    let request = |uri: &str, origin: &str, token: Option<&str>, body: &Value| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::HOST, "router.lan")
+            .header(header::ORIGIN, origin)
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            req = req.header("X-CSRF-Token", token);
+        }
+        req.body(Body::from(body.to_string())).unwrap()
+    };
+    let broker_calls = || env.calls.lock().unwrap().len();
+    let wrong = "0".repeat(csrf.len());
+
+    for (uri, body) in &routes {
+        // Another origin: refused by the gateway.
+        let before = broker_calls();
+        for origin in ["https://evil.example", "https://router.lan:9443", "null"] {
+            let resp = app
+                .clone()
+                .oneshot(request(uri, origin, Some(&csrf), body))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri} from {origin}");
+        }
+        // No token: refused by the gateway.
+        let resp = app
+            .clone()
+            .oneshot(request(uri, "https://router.lan", None, body))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "{uri} without token"
+        );
+        assert_eq!(broker_calls(), before, "{uri}: nothing may reach rpcd");
+        // A wrong token: refused by the broker.
+        let resp = app
+            .clone()
+            .oneshot(request(uri, "https://router.lan", Some(&wrong), body))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "{uri} with a wrong token"
+        );
+        assert_eq!(broker_calls(), before, "{uri}: nothing may reach rpcd");
+    }
 }

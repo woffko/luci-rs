@@ -1027,6 +1027,106 @@ async fn authenticated_websocket_proxy_blocks_cswsh_and_proxies_ttyd() {
     ttyd_task.abort();
 }
 
+/// Round 2 (gateway F7): pings are not activity. A terminal session without
+/// payload is closed after the idle time although ttyd and the client keep
+/// exchanging pings.
+#[tokio::test]
+async fn idle_websocket_session_is_closed_although_pings_flow() {
+    // A mock ttyd that pings every 40 ms and never sends payload.
+    let ttyd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ttyd_addr = ttyd_listener.local_addr().unwrap();
+    let ttyd_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = ttyd_listener.accept().await {
+            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                let mut tick = tokio::time::interval(Duration::from_millis(40));
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            if ws.send(WsMsg::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        msg = ws.next() => {
+                            if !matches!(msg, Some(Ok(_))) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut env = setup_env("ws-idle", format!("ws://{ttyd_addr}/ws"));
+    {
+        let state = Arc::get_mut(&mut env.state).expect("state is not shared yet");
+        state.config.ws_idle_timeout = Duration::from_millis(300);
+        state.config.ws_session_check_interval = Duration::from_millis(60);
+    }
+    let router = build_router(Arc::clone(&env.state)).layer(axum::Extension(
+        luci_rs_gateway::security::RequestScheme::Http,
+    ));
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            gw_listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let login = env
+        .state
+        .broker
+        .send(luci_rs_broker::protocol::BrokerRequest::Login {
+            username: "root".into(),
+            password: "secret123".into(),
+            client_ip: "127.0.0.1".into(),
+            user_agent: "WsIdleTest".into(),
+        })
+        .await
+        .unwrap();
+    let cookie_val = login.result.unwrap()["cookie"].as_str().unwrap().to_owned();
+
+    let mut req = format!("ws://{gw_addr}/ws/app/luci-app-ttyd")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Origin", format!("http://{gw_addr}").parse().unwrap());
+    req.headers_mut().insert(
+        "Cookie",
+        format!("luci_rs_sid={cookie_val}").parse().unwrap(),
+    );
+    let (mut client_ws, _resp) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("ws connect");
+    let started = std::time::Instant::now();
+
+    // Only pings arrive (and are answered) until the proxy ends the session.
+    let mut pings = 0;
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match client_ws.next().await {
+                Some(Ok(WsMsg::Ping(_))) => pings += 1,
+                Some(Ok(WsMsg::Pong(_))) => {}
+                Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(other)) => panic!("unexpected payload: {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "an idle session must be closed");
+    assert!(pings >= 2, "pings must have reached the client: {pings}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "closed after {:?}",
+        started.elapsed()
+    );
+
+    gw_task.abort();
+    ttyd_task.abort();
+}
+
 /// Optional real-world JS wrapper verification: set `LUCI_RS_JS_CORPUS_DIRS` to
 /// colon-separated roots containing real OpenWrt `luci-static/resources/**/*.js`
 /// files; wraps every file with `wrap_luci_module` and checks JS syntax via `node`!
