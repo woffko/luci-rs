@@ -39,6 +39,7 @@
 
   <!-- Authenticated Trusted App Shell -->
   <div id="app-shell" class="shell hidden">
+    <div id="nav-catcher" class="nav-catcher hidden"></div>
     <aside id="sidebar" class="sidebar" aria-label="Main navigation">
       <div class="sidebar-header">
         <div class="brand">
@@ -63,6 +64,9 @@
       </div>
       <nav id="nav-tree" class="nav-tree"></nav>
       <div class="sidebar-footer">
+        <button id="nav-search-btn" class="nav-search-btn" type="button" title="Search settings" aria-label="Search settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
         <div class="user-chip">
           <span id="user-avatar" class="user-avatar">R</span>
           <span id="user-label" class="user-name">root</span>
@@ -118,6 +122,13 @@
         <button type="button" data-mode="auto">Auto</button>
         <button type="button" data-mode="light">Light</button>
         <button type="button" data-mode="dark">Dark</button>
+      </div>
+    </div>
+    <div class="popover-section">
+      <label class="popover-label">Menu</label>
+      <div class="seg-group seg-group-2" id="menu-group">
+        <button type="button" data-menu="sidebar" title="Menu at the side">Sidebar</button>
+        <button type="button" data-menu="classic" title="Menu bar across the top with drop-down lists, as in LuCI">Classic</button>
       </div>
     </div>
     <div class="popover-section">

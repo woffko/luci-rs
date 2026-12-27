@@ -161,7 +161,8 @@ The visual layer is organized along two orthogonal axes plus optional cluster co
    - Full bidirectional compatibility with `luci-color-patch` (reads and writes `luci.main.accent`; first-boot `uci-defaults` migrates existing settings).
    - 6 canonical presets (`blue`, `sky`, `green`, `red`, `yellow`, `orange`) with exact `--primary-color-{high,medium,low}` shades + 4 extended presets (`purple`, `teal`, `rose`, `slate`) + strictly validated `#RRGGBB` custom colors with automatic WCAG foreground contrast calculation.
 3. **Optional HA Cluster Role Accent (`luci-rs.ui.ha_role_accent`):** Probes `ha-cluster:status` to dynamically tint `BACKUP` (`orange`) and `MAINTENANCE` (`red`) nodes.
-4. **Live Sync & Anti-Injection:** Every accent is validated server-side against the preset allowlist or `^#[0-9a-fA-F]{6}$`, then synced live into the active sandbox iframe via `theme.sync`.
+4. **Menu layout (`luci-rs.ui.menu`):** `sidebar` (the default: a rail at the side, an off-canvas drawer on narrow screens) or `classic` (a bar across the top whose sections open drop-down lists, as in the stock LuCI themes; on narrow screens the bar wraps and a list is a panel below it). The choice is made in the Themes panel and stored with the other theme options. Which sections of the side menu are folded is kept in the browser (`localStorage` key `luci-rs.nav.collapsed`), never on the device.
+5. **Live Sync & Anti-Injection:** Every accent is validated server-side against the preset allowlist or `^#[0-9a-fA-F]{6}$`, then synced live into the active sandbox iframe via `theme.sync`.
 
 ---
 

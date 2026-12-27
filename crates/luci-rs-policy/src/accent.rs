@@ -60,6 +60,32 @@ impl Surface {
     }
 }
 
+/// Where the shell puts its main menu: a rail at the side (the default) or
+/// a bar across the top with drop-down lists, as the stock LuCI themes do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MenuLayout {
+    #[default]
+    Sidebar,
+    Classic,
+}
+
+impl MenuLayout {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" => Self::Classic,
+            _ => Self::Sidebar,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar",
+            Self::Classic => "classic",
+        }
+    }
+}
+
 /// Canonical accent presets (the 6 `luci-color-patch` accents plus extended
 /// router tints) or a strictly validated `#RRGGBB` hex color.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +231,8 @@ pub struct ThemeConfig {
     pub surface: Surface,
     pub accent: Accent,
     pub ha_role_accent: bool,
+    #[serde(default)]
+    pub menu: MenuLayout,
 }
 
 impl ThemeConfig {

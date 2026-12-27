@@ -27,7 +27,7 @@ use crate::ubus_bridge::{
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use luci_rs_policy::accent::{Accent, HaRole, Surface, ThemeConfig, ThemeMode};
+use luci_rs_policy::accent::{Accent, HaRole, MenuLayout, Surface, ThemeConfig, ThemeMode};
 use luci_rs_policy::acl::canonical_clean_path;
 use luci_rs_policy::{
     requires_shell_confirm, CapabilityFirewall, CspProfile, Decision, FilePerm, RpcCheck,
@@ -703,9 +703,18 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 surface,
                 accent,
                 ha_role_accent,
+                menu,
             } => {
-                self.handle_set_theme(&cookie, &csrf, &mode, &surface, &accent, ha_role_accent)
-                    .await
+                self.handle_set_theme(
+                    &cookie,
+                    &csrf,
+                    &mode,
+                    &surface,
+                    &accent,
+                    ha_role_accent,
+                    menu.as_deref(),
+                )
+                .await
             }
             BrokerRequest::RunConfiguredCommand {
                 cookie,
@@ -3341,7 +3350,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        // 2. Read `luci-rs.ui.{mode,surface,accent,ha_role_accent}` if present.
+        // 2. Read `luci-rs.ui.{mode,surface,accent,ha_role_accent,menu}` if present.
         let mut ui_args = Map::new();
         ui_args.insert(
             "ubus_rpc_session".into(),
@@ -3368,6 +3377,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 }
                 if let Some(ha) = vals.get("ha_role_accent").and_then(Value::as_str) {
                     cfg.ha_role_accent = matches!(ha, "1" | "true" | "yes" | "on");
+                }
+                if let Some(m) = vals.get("menu").and_then(Value::as_str) {
+                    cfg.menu = MenuLayout::parse(m);
                 }
             }
         }
@@ -3403,6 +3415,28 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }))
     }
 
+    /// The stored `luci-rs.ui.menu`, or the default when it is not set.
+    async fn read_menu_layout(&self, rpcd_sid: &str) -> MenuLayout {
+        let mut args = Map::new();
+        args.insert("ubus_rpc_session".into(), Value::String(rpcd_sid.into()));
+        args.insert("config".into(), Value::String("luci-rs".into()));
+        args.insert("section".into(), Value::String("ui".into()));
+        match self
+            .ubus
+            .call("uci", "get", args, Duration::from_secs(2))
+            .await
+        {
+            Ok(map) => map
+                .get("values")
+                .and_then(|v| v.get("menu"))
+                .and_then(Value::as_str)
+                .map(MenuLayout::parse)
+                .unwrap_or_default(),
+            Err(_) => MenuLayout::default(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn handle_set_theme(
         &self,
         cookie: &str,
@@ -3411,6 +3445,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         surface_raw: &str,
         accent_raw: &str,
         ha_role_accent: bool,
+        menu_raw: Option<&str>,
     ) -> BrokerResponse {
         let sess = match self.lookup_authed_csrf(cookie, csrf).await {
             Ok(s) => s,
@@ -3421,6 +3456,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 400,
                 "invalid accent (must be a supported preset or #RRGGBB hex)",
             );
+        };
+        let menu_new = match menu_raw {
+            None => None,
+            Some("sidebar") => Some(MenuLayout::Sidebar),
+            Some("classic") => Some(MenuLayout::Classic),
+            Some(_) => {
+                return BrokerResponse::err(400, "invalid menu layout (sidebar or classic)");
+            }
         };
         let mode = ThemeMode::parse(mode_raw);
         let surface = Surface::parse(surface_raw);
@@ -3464,15 +3507,22 @@ impl<T: UbusTransport> BrokerEngine<T> {
         );
         set_ui.insert("config".into(), Value::String("luci-rs".into()));
         set_ui.insert("section".into(), Value::String("ui".into()));
-        set_ui.insert(
-            "values".into(),
-            json!({
-                "mode": mode.as_str(),
-                "surface": surface.as_str(),
-                "accent": accent.as_token(),
-                "ha_role_accent": if ha_role_accent { "1" } else { "0" },
-            }),
-        );
+        let mut ui_values = json!({
+            "mode": mode.as_str(),
+            "surface": surface.as_str(),
+            "accent": accent.as_token(),
+            "ha_role_accent": if ha_role_accent { "1" } else { "0" },
+        });
+        // A request without a menu layout (an older page still open in a
+        // browser) leaves the stored one alone.
+        let menu = match menu_new {
+            Some(layout) => {
+                ui_values["menu"] = Value::String(layout.as_str().into());
+                layout
+            }
+            None => self.read_menu_layout(&sess.rpcd_sid).await,
+        };
+        set_ui.insert("values".into(), ui_values);
         if self
             .ubus
             .call("uci", "set", set_ui, Duration::from_secs(3))
@@ -3522,6 +3572,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             surface,
             accent: accent.clone(),
             ha_role_accent,
+            menu,
         };
         let effective = cfg.effective_accent(ha_role);
         BrokerResponse::ok(json!({
@@ -4377,13 +4428,27 @@ mod tests {
                 surface: "tokyo-night".into(),
                 accent: "orange".into(),
                 ha_role_accent: true,
+                menu: Some("classic".into()),
             })
             .await;
         assert!(theme_ok.ok, "{theme_ok:?}");
-        assert_eq!(
-            theme_ok.result.expect("theme")["accent_token"],
-            json!("orange")
-        );
+        let theme_res = theme_ok.result.expect("theme");
+        assert_eq!(theme_res["accent_token"], json!("orange"));
+        assert_eq!(theme_res["config"]["menu"], json!("classic"));
+
+        // A menu layout other than the two known ones is refused.
+        let menu_bad = eng
+            .handle(BrokerRequest::SetTheme {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                mode: "dark".into(),
+                surface: "neutral".into(),
+                accent: "blue".into(),
+                ha_role_accent: false,
+                menu: Some("top;x".into()),
+            })
+            .await;
+        assert_eq!(menu_bad.status, 400, "{menu_bad:?}");
 
         let theme_bad = eng
             .handle(BrokerRequest::SetTheme {
@@ -4393,6 +4458,7 @@ mod tests {
                 surface: "neutral".into(),
                 accent: "red; background:url(evil)".into(),
                 ha_role_accent: false,
+                menu: None,
             })
             .await;
         assert!(!theme_bad.ok);

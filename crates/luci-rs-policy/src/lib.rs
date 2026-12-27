@@ -9,7 +9,7 @@ pub mod acl;
 pub mod firewall;
 pub mod menu;
 
-pub use accent::{Accent, Surface, ThemeConfig, ThemeMode};
+pub use accent::{Accent, MenuLayout, Surface, ThemeConfig, ThemeMode};
 pub use acl::{AclFile, AclGroup, AclSet, FilePerm};
 pub use firewall::{
     requires_shell_confirm, CapabilityFirewall, CspProfile, Decision, PolicyMode, RpcCheck,

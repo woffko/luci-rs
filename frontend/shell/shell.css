@@ -98,6 +98,8 @@ html, body {
   display: grid;
   grid-template-columns: 268px 1fr;
   height: 100vh;
+  /* Phones: the visible height, without the part under the address bar. */
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -354,9 +356,42 @@ html, body {
   opacity: 0.6;
   transition: transform 0.16s ease;
 }
-.nav-group-btn.collapsed .nav-chevron {
+.nav-section.collapsed .nav-chevron {
   transform: rotate(-90deg);
 }
+.nav-section.collapsed > .nav-children {
+  display: none;
+}
+/* A folded section that holds the open page keeps a mark. */
+.nav-section.collapsed.has-active > .nav-group-btn {
+  color: #f8fafc;
+  box-shadow: inset 3px 0 0 var(--primary-color-high);
+}
+/* Lies under an open menu (the drawer of a narrow screen, a list of the
+ * classic bar) and over the page. The page is a frame of its own: without
+ * this, a pointer that moves onto it, or a tap on it, is never seen here. */
+.nav-catcher {
+  position: fixed;
+  inset: 0;
+  z-index: 840;
+  background: transparent;
+}
+.nav-catcher.dim { background: rgba(8, 12, 20, 0.42); }
+.nav-search-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 999px;
+  background: var(--sidebar-surface);
+  color: var(--sidebar-secondary);
+  cursor: pointer;
+}
+.nav-search-btn svg { width: 15px; height: 15px; }
+.nav-search-btn:hover { color: #ffffff; background: rgba(255, 255, 255, 0.1); }
 
 .nav-children {
   display: flex;
@@ -460,6 +495,7 @@ html, body {
   flex-direction: column;
   min-width: 0;
   height: 100vh;
+  height: 100dvh;
 }
 .topbar {
   height: 58px;
@@ -722,6 +758,7 @@ a.btn-primary { text-decoration: none; }
 
 /* Floating Popovers */
 .popover {
+  overflow-y: auto;
   position: fixed;
   top: 66px;
   right: 22px;
@@ -756,6 +793,7 @@ a.btn-primary { text-decoration: none; }
   background: var(--bg-subtle);
   border-radius: 10px;
 }
+.seg-group-2 { grid-template-columns: repeat(2, 1fr); }
 .seg-group button {
   border: none;
   background: transparent;
@@ -1147,14 +1185,239 @@ a.btn-primary { text-decoration: none; }
 
 @media (max-width: 860px) {
   .shell { grid-template-columns: 1fr; }
-  .sidebar {
+  html:not([data-menu="classic"]) .sidebar {
     position: fixed;
     inset: 0 auto 0 0;
     width: 274px;
+    max-width: calc(100vw - 44px);
     z-index: 900;
     transform: translateX(-100%);
     transition: transform 0.2s ease;
   }
-  .sidebar.open { transform: translateX(0); }
-  .btn-icon { display: inline-flex; }
+  html:not([data-menu="classic"]) .sidebar.open { transform: translateX(0); }
+  html:not([data-menu="classic"]) .btn-icon { display: inline-flex; }
+
+  /* Narrow screens: the bar's parts shrink before anything is cut off. */
+  .topbar { padding: 0 12px; gap: 8px; }
+  .topbar-left { min-width: 0; flex: 1 1 auto; }
+  .topbar-right { flex: 0 0 auto; gap: 6px; }
+  .breadcrumb { min-width: 0; font-size: 13.5px; }
+  .breadcrumb > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .breadcrumb > span:last-child { flex: 0 1 auto; min-width: 2.5em; }
+  .breadcrumb > .crumb-muted { flex: 0 10 auto; }
+  .breadcrumb > .crumb-sep { flex: 0 0 auto; overflow: visible; }
+  .topbar-chip { padding: 6px 10px; }
+  .route-tabs { padding: 8px 12px 0; }
+  .popover {
+    left: 8px;
+    right: 8px;
+    width: auto;
+    max-height: calc(100vh - 80px);
+    overflow-y: auto;
+  }
+}
+@media (max-width: 520px) {
+  /* The port chip keeps its dot, the theme chip its swatch. */
+  #server-label, #theme-btn > span:not(.swatch-dot) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .topbar-chip { padding: 9px 10px; }
+  .btn-pill { padding: 6px 10px; }
+}
+
+/* ------------------------------------------------------------------------
+ * Classic menu (Themes > Menu > Classic): the rail becomes a bar across the
+ * top, its sections open drop-down lists, as in the stock LuCI themes.
+ * ---------------------------------------------------------------------- */
+html[data-menu="classic"] .shell {
+  display: flex;
+  flex-direction: column;
+}
+html[data-menu="classic"] .workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+html[data-menu="classic"] .sidebar {
+  position: relative;
+  z-index: 850;
+  flex: 0 0 auto;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  padding: 6px 16px;
+  overflow: visible;
+  border-right: none;
+  border-bottom: 1px solid var(--sidebar-border);
+}
+html[data-menu="classic"] .sidebar-header {
+  padding: 0;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+html[data-menu="classic"] .brand { gap: 8px; }
+html[data-menu="classic"] .brand-sub { display: none; }
+html[data-menu="classic"] .nav-tree {
+  flex: 1 1 auto;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  overflow: visible;
+  padding-right: 0;
+  min-width: 0;
+}
+html[data-menu="classic"] .nav-section {
+  position: relative;
+  margin-top: 0;
+}
+html[data-menu="classic"] .nav-item-top,
+html[data-menu="classic"] .nav-group-btn {
+  width: auto;
+  padding: 8px 10px;
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  white-space: nowrap;
+  color: var(--sidebar-text);
+}
+html[data-menu="classic"] .nav-group-left { gap: 7px; }
+html[data-menu="classic"] .nav-group-btn .nav-chevron { margin-left: 5px; }
+html[data-menu="classic"] .nav-section .nav-chevron,
+html[data-menu="classic"] .nav-section.collapsed .nav-chevron {
+  transform: none;
+}
+html[data-menu="classic"] .nav-section.open > .nav-group-btn,
+html[data-menu="classic"] .nav-section.has-active > .nav-group-btn {
+  color: #ffffff;
+  background: var(--sidebar-hover);
+}
+html[data-menu="classic"] .nav-section.has-active > .nav-group-btn,
+html[data-menu="classic"] .nav-section.collapsed.has-active > .nav-group-btn {
+  box-shadow: inset 0 -2px 0 var(--primary-color-high);
+}
+html[data-menu="classic"] .nav-item-top.active::before { display: none; }
+html[data-menu="classic"] .nav-item-top.active {
+  box-shadow: inset 0 -2px 0 var(--primary-color-high);
+}
+html[data-menu="classic"] .nav-children,
+html[data-menu="classic"] .nav-section.collapsed > .nav-children {
+  display: none;
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 870;
+  min-width: 212px;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 12px;
+  background: var(--sidebar-bg);
+  box-shadow: var(--shadow-lg);
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+  scrollbar-width: thin;
+}
+html[data-menu="classic"] .nav-children.align-right {
+  left: auto;
+  right: 0;
+}
+html[data-menu="classic"] .nav-section.open > .nav-children {
+  display: flex;
+}
+html[data-menu="classic"] .nav-children .nav-item {
+  padding: 8px 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+  flex: 0 0 auto;
+}
+html[data-menu="classic"] .sidebar-search-wrap {
+  flex: 0 1 220px;
+  width: auto;
+  min-width: 150px;
+}
+html[data-menu="classic"] .sidebar-search-input { height: 32px; }
+html[data-menu="classic"] .sidebar-search-results {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+}
+html[data-menu="classic"] .sidebar-footer {
+  flex: 0 0 auto;
+  gap: 10px;
+  padding: 0;
+  border-top: none;
+}
+html[data-menu="classic"] .topbar { height: 46px; }
+html[data-menu="classic"] #mobile-menu-btn { display: none; }
+
+@media (max-width: 1180px) {
+  /* The search field gives way to its button; the full search stays one
+   * tap (or Ctrl+K) away. */
+  html[data-menu="classic"] .sidebar-search-wrap { display: none; }
+  html[data-menu="classic"] .nav-search-btn { display: inline-flex; }
+}
+@media (max-width: 860px) {
+  html[data-menu="classic"] .sidebar {
+    padding: 6px 10px 4px;
+    gap: 2px 8px;
+  }
+  /* First line: name on the left, search and log-out on the right. The
+   * menu takes the lines below it and wraps. */
+  html[data-menu="classic"] .sidebar-header { order: 1; flex: 1 1 auto; }
+  html[data-menu="classic"] .sidebar-footer { order: 2; }
+  html[data-menu="classic"] .nav-tree { order: 3; flex: 1 0 100%; }
+  html[data-menu="classic"] .user-chip { display: none; }
+  html[data-menu="classic"] .nav-item-top,
+  html[data-menu="classic"] .nav-group-btn {
+    padding: 7px 8px;
+    font-size: 13px;
+  }
+  html[data-menu="classic"] .nav-item-top .nav-ico,
+  html[data-menu="classic"] .nav-group-btn .nav-ico:not(.nav-chevron) { display: none; }
+  html[data-menu="classic"] .nav-group-btn .nav-chevron { margin-left: 3px; }
+  /* A list spans the screen below the whole bar, whichever line its entry
+   * is on. */
+  html[data-menu="classic"] .nav-section { position: static; }
+  html[data-menu="classic"] .nav-children,
+  html[data-menu="classic"] .nav-section.collapsed > .nav-children,
+  html[data-menu="classic"] .nav-children.align-right {
+    left: 8px;
+    right: 8px;
+    top: calc(100% + 4px);
+    min-width: 0;
+    max-width: none;
+    max-height: min(70vh, calc(100vh - 150px));
+  }
+  html[data-menu="classic"] .nav-children .nav-item { padding: 10px 12px; }
+  /* Where the panel is wide enough, its entries stand in columns. */
+  html[data-menu="classic"] .nav-section.open > .nav-children {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 2px 6px;
+    align-content: start;
+  }
+}
+@media (max-width: 400px) {
+  html[data-menu="classic"] .sidebar { padding: 6px 8px 4px; }
+  html[data-menu="classic"] .nav-item-top,
+  html[data-menu="classic"] .nav-group-btn {
+    padding: 7px 6px;
+    font-size: 12.5px;
+  }
+  html[data-menu="classic"] .nav-group-btn .nav-chevron { margin-left: 2px; }
+}
+@media (max-width: 340px) {
+  /* The smallest phones: without the arrows four entries share a line. */
+  html[data-menu="classic"] .nav-group-btn .nav-chevron { display: none; }
 }

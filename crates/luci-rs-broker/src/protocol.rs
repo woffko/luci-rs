@@ -160,6 +160,9 @@ pub enum BrokerRequest {
         surface: String,
         accent: String,
         ha_role_accent: bool,
+        /// `sidebar` or `classic`; absent keeps the stored layout.
+        #[serde(default)]
+        menu: Option<String>,
     },
     /// Executes a UCI-configured custom command (`luci.@command[section_id]`)
     /// directly on the broker after verifying the `luci-app-commands` ACL group

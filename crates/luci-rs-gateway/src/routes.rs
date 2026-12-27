@@ -1159,6 +1159,8 @@ struct SetThemeBody {
     accent: String,
     #[serde(default)]
     ha_role_accent: bool,
+    #[serde(default)]
+    menu: Option<String>,
 }
 
 async fn api_set_theme<B: BrokerClient>(
@@ -1184,6 +1186,7 @@ async fn api_set_theme<B: BrokerClient>(
             surface: body.surface,
             accent: body.accent,
             ha_role_accent: body.ha_role_accent,
+            menu: body.menu,
         })
         .await
     {

@@ -84,6 +84,7 @@
       palette: null,
       haRoleAccent: false,
       haRole: null,
+      menu: "sidebar",
     },
     activeAppId: null,
     activeRoute: null,
@@ -300,8 +301,104 @@
     return ((node && node.children) || []).filter((c) => c.title && c.target);
   }
 
-  // The sidebar lists sections and their direct entries, as the stock LuCI
-  // menu does. Deeper levels are tabs of the opened page (`renderRouteTabs`).
+  // Which sections of the side menu are folded is kept in this browser
+  // (localStorage of the shell's origin): nothing is sent to the device, so
+  // folding a section writes nothing to its flash.
+  const NAV_COLLAPSED_KEY = "luci-rs.nav.collapsed";
+  const NAV_COLLAPSED_MAX = 64;
+
+  function readCollapsedSections() {
+    try {
+      const raw = window.localStorage.getItem(NAV_COLLAPSED_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(list)) return new Set();
+      return new Set(list.filter((v) => typeof v === "string" && v.length <= 128).slice(0, NAV_COLLAPSED_MAX));
+    } catch (_e) {
+      // Storage switched off or unreadable: the menu starts unfolded.
+      return new Set();
+    }
+  }
+
+  function writeCollapsedSections(set) {
+    try {
+      window.localStorage.setItem(NAV_COLLAPSED_KEY, JSON.stringify(Array.from(set).slice(0, NAV_COLLAPSED_MAX)));
+    } catch (_e) {
+      // Without storage the state lasts until the page is loaded again.
+    }
+  }
+
+  function isClassicMenu() {
+    return document.documentElement.getAttribute("data-menu") === "classic";
+  }
+
+  // Drop-down lists of the classic menu bar. One is open at a time.
+  let navCloseTimer = null;
+
+  // On a wide window a list hangs right below its entry and follows the
+  // mouse. On a narrow one it is a panel below the whole bar: the way to it
+  // crosses other entries, so there it opens and closes by click only.
+  function navFollowsMouse() {
+    return window.matchMedia("(min-width: 861px)").matches;
+  }
+
+  function setNavDropdown(section, open) {
+    section.classList.toggle("open", open);
+    const header = section.querySelector(".nav-group-btn");
+    if (header && isClassicMenu()) header.setAttribute("aria-expanded", open ? "true" : "false");
+    if (!open) return;
+    // Keep the list inside the window: near the right edge it hangs from the
+    // right end of its entry instead of the left.
+    const list = section.querySelector(".nav-children");
+    if (!list) return;
+    list.classList.remove("align-right");
+    const rect = list.getBoundingClientRect();
+    if (rect.right > document.documentElement.clientWidth - 4) list.classList.add("align-right");
+  }
+
+  // Shows the layer under an open menu; see `.nav-catcher` in the style sheet.
+  function syncNavCatcher() {
+    const classic = isClassicMenu();
+    const drawer = !classic && $("sidebar").classList.contains("open");
+    const list = classic && Boolean(document.querySelector("#nav-tree .nav-section.open"));
+    const catcher = $("nav-catcher");
+    catcher.classList.toggle("hidden", !(drawer || list));
+    catcher.classList.toggle("dim", drawer);
+  }
+
+  function closeNavDropdowns(except) {
+    if (navCloseTimer) {
+      clearTimeout(navCloseTimer);
+      navCloseTimer = null;
+    }
+    document.querySelectorAll("#nav-tree .nav-section.open").forEach((sec) => {
+      if (sec !== except) setNavDropdown(sec, false);
+    });
+  }
+
+  // Folded state (side menu) and `aria-expanded` of every section header, for
+  // the layout in use.
+  function syncNavSections() {
+    const classic = isClassicMenu();
+    const collapsed = readCollapsedSections();
+    document.querySelectorAll("#nav-tree .nav-section").forEach((sec) => {
+      const folded = collapsed.has(sec.dataset.section || "");
+      sec.classList.toggle("collapsed", folded);
+      const header = sec.querySelector(".nav-group-btn");
+      if (!header) return;
+      if (classic) {
+        header.setAttribute("aria-haspopup", "true");
+        header.setAttribute("aria-expanded", sec.classList.contains("open") ? "true" : "false");
+      } else {
+        header.removeAttribute("aria-haspopup");
+        header.setAttribute("aria-expanded", folded ? "false" : "true");
+      }
+    });
+  }
+
+  // The menu lists sections and their direct entries, as the stock LuCI menu
+  // does: a rail at the side, or (Themes > Menu > Classic) a bar across the
+  // top with drop-down lists. Deeper levels are tabs of the opened page
+  // (`renderRouteTabs`).
   function renderNavTree() {
     const container = $("nav-tree");
     container.textContent = "";
@@ -311,7 +408,11 @@
       {
         type: "button",
         class: "nav-item nav-item-top" + (state.activeRoute === "overview" ? " active" : ""),
-        onclick: () => openOverview(),
+        onclick: () => {
+          closeNavDropdowns();
+          $("sidebar").classList.remove("open");
+          openOverview();
+        },
       },
       [makeSvgIcon("overview"), el("span", {}, "Dashboard")]
     );
@@ -324,14 +425,42 @@
 
       const list = el("div", { class: "nav-children" });
       const iconKey = String(section.segment || section.title || "").toLowerCase();
+      const wrap = el("div", { class: "nav-section", "data-section": section.route || iconKey });
+      // The pointer that pressed the header last: a mouse opens the list by
+      // moving over it, so its click must not close the list again.
+      let pressedBy = "";
       const header = el(
         "button",
         {
           type: "button",
           class: "nav-group-btn",
+          onpointerdown: (ev) => {
+            pressedBy = ev.pointerType || "";
+          },
           onclick: () => {
-            const hidden = list.classList.toggle("hidden");
-            header.classList.toggle("collapsed", hidden);
+            const by = pressedBy;
+            pressedBy = "";
+            if (isClassicMenu()) {
+              const open = wrap.classList.contains("open");
+              if (open && by === "mouse" && navFollowsMouse()) return;
+              closeNavDropdowns(wrap);
+              setNavDropdown(wrap, !open);
+              return;
+            }
+            const collapsed = readCollapsedSections();
+            const key = wrap.dataset.section;
+            if (collapsed.has(key)) collapsed.delete(key);
+            else collapsed.add(key);
+            writeCollapsedSections(collapsed);
+            syncNavSections();
+          },
+          onkeydown: (ev) => {
+            if (!isClassicMenu() || ev.key !== "ArrowDown") return;
+            ev.preventDefault();
+            closeNavDropdowns(wrap);
+            setNavDropdown(wrap, true);
+            const first = list.querySelector(".nav-item");
+            if (first) first.focus();
           },
         },
         [
@@ -352,6 +481,7 @@
               "data-route": item.route,
               "data-target": item.target,
               onclick: () => {
+                closeNavDropdowns();
                 $("sidebar").classList.remove("open");
                 openRoute(item.target);
               },
@@ -360,9 +490,37 @@
           )
         );
       }
-      container.appendChild(el("div", { class: "nav-section" }, [header, list]));
+      // Classic bar, mouse: the list follows the pointer, as in the stock
+      // themes. Touch and keyboard open it with the header (click above).
+      wrap.addEventListener("pointerenter", (ev) => {
+        if (!isClassicMenu() || ev.pointerType !== "mouse" || !navFollowsMouse()) return;
+        closeNavDropdowns(wrap);
+        setNavDropdown(wrap, true);
+      });
+      wrap.addEventListener("pointerleave", (ev) => {
+        if (!isClassicMenu() || ev.pointerType !== "mouse" || !navFollowsMouse()) return;
+        if (navCloseTimer) clearTimeout(navCloseTimer);
+        navCloseTimer = setTimeout(() => {
+          navCloseTimer = null;
+          setNavDropdown(wrap, false);
+        }, 220);
+      });
+      wrap.appendChild(header);
+      wrap.appendChild(list);
+      container.appendChild(wrap);
     }
+    syncNavSections();
     highlightActiveNav();
+  }
+
+  // Applies the menu layout chosen in Themes to the document.
+  function applyMenuLayout() {
+    const classic = state.theme.menu === "classic";
+    closeNavDropdowns();
+    $("sidebar").classList.remove("open");
+    if (classic) document.documentElement.setAttribute("data-menu", "classic");
+    else document.documentElement.removeAttribute("data-menu");
+    syncNavSections();
   }
 
   function routeWithin(route, base) {
@@ -378,6 +536,11 @@
     if (!hit) hit = items.find((i) => i.dataset.route && routeWithin(active, i.dataset.route));
     if (!hit) hit = items.find((i) => i.dataset.target === active);
     items.forEach((item) => item.classList.toggle("active", item === hit));
+    // The section that holds the open page stays recognisable when its list
+    // is folded (side menu) or closed (classic bar).
+    document.querySelectorAll("#nav-tree .nav-section").forEach((sec) => {
+      sec.classList.toggle("has-active", Boolean(hit && sec.contains(hit)));
+    });
   }
 
   // Tabs for the menu levels below a sidebar entry (admin/<section>/<entry>/...),
@@ -1864,7 +2027,10 @@
             {
               type: "button",
               class: "btn-ghost",
-              onclick: () => $("theme-popover").classList.remove("hidden"),
+              onclick: () => {
+                $("theme-popover").classList.remove("hidden");
+                placeThemePopover();
+              },
             },
             "Appearance & Color Accent…"
           ),
@@ -2236,6 +2402,7 @@
       surface: partial.surface ?? state.theme.surface,
       accent: partial.accent ?? state.theme.accent,
       ha_role_accent: partial.haRoleAccent ?? state.theme.haRoleAccent,
+      menu: partial.menu ?? state.theme.menu ?? "sidebar",
     };
     const { ok, json } = await apiFetch("/api/theme", {
       method: "POST",
@@ -2249,15 +2416,34 @@
       state.theme.effectiveAccent = json.result.effective_accent || state.theme.accent;
       state.theme.palette = json.result.palette || null;
       state.theme.haRoleAccent = next.ha_role_accent;
+      state.theme.menu = (json.result.config && json.result.config.menu) || next.menu;
       applyThemeToDoc(document.documentElement, state.theme);
+      applyMenuLayout();
       syncThemeToSandbox();
       renderThemeControls();
+      placeThemePopover();
     }
+  }
+
+  // The theme panel hangs below its button, wherever the layout puts that.
+  function placeThemePopover() {
+    const pop = $("theme-popover");
+    if (pop.classList.contains("hidden")) return;
+    const rect = $("theme-btn").getBoundingClientRect();
+    const top = Math.round(rect.bottom + 8);
+    pop.style.top = top + "px";
+    // On a small screen the panel scrolls inside itself.
+    pop.style.maxHeight = Math.max(160, window.innerHeight - top - 8) + "px";
   }
 
   function renderThemeControls() {
     document.querySelectorAll("#mode-group button").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.mode === state.theme.mode);
+    });
+    document.querySelectorAll("#menu-group button").forEach((btn) => {
+      const on = btn.dataset.menu === (state.theme.menu || "sidebar");
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
     });
     $("surface-select").value = state.theme.surface || "neutral";
     $("ha-accent-toggle").checked = Boolean(state.theme.haRoleAccent);
@@ -2823,6 +3009,7 @@
       }
       if (hit.target === "open:theme") {
         $("theme-popover").classList.remove("hidden");
+        placeThemePopover();
         return;
       }
       if (hit.target === "open:pending") {
@@ -3040,6 +3227,7 @@
           palette: data.theme.palette || null,
           haRoleAccent: Boolean(cfg.ha_role_accent),
           haRole: data.theme.ha_role || null,
+          menu: cfg.menu === "classic" ? "classic" : "sidebar",
         };
         applyThemeToDoc(document.documentElement, state.theme);
         if (state.theme.haRole) {
@@ -3051,6 +3239,7 @@
     }
 
     renderNavTree();
+    applyMenuLayout();
     renderThemeControls();
     showShell();
     refreshPending();
@@ -3107,6 +3296,33 @@
 
   $("theme-btn").addEventListener("click", () => {
     $("theme-popover").classList.toggle("hidden");
+    placeThemePopover();
+  });
+  document.querySelectorAll("#menu-group button").forEach((b) => {
+    b.addEventListener("click", () => persistTheme({ menu: b.dataset.menu }));
+  });
+  $("nav-search-btn").addEventListener("click", () => {
+    closeNavDropdowns();
+    openCmdk();
+  });
+  window.addEventListener("resize", () => {
+    closeNavDropdowns();
+    placeThemePopover();
+  });
+  // A click or tap inside the page frame never reaches this document; the
+  // window losing focus to the frame is the sign of it.
+  window.addEventListener("blur", () => {
+    closeNavDropdowns();
+    $("sidebar").classList.remove("open");
+  });
+  $("nav-catcher").addEventListener("click", () => {
+    closeNavDropdowns();
+    $("sidebar").classList.remove("open");
+  });
+  new MutationObserver(syncNavCatcher).observe($("sidebar"), {
+    attributes: true,
+    attributeFilter: ["class"],
+    subtree: true,
   });
   $("server-btn").addEventListener("click", () => {
     $("theme-popover").classList.add("hidden");
@@ -3163,6 +3379,13 @@
     if (wrap && !wrap.contains(e.target)) {
       $("sidebar-search-results").classList.add("hidden");
     }
+    if (!(e.target instanceof Element) || !e.target.closest("#nav-tree .nav-section")) {
+      closeNavDropdowns();
+    }
+    // The side menu of a narrow screen closes with a tap next to it.
+    if (!(e.target instanceof Element) || !e.target.closest("#sidebar, #mobile-menu-btn")) {
+      $("sidebar").classList.remove("open");
+    }
   });
   $("mobile-menu-btn").addEventListener("click", () => {
     $("sidebar").classList.toggle("open");
@@ -3173,6 +3396,8 @@
       e.preventDefault();
       if (!$("app-shell").classList.contains("hidden")) openCmdk();
     } else if (e.key === "Escape") {
+      closeNavDropdowns();
+      $("sidebar").classList.remove("open");
       $("cmdk-backdrop").classList.add("hidden");
       $("sidebar-search-results").classList.add("hidden");
       $("theme-popover").classList.add("hidden");
