@@ -581,7 +581,7 @@ pub fn requires_shell_confirm(check: &RpcCheck) -> bool {
         } => CONFIRM_UCI_CONFIGS.contains(&config.as_str()),
         RpcCheck::File {
             path,
-            perm: FilePerm::Write | FilePerm::Remove,
+            perm: perm @ (FilePerm::Write | FilePerm::Remove),
         } => {
             // Unparseable or endlessly aliased paths are treated as sensitive.
             let Some(clean) = canonical_clean_path(path) else {
@@ -591,13 +591,30 @@ pub fn requires_shell_confirm(check: &RpcCheck) -> bool {
                 return true;
             };
             CONFIRM_FILES.contains(&real)
-                || CONFIRM_TREES.iter().any(|tree| {
-                    real.strip_prefix(tree)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                })
+                || CONFIRM_TREES.iter().any(|tree| is_within(real, tree))
+                // rpcd removes a directory with everything in it.
+                || (*perm == FilePerm::Remove && holds_confirmed_files(real))
         }
         _ => false,
     }
+}
+
+/// `true` when `path` is `dir` or lies below it.
+fn is_within(path: &str, dir: &str) -> bool {
+    dir == "/"
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `true` when a file whose removal needs a confirmation lies in `dir`.
+/// `/overlay` holds the writable copy of the whole root file system.
+fn holds_confirmed_files(dir: &str) -> bool {
+    dir == "/overlay"
+        || CONFIRM_FILES
+            .iter()
+            .chain(CONFIRM_TREES)
+            .any(|entry| is_within(entry, dir))
 }
 
 /// UCI packages whose modification changes authentication or the management plane.
@@ -628,6 +645,8 @@ const CONFIRM_FILES: &[&str] = &[
     "/proc/sys/kernel/core_pattern",
     "/proc/sys/kernel/modprobe",
     "/sys/kernel/uevent_helper",
+    // Restarts the system at once.
+    "/proc/sysrq-trigger",
     "/etc/config/rpcd",
     "/etc/config/dropbear",
     "/etc/config/luci-rs",
@@ -663,6 +682,8 @@ const CONFIRM_TREES: &[&str] = &[
     "/bin",
     "/sbin",
     "/lib",
+    // Through a disk or flash device every file above can be changed.
+    "/dev",
 ];
 
 /// Maps other names of the root file system onto the plain path, so that
@@ -1002,6 +1023,9 @@ mod tests {
             "/proc/sys/kernel/core_pattern",
             "/sys/kernel/uevent_helper",
             "/overlay/upper/etc/rc.common",
+            "/dev/sda",
+            "/dev/mtdblock3",
+            "/proc/sysrq-trigger",
         ] {
             assert!(requires_shell_confirm(&write(path)), "{path}");
         }
@@ -1011,6 +1035,7 @@ mod tests {
             "/tmp/x",
             "/etc/rc.commonx",
             "/wwwx/y",
+            "/device/x",
         ] {
             assert!(!requires_shell_confirm(&write(path)), "{path}");
         }
@@ -1589,6 +1614,44 @@ mod tests {
             FilePerm::Write
         )));
         assert!(requires_shell_confirm(&file("relative", FilePerm::Write)));
+    }
+
+    /// rpcd's `file.remove` takes a directory with everything in it, so a
+    /// directory above a protected file is as sensitive as the file.
+    #[test]
+    fn removing_a_directory_of_protected_files_needs_a_confirmation() {
+        for path in [
+            "/",
+            "/etc",
+            "/etc/",
+            "/etc/config",
+            "/etc/apk",
+            "/root",
+            "/proc/1/root/etc",
+            "/overlay",
+            "/overlay/upper",
+            "/overlay/upper/etc",
+        ] {
+            assert!(
+                requires_shell_confirm(&file(path, FilePerm::Remove)),
+                "{path}"
+            );
+        }
+        for path in [
+            "/etc/luci-uploads",
+            "/etc/conf",
+            "/etc/config/network",
+            "/root/notes",
+            "/overlayx",
+            "/tmp/x",
+        ] {
+            assert!(
+                !requires_shell_confirm(&file(path, FilePerm::Remove)),
+                "{path}"
+            );
+        }
+        // Writing to a directory fails; it does not take anything away.
+        assert!(!requires_shell_confirm(&file("/etc", FilePerm::Write)));
     }
 
     #[test]

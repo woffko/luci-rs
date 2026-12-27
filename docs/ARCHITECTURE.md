@@ -129,7 +129,7 @@ $$\text{Allowed}(sid, app, scope, obj, fn) = \text{rpcd.session.access}(sid, sco
 - **Three policy modes (`uci: luci-rs.main.policy_mode`):**
   - `enforcing` (default) — rejects out-of-policy calls and returns structured audit violation details.
   - `learning` — permits within the operator's `rpcd` ACL while logging a ready-to-paste minimal `acl.d` JSON snippet.
-  - `admin-unrestricted` — explicit opt-in for root-equivalent admin tools (`filemanager`, `acl`), while high-risk actions (`system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` write, writing `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/apk/keys/*`) return `HTTP 428 Precondition Required` for out-of-iframe confirmation in Trusted Shell.
+  - `admin-unrestricted` — explicit opt-in for root-equivalent admin tools (`filemanager`, `acl`), while high-risk actions (`system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` write, writing `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/apk/keys/*` or a device below `/dev`, removing a directory that holds such a file) return `HTTP 428 Precondition Required` for out-of-iframe confirmation in Trusted Shell.
 
 ### 3.4. Hardened `cgi-io` & WebSocket Reverse Proxy
 
