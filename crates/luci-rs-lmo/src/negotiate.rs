@@ -1,6 +1,57 @@
 //! RFC 4647 / HTTP `Accept-Language` negotiation that properly honors English
 //! (`en`) quality weights instead of forcing an installed non-English catalog.
 
+/// The only UCI value that may be exposed before login. Preserve LuCI's
+/// spelling for valid codes, including the underscore in e.g. `pt_br`.
+pub fn language_setting(value: &str) -> &str {
+    if value.len() > 16 {
+        return "auto";
+    }
+    let mut parts = value.split(['-', '_']);
+    let language = parts.next().unwrap_or_default();
+    if (2..=3).contains(&language.len())
+        && language.bytes().all(|b| b.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (2..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    {
+        value
+    } else {
+        "auto"
+    }
+}
+
+fn normalized(code: &str) -> impl Iterator<Item = char> + '_ {
+    code.chars().map(|ch| match ch {
+        '_' => '-',
+        _ => ch.to_ascii_lowercase(),
+    })
+}
+
+pub(crate) fn catalog_code(code: &str) -> String {
+    let mut result = String::with_capacity(code.len());
+    result.extend(normalized(code));
+    result
+}
+
+/// An explicit LuCI preference takes precedence over the browser. A missing
+/// explicit pack falls back to native English, even with a matching base tag.
+pub fn choose_language(setting: &str, header: &str, available: &[String]) -> String {
+    let setting = language_setting(setting);
+    if setting == "auto" {
+        return negotiate(header, available).unwrap_or_else(|| "en".into());
+    }
+    let lang = catalog_code(setting);
+    if available
+        .iter()
+        .any(|code| normalized(code).eq(lang.chars()))
+    {
+        lang
+    } else {
+        "en".into()
+    }
+}
+
 /// Picks the best language code for `header` given `available` installed codes
 /// (excluding `"en"` or including `"en"` — `"en"` is always considered natively
 /// supported as the built-in default).
@@ -12,10 +63,7 @@ pub fn negotiate(header: &str, available: &[String]) -> Option<String> {
         return None;
     }
 
-    let mut installed: Vec<String> = available
-        .iter()
-        .map(|s| s.to_ascii_lowercase().replace('_', "-"))
-        .collect();
+    let mut installed: Vec<String> = available.iter().map(|s| catalog_code(s)).collect();
     installed.sort();
     installed.dedup();
 
@@ -76,7 +124,7 @@ fn parse_range(part: &str) -> Option<(String, f64)> {
     if raw_tag.is_empty() {
         return None;
     }
-    let tag = raw_tag.to_ascii_lowercase().replace('_', "-");
+    let tag = catalog_code(raw_tag);
     let mut q = 1.0f64;
     for param in iter {
         let param = param.trim();
@@ -96,6 +144,47 @@ fn parse_range(part: &str) -> Option<(String, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_language_requires_an_exact_installed_catalog() {
+        let installed = vec!["ru".into(), "pt-BR".into(), "zh_cn".into()];
+        for (setting, expected) in [
+            ("ru", "ru"),
+            ("pt_br", "pt-br"),
+            ("ZH_CN", "zh-cn"),
+            ("pt", "en"),
+            ("ru-ru", "en"),
+            ("de", "en"),
+            ("en", "en"),
+        ] {
+            assert_eq!(choose_language(setting, "zh-CN", &installed), expected);
+        }
+        assert_eq!(choose_language("ru", "ru", &[]), "en");
+    }
+
+    #[test]
+    fn invalid_or_automatic_settings_use_the_browser() {
+        let installed = vec!["ru".into(), "pl".into()];
+        for value in [
+            "auto",
+            "AUTO",
+            "",
+            " ru",
+            "ru\n",
+            "../ru",
+            "ru--RU",
+            "ru_",
+            "123",
+            "ru-12345678-abcdef",
+            "<script>",
+        ] {
+            assert_eq!(language_setting(value), "auto", "{value:?}");
+            assert_eq!(choose_language(value, "ru;q=0.1,pl", &installed), "pl");
+            assert_eq!(choose_language(value, "en,ru;q=0.9", &installed), "en");
+        }
+        assert_eq!(language_setting("pt_br"), "pt_br");
+        assert_eq!(language_setting("fil"), "fil");
+    }
 
     #[test]
     fn english_first_beats_lower_ranked_installed_catalog() {

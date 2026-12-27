@@ -256,8 +256,7 @@ impl Catalog {
     pub fn load_dir(dir: &Path, lang: &str) -> Result<Self, LmoError> {
         // Language codes are handled in lower case (see `discover_languages`),
         // file names may use mixed case (`base.zh_Hans.lmo`).
-        let suffix = format!(".{lang}.lmo").to_ascii_lowercase();
-        let mut catalog = Self::new(lang);
+        let mut catalog = Self::new(negotiate::catalog_code(lang));
         let rd = fs::read_dir(dir).map_err(|e| LmoError::Io(e.to_string()))?;
         let mut paths = Vec::new();
         for entry in rd.flatten() {
@@ -265,7 +264,8 @@ impl Catalog {
             if path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with(&suffix))
+                .and_then(catalog_language)
+                .is_some_and(|code| code == catalog.lang)
             {
                 paths.push(path);
             }
@@ -340,6 +340,19 @@ impl Catalog {
     }
 }
 
+fn catalog_language(name: &str) -> Option<String> {
+    let (_, lang) = name.strip_suffix(".lmo")?.rsplit_once('.')?;
+    if lang.is_empty()
+        || lang.len() > 16
+        || !lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(negotiate::catalog_code(lang))
+}
+
 /// Discovers installed language codes from `*.<lang>.lmo` files in `dir`.
 pub fn discover_languages(dir: &Path) -> Vec<String> {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -347,20 +360,8 @@ pub fn discover_languages(dir: &Path) -> Vec<String> {
     };
     let mut langs = std::collections::BTreeSet::new();
     for entry in rd.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if let Some(stem) = name.strip_suffix(".lmo") {
-            if let Some((_, lang)) = stem.rsplit_once('.') {
-                if !lang.is_empty()
-                    && lang.len() <= 16
-                    && lang
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                {
-                    langs.insert(lang.to_ascii_lowercase());
-                }
-            }
+        if let Some(code) = entry.file_name().to_str().and_then(catalog_language) {
+            langs.insert(code);
         }
     }
     langs.into_iter().collect()
@@ -369,6 +370,21 @@ pub fn discover_languages(dir: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_and_loading_use_the_same_code_as_negotiation() {
+        let dir = std::env::temp_dir().join(format!("lmo-lang-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let id = canon_hash("Example", None, None);
+        let bytes = LmoArchive::encode(&BTreeMap::from([(id, "fixture".into())]));
+        fs::write(dir.join("base.pt_BR.lmo"), bytes).unwrap();
+        fs::write(dir.join("other.pt-br.lmo"), []).unwrap();
+        let installed = discover_languages(&dir);
+        let catalog = Catalog::load_dir(&dir, "pt-br").unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(installed, ["pt-br"]);
+        assert_eq!(catalog.translate("Example", None), "fixture");
+    }
 
     #[test]
     fn lmo_round_trip_and_plural_translation() {
