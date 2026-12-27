@@ -2896,3 +2896,28 @@ async fn round3_frame_addresses_without_a_page_get_the_stub() {
     assert!(html.contains("/assets/shell/shell.js?v="));
     assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
 }
+
+/// Round 3 (log-out): "ok" means that the session is closed. When the broker
+/// cannot be asked, the browser keeps its cookie and is told.
+#[tokio::test]
+async fn round3_logout_that_did_not_reach_the_broker_is_no_success() {
+    let env = setup("r3-logout");
+    let away = UnixBrokerClient::new(env.dir.join("away.sock"));
+    let app = build_router(Arc::new(AppState::new(
+        env.state.config.clone(),
+        away,
+        None,
+    )));
+    let resp = app
+        .oneshot(post(
+            "/api/auth/logout",
+            &"a".repeat(64),
+            &"b".repeat(64),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(!resp.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(body_json(resp).await["ok"], json!(false));
+}

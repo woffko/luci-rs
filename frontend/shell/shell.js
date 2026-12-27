@@ -147,14 +147,35 @@
     return node;
   }
 
-  // Whether an answer says that the session of this tab is over. If so, its
-  // page stops and the log-in form is up when this returns. `csrf` is the
-  // token the request belongs to: a late answer to a request of an earlier
-  // session ends nothing.
-  function endsSession(status, csrf) {
-    if (status !== 401) return false;
-    if (csrf && csrf === state.csrf) showLogin("Session expired. Please sign in again.");
+  // Whether an answer says that this tab has no session any more. If so, its
+  // page is stopped when this returns, and the log-in form is up or the shell
+  // loads again. `csrf` is the token the request belongs to: a late answer to
+  // a request of an earlier session ends nothing.
+  function endsSession(status, error, csrf) {
+    const renewed = status === 403 && error === "invalid CSRF token";
+    if (status !== 401 && !renewed) return false;
+    if (csrf && csrf === state.csrf) {
+      if (renewed) loadShellAgain();
+      else showLogin("Session expired. Please sign in again.");
+    }
     return true;
+  }
+
+  // Somebody signed out and in again in another tab of this browser: the
+  // cookie belongs to the new session, the token of this tab does not. A
+  // fresh shell gets the token, the menu and the rights of that session. When
+  // that was tried a moment ago it does not help, and the log-in form is up.
+  const LOADED_AGAIN_KEY = "luci-rs:loaded-again";
+  const LOADED_AGAIN_MS = 60000;
+  function loadShellAgain() {
+    const last = Number(pageStore.get(LOADED_AGAIN_KEY));
+    if (Math.abs(Date.now() - last) > LOADED_AGAIN_MS && pageStore.set(LOADED_AGAIN_KEY, String(Date.now()))) {
+      state.csrf = null;
+      leaveView();
+      window.location.reload();
+    } else {
+      showLogin("The session of this tab was replaced by another one. Please sign in again.");
+    }
   }
 
   const NO_ANSWER = "The device did not answer. Check the connection and try again.";
@@ -180,13 +201,13 @@
     } catch (_) {
       return { status: 0, ok: false, json: { ok: false, error: NO_ANSWER } };
     }
-    endsSession(resp.status, csrf);
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
     } catch (_) {
       json = { ok: false, error: text || resp.statusText };
     }
+    endsSession(resp.status, json && json.error, csrf);
     return { status: resp.status, ok: resp.ok, json };
   }
 
@@ -2750,8 +2771,8 @@
             );
           }
         }
-        // The batch endpoint answers 200 and reports an expired session per call.
-        if (rawResults.some((r) => endsSession(r.status, csrf))) return;
+        // The batch endpoint answers 200 and reports the end of the session per call.
+        if (rawResults.some((r) => endsSession(r.status, r.error, csrf))) return;
 
         const needConfirm = [];
         for (let i = 0; i < rawResults.length; i++) {
@@ -2968,7 +2989,7 @@
           credentials: "same-origin",
           signal,
         });
-        if (endsSession(resp.status, csrf)) return;
+        if (endsSession(resp.status, null, csrf)) return;
         if (!resp.ok) {
           reply({ ok: false, status: resp.status, error: "Read failed" });
           return;
@@ -3447,11 +3468,20 @@
     }
   });
 
+  // The plain log-in form means that the session is closed, so it comes up
+  // only when the device said so. 401: there was none any more.
   $("logout-btn").addEventListener("click", async () => {
-    await apiFetch("/api/auth/logout", { method: "POST" });
-    state.csrf = null;
-    unmountSandbox();
-    showLogin(null);
+    const btn = $("logout-btn");
+    btn.disabled = true;
+    const res = await apiFetch("/api/auth/logout", { method: "POST" });
+    btn.disabled = false;
+    if (res.ok || res.status === 401) {
+      showLogin(null);
+    } else if (state.csrf) {
+      const why = res.status ? (res.json && res.json.error) || `HTTP ${res.status}` : "the device did not answer";
+      $("sidebar").classList.remove("open");
+      showPolicyBanner(`The log-out was not confirmed (${why}). The session may still be open: log out again.`);
+    }
   });
 
   $("theme-btn").addEventListener("click", () => {

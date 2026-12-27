@@ -666,11 +666,12 @@ const ROUTES = Object.entries({
   async "POST /api/app/:app/rpc"(r) {
     return this.guard(r) || this.ubus(r.rpc[0]);
   },
-  // An expired session is reported per call: the batch itself answers 200.
+  // The end of the session is reported per call: the batch itself answers 200.
   async "POST /api/app/:app/rpc-batch"(r) {
     if (!r.rpc || !r.rpc.length || r.rpc.length > 64) return reply.fail(400, "RPC batch must contain between 1 and 64 calls");
     const bad = this.guard(r);
-    if (bad && !(bad.status === 401 && r.headers["x-csrf-token"])) return bad;
+    const ofSession = bad && r.headers["x-csrf-token"] && (bad.status === 401 || bad.body.error === "invalid CSRF token");
+    if (bad && !ofSession) return bad;
     const results = [];
     for (let i = 0; i < r.rpc.length; i++) {
       const out = bad || (await this.ubus(r.rpc[i]));

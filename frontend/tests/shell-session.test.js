@@ -249,3 +249,73 @@ test("R3-S6 a file read ends with its page, also while the file stalls", async (
   await sh.go("admin/services/other");
   assert.equal(ended.length, 1);
 });
+
+// ---- another session in this browser ----------------------------------------
+
+const REFUSED = "invalid CSRF token";
+const refused = { status: 403, json: { ok: false, status: 403, error: REFUSED } };
+const reloads = (sh) => sh.opened.filter((o) => o[0] === "reload").length;
+
+test("a session renewed in another tab loads the shell again, once", async () => {
+  const cases = [
+    [{ type: "rpc.call", object: "a", method: "b", params: {} }, (p) => (p.endsWith("/rpc") ? refused : undefined)],
+    [
+      { type: "rpc.batch", calls: [{ id: 1, object: "a", method: "b" }] },
+      (p) => (p.endsWith("/rpc-batch") ? { status: 200, json: { ok: true, results: [{ id: 1, ok: false, status: 403, error: REFUSED }] } } : undefined),
+    ],
+  ];
+  for (const [msg, api] of cases) {
+    const sh = await start({ api });
+    const first = sh.send(msg);
+    sh.send(msg);
+    await flush();
+    assert.equal(reloads(sh), 1, msg.type);
+    assert.equal(first.reply(), undefined);
+
+    // The same tab after the reload, and the token is refused again.
+    const next = await start({ api, sessionStorage: sh.session });
+    next.send(msg);
+    await flush();
+    assert.equal(reloads(next), 0);
+    assert.equal(next.hidden("login-view"), false);
+    assert.match(next.$("login-error").textContent, /replaced by another one/);
+  }
+});
+
+test("any other refusal reaches the page", async () => {
+  const sh = await start({ api: (p) => (p.endsWith("/rpc") ? { status: 403, json: { ok: false, status: 403, error: "rpcd denied a.b" } } : undefined) });
+  const sent = sh.send({ type: "rpc.call", object: "a", method: "b", params: {} });
+  await flush();
+  assert.equal(sent.reply().error, "rpcd denied a.b");
+  assert.equal(reloads(sh), 0);
+});
+
+// ---- log-out ----------------------------------------------------------------
+
+async function logOut(answer) {
+  const sh = await start({ api: (p) => (p === "/api/auth/logout" ? answer() : undefined) });
+  await sh.$("logout-btn").click();
+  assert.equal(sh.$("logout-btn").disabled, false);
+  return sh;
+}
+
+test("a log-out that the device confirmed shows the plain log-in form", async () => {
+  for (const answer of [() => ({ status: 200, json: { ok: true } }), () => unauth]) {
+    const sh = await logOut(answer);
+    assert.equal(sh.hidden("login-view"), false);
+    assert.equal(sh.hidden("login-error"), true);
+    assert.equal(sh.frameApp(), null);
+  }
+});
+
+test("a log-out that was not confirmed says that the session may still be open", async () => {
+  for (const [answer, why] of [
+    [lost, "the device did not answer"],
+    [() => ({ status: 502, json: { ok: false, error: "broker away" } }), "broker away"],
+  ]) {
+    const sh = await logOut(answer);
+    assert.equal(sh.hidden("login-view"), true);
+    assert.equal(sh.hidden("app-shell"), false);
+    assert.equal(sh.$("policy-banner").textContent, `The log-out was not confirmed (${why}). The session may still be open: log out again.`);
+  }
+});

@@ -57,3 +57,35 @@ browserTest("R3-S6 a session that ends elsewhere brings up the log-in form, and 
   await h.login();
   assert.match((await h.current()).url(), /luci-mod-network-dhcp/);
 });
+
+browserTest("a tab whose session was renewed in another tab goes on with the new one", async (h) => {
+  const frame = await h.start("admin/system/flash");
+  h.gw.rpc("a", "b", { fine: 1 });
+  h.gw.expireSessions();
+  const s = h.gw.openSession();
+  await h.context.addCookies([{ name: "luci_rs_sid", value: s.cookie, url: h.gw.url }]);
+  const loads = h.gw.calls("GET /").length;
+  // As stock LuCI calls: several in one request.
+  h.bridge(frame, { type: "rpc.batch", calls: [{ id: 1, object: "a", method: "b", params: {} }] }, { reply: false });
+  await h.gw.waitForCalls("GET /", loads + 1);
+  await h.until(() => h.visible("#app-shell"), "the shell is back");
+  const again = await h.until(() => h.current(), "the page is back");
+  assert.match(again.url(), /luci-mod-system-flash/);
+  const answer = await h.bridge(again, { type: "rpc.call", object: "a", method: "b", params: {} });
+  assert.deepEqual(answer.result, { fine: 1 });
+  assert.equal(h.gw.calls("GET /").length, loads + 1);
+});
+
+browserTest("a failed log-out is not shown as done", async (h) => {
+  await h.start("admin/network/network");
+  const heal = h.gw.on("POST /api/auth/logout", () => reply.fail(503, "server busy"));
+  await h.page.click("#logout-btn");
+  await h.until(async () => /may still be open/.test((await h.banner()) || ""), "the operator is told");
+  assert.equal(await h.visible("#login-view"), false);
+  heal();
+  await h.page.click("#logout-btn");
+  await h.until(() => h.visible("#login-view"), "the log-in form");
+  assert.equal(await h.visible("#login-error"), false);
+  await h.page.reload();
+  await h.until(() => h.visible("#login-view"), "the session is closed");
+});

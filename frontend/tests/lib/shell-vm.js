@@ -260,6 +260,7 @@ function startShell(options = {}) {
       setImmediate(() => dispatch("hashchange", {}));
     },
     replace: (to) => opened.push(["replace", to]),
+    reload: () => opened.push(["reload"]),
   };
 
   async function fetchStub(target, init = {}) {

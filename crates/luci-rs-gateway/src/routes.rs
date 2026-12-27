@@ -812,13 +812,21 @@ async fn api_logout<B: BrokerClient>(
                 }
             }
         }
-        let _ = state
+        let answer = state
             .broker
             .send(BrokerRequest::Logout {
                 cookie: cookie.clone(),
             })
             .await;
+        // Whatever the answer is, the next request asks the broker again.
         state.proofs.forget(&cookie);
+        // Without the broker's word the session may live on. The cookie stays
+        // then, so that the browser can ask again.
+        match answer {
+            Ok(r) if r.ok => {}
+            Ok(r) => return broker_json_response(r),
+            Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+        }
     }
     let mut http_resp = (StatusCode::OK, Json(json!({"ok": true}))).into_response();
     http_resp
