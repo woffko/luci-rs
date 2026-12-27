@@ -2245,11 +2245,83 @@ async fn round2_navigation_stub_and_static_documents() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        assert!(csp.starts_with("sandbox "), "{uri}: {csp}");
+        // An SVG file gets no flag at all.
+        assert!(csp.starts_with("sandbox"), "{uri}: {csp}");
         assert!(!csp.contains("allow-same-origin"), "{uri}: {csp}");
+        assert!(csp.contains("default-src 'none'"), "{uri}: {csp}");
     }
     let css = get("/luci-static/resources/view/demo/plain.css").await;
     assert!(css.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+}
+
+/// Round 3 (G7): an app page can send its frame to a document that a package
+/// ships, with data in the address. Such a document must not have more ways
+/// to other hosts than the app page.
+#[tokio::test]
+async fn round3_static_documents_cannot_send_data_out() {
+    let env = setup("r3-csp");
+    let res = env.dir.join("www/luci-static/resources");
+    for app in ["adblock", "banip", "other"] {
+        fs::create_dir_all(res.join("view").join(app)).unwrap();
+        fs::write(res.join("view").join(app).join("map.html"), "<p>").unwrap();
+    }
+    fs::write(res.join("icon.svg"), "<svg/>").unwrap();
+    // Large files take another way through the handler.
+    fs::write(res.join("large.htm"), vec![b' '; 1024 * 1024 + 1]).unwrap();
+    let app = build_router(Arc::clone(&env.state));
+    let policy = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = send_as(&app, "192.0.2.1", "GET", uri).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let csp = resp.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            csp.split(';')
+                .map(|d| {
+                    let (name, value) = d.trim().split_once(' ').unwrap_or((d.trim(), ""));
+                    (name.to_owned(), value.to_owned())
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        }
+    };
+
+    let svg = policy("/luci-static/resources/icon.svg").await;
+    let html = policy("/luci-static/resources/view/other/map.html").await;
+    let large = policy("/luci-static/resources/large.htm").await;
+    let adblock = policy("/luci-static/resources/view/adblock/map.html").await;
+    let banip = policy("/luci-static/resources/view/banip/map.html").await;
+    assert_eq!(html, large);
+    assert_eq!(adblock, banip);
+
+    let map_hosts = ["https://unpkg.com", "https://*.basemaps.cartocdn.com"];
+    for (csp, sandbox, outside) in [
+        (&svg, "", &[][..]),
+        (&html, "allow-scripts", &[]),
+        (&adblock, "allow-scripts", &map_hosts),
+    ] {
+        // Neither the interface's origin, nor pop-ups, nor forms.
+        assert_eq!(csp["sandbox"], sandbox, "{csp:?}");
+        for name in ["default-src", "base-uri", "form-action"] {
+            assert_eq!(csp[name], "'none'", "{name}: {csp:?}");
+        }
+        for (name, value) in csp.iter().filter(|(name, _)| name.ends_with("-src")) {
+            for source in value.split(' ').filter(|s| !outside.contains(s)) {
+                assert!(
+                    ["'none'", "'self'", "'unsafe-inline'", "data:", "blob:"].contains(&source),
+                    "{name} {source}"
+                );
+            }
+        }
+    }
+    assert!(!svg.contains_key("script-src"));
+    assert_eq!(html["connect-src"], "'none'");
+    assert_eq!(html["frame-ancestors"], "'self'");
+    // The app page that frames a map has an opaque origin: with any value of
+    // `frame-ancestors` the browser shows an error page instead of the map.
+    assert!(!adblock.contains_key("frame-ancestors"));
+    assert_eq!(adblock["script-src"], "'unsafe-inline' https://unpkg.com");
 }
 
 /// Round 2 (gateway F6): a new `allowed_hosts` list must still contain the

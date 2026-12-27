@@ -205,15 +205,11 @@ pub fn serve_luci_static(
         (header::CACHE_CONTROL, "public, max-age=300"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
-    // A document a package ships (HTML, SVG) may run script. Opened by its
-    // address it would run in the origin of the interface, with the
-    // operator's session. It gets an origin of its own instead. As an image,
-    // or inside a page frame, nothing changes for it.
     let finish = |mut resp: Response| {
-        if is_active_document(mime) {
+        if let Some(csp) = static_document_csp(mime, trimmed) {
             resp.headers_mut().insert(
                 header::CONTENT_SECURITY_POLICY,
-                header::HeaderValue::from_static(ACTIVE_DOCUMENT_CSP),
+                header::HeaderValue::from_static(csp),
             );
         }
         resp
@@ -302,11 +298,50 @@ pub fn discover_status_cards(www_root: &Path) -> Vec<String> {
     cards
 }
 
-/// The policy for a static file that a browser renders as a document.
-const ACTIVE_DOCUMENT_CSP: &str = "sandbox allow-scripts allow-popups; frame-ancestors 'self'";
+/// An SVG file is a picture. Opened by its address it gets its own styles and
+/// nothing else. Used as an image it is not affected.
+const SVG_DOCUMENT_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'; \
+     img-src data:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
-fn is_active_document(mime: &str) -> bool {
-    mime.starts_with("text/html") || mime.starts_with("image/svg+xml")
+/// An HTML file of a package. Inline script stays allowed: such files are
+/// written with it, and in an opaque origin it can do no more than script
+/// from a file.
+const HTML_DOCUMENT_CSP: &str = "sandbox allow-scripts; default-src 'none'; \
+     script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; \
+     base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'self'";
+
+/// The map documents of adblock and banIP. They load Leaflet from unpkg.com,
+/// pinned by a hash in the file. Newer ones take the picture of the map from
+/// CARTO, older ones draw it from a file of the package. There is no
+/// `frame-ancestors`: the app page that frames them has an opaque origin,
+/// which no value of it admits.
+const MAP_DOCUMENT_CSP: &str = "sandbox allow-scripts; default-src 'none'; \
+     script-src 'unsafe-inline' https://unpkg.com; \
+     style-src 'unsafe-inline' https://unpkg.com; \
+     img-src data: https://unpkg.com https://*.basemaps.cartocdn.com; \
+     connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'";
+
+/// The policy for a static file that a browser renders as a document.
+///
+/// Such a document may run script. Opened by its address it would run in the
+/// origin of the interface, with the operator's session, so it gets an opaque
+/// origin instead. An app page can also send its own frame there, with data in
+/// the address. So the document has no more ways to other hosts than the app
+/// page itself: no fetch, no form, no pop-up. Leaving for another address is
+/// not something a policy can forbid; in a frame of the interface the
+/// `frame-src` of the page around it does.
+fn static_document_csp(mime: &str, rel_path: &str) -> Option<&'static str> {
+    if mime.starts_with("image/svg+xml") {
+        return Some(SVG_DOCUMENT_CSP);
+    }
+    if !mime.starts_with("text/html") {
+        return None;
+    }
+    Some(match rel_path {
+        "resources/view/adblock/map.html" | "resources/view/banip/map.html" => MAP_DOCUMENT_CSP,
+        _ => HTML_DOCUMENT_CSP,
+    })
 }
 
 /// The stub behind an address of stock LuCI (`/cgi-bin/luci/...`) and behind
