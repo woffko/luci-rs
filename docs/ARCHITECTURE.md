@@ -169,6 +169,13 @@ Each listener (`serve.rs`) has 128 places, at most 32 for one address:
 - Of a connection with requests in flight, something has to move within 150 s. Each HTTP/2 stream has its own limit of 160 s, which runs only while the peer has to act: a stream whose peer sends no more, or takes no more of its answer, is reset, and the others go on. A handler that works is not cut.
 - Not covered: a flood of connections from ever new addresses.
 
+### 3.7. Responses in Flight
+
+Static files, wrapped modules and catalogs need no session, and a peer may ask for them many times without reading an answer. What that can cost is bounded by what is installed, not by the number of requests:
+
+- **One buffer for one content** (`shared_buf.rs`). All responses for a file refer to the same buffer, also when the cache has given the file up in the meantime: it remembers every buffer that a response still holds and hands that one out again. The caches keep at most 4 MiB of static files, 4 MiB of modules and 8 MiB of catalogs by themselves.
+- **Files above 1 MiB** are read from disk in pieces of 64 KiB. Each such response holds an open file, so there are 32 places (`slots.rs`), 8 for one address and 16 for one IPv6 /64. Without a place the answer is 503 with `Retry-After`. The place belongs to the response body and comes back when the body ends or the stream is cut.
+
 ---
 
 ## 4. On-the-Fly Compatibility, `.lmo` i18n, and Built-in Native Modules

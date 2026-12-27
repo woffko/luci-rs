@@ -5,16 +5,18 @@
 //! `__luci_rs_define(moduleId, deps, function(bar, ...) { ... });` script while
 //! preserving original line numbers for accurate stack traces.
 
+use crate::shared_buf::{read_bounded, FileStamp, SharedBuffers};
 use bytes::Bytes;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 use thiserror::Error;
 
 const MAX_JS_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
-const MAX_CACHED_MODULES: usize = 256;
+/// Upper bounds for the scripts the cache keeps by itself. A device with many
+/// LuCI packages has some 300 scripts with 2.8 MB.
+const MAX_CACHED_MODULES: usize = 4096;
+const MAX_CACHED_MODULE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum WrapError {
@@ -28,34 +30,19 @@ pub enum WrapError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    size: u64,
-    ino: u64,
-}
-
-/// One cached script. Every response for it refers to the same buffer, so
-/// requests in flight do not multiply the memory it takes.
-#[derive(Debug, Clone)]
-struct CachedModule {
-    stamp: FileStamp,
-    wrapped_js: Bytes,
-}
-
 /// Thread-safe cache of server-wrapped LuCI JS modules rooted at `<www_root>/luci-static/resources`.
+/// All responses for one script refer to the same buffer.
 #[derive(Debug)]
 pub struct ModuleWrapper {
     resources_root: PathBuf,
-    cache: RwLock<HashMap<PathBuf, CachedModule>>,
+    cache: SharedBuffers<PathBuf>,
 }
 
 impl ModuleWrapper {
     pub fn new(www_root: &Path) -> Self {
         Self {
             resources_root: www_root.join("luci-static").join("resources"),
-            cache: RwLock::new(HashMap::new()),
+            cache: SharedBuffers::new(MAX_CACHED_MODULES, MAX_CACHED_MODULE_BYTES),
         }
     }
 
@@ -83,38 +70,14 @@ impl ModuleWrapper {
         if meta.len() > MAX_JS_FILE_BYTES {
             return Err(WrapError::TooLarge);
         }
-        let stamp = FileStamp {
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            size: meta.len(),
-            ino: meta.ino(),
-        };
-
-        if let Ok(guard) = self.cache.read() {
-            if let Some(hit) = guard.get(&file_canon) {
-                if hit.stamp == stamp {
-                    return Ok(hit.wrapped_js.clone());
-                }
-            }
+        if let Some(hit) = self.cache.get(&file_canon, FileStamp::of(&meta)) {
+            return Ok(hit);
         }
 
-        let source = fs::read_to_string(&file_canon)?;
+        let (stamp, source) = read_source(&file_canon)?;
         let module_id = clean_rel.strip_suffix(".js").unwrap_or(&clean_rel);
-        let wrapped = Bytes::from(wrap_luci_module(module_id, &source));
-
-        if let Ok(mut guard) = self.cache.write() {
-            if guard.len() >= MAX_CACHED_MODULES {
-                guard.clear();
-            }
-            guard.insert(
-                file_canon,
-                CachedModule {
-                    stamp,
-                    wrapped_js: wrapped.clone(),
-                },
-            );
-        }
-        Ok(wrapped)
+        let wrapped = wrap_luci_module(module_id, &source);
+        Ok(self.cache.insert(file_canon, stamp, wrapped.into_bytes()))
     }
 
     /// Loads OpenWrt's `/www/luci-static/resources/luci.js` and exposes its closure
@@ -142,37 +105,22 @@ impl ModuleWrapper {
         if meta.len() > MAX_JS_FILE_BYTES {
             return Err(WrapError::TooLarge);
         }
-        let stamp = FileStamp {
-            mtime_sec: meta.mtime(),
-            mtime_nsec: meta.mtime_nsec(),
-            size: meta.len(),
-            ino: meta.ino(),
-        };
         let cache_key = root_canon.join("__luci_rs_runtime_luci.js");
-        if let Ok(guard) = self.cache.read() {
-            if let Some(hit) = guard.get(&cache_key) {
-                if hit.stamp == stamp {
-                    return Ok(hit.wrapped_js.clone());
-                }
-            }
+        if let Some(hit) = self.cache.get(&cache_key, FileStamp::of(&meta)) {
+            return Ok(hit);
         }
 
-        let source = fs::read_to_string(&file_canon)?;
-        let patched = Bytes::from(hook_luci_runtime_classes(&source));
-        if let Ok(mut guard) = self.cache.write() {
-            if guard.len() >= MAX_CACHED_MODULES {
-                guard.clear();
-            }
-            guard.insert(
-                cache_key,
-                CachedModule {
-                    stamp,
-                    wrapped_js: patched.clone(),
-                },
-            );
-        }
-        Ok(patched)
+        let (stamp, source) = read_source(&file_canon)?;
+        let patched = hook_luci_runtime_classes(&source);
+        Ok(self.cache.insert(cache_key, stamp, patched.into_bytes()))
     }
+}
+
+fn read_source(path: &Path) -> Result<(FileStamp, String), WrapError> {
+    let (stamp, data) = read_bounded(path, MAX_JS_FILE_BYTES)?.ok_or(WrapError::TooLarge)?;
+    let source = String::from_utf8(data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok((stamp, source))
 }
 
 /// Injects `LuCI.__luci_rs_classes = classes;` immediately before `window.LuCI = LuCI;`

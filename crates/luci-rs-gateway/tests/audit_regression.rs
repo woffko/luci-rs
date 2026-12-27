@@ -1947,9 +1947,153 @@ async fn round2_static_module_and_i18n_responses_share_one_buffer() {
     assert_eq!(env.state.static_cache.bytes(), changed[0].len());
 
     // A reload drops the serialised catalogs with the catalogs.
-    assert_eq!(env.state.i18n_json.read().unwrap().len(), 1);
+    assert_eq!(env.state.i18n_json.len(), 1);
     env.state.reload_metadata(None);
-    assert_eq!(env.state.i18n_json.read().unwrap().len(), 0);
+    assert_eq!(env.state.i18n_json.len(), 0);
+}
+
+/// A request without a body from the given address.
+async fn send_as(
+    app: &axum::Router,
+    client: &str,
+    method: &str,
+    uri: &str,
+) -> axum::response::Response {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "router.lan")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(client.parse().unwrap(), 40000)));
+    app.clone().oneshot(req).await.unwrap()
+}
+
+/// The first data frame of a response, which keeps its buffer in memory.
+async fn first_frame(app: &axum::Router, uri: &str) -> Bytes {
+    let resp = send_as(app, "192.0.2.1", "GET", uri).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+    let frame = resp.into_body().frame().await.unwrap().unwrap();
+    frame.into_data().unwrap()
+}
+
+/// Round 3 (G2): a response in flight and a later response for the same
+/// content share one buffer although the cache gave the content up meanwhile.
+#[tokio::test]
+async fn round3_evicted_content_is_shared_with_responses_in_flight() {
+    let env = setup("r3-evict");
+    let res = env.dir.join("www/luci-static/resources");
+    fs::create_dir_all(res.join("m")).unwrap();
+    let mut held_uris = vec!["/sandbox/mod/m/0.js".to_owned()];
+    for i in 0..8 {
+        fs::write(res.join(format!("a{i}.css")), vec![b'a'; 400 * 1024]).unwrap();
+        held_uris.push(format!("/luci-static/resources/a{i}.css"));
+    }
+    for i in 0..4 {
+        fs::write(res.join(format!("b{i}.css")), vec![b'b'; 1024 * 1024]).unwrap();
+    }
+    for i in 0..300 {
+        fs::write(res.join(format!("m/{i}.js")), format!("return {i};")).unwrap();
+    }
+    for i in 0..5 {
+        fs::write(
+            res.join(format!("m/large{i}.js")),
+            vec![b' '; 1024 * 1024 - 1024],
+        )
+        .unwrap();
+    }
+    for i in 0..10 {
+        fs::write(env.dir.join(format!("i18n/base.l{i}.lmo")), b"").unwrap();
+        held_uris.push(format!("/api/i18n/l{i}"));
+    }
+    env.state.reload_metadata(None);
+    let app = build_router(Arc::clone(&env.state));
+
+    let mut held = Vec::new();
+    for uri in &held_uris {
+        held.push(first_frame(&app, uri).await);
+    }
+    // More than any of the caches keeps, in number and in bytes.
+    for i in 0..4 {
+        first_frame(&app, &format!("/luci-static/resources/b{i}.css")).await;
+    }
+    for i in 1..300 {
+        first_frame(&app, &format!("/sandbox/mod/m/{i}.js")).await;
+    }
+    for i in 0..5 {
+        first_frame(&app, &format!("/sandbox/mod/m/large{i}.js")).await;
+    }
+    assert!(env.state.static_cache.bytes() <= 4 * 1024 * 1024);
+    for (uri, first) in held_uris.iter().zip(&held) {
+        let second = first_frame(&app, uri).await;
+        assert_eq!(first.as_ptr(), second.as_ptr(), "{uri}: a second copy");
+    }
+}
+
+/// Round 3 (G2): the response for a large static file holds an open file for
+/// as long as it lasts, so only a few are sent at the same time. The place
+/// comes back when the body ends or is dropped; HEAD takes none.
+#[tokio::test]
+async fn round3_large_static_files_are_limited_and_give_their_place_back() {
+    let env = setup("r3-streams");
+    let res = env.dir.join("www/luci-static/resources");
+    fs::write(res.join("big.bin"), vec![7u8; 1024 * 1024 + 1]).unwrap();
+    fs::write(res.join("small.css"), "a{}").unwrap();
+    let app = build_router(Arc::clone(&env.state));
+    let big = "/luci-static/resources/big.bin";
+
+    for _ in 0..40 {
+        let head = send_as(&app, "192.0.2.1", "HEAD", big).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], "1048577");
+    }
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let resp = send_as(&app, "192.0.2.1", "GET", big).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        held.push(resp);
+    }
+    let refused = send_as(&app, "192.0.2.1", "GET", big).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
+    // Small files are not affected.
+    let small = send_as(&app, "192.0.2.1", "GET", "/luci-static/resources/small.css").await;
+    assert_eq!(small.status(), StatusCode::OK);
+    // Nor is a neighbour in the same IPv6 /64, but the whole prefix gets no
+    // more than half of the places.
+    for (client, want) in [
+        ("2001:db8::1", 8),
+        ("2001:db8::2", 8),
+        ("2001:db8::3", 0),
+        ("192.0.2.2", 8),
+        ("192.0.2.3", 0),
+    ] {
+        let mut got = 0;
+        for _ in 0..9 {
+            let resp = send_as(&app, client, "GET", big).await;
+            if resp.status() == StatusCode::OK {
+                got += 1;
+                held.push(resp);
+            }
+        }
+        assert_eq!(got, want, "{client}");
+    }
+
+    // One response is read to its end and one is dropped: two places.
+    let whole = held.remove(0).into_body().collect().await.unwrap();
+    assert_eq!(whole.to_bytes().len(), 1024 * 1024 + 1);
+    drop(held.remove(0));
+    for want in [
+        StatusCode::OK,
+        StatusCode::OK,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let resp = send_as(&app, "192.0.2.1", "GET", big).await;
+        assert_eq!(resp.status(), want);
+        held.push(resp);
+    }
 }
 
 /// Round 2: the shell may ask `/api/health` on the other of the two ports of

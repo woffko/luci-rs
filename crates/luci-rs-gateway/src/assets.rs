@@ -1,16 +1,17 @@
 //! Embedded frontend assets (Shell, Sandbox Shim, Themes) and safe static file
 //! serving for `/luci-static/*` and `/sandbox/app/{app_id}`.
 
+use crate::shared_buf::{read_bounded, FileStamp, SharedBuffers};
+use crate::slots::{ClientSlot, ClientSlots, SlotLimits};
 use axum::body::Body;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::Arc;
 
 pub const SHELL_HTML: &str = include_str!("../../../frontend/shell/index.html");
 pub const SHELL_CSS: &str = include_str!("../../../frontend/shell/shell.css");
@@ -24,74 +25,47 @@ const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 /// Static files up to this size are kept in memory and shared by all
 /// requests; larger ones are read from disk piece by piece.
 const MAX_CACHED_STATIC_FILE_BYTES: u64 = 1024 * 1024;
-/// Upper bound for all files kept by one [`StaticCache`].
+/// Upper bound for all files a [`StaticCache`] keeps by itself, in bytes and
+/// in number. A device with many LuCI packages has some 340 files with 3.3 MB.
 const MAX_STATIC_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STATIC_CACHE_FILES: usize = 4096;
+/// Large files on their way to clients at the same time. Each one holds an
+/// open file and a piece of it in memory for as long as the peer takes. No
+/// page of the LuCI feed has a file that large.
+const FILE_STREAMS: SlotLimits = SlotLimits {
+    total: 32,
+    per_net: 16,
+    per_addr: 8,
+};
 /// Piece size for files that are streamed from disk.
 const STATIC_STREAM_PIECE_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StaticStamp {
-    mtime_sec: i64,
-    mtime_nsec: i64,
-    size: u64,
-    ino: u64,
-}
-
-#[derive(Debug)]
-struct CachedStatic {
-    stamp: StaticStamp,
-    body: Bytes,
-}
-
-#[derive(Debug, Default)]
-struct StaticCacheInner {
-    files: HashMap<PathBuf, CachedStatic>,
-    bytes: usize,
-}
-
-/// In-memory copies of small static files.
+/// Small static files in memory, and places for large ones on their way out.
 ///
-/// Every response for a cached file refers to the same buffer, so the number
-/// of requests in flight (many HTTP/2 streams that the peer does not read)
-/// does not multiply the memory a file takes. A file is read again when its
+/// Every response for a small file refers to the same buffer, also when the
+/// cache itself has given the file up in the meantime, so the number of
+/// requests in flight (many HTTP/2 streams that the peer does not read) does
+/// not multiply the memory a file takes. A file is read again when its
 /// modification time, size or inode changed.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StaticCache {
-    inner: Mutex<StaticCacheInner>,
+    files: SharedBuffers<PathBuf>,
+    streams: Arc<ClientSlots>,
+}
+
+impl Default for StaticCache {
+    fn default() -> Self {
+        Self {
+            files: SharedBuffers::new(MAX_STATIC_CACHE_FILES, MAX_STATIC_CACHE_BYTES),
+            streams: ClientSlots::new(FILE_STREAMS),
+        }
+    }
 }
 
 impl StaticCache {
-    /// Bytes currently held.
+    /// Bytes the cache keeps by itself.
     pub fn bytes(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).bytes
-    }
-
-    fn get(&self, path: &Path, stamp: StaticStamp) -> Option<Bytes> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .files
-            .get(path)
-            .filter(|hit| hit.stamp == stamp)
-            .map(|hit| hit.body.clone())
-    }
-
-    fn insert(&self, path: PathBuf, stamp: StaticStamp, body: Bytes) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = inner.files.remove(&path) {
-            inner.bytes = inner.bytes.saturating_sub(old.body.len());
-        }
-        // Make room; which files go does not matter, they are read again on
-        // their next request.
-        while inner.bytes + body.len() > MAX_STATIC_CACHE_BYTES {
-            let Some(victim) = inner.files.keys().next().cloned() else {
-                break;
-            };
-            if let Some(old) = inner.files.remove(&victim) {
-                inner.bytes = inner.bytes.saturating_sub(old.body.len());
-            }
-        }
-        inner.bytes += body.len();
-        inner.files.insert(path, CachedStatic { stamp, body });
+        self.files.bytes()
     }
 }
 
@@ -177,8 +151,14 @@ fn html_escape_attr(s: &str) -> String {
 
 /// Safely serves a static file under `<www_root>/luci-static/<rel_path>` with
 /// canonicalized path containment and strict MIME typing. Small files come
-/// from `cache`; large ones are streamed from disk.
-pub fn serve_luci_static(cache: &StaticCache, www_root: &Path, rel_path: &str) -> Response {
+/// from `cache`; large ones are streamed from disk, a few at a time for each
+/// `client`.
+pub fn serve_luci_static(
+    cache: &StaticCache,
+    client: IpAddr,
+    www_root: &Path,
+    rel_path: &str,
+) -> Response {
     let trimmed = rel_path.trim_start_matches('/');
     if trimmed.is_empty()
         || trimmed.len() > 512
@@ -240,39 +220,45 @@ pub fn serve_luci_static(cache: &StaticCache, www_root: &Path, rel_path: &str) -
     };
 
     if meta.len() > MAX_CACHED_STATIC_FILE_BYTES {
+        let Some(slot) = cache.streams.try_acquire(client) else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (header::RETRY_AFTER, "1"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                "too many large files in transfer; try again",
+            )
+                .into_response();
+        };
         let Ok(file) = fs::File::open(&file_canon) else {
             return read_error();
         };
-        let mut resp = (StatusCode::OK, headers, stream_file(file, meta.len())).into_response();
+        let body = stream_file(file, meta.len(), slot);
+        let mut resp = (StatusCode::OK, headers, body).into_response();
         resp.headers_mut()
             .insert(header::CONTENT_LENGTH, meta.len().into());
         return finish(resp);
     }
 
-    let stamp = StaticStamp {
-        mtime_sec: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec(),
-        size: meta.len(),
-        ino: meta.ino(),
-    };
-    let body = match cache.get(&file_canon, stamp) {
+    let body = match cache.files.get(&file_canon, FileStamp::of(&meta)) {
         Some(hit) => hit,
-        None => {
-            let Ok(data) = fs::read(&file_canon) else {
-                return read_error();
-            };
-            let body = Bytes::from(data);
-            cache.insert(file_canon, stamp, body.clone());
-            body
-        }
+        None => match read_bounded(&file_canon, MAX_CACHED_STATIC_FILE_BYTES) {
+            Ok(Some((stamp, data))) => cache.files.insert(file_canon, stamp, data),
+            _ => return read_error(),
+        },
     };
     finish((StatusCode::OK, headers, body).into_response())
 }
 
 /// A body that reads `file` in pieces, at most `len` bytes (the size it had
 /// when the request arrived), so that one request holds one piece at a time.
-fn stream_file(file: fs::File, len: u64) -> Body {
-    let pieces = futures_util::stream::unfold((file, len), |(mut file, left)| async move {
+///
+/// The body owns `slot`: the place comes back when the body ends, fails or is
+/// dropped, as when the peer resets the stream.
+fn stream_file(file: fs::File, len: u64, slot: ClientSlot) -> Body {
+    let start = (file, len, slot);
+    let pieces = futures_util::stream::unfold(start, |(mut file, left, slot)| async move {
         if left == 0 {
             return None;
         }
@@ -282,9 +268,9 @@ fn stream_file(file: fs::File, len: u64) -> Body {
             Ok(0) => None,
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok(Bytes::from(buf)), (file, left - n as u64)))
+                Some((Ok(Bytes::from(buf)), (file, left - n as u64, slot)))
             }
-            Err(e) => Some((Err(e), (file, 0))),
+            Err(e) => Some((Err(e), (file, 0, slot))),
         }
     });
     Body::from_stream(pieces)

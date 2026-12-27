@@ -5,6 +5,7 @@
 //! Zero external index dependencies, `<150 KiB` RAM on a typical router, rebuilt
 //! cleanly on startup and `SIGHUP`.
 
+use crate::shared_buf::read_bounded;
 use luci_rs_lmo::Catalog;
 use luci_rs_policy::{MenuAction, MenuIndex, NavNode};
 use serde::Serialize;
@@ -445,13 +446,10 @@ fn index_view_file(
     if !canon.starts_with(root) {
         return (Vec::new(), Vec::new());
     }
-    let Ok(meta) = fs::metadata(&canon) else {
+    let Ok(Some((_, data))) = read_bounded(&canon, MAX_VIEW_BYTES) else {
         return (Vec::new(), Vec::new());
     };
-    if !meta.is_file() || meta.len() > MAX_VIEW_BYTES {
-        return (Vec::new(), Vec::new());
-    }
-    let Ok(src) = fs::read_to_string(&canon) else {
+    let Ok(src) = String::from_utf8(data) else {
         return (Vec::new(), Vec::new());
     };
     extract_terms_from_luci_js(&src)

@@ -23,6 +23,7 @@ use crate::security::{
     is_valid_app_id, sandbox_csp_for_request, shell_csp_for_host, sibling_origins,
     validate_host_header, validate_same_origin, DownloadTicketStore, RequestScheme,
 };
+use crate::shared_buf::{FileStamp, SharedBuffers};
 use crate::tls::CertMeta;
 use crate::ws_proxy::ws_app_handler;
 use axum::body::Body;
@@ -44,7 +45,7 @@ use luci_rs_policy::{AclSet, MenuIndex};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -53,6 +54,9 @@ const DOWNLOAD_CHUNK_BYTES: usize = 128 * 1024;
 /// Translation catalogs kept in memory at once. Only installed languages are
 /// ever loaded, so this bounds memory on installs with many language packs.
 pub const MAX_CACHED_CATALOGS: usize = 8;
+/// Upper bound for the serialised catalogs kept in memory. With every LuCI
+/// package installed, one language takes about 1.3 MB.
+const MAX_CACHED_I18N_BYTES: usize = 8 * 1024 * 1024;
 const UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -66,9 +70,9 @@ pub struct AppState<B: BrokerClient> {
     pub plugins: RwLock<PluginRegistry>,
     pub languages: RwLock<Vec<String>>,
     pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
-    /// The `/api/i18n/<lang>` answer of each cached catalog, serialised once
-    /// and shared by all requests.
-    pub i18n_json: RwLock<HashMap<String, Bytes>>,
+    /// The `/api/i18n/<lang>` answers, serialised once and shared by all
+    /// requests.
+    pub i18n_json: SharedBuffers<String>,
     pub js_wrapper: ModuleWrapper,
     pub static_cache: StaticCache,
     /// Sessions the broker has confirmed lately. The handlers that log in,
@@ -100,7 +104,7 @@ impl<B: BrokerClient> AppState<B> {
             plugins: RwLock::new(plugins),
             languages: RwLock::new(languages),
             catalogs: RwLock::new(HashMap::new()),
-            i18n_json: RwLock::new(HashMap::new()),
+            i18n_json: SharedBuffers::new(MAX_CACHED_CATALOGS, MAX_CACHED_I18N_BYTES),
             js_wrapper,
             static_cache: StaticCache::default(),
             proofs: SessionProofs::default(),
@@ -129,10 +133,7 @@ impl<B: BrokerClient> AppState<B> {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.i18n_json
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.i18n_json.clear();
         if let Some(meta) = next_cert_meta {
             *self.cert_meta.write().unwrap_or_else(|e| e.into_inner()) = Some(meta);
         }
@@ -182,30 +183,18 @@ impl<B: BrokerClient> AppState<B> {
     /// `en`). It is built once per language; later requests share the buffer,
     /// so requests in flight do not multiply the memory a catalog takes.
     fn i18n_response_body(&self, lang: &str) -> Bytes {
-        if let Some(hit) = self
-            .i18n_json
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(lang)
-            .cloned()
-        {
+        if let Some(hit) = self.i18n_json.get(lang, FileStamp::default()) {
             return hit;
         }
         let map = self.load_catalog(lang).to_client_map();
-        let body = Bytes::from(json!({"ok": true, "lang": lang, "entries": map}).to_string());
+        let body = json!({"ok": true, "lang": lang, "entries": map}).to_string();
         // `en` and languages that are not installed give a tiny document that
         // is not worth a cache entry; request input never grows the cache.
-        if lang != "en" && self.is_installed_language(lang) {
-            let mut cache = self.i18n_json.write().unwrap_or_else(|e| e.into_inner());
-            while cache.len() >= MAX_CACHED_CATALOGS {
-                let Some(victim) = cache.keys().next().cloned() else {
-                    break;
-                };
-                cache.remove(&victim);
-            }
-            cache.insert(lang.to_owned(), body.clone());
+        if lang == "en" || !self.is_installed_language(lang) {
+            return Bytes::from(body);
         }
-        body
+        self.i18n_json
+            .insert(lang.to_owned(), FileStamp::default(), body.into_bytes())
     }
 }
 
@@ -422,6 +411,13 @@ pub(crate) fn extract_csrf(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The peer of a request, for limits per client. Every listener notes it;
+/// requests without one count as one client.
+pub(crate) fn peer_ip_from_ext(ext: &Extensions) -> IpAddr {
+    ext.get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |ci| ci.0.ip())
+}
+
 fn client_ip_from_ext(ext: &Extensions) -> String {
     ext.get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip().to_string())
@@ -492,8 +488,10 @@ async fn sandbox_luci_runtime_handler<B: BrokerClient>(
 async fn luci_static_handler<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(path): Path<String>,
+    ext: Extensions,
 ) -> Response {
-    serve_luci_static(&state.static_cache, &state.config.www_root, &path)
+    let client = peer_ip_from_ext(&ext);
+    serve_luci_static(&state.static_cache, client, &state.config.www_root, &path)
 }
 
 #[derive(Debug, Deserialize)]
