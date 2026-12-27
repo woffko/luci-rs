@@ -2,7 +2,7 @@
 /* No browser: what the shell does for a page without asking the device. */
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { MENU, defaultApi, flush, need, startShell } = require("./lib/shell-vm");
+const { MENU, defaultApi, deferred, flush, need, startShell } = require("./lib/shell-vm");
 
 const DEMO = "https://router.lan/#/admin/services/demo";
 const unauth = { status: 401, json: { ok: false, status: 401, error: "not authenticated" } };
@@ -162,4 +162,47 @@ test("the empty search field offers the Web Server page only to who has it", asy
     assert.match(text, /Appearance & Color Accent/);
     assert.equal(/Web Server & Port 443/.test(text), offered);
   }
+});
+
+// ---- commands and downloads ---------------------------------------------------
+
+test("a page that runs many commands at once gets an answer to each", async () => {
+  const running = [];
+  const sh = await demo({
+    api: (p) => {
+      if (!p.endsWith("/exec")) return undefined;
+      const answer = deferred();
+      running.push(answer);
+      return answer.promise;
+    },
+  });
+  const done = { status: 200, json: { ok: true, status: 200, result: { code: 0, stdout: "", stderr: "" } } };
+  const graphs = Array.from({ length: 14 }, (_, i) => sh.send({ type: "cgi.exec", command: "/usr/bin/rrdtool", args: [String(i)] }));
+  await flush();
+  // The broker runs eight at a time, and other pages want some of them.
+  assert.equal(running.length, 6);
+  running[0].resolve(done);
+  // One that is refused gives its place back as well.
+  running[1].resolve({ status: 503, json: { ok: false, status: 503, error: "too many commands are running" } });
+  await flush();
+  assert.equal(running.length, 8);
+
+  // The commands of a page that was left do not hold up the next one, and
+  // those that still waited do not run any more.
+  await sh.go("admin/services/other");
+  sh.send({ type: "cgi.exec", command: "/bin/next" });
+  await flush();
+  assert.equal(running.length, 9);
+  for (const answer of running) answer.resolve(done);
+  await flush();
+  assert.equal(running.length, 9);
+  assert.deepEqual([graphs[0].reply().ok, graphs[1].reply().status], [true, 503]);
+});
+
+test("a download that the device refuses is not silent", async () => {
+  const refused = { status: 403, json: { ok: false, status: 403, error: "not a regular file" } };
+  const sh = await demo({ api: (p) => (p.endsWith("/download-ticket") ? refused : undefined) });
+  sh.send({ type: "cgi.download", path: "/dev/mtdblock3" });
+  await flush();
+  assert.match(sh.$("policy-banner").textContent, /\/dev\/mtdblock3 could not be downloaded: not a regular file/);
 });

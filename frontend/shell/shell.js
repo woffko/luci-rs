@@ -2,7 +2,7 @@
  * - Auth session (HttpOnly cookie + in-memory CSRF token, zero rpcd_sid in browser)
  * - menu.d navigation + Ctrl+K palette + native `replaces` routing
  * - Theme & luci.main.accent switcher + live theme.sync to sandbox iframe
- * - Pending UCI Changes drawer (diff, apply with 30s rollback, revert)
+ * - Pending UCI Changes drawer (diff, apply with 90 s rollback, revert)
  * - postMessage RPC (single + batch) / cgi-exec / download-ticket / upload / storage broker
  * - Out-of-iframe privileged confirmation modal (HTTP 428)
  * - Built-in native modules: Overview (`status/include/*.js`), Custom Commands, OpenVPN */
@@ -3006,6 +3006,26 @@
     }
   });
 
+  // The broker runs eight commands at a time and refuses the next one. A page
+  // may ask for more at once (the graphs of luci-app-statistics) and does not
+  // expect a refusal, so its further commands wait here for their turn. Each
+  // page has places of its own: the commands of the page before it may still
+  // run.
+  const COMMANDS_PER_PAGE = 6;
+  const commandPlaces = new WeakMap();
+  /** Waits for a place; the result gives it back. */
+  async function commandPlace(port) {
+    if (!commandPlaces.has(port)) commandPlaces.set(port, { taken: 0, waiting: [] });
+    const places = commandPlaces.get(port);
+    if (places.taken < COMMANDS_PER_PAGE) places.taken += 1;
+    else await new Promise((resolve) => places.waiting.push(resolve));
+    return () => {
+      const next = places.waiting.shift();
+      if (next) next();
+      else places.taken -= 1;
+    };
+  }
+
   // A message of the mounted page. `port` belongs to that page alone.
   async function handlePageMessage(msg, port) {
     if (!msg || typeof msg !== "object" || state.channelPort !== port) return;
@@ -3189,15 +3209,22 @@
       }
 
       if (msg.type === "cgi.exec") {
-        const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/exec`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            command: msg.command,
-            args: msg.args || [],
-            timeout_secs: msg.timeout_secs || 120,
-          }),
-        });
+        const leave = await commandPlace(port);
+        let res;
+        try {
+          if (!alive()) return;
+          res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/exec`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              command: msg.command,
+              args: msg.args || [],
+              timeout_secs: msg.timeout_secs || 120,
+            }),
+          });
+        } finally {
+          leave();
+        }
         if (res.status === 401) return;
         reply({
           ok: Boolean(res.json && res.json.ok),
@@ -3301,7 +3328,10 @@
           a.remove();
           reply({ ok: true });
         } else {
-          reply({ ok: false, error: (res.json && res.json.error) || "Download denied" });
+          const why = (res.json && res.json.error) || `HTTP ${res.status}`;
+          // A page that sent a form does not learn that nothing will come.
+          showPolicyBanner(`${msg.path} could not be downloaded: ${why}`);
+          reply({ ok: false, error: why });
         }
         return;
       }
