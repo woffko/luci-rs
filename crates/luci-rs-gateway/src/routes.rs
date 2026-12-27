@@ -12,7 +12,10 @@ use crate::assets::{
 use crate::broker_client::BrokerClient;
 use crate::budget::{BodyBudget, BodyBudgetConfig};
 use crate::config::GatewayConfig;
-use crate::gate::{csrf_of, login_body, session_body, session_stream, Gate, SessionProofs};
+use crate::gate::{
+    csrf_of, login_body, note_session, session_body, session_read, session_stream, Gate,
+    SessionProofs,
+};
 use crate::js_wrap::{ModuleWrapper, WrapError};
 use crate::search::SearchIndex;
 use crate::security::{
@@ -221,10 +224,9 @@ pub fn build_router_with_budget<B: BrokerClient>(
         budget: BodyBudget::new(budget),
     };
 
-    // The routes are grouped by what happens to a request body before the
-    // handler runs. These read none: they are GET routes, and the handler of
-    // the log-out looks at the headers only.
-    let bodiless = Router::new()
+    // The routes are grouped by what happens before the handler runs. These
+    // are open to everybody and read no body.
+    let open = Router::new()
         .route("/", get(shell_index::<B>))
         .route("/favicon.ico", get(favicon_handler))
         .route("/assets/{*path}", get(embedded_asset))
@@ -238,12 +240,16 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route("/cgi-bin/luci/{*path}", get(nav_stub))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
         .route("/api/health", get(api_health::<B>))
-        .route("/api/auth/logout", post(api_logout::<B>))
+        .route("/api/i18n/{lang}", get(api_i18n::<B>))
+        // Works without a session, and looks at the headers only.
+        .route("/api/auth/logout", post(api_logout::<B>));
+
+    // Reading needs a session as well, which each handler checks.
+    let read = Router::new()
         .route("/api/auth/session", get(api_session_info::<B>))
         .route("/api/auth/sessions", get(api_list_sessions::<B>))
         .route("/api/bootstrap", get(api_bootstrap::<B>))
         .route("/api/search", get(api_search::<B>))
-        .route("/api/i18n/{lang}", get(api_i18n::<B>))
         .route("/api/uci/pending", get(api_uci_pending::<B>))
         .route("/api/plugins", get(api_plugins_list::<B>))
         .route(
@@ -251,7 +257,8 @@ pub fn build_router_with_budget<B: BrokerClient>(
             get(api_plugin_manifest::<B>),
         )
         .route("/api/download/{ticket}", get(api_download_stream::<B>))
-        .route("/ws/app/{app_id}", get(ws_app_handler::<B>));
+        .route("/ws/app/{app_id}", get(ws_app_handler::<B>))
+        .layer(middleware::from_fn(session_read));
 
     let login = Router::new()
         .route("/api/auth/login", post(api_login::<B>))
@@ -313,7 +320,7 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES))
         .layer(middleware::from_fn_with_state(gate, session_stream::<B>));
 
-    bodiless
+    open.merge(read)
         .merge(login)
         .merge(json)
         .merge(upload)
@@ -381,6 +388,7 @@ async fn host_validation_middleware<B: BrokerClient>(
         )
             .into_response();
     }
+    note_session(&state.proofs, &req);
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.entry(header::X_CONTENT_TYPE_OPTIONS)

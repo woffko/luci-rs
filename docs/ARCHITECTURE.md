@@ -158,6 +158,15 @@ What a request may cost the gateway before it is refused is decided in `gate.rs`
 - **Uploads** (64 MiB) are streamed and take nothing from the budget, but the session is checked first as well.
 - An HTTP/1 peer that is refused while it still sends gets 10 s to finish, so that it sees the answer.
 
+### 3.6. Connections
+
+Each listener (`serve.rs`) has 128 places, at most 32 for one address:
+
+- A peer never waits for a place, because it would hold up everybody behind it. When all places are taken, a newcomer gets the place of the oldest connection without a session of whoever holds most of them, counted per network (IPv4 address, IPv6 /64) and then per address. A host with many addresses gains nothing, and hosts of one LAN do not share a cap.
+- A connection on which a live session was seen is never closed for a newcomer. That covers uploads and downloads. A WebSocket leaves the table at the upgrade.
+- A connection without a session is shut down gracefully after 10 minutes. Requests in flight finish; an open log-in page simply connects again.
+- Not covered: a flood of connections from ever new addresses.
+
 ---
 
 ## 4. On-the-Fly Compatibility, `.lmo` i18n, and Built-in Native Modules

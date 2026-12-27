@@ -111,6 +111,28 @@ impl SessionProofs {
             .get(key)
             .is_some_and(|p| p.until > Instant::now() && ct_eq(&p.csrf, csrf))
     }
+
+    /// `true` when the broker has lately confirmed that `cookie` is a live
+    /// session.
+    fn knows(&self, cookie: &str) -> bool {
+        self.lock()
+            .get(&sha256_bytes(cookie.as_bytes()))
+            .is_some_and(|p| p.until > Instant::now())
+    }
+}
+
+/// Notes a connection as one of a session, so that it keeps its place when
+/// the listener is full. A request with the cookie of a session that is
+/// remembered is enough; without one the connection waits for a handler or
+/// the gate to ask the broker.
+pub(crate) fn note_session(proofs: &SessionProofs, req: &Request) {
+    let Some(conn) = req.extensions().get::<PeerConn>() else {
+        return;
+    };
+    if !conn.is_proven() && extract_session_cookie(req.headers()).is_some_and(|c| proofs.knows(&c))
+    {
+        conn.set_proven();
+    }
 }
 
 /// State of the middleware in this module.
@@ -143,6 +165,17 @@ fn busy(msg: &str) -> Response {
 /// Takes the head only: a request with its body is not `Sync` and could not
 /// be held across the question to the broker.
 async fn prove<B: BrokerClient>(state: &AppState<B>, req: &Parts) -> Result<SessionKey, Response> {
+    let key = check_session(state, req).await?;
+    if let Some(conn) = req.extensions.get::<PeerConn>() {
+        conn.set_proven();
+    }
+    Ok(key)
+}
+
+async fn check_session<B: BrokerClient>(
+    state: &AppState<B>,
+    req: &Parts,
+) -> Result<SessionKey, Response> {
     let scheme = req
         .extensions
         .get::<RequestScheme>()
@@ -259,6 +292,21 @@ async fn read_body(body: Body, limit: usize, deadline: Duration) -> Result<Bytes
     }
 }
 
+/// The routes that only read and need a session: there is no body to protect,
+/// and their handlers ask the broker themselves. They answer with success only
+/// to a live session, so the connection is then noted as one of a session.
+pub async fn session_read(req: Request, next: Next) -> Response {
+    let conn = req.extensions().get::<PeerConn>().cloned();
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if status.is_success() || status == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(conn) = conn {
+            conn.set_proven();
+        }
+    }
+    resp
+}
+
 /// The JSON routes that need a session: proves it, reads the body under the
 /// budget and hands the handler a buffered copy.
 pub async fn session_body<B: BrokerClient>(
@@ -269,7 +317,7 @@ pub async fn session_body<B: BrokerClient>(
     // Some of these routes can also be read, and a method that a route does
     // not have gets its 405; neither looks at a body.
     if req.method() != Method::POST {
-        return next.run(req).await;
+        return session_read(req, next).await;
     }
     let (parts, body) = req.into_parts();
     let session = match prove(&gate.state, &parts).await {
@@ -357,9 +405,7 @@ pub async fn login_body<B: BrokerClient>(
         Ok(bytes) => bytes,
         Err(resp) => return resp,
     };
-    let resp = next
-        .run(Request::from_parts(parts, Body::from(bytes)))
-        .await;
+    let resp = session_read(Request::from_parts(parts, Body::from(bytes)), next).await;
     drop(slot);
     resp
 }

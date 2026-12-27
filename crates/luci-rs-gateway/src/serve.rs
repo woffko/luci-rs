@@ -3,12 +3,17 @@
 //! Both the TLS listener and the plain-HTTP listener go through the same loop:
 //!
 //! - the number of live connections per listener is capped, in total and per
-//!   client (an IPv4 address or an IPv6 /64);
+//!   address. A listener that is full makes room for a newcomer at the cost of
+//!   whoever holds most connections without a session, so one host cannot keep
+//!   the others out, whatever number of addresses it has. A connection that
+//!   has carried a session is never closed for a newcomer;
 //! - a failed `accept()` (for example `EMFILE`) is logged and retried after a
 //!   short pause; it never ends the listener;
 //! - a connection has to send a first request within a bounded time, HTTP/1
 //!   request heads have a read timeout, and HTTP/2 connections are probed with
 //!   keep-alive pings, so silent peers cannot hold connection slots;
+//! - a connection that never carries a session is asked to leave after a
+//!   while, however busy it is;
 //! - a request counts as in flight until its response body has ended, and a
 //!   connection with requests in flight is closed only when no request or
 //!   response body has moved for a bounded time. Frames that carry no body
@@ -17,7 +22,7 @@
 //!   the body is read and thrown away for a bounded time, so that the answer
 //!   reaches the peer.
 
-use crate::security::{client_key, RequestScheme};
+use crate::security::{client_addr, client_key, RequestScheme};
 use crate::tls::TlsManager;
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
@@ -29,28 +34,31 @@ use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use hyper_util::service::TowerToHyperService;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::Notify;
 use tower::Service;
 use tracing::{debug, warn};
 
 /// Limits applied to every accepted connection of one listener.
 #[derive(Debug, Clone, Copy)]
 pub struct ConnLimits {
-    /// Live connections per listener; further peers wait in the accept queue.
+    /// Live connections per listener. How a further peer gets a place is
+    /// described at [`ConnTable`].
     pub max_connections: usize,
-    /// Maximum concurrent live connections from a single client (an IPv4
-    /// address or an IPv6 /64).
+    /// Live connections of a single address. The hosts of a LAN share one
+    /// IPv6 /64, so a cap on the prefix would let one of them lock out the
+    /// others.
     pub max_connections_per_ip: usize,
     /// Time allowed for the TLS handshake.
     pub tls_handshake_timeout: Duration,
@@ -70,6 +78,9 @@ pub struct ConnLimits {
     /// Time an HTTP/1 peer gets to finish sending a body that its request's
     /// handler did not read.
     pub unread_body_timeout: Duration,
+    /// A connection on which no session was seen by then is shut down
+    /// gracefully: requests in flight finish, new ones need a new connection.
+    pub max_unproven_age: Duration,
     /// Requests one HTTP/2 connection may have in flight at the same time.
     pub h2_max_concurrent_streams: u32,
     /// Interval of HTTP/2 keep-alive pings.
@@ -89,52 +100,10 @@ impl Default for ConnLimits {
             idle_timeout: Duration::from_secs(60),
             active_io_timeout: Duration::from_secs(150),
             unread_body_timeout: Duration::from_secs(10),
+            max_unproven_age: Duration::from_secs(600),
             h2_max_concurrent_streams: 32,
             h2_keepalive_interval: Duration::from_secs(20),
             h2_keepalive_timeout: Duration::from_secs(20),
-        }
-    }
-}
-
-/// Per-client live connection counter with RAII release. The caller passes
-/// the key of the client ([`client_key`]), not the raw peer address.
-#[derive(Debug, Default)]
-struct PerIpLimiter {
-    counts: Mutex<HashMap<IpAddr, usize>>,
-}
-
-struct IpPermit {
-    limiter: Arc<PerIpLimiter>,
-    ip: IpAddr,
-}
-
-impl PerIpLimiter {
-    fn try_acquire(self: &Arc<Self>, ip: IpAddr, cap: usize) -> Option<IpPermit> {
-        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(ip).or_insert(0);
-        if *entry >= cap.max(1) {
-            return None;
-        }
-        *entry += 1;
-        Some(IpPermit {
-            limiter: Arc::clone(self),
-            ip,
-        })
-    }
-}
-
-impl Drop for IpPermit {
-    fn drop(&mut self) {
-        let mut map = self
-            .limiter
-            .counts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = map.get_mut(&self.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(&self.ip);
-            }
         }
     }
 }
@@ -149,10 +118,20 @@ pub struct PeerConn(Arc<PeerConnState>);
 
 #[derive(Debug, Default)]
 struct PeerConnState {
+    proven: AtomicBool,
     login_bodies: AtomicUsize,
 }
 
 impl PeerConn {
+    /// A request on this connection belonged to a live session.
+    pub fn set_proven(&self) {
+        self.0.proven.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_proven(&self) -> bool {
+        self.0.proven.load(Ordering::Relaxed)
+    }
+
     /// A place for one log-in request, or `None` when this connection has too
     /// many in progress. Other connections play no role.
     pub fn login_slot(&self) -> Option<LoginSlot> {
@@ -177,6 +156,128 @@ impl Drop for LoginSlot {
     }
 }
 
+/// The live connections of one listener.
+///
+/// A place is never waited for: a peer that has to wait would hold up all
+/// peers behind it in the accept queue. When every place is taken, a newcomer
+/// gets the place of a connection that has not carried a session, or none.
+/// Only such connections count here. The one to go belongs to the network
+/// ([`client_key`]) that holds most of them, if that is more than the
+/// newcomer's own network holds; else to the newcomer's network, if an address
+/// there holds more than the newcomer. Within the network it is the oldest
+/// connection of the address that holds most. So:
+///
+/// - a peer without any connection gets one as long as there is a connection
+///   without a session;
+/// - a host does not gain by having many addresses in one IPv6 prefix, nor by
+///   having one address in each of several;
+/// - connections with a session, among them all uploads and downloads, stay.
+///   (A WebSocket has left the table: its place is free after the upgrade.)
+///
+/// A flood of connections from ever new addresses is not covered.
+#[derive(Debug, Default)]
+struct ConnTable {
+    /// The keys grow, so the first entries are the oldest connections.
+    places: Mutex<BTreeMap<u64, Place>>,
+    next_id: AtomicU64,
+}
+
+#[derive(Debug)]
+struct Place {
+    addr: IpAddr,
+    conn: PeerConn,
+    evicted: Arc<Notify>,
+}
+
+/// A connection's hold on its place; dropping it gives the place back.
+#[derive(Debug)]
+struct PlaceGuard {
+    table: Arc<ConnTable>,
+    id: u64,
+    conn: PeerConn,
+    /// Signalled when the place was given to somebody else.
+    evicted: Arc<Notify>,
+}
+
+impl Drop for PlaceGuard {
+    fn drop(&mut self) {
+        self.table.lock().remove(&self.id);
+    }
+}
+
+impl ConnTable {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<u64, Place>> {
+        self.places.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Admits a connection from `peer`, or returns `None` when it has to be
+    /// closed.
+    fn admit(self: &Arc<Self>, peer: IpAddr, limits: &ConnLimits) -> Option<PlaceGuard> {
+        let addr = client_addr(peer);
+        let mut places = self.lock();
+        let held = places.values().filter(|p| p.addr == addr).count();
+        if held >= limits.max_connections_per_ip.max(1) {
+            return None;
+        }
+        if places.len() >= limits.max_connections.max(1) {
+            let id = Self::victim(&places, addr)?;
+            if let Some(victim) = places.remove(&id) {
+                debug!(addr = %victim.addr, "listener is full; closing a connection without a session");
+                victim.evicted.notify_one();
+            }
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let conn = PeerConn::default();
+        let evicted = Arc::new(Notify::new());
+        places.insert(
+            id,
+            Place {
+                addr,
+                conn: conn.clone(),
+                evicted: Arc::clone(&evicted),
+            },
+        );
+        Some(PlaceGuard {
+            table: Arc::clone(self),
+            id,
+            conn,
+            evicted,
+        })
+    }
+
+    /// The connection that makes room for one from `newcomer`.
+    fn victim(places: &BTreeMap<u64, Place>, newcomer: IpAddr) -> Option<u64> {
+        // Number and oldest connection of each holder. Of two holders with
+        // the same number, the one with the older connection goes first.
+        type Holding = (usize, Reverse<u64>);
+        let mut by_net: HashMap<IpAddr, Holding> = HashMap::new();
+        let mut by_addr: HashMap<IpAddr, Holding> = HashMap::new();
+        for (id, place) in places.iter().filter(|(_, p)| !p.conn.is_proven()) {
+            let first = (0, Reverse(*id));
+            by_net.entry(client_key(place.addr)).or_insert(first).0 += 1;
+            by_addr.entry(place.addr).or_insert(first).0 += 1;
+        }
+        let own_net = client_key(newcomer);
+        let count = |holding: Option<&Holding>| holding.map_or(0, |h| h.0);
+        let in_own_net = count(by_net.get(&own_net));
+        let net = by_net
+            .iter()
+            .filter(|(_, holding)| holding.0 > in_own_net)
+            .max_by_key(|(_, holding)| **holding)
+            .map_or(own_net, |(net, _)| *net);
+        let floor = if net == own_net {
+            count(by_addr.get(&newcomer))
+        } else {
+            0
+        };
+        by_addr
+            .iter()
+            .filter(|(addr, holding)| client_key(**addr) == net && holding.0 > floor)
+            .max_by_key(|(_, holding)| **holding)
+            .map(|(_, (_, Reverse(oldest)))| *oldest)
+    }
+}
+
 /// Response data is handed to hyper in pieces of at most this size, so that
 /// "the body has ended" stays close to "the peer has received it" even for a
 /// response that the handler produced as one large buffer.
@@ -187,8 +288,9 @@ const RESPONSE_PIECE_BYTES: usize = 64 * 1024;
 /// connection it may open.
 const HTTP1_BUFFER_BYTES: usize = 64 * 1024;
 
-/// After an idle connection was asked to shut down gracefully (HTTP/2 GOAWAY),
-/// it gets this long to finish before it is dropped.
+/// After a connection was asked to shut down gracefully (HTTP/2 GOAWAY), it
+/// gets this long to finish before it is dropped, and longer only while a
+/// request is in flight.
 const GRACEFUL_CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// What the watchdog of one connection looks at.
@@ -491,22 +593,16 @@ pub async fn serve_accept_loop<F, Fut>(
     } else {
         RequestScheme::Http
     };
-    let sem = Arc::new(Semaphore::new(limits.max_connections.max(1)));
-    let per_ip = Arc::new(PerIpLimiter::default());
+    let table = Arc::new(ConnTable::default());
     let mut backoff = ACCEPT_BACKOFF_MIN;
 
     loop {
-        // Take a slot first: at the cap, new peers stay in the kernel queue.
-        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-            return;
-        };
         let (tcp, peer) = match accept().await {
             Ok(conn) => {
                 backoff = ACCEPT_BACKOFF_MIN;
                 conn
             }
             Err(e) => {
-                drop(permit);
                 // Client-side aborts (SYN+RST) are routine and must not throttle
                 // subsequent accepts; only sleep on resource-exhaustion errors.
                 if matches!(
@@ -526,33 +622,38 @@ pub async fn serve_accept_loop<F, Fut>(
             }
         };
 
-        let Some(ip_permit) =
-            per_ip.try_acquire(client_key(peer.ip()), limits.max_connections_per_ip)
-        else {
-            debug!(%peer, "per-client connection cap reached; dropping connection");
-            drop(tcp);
-            drop(permit);
+        let Some(place) = table.admit(peer.ip(), &limits) else {
+            debug!(%peer, "no place for this connection; closing it");
             continue;
         };
 
         let app = router.clone();
         let acceptor = tls.as_ref().map(TlsManager::acceptor);
         tokio::spawn(async move {
-            let _permit = permit;
-            let _ip_permit = ip_permit;
-            match acceptor {
-                Some(acceptor) => {
-                    let handshake =
-                        tokio::time::timeout(limits.tls_handshake_timeout, acceptor.accept(tcp));
-                    match handshake.await {
-                        Ok(Ok(stream)) => {
-                            serve_connection(stream, app, peer, scheme, limits).await;
+            let serve = async {
+                match acceptor {
+                    Some(acceptor) => {
+                        let handshake = tokio::time::timeout(
+                            limits.tls_handshake_timeout,
+                            acceptor.accept(tcp),
+                        );
+                        match handshake.await {
+                            Ok(Ok(stream)) => {
+                                serve_connection(stream, app, peer, scheme, limits, &place.conn)
+                                    .await;
+                            }
+                            Ok(Err(e)) => debug!(%peer, "TLS handshake failed: {e}"),
+                            Err(_) => debug!(%peer, "TLS handshake timed out"),
                         }
-                        Ok(Err(e)) => debug!(%peer, "TLS handshake failed: {e}"),
-                        Err(_) => debug!(%peer, "TLS handshake timed out"),
                     }
+                    None => serve_connection(tcp, app, peer, scheme, limits, &place.conn).await,
                 }
-                None => serve_connection(tcp, app, peer, scheme, limits).await,
+            };
+            tokio::select! {
+                () = serve => {}
+                () = place.evicted.notified() => {
+                    debug!(%peer, "connection closed to make room for another peer");
+                }
             }
         });
     }
@@ -564,6 +665,7 @@ async fn serve_connection<I>(
     peer: SocketAddr,
     scheme: RequestScheme,
     limits: ConnLimits,
+    peer_conn: &PeerConn,
 ) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -573,7 +675,7 @@ async fn serve_connection<I>(
         peer,
         scheme,
         activity: Arc::clone(&activity),
-        conn: PeerConn::default(),
+        conn: peer_conn.clone(),
         unread_body_timeout: limits.unread_body_timeout,
     });
 
@@ -599,12 +701,14 @@ async fn serve_connection<I>(
     let check_period = limits
         .idle_timeout
         .min(limits.active_io_timeout)
+        .min(limits.max_unproven_age)
         .div_f32(4.0)
         .clamp(Duration::from_millis(50), Duration::from_secs(5));
     let mut watchdog = tokio::time::interval(check_period);
     watchdog.tick().await;
-    // Set once the idle connection was asked to shut down gracefully.
+    // Set once the connection was asked to shut down gracefully.
     let mut close_by_ms: Option<u64> = None;
+    let grace_ms = GRACEFUL_CLOSE_WAIT.as_millis().min(u64::MAX as u128) as u64;
 
     loop {
         tokio::select! {
@@ -624,6 +728,14 @@ async fn serve_connection<I>(
             _ = watchdog.tick() => {
                 let now_ms = activity.now_ms();
                 let active = activity.in_flight.load(Ordering::Relaxed);
+                if close_by_ms.is_none()
+                    && Duration::from_millis(now_ms) >= limits.max_unproven_age
+                    && !peer_conn.is_proven()
+                {
+                    debug!(%peer, "closing connection: no session in time");
+                    conn.as_mut().graceful_shutdown();
+                    close_by_ms = Some(now_ms.saturating_add(grace_ms));
+                }
                 if active > 0 {
                     let last = activity.last_progress_ms.load(Ordering::Relaxed);
                     if Duration::from_millis(now_ms.saturating_sub(last)) >= limits.active_io_timeout {
@@ -632,7 +744,7 @@ async fn serve_connection<I>(
                     }
                 } else if let Some(deadline) = close_by_ms {
                     if now_ms >= deadline {
-                        debug!(%peer, "closing idle connection that did not shut down");
+                        debug!(%peer, "closing connection that did not shut down");
                         return;
                     }
                 } else if activity.saw_request.load(Ordering::Relaxed) {
@@ -642,8 +754,7 @@ async fn serve_connection<I>(
                         // HTTP/2 peers get GOAWAY and may finish a request that
                         // is already on its way; HTTP/1 closes at once.
                         conn.as_mut().graceful_shutdown();
-                        let wait = GRACEFUL_CLOSE_WAIT.as_millis().min(u64::MAX as u128) as u64;
-                        close_by_ms = Some(now_ms.saturating_add(wait));
+                        close_by_ms = Some(now_ms.saturating_add(grace_ms));
                     }
                 }
             }
@@ -664,5 +775,94 @@ mod tests {
         assert!(other.login_slot().is_some());
         drop(first);
         assert!(conn.login_slot().is_some());
+    }
+
+    /// Admits one connection from each address of `peers`, in this order.
+    fn admit_all(table: &Arc<ConnTable>, cap: usize, peers: &[&str]) -> Vec<Option<PlaceGuard>> {
+        let limits = ConnLimits {
+            max_connections: cap,
+            ..ConnLimits::default()
+        };
+        peers
+            .iter()
+            .map(|ip| table.admit(ip.parse().expect("address"), &limits))
+            .collect()
+    }
+
+    /// Indices of the connections in `held` that still have their place.
+    fn alive(table: &Arc<ConnTable>, held: &[Option<PlaceGuard>]) -> Vec<usize> {
+        let places = table.lock();
+        let has_place =
+            |g: &Option<PlaceGuard>| g.as_ref().is_some_and(|g| places.contains_key(&g.id));
+        (0..held.len()).filter(|i| has_place(&held[*i])).collect()
+    }
+
+    #[test]
+    fn a_full_table_makes_room_at_the_cost_of_the_heaviest_holder() {
+        // Two connections of one host, three of another one in the same
+        // prefix, one of a third host.
+        let table = Arc::new(ConnTable::default());
+        let peers = [
+            "fe80::1",
+            "fe80::1",
+            "fe80::2",
+            "fe80::2",
+            "fe80::2",
+            "192.0.2.1",
+        ];
+        let held = admit_all(&table, 6, &peers);
+        assert_eq!(alive(&table, &held), [0, 1, 2, 3, 4, 5]);
+        // The oldest of the heaviest address goes, then, among equals, the
+        // oldest of all.
+        let one = admit_all(&table, 6, &["192.0.2.7"]);
+        assert_eq!(alive(&table, &held), [0, 1, 3, 4, 5]);
+        let two = admit_all(&table, 6, &["2001:db8::7"]);
+        assert_eq!(alive(&table, &held), [1, 3, 4, 5]);
+        assert_eq!(
+            (alive(&table, &one), alive(&table, &two)),
+            (vec![0], vec![0])
+        );
+
+        // An IPv4-mapped address is the IPv4 address: this one now holds two,
+        // and the prefix with its three connections has to give one up.
+        drop((one, two));
+        let mapped = admit_all(&table, 5, &["::ffff:192.0.2.1", "::ffff:192.0.2.1"]);
+        assert_eq!(alive(&table, &mapped), [0, 1]);
+        assert_eq!(alive(&table, &held), [1, 4, 5]);
+        // Now it holds most itself, and gets no more.
+        assert!(admit_all(&table, 5, &["192.0.2.1"])[0].is_none());
+        assert_eq!(alive(&table, &held), [1, 4, 5]);
+    }
+
+    #[test]
+    fn a_holder_of_as_many_connections_displaces_nobody() {
+        let table = Arc::new(ConnTable::default());
+        let held = admit_all(&table, 2, &["192.0.2.1", "192.0.2.2"]);
+        let more = admit_all(&table, 2, &["192.0.2.1", "192.0.2.2"]);
+        assert!(more.iter().all(Option::is_none));
+        assert_eq!(alive(&table, &held), [0, 1]);
+        // Places come back when connections end.
+        drop(held);
+        assert!(table.lock().is_empty());
+    }
+
+    #[test]
+    fn a_connection_with_a_session_is_never_displaced() {
+        let table = Arc::new(ConnTable::default());
+        let held = admit_all(&table, 4, &["192.0.2.1"; 4]);
+        for i in [0, 1, 3] {
+            held[i].as_ref().expect("held").conn.set_proven();
+        }
+        // Every newcomer finds the one place without a session.
+        let mut last = Vec::new();
+        for ip in ["192.0.2.2", "192.0.2.3", "fe80::1"] {
+            let next = admit_all(&table, 4, &[ip]);
+            assert_eq!(alive(&table, &held), [0, 1, 3], "{ip}");
+            assert_eq!(alive(&table, &next), [0], "{ip}");
+            last = next;
+        }
+        last[0].as_ref().expect("held").conn.set_proven();
+        assert!(admit_all(&table, 4, &["192.0.2.9"])[0].is_none());
+        assert_eq!(alive(&table, &held), [0, 1, 3]);
     }
 }

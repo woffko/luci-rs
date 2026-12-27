@@ -34,6 +34,14 @@ pub fn client_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// One address of a client; an IPv4-mapped IPv6 address is the IPv4 address.
+pub fn client_addr(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 /// Generates 256 bits of CSPRNG hex via `getrandom`.
 pub fn random_hex_256() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 32];

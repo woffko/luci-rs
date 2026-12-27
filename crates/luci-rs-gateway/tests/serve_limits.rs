@@ -15,6 +15,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use luci_rs_gateway::security::RequestScheme;
 use luci_rs_gateway::serve::{serve_accept_loop, serve_listener, ConnLimits};
+use luci_rs_gateway::tls::TlsManager;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -102,6 +103,7 @@ fn limits() -> ConnLimits {
         idle_timeout: Duration::from_secs(30),
         active_io_timeout: Duration::from_secs(30),
         unread_body_timeout: Duration::from_secs(10),
+        max_unproven_age: Duration::from_secs(60),
         h2_max_concurrent_streams: 32,
         h2_keepalive_interval: Duration::from_secs(20),
         h2_keepalive_timeout: Duration::from_secs(20),
@@ -183,27 +185,264 @@ async fn stalled_request_head_is_dropped() {
     task.abort();
 }
 
+/// Starts a listener whose peers have the given addresses, in the order in
+/// which they connect; the last address stands for all further peers.
+async fn start_with_peers(
+    limits: ConnLimits,
+    tls: Option<TlsManager>,
+    peers: Vec<&'static str>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = AtomicUsize::new(0);
+    let task = tokio::spawn(async move {
+        let listener = &listener;
+        serve_accept_loop(
+            move || {
+                let i = accepted.fetch_add(1, Ordering::SeqCst);
+                let ip = peers[i.min(peers.len() - 1)].parse().unwrap();
+                async move {
+                    let (stream, _) = listener.accept().await?;
+                    Ok((stream, SocketAddr::new(ip, 1000)))
+                }
+            },
+            tls,
+            router(),
+            limits,
+        )
+        .await;
+    });
+    (addr, task)
+}
+
+/// Opens connections that never send anything.
+async fn silent(addr: SocketAddr, n: usize) -> Vec<TcpStream> {
+    let mut held = Vec::new();
+    for _ in 0..n {
+        held.push(TcpStream::connect(addr).await.unwrap());
+        // The accept order decides about the address.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    held
+}
+
+/// `true` when a new connection gets its request answered.
+async fn is_served(addr: SocketAddr) -> bool {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let _ = stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+        .await;
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(1), stream.read_to_end(&mut got)).await;
+    got.starts_with(b"HTTP/1.1 200")
+}
+
 #[tokio::test]
 async fn connection_cap_applies_to_the_plain_listener() {
-    let (addr, task) = start(ConnLimits {
+    let one = ConnLimits {
         max_connections: 1,
-        first_request_timeout: Duration::from_millis(400),
+        ..limits()
+    };
+    let peers = vec!["192.0.2.1", "192.0.2.1", "192.0.2.2"];
+    let (addr, task) = start_with_peers(one, None, peers).await;
+    // The only place is taken by a silent peer. Its second connection gets
+    // none...
+    let mut hog = silent(addr, 1).await.remove(0);
+    assert!(!is_served(addr).await);
+    // ...a peer that has no connection takes over the place.
+    assert!(is_served(addr).await);
+    let got = read_until_closed(&mut hog, Duration::from_secs(1)).await;
+    assert!(got.is_empty());
+    task.abort();
+}
+
+/// Round 3 (G1): one host has several addresses at the same time (IPv4,
+/// link-local, ULA, global). Together they must not keep everybody else out.
+#[tokio::test]
+async fn round3_one_host_cannot_fill_the_listener() {
+    let mut peers = Vec::new();
+    for ip in ["192.168.1.66", "fe80::66", "fd00::66", "2001:db8::66"] {
+        peers.extend([ip; 32]);
+    }
+    let hogs = peers.len();
+    peers.extend(["192.168.1.5", "fe80::5"]);
+    let (addr, task) = start_with_peers(ConnLimits::default(), None, peers).await;
+    let _held = silent(addr, hogs).await;
+    assert!(is_served(addr).await, "an IPv4 newcomer");
+    assert!(is_served(addr).await, "a neighbour in the same /64");
+    task.abort();
+}
+
+/// Round 3 (G1): the same over TLS, where the peers that hold the listener
+/// have not even begun their handshake.
+#[cfg(feature = "tls-ring")]
+#[tokio::test]
+async fn round3_tls_peers_are_served_although_silent_ones_fill_the_listener() {
+    let none = std::path::Path::new("/nonexistent/luci-rs-test.pem");
+    let manager = TlsManager::load_or_generate(none, none).unwrap();
+    let peers = [vec!["192.0.2.1"; 4], vec!["192.0.2.2", "192.0.2.3"]].concat();
+    let four = ConnLimits {
+        max_connections: 4,
+        ..limits()
+    };
+    let (addr, server) = start_with_peers(four, Some(manager), peers).await;
+    let mut held = silent(addr, 4).await;
+
+    let served = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut h1 = tls_connect(addr, b"http/1.1").await;
+        h1.write_all(b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut got = String::new();
+        // The server may end the stream without a close_notify.
+        let _ = h1.read_to_string(&mut got).await;
+        assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+        assert!(got.contains("scheme=Https"), "{got}");
+
+        let h2 = tls_connect(addr, b"h2").await;
+        let (mut client, conn) = h2::client::handshake(h2).await.unwrap();
+        let driver = tokio::spawn(conn);
+        let get = Request::get("https://test/").body(()).unwrap();
+        let (answer, _) = client.send_request(get, true).unwrap();
+        assert_eq!(answer.await.unwrap().status(), 200);
+        driver.abort();
+    });
+    served.await.expect("newcomers are served at once");
+    // The oldest silent peer made room.
+    let got = read_until_closed(&mut held[0], Duration::from_secs(1)).await;
+    assert!(got.is_empty());
+    server.abort();
+}
+
+/// A TLS client connection to a listener with a self-signed certificate.
+#[cfg(feature = "tls-ring")]
+async fn tls_connect(
+    addr: SocketAddr,
+    protocol: &[u8],
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{crypto, DigitallySignedStruct, Error, SignatureScheme};
+
+    #[derive(Debug)]
+    struct AnyCertificate(crypto::CryptoProvider);
+
+    impl ServerCertVerifier for AnyCertificate {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            let algorithms = &self.0.signature_verification_algorithms;
+            crypto::verify_tls12_signature(message, cert, dss, algorithms)
+        }
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, Error> {
+            let algorithms = &self.0.signature_verification_algorithms;
+            crypto::verify_tls13_signature(message, cert, dss, algorithms)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    #[allow(deprecated)]
+    let provider = crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![protocol.to_vec()];
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("test").unwrap(), tcp)
+        .await
+        .unwrap()
+}
+
+/// Round 3 (G1): a connection on which no session is ever seen has to leave
+/// after a while, although it is busy. What it has begun is finished, and the
+/// peer is welcome on a new connection: a log-in page may stay open for hours.
+#[tokio::test]
+async fn round3_a_connection_without_a_session_has_to_leave() {
+    let (addr, server) = start(ConnLimits {
+        max_unproven_age: Duration::from_millis(300),
         ..limits()
     })
     .await;
-    // The only slot is taken by a silent peer...
-    let _hog = TcpStream::connect(addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    // ...so the next request is served only once that peer has been dropped.
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (mut client, conn) = h2::client::handshake(tcp).await.unwrap();
+    let conn = tokio::spawn(conn);
+    let get = |uri: &str| Request::get(format!("http://test{uri}")).body(()).unwrap();
     let started = Instant::now();
-    let resp = get_root(addr).await;
-    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-    assert!(
-        started.elapsed() >= Duration::from_millis(250),
-        "served after {:?}",
-        started.elapsed()
-    );
-    task.abort();
+    let mut slow = None;
+    // Requests go on without a pause; one of them is in the middle of its
+    // answer when the time is up.
+    while let Ok((answer, _)) = client.send_request(get("/empty"), true) {
+        if answer.await.is_err() {
+            break;
+        }
+        if slow.is_none() && started.elapsed() > Duration::from_millis(100) {
+            slow = Some(client.send_request(get("/slow"), true).unwrap().0);
+        }
+        assert!(started.elapsed() < Duration::from_secs(3), "still served");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    let mut body = slow.expect("sent").await.unwrap().into_body();
+    let mut got = Vec::new();
+    while let Some(piece) = body.data().await {
+        got.extend_from_slice(&piece.expect("the answer is finished"));
+    }
+    assert!(got.ends_with(format!("piece{};", SLOW_PIECES - 1).as_bytes()));
+    drop(body);
+    let closed = tokio::time::timeout(Duration::from_secs(2), conn).await;
+    assert!(closed.is_ok(), "the connection must end after its requests");
+    assert!(is_served(addr).await);
+    server.abort();
+}
+
+/// Round 3 (G1): a WebSocket has left the table of connections and runs on
+/// while others compete for the places.
+#[tokio::test]
+async fn round3_a_websocket_does_not_have_to_make_room() {
+    let one = ConnLimits {
+        max_connections: 1,
+        ..limits()
+    };
+    let peers = vec!["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"];
+    let (addr, server) = start_with_peers(one, None, peers).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        assert!(is_served(addr).await);
+    }
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        "still".into(),
+    ))
+    .await
+    .unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    assert_eq!(reply.into_text().unwrap(), "echo:still");
+    server.abort();
 }
 
 #[tokio::test]
@@ -257,50 +496,19 @@ async fn per_ip_cap_is_enforced() {
     server.abort();
 }
 
-/// Round 2 (gateway F2): the hosts of one IPv6 /64 share one connection
-/// count; a host usually owns its whole prefix.
+/// Round 3 (G1): the hosts of one LAN share one IPv6 /64. The cap counts
+/// addresses, so a host that uses up its own does not lock out a neighbour.
 #[tokio::test]
-async fn per_client_cap_counts_an_ipv6_64_as_one_client() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&accepted);
-    let server = tokio::spawn(async move {
-        let listener = &listener;
-        serve_accept_loop(
-            move || {
-                // The peers are given addresses of the test's choosing: three
-                // hosts of one /64 first, then a host of another /64.
-                let peer = match counter.fetch_add(1, Ordering::SeqCst) {
-                    0 => "[2001:db8:0:1::10]:1000",
-                    1 => "[2001:db8:0:1:aaaa:bbbb:cccc:dddd]:1000",
-                    2 => "[2001:db8:0:1::30]:1000",
-                    _ => "[2001:db8:0:2::10]:1000",
-                };
-                async move {
-                    let (stream, _) = listener.accept().await?;
-                    Ok((stream, peer.parse::<SocketAddr>().unwrap()))
-                }
-            },
-            None,
-            router(),
-            ConnLimits {
-                max_connections_per_ip: 2,
-                ..limits()
-            },
-        )
-        .await;
-    });
-
-    let _c1 = TcpStream::connect(addr).await.unwrap();
-    let _c2 = TcpStream::connect(addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut c3 = TcpStream::connect(addr).await.unwrap();
-    let got = read_until_closed(&mut c3, Duration::from_secs(1)).await;
-    assert!(got.is_empty());
-    // The other /64 has its own count.
-    let resp = get_root(addr).await;
-    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+async fn round3_neighbours_in_one_ipv6_64_do_not_share_a_cap() {
+    let two = ConnLimits {
+        max_connections_per_ip: 2,
+        ..limits()
+    };
+    let peers = vec!["fe80::10", "fe80::10", "fe80::10", "fe80::20"];
+    let (addr, server) = start_with_peers(two, None, peers).await;
+    let _held = silent(addr, 2).await;
+    assert!(!is_served(addr).await, "the third of one address");
+    assert!(is_served(addr).await, "its neighbour");
     server.abort();
 }
 

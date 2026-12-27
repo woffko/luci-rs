@@ -15,7 +15,7 @@ use luci_rs_gateway::broker_client::{BrokerClient, BrokerClientError, InProcessB
 use luci_rs_gateway::budget::{BodyBudgetConfig, BODY_COST_FACTOR};
 use luci_rs_gateway::config::GatewayConfig;
 use luci_rs_gateway::routes::{build_router, build_router_with_budget, AppState};
-use luci_rs_gateway::serve::{serve_listener, ConnLimits};
+use luci_rs_gateway::serve::{serve_accept_loop, serve_listener, ConnLimits};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::UbusError;
 use serde_json::{json, Map, Value};
@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
 
@@ -1569,6 +1570,121 @@ async fn round3_refused_and_stalled_requests_stay_with_their_connection() {
     drop(stalled);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(log_in(client).await.status(), 200);
+    server.abort();
+}
+
+/// Reads one HTTP/1.1 answer with a declared length and returns its status.
+async fn read_answer(stream: &mut TcpStream) -> u16 {
+    let read = async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.expect("the connection was closed"));
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        let len = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .map_or(0, |n| n.parse().unwrap());
+        stream.read_exact(&mut vec![0; len]).await.unwrap();
+        head[9..12].parse().unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("no answer in time")
+}
+
+/// Round 3 (G1): whoever has shown a session on a connection keeps it when the
+/// listener is full, whether by reading, by a call or by an upload that is
+/// still going on; and it may stay for longer than one without a session.
+#[tokio::test]
+async fn round3_connections_with_a_session_keep_their_places() {
+    let env = setup("r3-places");
+    let (cookie, csrf) = login(&env).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // The operator holds most connections of all, each newcomer only one. The
+    // gateway has just been restarted: nobody has a session it knows of.
+    let accepted = AtomicUsize::new(0);
+    let app = build_router(spy(&env, no_delay));
+    let server = tokio::spawn(async move {
+        let listener = &listener;
+        let accept = move || {
+            let i = accepted.fetch_add(1, Ordering::SeqCst);
+            let last = if i < 4 { 1 } else { i };
+            async move {
+                let (stream, _) = listener.accept().await?;
+                Ok((stream, format!("192.0.2.{last}:1000").parse().unwrap()))
+            }
+        };
+        let limits = ConnLimits {
+            max_connections: 4,
+            max_unproven_age: Duration::from_millis(500),
+            ..ConnLimits::default()
+        };
+        serve_accept_loop(accept, None, app, limits).await;
+    });
+    let auth = format!("Host: {addr}\r\nCookie: luci_rs_sid={cookie}\r\n");
+    let connect = || async {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        stream
+    };
+
+    let read = format!("GET /api/theme HTTP/1.1\r\n{auth}\r\n");
+    let mut reader = connect().await;
+    reader.write_all(read.as_bytes()).await.unwrap();
+    assert_eq!(read_answer(&mut reader).await, 200);
+
+    let body = json!({"object": "luci.demo", "method": "status"}).to_string();
+    let call = format!(
+        "POST /api/app/luci-app-demo/rpc HTTP/1.1\r\n{auth}X-CSRF-Token: {csrf}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut caller = connect().await;
+    caller.write_all(call.as_bytes()).await.unwrap();
+    assert_eq!(read_answer(&mut caller).await, 200);
+
+    let start = format!(
+        "{}{}first half, ",
+        text_part("filename", &env.dest.display().to_string()),
+        file_part_head()
+    );
+    let end = format!("second half\r\n--{BOUNDARY}--\r\n");
+    let head = format!(
+        "POST /api/app/luci-app-demo/upload HTTP/1.1\r\n{auth}X-CSRF-Token: {csrf}\r\n\
+         Content-Type: multipart/form-data; boundary={BOUNDARY}\r\nContent-Length: {}\r\n\r\n",
+        start.len() + end.len()
+    );
+    let mut upload = connect().await;
+    upload.write_all(head.as_bytes()).await.unwrap();
+    upload.write_all(start.as_bytes()).await.unwrap();
+
+    // Every place is taken now, one of them by a connection without a session.
+    // Each newcomer takes over the only place there is to take.
+    let mut last = connect().await;
+    for _ in 0..4 {
+        let mut next = connect().await;
+        next.write_all(format!("GET /api/i18n/en HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_answer(&mut next).await, 200);
+        let closed = tokio::time::timeout(Duration::from_secs(1), last.read(&mut [0; 1])).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+        last = next;
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    upload.write_all(end.as_bytes()).await.unwrap();
+    assert_eq!(read_answer(&mut upload).await, 200);
+    assert_eq!(fs::read(&env.dest).unwrap(), b"first half, second half");
+    caller.write_all(call.as_bytes()).await.unwrap();
+    assert_eq!(read_answer(&mut caller).await, 200);
+    reader.write_all(read.as_bytes()).await.unwrap();
+    assert_eq!(read_answer(&mut reader).await, 200);
+    // The one without a session had to leave meanwhile.
+    let closed = tokio::time::timeout(Duration::from_secs(1), last.read(&mut [0; 1])).await;
+    assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
     server.abort();
 }
 
