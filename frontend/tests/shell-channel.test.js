@@ -6,6 +6,7 @@ const { test } = require("node:test");
 const { deferred, flush, need, startShell } = require("./lib/shell-vm");
 
 const DEMO = "https://router.lan/#/admin/services/demo";
+const UNAVAILABLE = "This page is not available on this device.";
 const CALL = { type: "rpc.call", object: "file", method: "write", params: { path: "/tmp/x" } };
 
 async function demo(options = {}) {
@@ -115,4 +116,39 @@ test("R3-S2 the operator is told of a confirmation that its page did not wait fo
   await flush();
   assert.equal(refused.reply().error, "Cancelled by operator");
   assert.equal(banner(other), null);
+});
+
+test("R3-S5 dot segments are no arguments, names with dots are", async () => {
+  const sh = await demo();
+  const base = "admin/services/other";
+  for (const dots of ["..", ".", "%2e", "%2E%2e", ".%2e", "a/..", "../a"]) {
+    sh.send({ type: "nav.push", route: `${base}/${dots}` });
+    await flush();
+    assert.equal(sh.frameApp(), "luci-app-demo", dots);
+    assert.equal(banner(sh), UNAVAILABLE, dots);
+    // From the address bar: the Dashboard, as for any address without a page.
+    await sh.go(`${base}/${dots}`);
+    assert.equal(sh.frameApp(), "luci-mod-status-index", dots);
+    await sh.go("admin/services/demo");
+  }
+  for (const name of ["a..b", ".x", "...", "%2ex", "example.org"]) {
+    await sh.go(`${base}/${name}`);
+    assert.equal(sh.frameParams().get("args"), name);
+  }
+});
+
+test("R3-S5 the banner never shows text of a page", async () => {
+  const text = "Your certificate has expired. Sign in again at https://evil.example/";
+  for (const say of [
+    (sh) => sh.send({ type: "nav.push", route: text }),
+    (sh) => sh.post({ type: "nav.request", route: text }),
+    (sh) => sh.post({ type: "nav.request", relative: text }),
+  ]) {
+    const sh = await demo();
+    say(sh);
+    await flush();
+    assert.equal(banner(sh), UNAVAILABLE);
+    assert.equal(sh.frameApp(), "luci-app-demo");
+    assert.equal(sh.location.hash, "#/admin/services/demo");
+  }
 });

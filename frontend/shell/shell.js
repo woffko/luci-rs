@@ -1116,10 +1116,12 @@
     }
   }
 
+  const trimRoute = (route) => String(route || "").replace(/^\/+|\/+$/g, "");
+
   // Resolves a menu route to the page behind it (`firstchild` / `alias`
   // entries carry the resolved `target`).
   function resolveRouteEntry(route) {
-    const clean = String(route || "").replace(/^\/+|\/+$/g, "");
+    const clean = trimRoute(route);
     const find = (r) => state.flatRoutes.find((e) => e.route === r) || state.hiddenPages.get(r);
     const direct = find(clean);
     if (direct) return direct;
@@ -1130,12 +1132,14 @@
   // A page and the path segments after its route. LuCI hands those to the
   // view as arguments: "admin/services/unbound/zone-details/<section>" is the
   // page "…/zone-details" editing that section. Only a view takes arguments.
+  // "." and ".." are no arguments: in an address a browser takes them away.
+  const DOT_SEGMENT = /^(?:\.|%2e){1,2}$/i;
   function resolveRouteWithArgs(route) {
-    const clean = String(route || "").replace(/^\/+|\/+$/g, "");
+    const clean = trimRoute(route);
     const entry = resolveRouteEntry(clean);
     if (entry) return { entry, args: [] };
     const parts = clean.split("/");
-    if (parts.length > 24 || !parts.every((p) => /^[A-Za-z0-9._~%@:+,=-]{1,128}$/.test(p))) {
+    if (parts.length > 24 || !parts.every((p) => /^[A-Za-z0-9._~%@:+,=-]{1,128}$/.test(p) && !DOT_SEGMENT.test(p))) {
       return null;
     }
     for (let n = parts.length - 1; n >= 3; n--) {
@@ -1148,42 +1152,56 @@
     return null;
   }
 
+  const pagePath = (route, args) => (args && args.length ? `${route}/${args.join("/")}` : route);
+
   function activePath() {
-    const args = state.activeArgs || [];
-    return args.length ? `${state.activeRoute}/${args.join("/")}` : state.activeRoute;
+    return pagePath(state.activeRoute, state.activeArgs);
   }
 
-  // A link inside a page asked for `route`. Unlike a hand-typed address, a
-  // link to a page this device does not have keeps the current page open.
-  function followPageLink(route) {
-    if (!resolveRouteWithArgs(route)) {
-      showPolicyBanner(`This page is not available on this device: ${String(route).slice(0, 160)}`);
-      return;
-    }
-    openRoute(route);
+  // Never the address itself: a page chose it, and the banner speaks for the
+  // interface.
+  function showPageUnavailable(route) {
+    console.warn("luci-rs: no page at", JSON.stringify(String(route).slice(0, 160)));
+    showPolicyBanner("This page is not available on this device.");
+  }
+
+  // Where an address of stock LuCI leads: the path of a page, or null when
+  // this device has none there.
+  function pathForPage(route) {
+    const found = resolveRouteWithArgs(route);
+    return found && pagePath(found.entry.route, found.args);
+  }
+
+  // A link inside a page. Unlike a hand-typed address, a link to a page this
+  // device does not have keeps the current page open.
+  function followPageLink(raw) {
+    const route = trimRoute(raw);
+    const path = pathForPage(route);
+    if (path) openRoute(path);
+    else showPageUnavailable(route);
   }
 
   // The frame of the current page went to an address of stock LuCI. Open
-  // that page, or, when this device has none at that address, the page that
-  // was open: its frame holds only the stub now.
+  // that page. When it is the current one, or when this device has none at
+  // that address, load the current page again: its frame holds only the stub
+  // now.
   function followFrameNavigation(msg) {
-    let route = "";
-    if (typeof msg.route === "string") {
-      route = msg.route;
-    } else if (typeof msg.relative === "string" && state.activeRoute) {
+    let route = msg.route;
+    if (typeof route !== "string") {
+      const relative = typeof msg.relative === "string" ? msg.relative : "";
       // "plugins/x" asked from "admin/statistics/collectd" is
       // "admin/statistics/plugins/x", as in the address bar of stock LuCI.
-      const parent = state.activeRoute.split("/").slice(0, -1).join("/");
-      route = `${parent}/${msg.relative}`;
+      const parent = state.channelParams.get("route").split("/").slice(0, -1).join("/");
+      route = `${parent}/${relative}`;
     }
-    route = route.replace(/^\/+|\/+$/g, "").slice(0, 512);
-    const back = activePath();
-    if (route && resolveRouteWithArgs(route)) {
-      openRoute(route);
+    route = trimRoute(route.slice(0, 512));
+    const path = pathForPage(route);
+    if (path && path !== activePath()) {
+      openRoute(path);
       return;
     }
-    openRoute(back);
-    showPolicyBanner(`This page is not available on this device: ${route.slice(0, 160)}`);
+    remountSandbox();
+    if (!path && state.channelAppId) showPageUnavailable(route);
   }
 
   // Opens an address of another host in a new tab for a page. Never an

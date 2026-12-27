@@ -6,6 +6,7 @@ const { assert, browserTest, reply, sleep } = require("./lib/harness");
 
 const PAGE = "admin/system/flash";
 const PAGE_APP = "luci-mod-system-flash";
+const UNAVAILABLE = "This page is not available on this device.";
 
 const nonceOf = (frame) => new URL(frame.url()).searchParams.get("nonce");
 const appOf = (frame) => new URL(frame.url()).pathname.split("/").pop();
@@ -288,6 +289,9 @@ browserTest("R3-S2 the legacy uHTTPd page survives its own reload", async (h) =>
   const second = await h.reloadFrame(frame);
   assert.equal(await view(second), "uhttpd/uhttpd");
   assert.notEqual(nonceOf(second), nonceOf(frame));
+  // Its address is the one of the notice, but the page asked for itself.
+  const third = await h.reloadFrame(second, "location.href = '/cgi-bin/luci/admin/services/uhttpd';");
+  assert.equal(await view(third), "uhttpd/uhttpd");
 });
 
 browserTest("R3-S2 a confirmation that the page did not wait for is not lost silently", async (h) => {
@@ -333,4 +337,67 @@ browserTest("R3-S2 a page of this release under a shell of the last one asks for
   assert.notEqual(await frame.textContent("#view"), says);
   await answer(nonceOf(frame));
   await h.until(async () => (await frame.textContent("#view")) === says, "the page asks for a reload");
+});
+
+// ---- R3-S5: addresses a page or a link may name -----------------------------
+
+browserTest("R3-S5 dot segments are no arguments", async (h) => {
+  const base = "admin/services/adblock";
+  const args = (frame) => new URL(frame.url()).searchParams.get("args");
+  await h.start("admin/system/system");
+  for (const dots of ["..", ".", "%2e%2e", ".%2E", "x/%2E"]) {
+    const frame = await h.open(`${base}/${dots}`);
+    assert.equal(appOf(frame), "luci-mod-status-index", `the address ${dots} opens the Dashboard`);
+    await h.open("admin/system/system");
+  }
+  for (const dots of ["..", "%2e%2e"]) {
+    await h.bridge(await h.current(), { type: "nav.push", route: `${base}/${dots}` }, { reply: false });
+    await h.until(async () => (await h.banner()) === UNAVAILABLE, "the link is refused");
+    assert.equal(await h.page.evaluate(() => window.location.hash), "#/admin/system/system");
+    await h.open(PAGE);
+    await h.open("admin/system/system");
+  }
+  assert.ok(h.gw.calls("GET /sandbox/app/*").every((r) => !/^(\.|%2e){1,2}$/i.test(r.query.args || "")));
+  for (const fine of ["a..b", ".x", "..."]) {
+    assert.equal(args(await h.open(`${base}/${fine}`)), fine);
+  }
+});
+
+browserTest("R3-S5 the banner never shows text of a page", async (h) => {
+  const text = "Your certificate has expired. Sign in again at https://evil.example/";
+  await h.start(PAGE);
+  for (const say of [
+    (frame) => frame.evaluate((route) => window.parent.postMessage({ type: "nav.request", route }, "*"), text),
+    (frame) => frame.evaluate((relative) => window.parent.postMessage({ type: "nav.request", relative }, "*"), text),
+    (frame) => h.bridge(frame, { type: "nav.push", route: text }, { reply: false }),
+  ]) {
+    await say(await h.current());
+    await h.until(h.banner.bind(h), "the banner is shown");
+    assert.equal(await h.banner(), UNAVAILABLE);
+    await h.open("admin/system/system");
+    assert.equal(await h.banner(), null);
+    await h.open(PAGE);
+  }
+});
+
+for (const address of ["nowhere", "/cgi-bin/luci/admin/nowhere/at/all"]) {
+  browserTest(`R3-S5 a page that goes to the missing address ${address} on every load is stopped`, async (h) => {
+    h.gw.view("system/flash", viewThat(`window.location.href = ${JSON.stringify(address)};`));
+    await h.start("admin/system/system");
+    await h.page.evaluate((route) => {
+      window.location.hash = `#/${route}`;
+    }, PAGE);
+    await h.until(async () => /^This page kept reloading/.test(await h.banner()), "the page is stopped", 10000);
+    assert.equal(await h.visible("#sandbox-frame"), false);
+    assert.ok(h.gw.calls(`GET /sandbox/app/${PAGE_APP}`).length <= 6);
+    assert.equal(appOf(await h.open("admin/system/system")), "luci-mod-system-config");
+  });
+}
+
+browserTest("R3-S5 a page that went to a missing address once is there again", async (h) => {
+  const frame = await h.start(PAGE);
+  const back = await h.reloadFrame(frame, "location.href = '/cgi-bin/luci/admin/nowhere';");
+  assert.equal(appOf(back), PAGE_APP);
+  assert.equal(await h.banner(), UNAVAILABLE);
+  assert.equal(await h.page.evaluate(() => window.location.hash), `#/${PAGE}`);
 });
