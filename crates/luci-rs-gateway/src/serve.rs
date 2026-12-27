@@ -41,7 +41,7 @@ use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -91,6 +91,8 @@ pub struct ConnLimits {
     /// Interval of HTTP/2 keep-alive pings.
     pub h2_keepalive_interval: Duration,
     /// An HTTP/2 connection whose ping is not answered in this time is closed.
+    /// During a download the ping waits behind the data that is already on its
+    /// way, which takes long on a slow line.
     pub h2_keepalive_timeout: Duration,
 }
 
@@ -109,7 +111,7 @@ impl Default for ConnLimits {
             max_unproven_age: Duration::from_secs(600),
             h2_max_concurrent_streams: 32,
             h2_keepalive_interval: Duration::from_secs(20),
-            h2_keepalive_timeout: Duration::from_secs(20),
+            h2_keepalive_timeout: Duration::from_secs(90),
         }
     }
 }
@@ -183,9 +185,14 @@ impl Drop for LoginSlot {
 /// A flood of connections from ever new addresses is not covered.
 #[derive(Debug, Default)]
 struct ConnTable {
+    places: Mutex<Places>,
+}
+
+#[derive(Debug, Default)]
+struct Places {
     /// The keys grow, so the first entries are the oldest connections.
-    places: Mutex<BTreeMap<u64, Place>>,
-    next_id: AtomicU64,
+    taken: BTreeMap<u64, Place>,
+    next_id: u64,
 }
 
 #[derive(Debug)]
@@ -207,12 +214,12 @@ struct PlaceGuard {
 
 impl Drop for PlaceGuard {
     fn drop(&mut self) {
-        self.table.lock().remove(&self.id);
+        self.table.lock().taken.remove(&self.id);
     }
 }
 
 impl ConnTable {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<u64, Place>> {
+    fn lock(&self) -> MutexGuard<'_, Places> {
         self.places.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -220,22 +227,24 @@ impl ConnTable {
     /// closed.
     fn admit(self: &Arc<Self>, peer: IpAddr, limits: &ConnLimits) -> Option<PlaceGuard> {
         let addr = client_addr(peer);
-        let mut places = self.lock();
-        let held = places.values().filter(|p| p.addr == addr).count();
+        let mut table = self.lock();
+        let Places { taken, next_id } = &mut *table;
+        let held = taken.values().filter(|p| p.addr == addr).count();
         if held >= limits.max_connections_per_ip.max(1) {
             return None;
         }
-        if places.len() >= limits.max_connections.max(1) {
-            let id = Self::victim(&places, addr)?;
-            if let Some(victim) = places.remove(&id) {
+        if taken.len() >= limits.max_connections.max(1) {
+            let id = Self::victim(taken, addr)?;
+            if let Some(victim) = taken.remove(&id) {
                 debug!(addr = %victim.addr, "listener is full; closing a connection without a session");
                 victim.evicted.notify_one();
             }
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = *next_id;
+        *next_id += 1;
         let conn = PeerConn::default();
         let evicted = Arc::new(Notify::new());
-        places.insert(
+        taken.insert(
             id,
             Place {
                 addr,
@@ -284,6 +293,25 @@ impl ConnTable {
     }
 }
 
+/// When something happened last. (32-bit MIPS has no 64-bit atomics, and 32
+/// bits of milliseconds would wrap on a long connection.)
+#[derive(Debug)]
+struct Moment(Mutex<Instant>);
+
+impl Moment {
+    fn now() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+
+    fn touch(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
+}
+
 tokio::task_local! {
     /// The HTTP/2 stream whose task is running. Not set for HTTP/1, where the
     /// connection has one request at a time and its watchdog is enough.
@@ -293,29 +321,23 @@ tokio::task_local! {
 /// Progress of one HTTP/2 stream.
 #[derive(Debug)]
 struct StreamWatch {
-    origin: Instant,
     /// The stream waits for its peer: for request data, or for room to send
     /// response data. Not set while the handler works.
     waiting: AtomicBool,
-    last_ms: AtomicU64,
+    last: Moment,
 }
 
 impl StreamWatch {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            origin: Instant::now(),
             waiting: AtomicBool::new(false),
-            last_ms: AtomicU64::new(0),
+            last: Moment::now(),
         })
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64
     }
 
     /// Something moved; `waiting` tells whether the peer has to act next.
     fn moved(&self, waiting: bool) {
-        self.last_ms.store(self.now_ms(), Ordering::Relaxed);
+        self.last.touch();
         self.waiting.store(waiting, Ordering::Relaxed);
     }
 
@@ -330,8 +352,7 @@ impl StreamWatch {
     async fn stalled(&self, limit: Duration) {
         loop {
             let idle = if self.waiting.load(Ordering::Relaxed) {
-                let last = self.last_ms.load(Ordering::Relaxed);
-                Duration::from_millis(self.now_ms().saturating_sub(last))
+                self.last.elapsed()
             } else {
                 Duration::ZERO
             };
@@ -397,10 +418,10 @@ struct ConnActivity {
     /// Requests whose response body has not ended yet.
     in_flight: AtomicUsize,
     /// Start of the last request or end of the last response body.
-    last_req_ms: AtomicU64,
+    last_request: Moment,
     /// Last time a request started, a response head was ready, or a request
     /// or response body frame moved.
-    last_progress_ms: AtomicU64,
+    last_progress: Moment,
     saw_request: AtomicBool,
 }
 
@@ -409,19 +430,14 @@ impl ConnActivity {
         Arc::new(Self {
             origin: Instant::now(),
             in_flight: AtomicUsize::new(0),
-            last_req_ms: AtomicU64::new(0),
-            last_progress_ms: AtomicU64::new(0),
+            last_request: Moment::now(),
+            last_progress: Moment::now(),
             saw_request: AtomicBool::new(false),
         })
     }
 
-    fn now_ms(&self) -> u64 {
-        self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64
-    }
-
     fn progress(&self) {
-        self.last_progress_ms
-            .store(self.now_ms(), Ordering::Relaxed);
+        self.last_progress.touch();
     }
 }
 
@@ -435,9 +451,8 @@ impl InFlightGuard {
     fn new(activity: &Arc<ConnActivity>) -> Self {
         activity.saw_request.store(true, Ordering::Relaxed);
         activity.in_flight.fetch_add(1, Ordering::Relaxed);
-        let now = activity.now_ms();
-        activity.last_req_ms.store(now, Ordering::Relaxed);
-        activity.last_progress_ms.store(now, Ordering::Relaxed);
+        activity.last_request.touch();
+        activity.last_progress.touch();
         Self {
             activity: Arc::clone(activity),
         }
@@ -447,9 +462,7 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.activity.in_flight.fetch_sub(1, Ordering::Relaxed);
-        self.activity
-            .last_req_ms
-            .store(self.activity.now_ms(), Ordering::Relaxed);
+        self.activity.last_request.touch();
     }
 }
 
@@ -821,8 +834,7 @@ async fn serve_connection<I>(
     let mut watchdog = tokio::time::interval(check_period);
     watchdog.tick().await;
     // Set once the connection was asked to shut down gracefully.
-    let mut close_by_ms: Option<u64> = None;
-    let grace_ms = GRACEFUL_CLOSE_WAIT.as_millis().min(u64::MAX as u128) as u64;
+    let mut close_by: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -840,36 +852,33 @@ async fn serve_connection<I>(
                 }
             }
             _ = watchdog.tick() => {
-                let now_ms = activity.now_ms();
                 let active = activity.in_flight.load(Ordering::Relaxed);
-                if close_by_ms.is_none()
-                    && Duration::from_millis(now_ms) >= limits.max_unproven_age
+                if close_by.is_none()
+                    && activity.origin.elapsed() >= limits.max_unproven_age
                     && !peer_conn.is_proven()
                 {
                     debug!(%peer, "closing connection: no session in time");
                     conn.as_mut().graceful_shutdown();
-                    close_by_ms = Some(now_ms.saturating_add(grace_ms));
+                    close_by = Some(Instant::now() + GRACEFUL_CLOSE_WAIT);
                 }
                 if active > 0 {
-                    let last = activity.last_progress_ms.load(Ordering::Relaxed);
-                    if Duration::from_millis(now_ms.saturating_sub(last)) >= limits.active_io_timeout {
+                    if activity.last_progress.elapsed() >= limits.active_io_timeout {
                         debug!(%peer, "closing connection: request or response body stalled");
                         return;
                     }
-                } else if let Some(deadline) = close_by_ms {
-                    if now_ms >= deadline {
+                } else if let Some(deadline) = close_by {
+                    if Instant::now() >= deadline {
                         debug!(%peer, "closing connection that did not shut down");
                         return;
                     }
-                } else if activity.saw_request.load(Ordering::Relaxed) {
-                    let last = activity.last_req_ms.load(Ordering::Relaxed);
-                    if Duration::from_millis(now_ms.saturating_sub(last)) >= limits.idle_timeout {
-                        debug!(%peer, "closing idle keep-alive/HTTP2 connection");
-                        // HTTP/2 peers get GOAWAY and may finish a request that
-                        // is already on its way; HTTP/1 closes at once.
-                        conn.as_mut().graceful_shutdown();
-                        close_by_ms = Some(now_ms.saturating_add(grace_ms));
-                    }
+                } else if activity.saw_request.load(Ordering::Relaxed)
+                    && activity.last_request.elapsed() >= limits.idle_timeout
+                {
+                    debug!(%peer, "closing idle keep-alive/HTTP2 connection");
+                    // HTTP/2 peers get GOAWAY and may finish a request that
+                    // is already on its way; HTTP/1 closes at once.
+                    conn.as_mut().graceful_shutdown();
+                    close_by = Some(Instant::now() + GRACEFUL_CLOSE_WAIT);
                 }
             }
         }
@@ -879,6 +888,16 @@ async fn serve_connection<I>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ping of a connection waits behind the data that is already on its
+    /// way: at 256 kbit/s for more than half a minute.
+    #[test]
+    fn a_ping_may_be_late_on_a_slow_line() {
+        let limits = ConnLimits::default();
+        assert!(limits.h2_keepalive_timeout >= Duration::from_secs(60));
+        let gone = limits.h2_keepalive_interval + limits.h2_keepalive_timeout;
+        assert!(gone < limits.active_io_timeout);
+    }
 
     #[test]
     fn log_in_places_belong_to_one_connection() {
@@ -907,7 +926,7 @@ mod tests {
     fn alive(table: &Arc<ConnTable>, held: &[Option<PlaceGuard>]) -> Vec<usize> {
         let places = table.lock();
         let has_place =
-            |g: &Option<PlaceGuard>| g.as_ref().is_some_and(|g| places.contains_key(&g.id));
+            |g: &Option<PlaceGuard>| g.as_ref().is_some_and(|g| places.taken.contains_key(&g.id));
         (0..held.len()).filter(|i| has_place(&held[*i])).collect()
     }
 
@@ -957,7 +976,7 @@ mod tests {
         assert_eq!(alive(&table, &held), [0, 1]);
         // Places come back when connections end.
         drop(held);
-        assert!(table.lock().is_empty());
+        assert!(table.lock().taken.is_empty());
     }
 
     #[test]

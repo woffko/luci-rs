@@ -33,6 +33,9 @@ jobs:
             echo "$BAD"
             exit 1
           fi
+      - name: No 64-bit atomics (32-bit MIPS has none, and no toolchain for it here)
+        run: |
+          if grep -rnE 'Atomic[UI]64' crates/*/src; then exit 1; fi
       - name: Validate frontend JS syntax
         run: |
           # One file per call: node checks only the first one it is given.
