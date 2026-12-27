@@ -5,6 +5,7 @@
 //! `__luci_rs_define(moduleId, deps, function(bar, ...) { ... });` script while
 //! preserving original line numbers for accurate stack traces.
 
+use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -35,10 +36,12 @@ struct FileStamp {
     ino: u64,
 }
 
+/// One cached script. Every response for it refers to the same buffer, so
+/// requests in flight do not multiply the memory it takes.
 #[derive(Debug, Clone)]
 struct CachedModule {
     stamp: FileStamp,
-    wrapped_js: String,
+    wrapped_js: Bytes,
 }
 
 /// Thread-safe cache of server-wrapped LuCI JS modules rooted at `<www_root>/luci-static/resources`.
@@ -58,7 +61,7 @@ impl ModuleWrapper {
 
     /// Resolves, wraps, and caches a LuCI JS resource path like `view/kea/overview.js`
     /// or `tools/firewall.js`.
-    pub fn load_wrapped(&self, rel_path: &str) -> Result<String, WrapError> {
+    pub fn load_wrapped(&self, rel_path: &str) -> Result<Bytes, WrapError> {
         let clean_rel = validate_module_rel_path(rel_path)?;
         let root_canon = fs::canonicalize(&self.resources_root).map_err(|_| WrapError::NotFound)?;
         let candidate = root_canon.join(&clean_rel);
@@ -97,7 +100,7 @@ impl ModuleWrapper {
 
         let source = fs::read_to_string(&file_canon)?;
         let module_id = clean_rel.strip_suffix(".js").unwrap_or(&clean_rel);
-        let wrapped = wrap_luci_module(module_id, &source);
+        let wrapped = Bytes::from(wrap_luci_module(module_id, &source));
 
         if let Ok(mut guard) = self.cache.write() {
             if guard.len() >= MAX_CACHED_MODULES {
@@ -119,7 +122,7 @@ impl ModuleWrapper {
     /// on `LuCI.__luci_rs_classes` so the zero-eval sandbox shim can interoperate
     /// natively with `luci.js` (`View.addFooter`, `probeSystemFeatures`, `Session`, etc.)
     /// without ever invoking `eval()` or `new Function()`.
-    pub fn load_luci_runtime(&self) -> Result<String, WrapError> {
+    pub fn load_luci_runtime(&self) -> Result<Bytes, WrapError> {
         let root_canon = fs::canonicalize(&self.resources_root).map_err(|_| WrapError::NotFound)?;
         let candidate = root_canon.join("luci.js");
         let file_canon = fs::canonicalize(&candidate).map_err(|e| {
@@ -155,7 +158,7 @@ impl ModuleWrapper {
         }
 
         let source = fs::read_to_string(&file_canon)?;
-        let patched = hook_luci_runtime_classes(&source);
+        let patched = Bytes::from(hook_luci_runtime_classes(&source));
         if let Ok(mut guard) = self.cache.write() {
             if guard.len() >= MAX_CACHED_MODULES {
                 guard.clear();
