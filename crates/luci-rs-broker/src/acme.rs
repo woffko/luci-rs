@@ -1,0 +1,421 @@
+//! OpenWrt `acme` certificate discovery, validation, and atomic installation.
+//!
+//! OpenWrt's `acme-common` / `acme-acmesh` stores issued certificates under
+//! `state_dir` (default `/etc/acme/<domain>{,_ecc}/`) with `0600 root:root`
+//! private keys and symlinks them into `/etc/ssl/acme/`. Because the
+//! unprivileged `luci-rs` gateway runs as `luci-rs:luci-rs` inside `ujail`
+//! with only `/etc/luci-rs` mounted read-only, the broker validates and
+//! atomically installs the selected ACME chain and private key into
+//! `/etc/luci-rs/{cert,key}.pem` (`root:luci-rs`, `0644`/`0640`) and signals
+//! `SIGHUP` for zero-downtime hot reload.
+
+use crate::peercred::lchown_path;
+use crate::session::random_hex_256;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_ACME_STATE_DIR: &str = "/etc/acme";
+pub const DEFAULT_ACME_SSL_DIR: &str = "/etc/ssl/acme";
+pub const DEFAULT_TLS_CERT_PATH: &str = "/etc/luci-rs/cert.pem";
+pub const DEFAULT_TLS_KEY_PATH: &str = "/etc/luci-rs/key.pem";
+const MAX_PEM_BYTES: u64 = 256 * 1024; // 256 KiB
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeCertInfo {
+    pub section: String,
+    pub domain: String,
+    pub domains: Vec<String>,
+    pub enabled: bool,
+    pub ready: bool,
+    pub active: bool,
+}
+
+/// Validates a domain name used to locate an OpenWrt ACME certificate directory.
+/// Rejects path separators, `..`, whitespace, wildcards, and leading/trailing hyphens.
+pub fn is_valid_acme_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || domain.contains("..") {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+/// Reads and checks a PEM certificate file (must contain `-----BEGIN CERTIFICATE-----`).
+pub fn read_validated_cert_pem(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("cannot read cert: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("certificate is not a regular file".into());
+    }
+    if meta.len() == 0 || meta.len() > MAX_PEM_BYTES {
+        return Err("certificate file size out of bounds".into());
+    }
+    let bytes = fs::read(path).map_err(|e| format!("cannot read cert: {e}"))?;
+    if !bytes
+        .windows(27)
+        .any(|w| w == b"-----BEGIN CERTIFICATE-----")
+    {
+        return Err("certificate file does not contain a PEM certificate".into());
+    }
+    Ok(bytes)
+}
+
+/// Reads and checks a PEM private key file (`-----BEGIN ... PRIVATE KEY-----`).
+pub fn read_validated_key_pem(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("cannot read key: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("private key is not a regular file".into());
+    }
+    if meta.len() == 0 || meta.len() > MAX_PEM_BYTES {
+        return Err("private key file size out of bounds".into());
+    }
+    let bytes = fs::read(path).map_err(|e| format!("cannot read key: {e}"))?;
+    let has_begin = bytes.windows(11).any(|w| w == b"-----BEGIN ");
+    let has_key = bytes.windows(16).any(|w| w == b"PRIVATE KEY-----");
+    if !(has_begin && has_key) {
+        return Err("key file does not contain a PEM private key".into());
+    }
+    Ok(bytes)
+}
+
+/// Checks that `candidate` canonicalizes inside one of the allowed ACME roots.
+fn canonical_under_roots(candidate: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let canon = fs::canonicalize(candidate).ok()?;
+    let meta = fs::metadata(&canon).ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_PEM_BYTES {
+        return None;
+    }
+    if roots.iter().any(|root| canon.starts_with(root)) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+/// Locates and validates the issued `(fullchain, key)` pair for `domain` under
+/// `ssl_acme_dir` (`/etc/ssl/acme`) or `state_dir` (`/etc/acme`), checking ECC
+/// (`<domain>_ecc`), RSA (`<domain>`), and `/etc/ssl/acme` symlinks.
+pub fn resolve_acme_cert_files(
+    domain: &str,
+    state_dir: &Path,
+    ssl_acme_dir: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    if !is_valid_acme_domain(domain) {
+        return None;
+    }
+    let mut allowed_roots = Vec::new();
+    if let Ok(r) = fs::canonicalize(state_dir) {
+        allowed_roots.push(r);
+    }
+    if let Ok(r) = fs::canonicalize(ssl_acme_dir) {
+        if !allowed_roots.contains(&r) {
+            allowed_roots.push(r);
+        }
+    }
+    if allowed_roots.is_empty() {
+        return None;
+    }
+
+    let candidates = [
+        (
+            ssl_acme_dir.join(format!("{domain}.fullchain.crt")),
+            ssl_acme_dir.join(format!("{domain}.key")),
+        ),
+        (
+            state_dir
+                .join(format!("{domain}_ecc"))
+                .join("fullchain.cer"),
+            state_dir
+                .join(format!("{domain}_ecc"))
+                .join(format!("{domain}.key")),
+        ),
+        (
+            state_dir.join(domain).join("fullchain.cer"),
+            state_dir.join(domain).join(format!("{domain}.key")),
+        ),
+    ];
+
+    for (cert_p, key_p) in candidates {
+        let Some(cert_canon) = canonical_under_roots(&cert_p, &allowed_roots) else {
+            continue;
+        };
+        let Some(key_canon) = canonical_under_roots(&key_p, &allowed_roots) else {
+            continue;
+        };
+        if read_validated_cert_pem(&cert_canon).is_ok()
+            && read_validated_key_pem(&key_canon).is_ok()
+        {
+            return Some((cert_canon, key_canon));
+        }
+    }
+    None
+}
+
+/// Extracts ACME `state_dir` and configured `cert` sections from the JSON map
+/// returned by `ubus call uci get '{"config":"acme"}'`, augmented with any
+/// ready certificates already present in `ssl_acme_dir` / `state_dir`.
+pub fn discover_acme_certs(
+    uci_values: Option<&serde_json::Map<String, Value>>,
+    active_domain: Option<&str>,
+    default_state_dir: &Path,
+    ssl_acme_dir: &Path,
+) -> (PathBuf, Vec<AcmeCertInfo>) {
+    let mut state_dir = default_state_dir.to_path_buf();
+    let mut by_domain: BTreeMap<String, AcmeCertInfo> = BTreeMap::new();
+
+    if let Some(vals) = uci_values {
+        for sec in vals.values().filter_map(Value::as_object) {
+            if sec.get(".type").and_then(Value::as_str) == Some("acme") {
+                if let Some(sd) = sec.get("state_dir").and_then(Value::as_str) {
+                    if sd.starts_with('/') && !sd.contains("..") {
+                        state_dir = PathBuf::from(sd);
+                    }
+                }
+            }
+        }
+        for (sec_name, sec_val) in vals {
+            let Some(sec) = sec_val.as_object() else {
+                continue;
+            };
+            if sec.get(".type").and_then(Value::as_str) != Some("cert") {
+                continue;
+            }
+            let enabled = sec
+                .get("enabled")
+                .and_then(Value::as_str)
+                .is_none_or(|v| matches!(v, "1" | "true" | "yes" | "on"));
+            let mut domains: Vec<String> = Vec::new();
+            match sec.get("domains") {
+                Some(Value::Array(arr)) => {
+                    for d in arr.iter().filter_map(Value::as_str) {
+                        let clean = d.trim().trim_start_matches("*.");
+                        if is_valid_acme_domain(clean) {
+                            domains.push(clean.to_owned());
+                        }
+                    }
+                }
+                Some(Value::String(s)) => {
+                    for d in s.split_whitespace() {
+                        let clean = d.trim().trim_start_matches("*.");
+                        if is_valid_acme_domain(clean) {
+                            domains.push(clean.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let Some(main_domain) = domains.first().cloned() else {
+                continue;
+            };
+            let ready = resolve_acme_cert_files(&main_domain, &state_dir, ssl_acme_dir).is_some();
+            let active = active_domain.is_some_and(|a| a.eq_ignore_ascii_case(&main_domain));
+            by_domain.insert(
+                main_domain.clone(),
+                AcmeCertInfo {
+                    section: sec_name.clone(),
+                    domain: main_domain,
+                    domains,
+                    enabled,
+                    ready,
+                    active,
+                },
+            );
+        }
+    }
+
+    // Also detect certificates already issued under `/etc/ssl/acme` even if
+    // not listed under a UCI `cert` section.
+    if let Ok(entries) = fs::read_dir(ssl_acme_dir) {
+        for entry in entries.flatten().take(64) {
+            let name = entry.file_name();
+            let Some(domain) = name.to_str().and_then(|s| s.strip_suffix(".fullchain.crt")) else {
+                continue;
+            };
+            if !is_valid_acme_domain(domain) || by_domain.contains_key(domain) {
+                continue;
+            }
+            if resolve_acme_cert_files(domain, &state_dir, ssl_acme_dir).is_some() {
+                let active = active_domain.is_some_and(|a| a.eq_ignore_ascii_case(domain));
+                by_domain.insert(
+                    domain.to_owned(),
+                    AcmeCertInfo {
+                        section: domain.to_owned(),
+                        domain: domain.to_owned(),
+                        domains: vec![domain.to_owned()],
+                        enabled: true,
+                        ready: true,
+                        active,
+                    },
+                );
+            }
+        }
+    }
+
+    (state_dir, by_domain.into_values().collect())
+}
+
+fn write_atomic_pem(
+    dest: &Path,
+    data: &[u8],
+    mode: u32,
+    group_gid: Option<u32>,
+) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "invalid TLS target path".to_owned())?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "invalid TLS target filename".to_owned())?;
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create TLS dir: {e}"))?;
+
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if !meta.file_type().is_file() {
+            return Err("refusing to overwrite non-regular TLS target file".into());
+        }
+    }
+
+    let mut suffix = random_hex_256().map_err(|e| format!("rng failed: {e}"))?;
+    suffix.truncate(16);
+    let tmp = parent.join(format!(".{name}.{suffix}.tmp"));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)
+            .map_err(|e| format!("create temp TLS file failed: {e}"))?;
+        f.write_all(data)
+            .map_err(|e| format!("write temp TLS file failed: {e}"))?;
+        if let Some(gid) = group_gid {
+            lchown_path(&tmp, None, Some(gid))
+                .map_err(|e| format!("chgrp temp TLS file failed: {e}"))?;
+        }
+        f.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod temp TLS file failed: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync temp TLS file failed: {e}"))?;
+        fs::rename(&tmp, dest).map_err(|e| format!("rename TLS file failed: {e}"))?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// Atomically installs a validated ACME certificate & private key pair to
+/// `dest_cert` (`0644`) and `dest_key` (`0640` when `group_gid` is set, else
+/// `0600`), owned by `root:<gateway_gid>`.
+pub fn install_tls_pair_atomic(
+    cert_src: &Path,
+    key_src: &Path,
+    dest_cert: &Path,
+    dest_key: &Path,
+    group_gid: Option<u32>,
+) -> Result<(), String> {
+    let cert_bytes = read_validated_cert_pem(cert_src)?;
+    let key_bytes = read_validated_key_pem(key_src)?;
+    let key_mode = if group_gid.is_some() { 0o640 } else { 0o600 };
+    write_atomic_pem(dest_key, &key_bytes, key_mode, group_gid)?;
+    write_atomic_pem(dest_cert, &cert_bytes, 0o644, group_gid)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const SAMPLE_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    const SAMPLE_KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn domain_validation_rejects_traversal_and_accepts_hostnames() {
+        assert!(is_valid_acme_domain("router.example.com"));
+        assert!(is_valid_acme_domain("gw-1.lan"));
+        assert!(!is_valid_acme_domain(""));
+        assert!(!is_valid_acme_domain("../etc/shadow"));
+        assert!(!is_valid_acme_domain("a/b"));
+        assert!(!is_valid_acme_domain("-bad.example.com"));
+        assert!(!is_valid_acme_domain("*.example.com"));
+    }
+
+    #[test]
+    fn discovers_and_resolves_ecc_and_ssl_acme_certs_and_blocks_escapes() {
+        let root = std::env::temp_dir().join(format!("luci-rs-acme-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let state_dir = root.join("acme");
+        let ssl_dir = root.join("ssl_acme");
+        let ecc_dir = state_dir.join("gw.example.com_ecc");
+        fs::create_dir_all(&ecc_dir).unwrap();
+        fs::create_dir_all(&ssl_dir).unwrap();
+
+        fs::write(ecc_dir.join("fullchain.cer"), SAMPLE_CERT).unwrap();
+        fs::write(ecc_dir.join("gw.example.com.key"), SAMPLE_KEY).unwrap();
+
+        // Escape symlink pointing outside state_dir must be rejected.
+        let outside = root.join("secret.key");
+        fs::write(&outside, SAMPLE_KEY).unwrap();
+        let evil_dir = state_dir.join("evil.example.com");
+        fs::create_dir_all(&evil_dir).unwrap();
+        fs::write(evil_dir.join("fullchain.cer"), SAMPLE_CERT).unwrap();
+        std::os::unix::fs::symlink(&outside, evil_dir.join("evil.example.com.key")).unwrap();
+
+        assert!(resolve_acme_cert_files("gw.example.com", &state_dir, &ssl_dir).is_some());
+        assert!(resolve_acme_cert_files("evil.example.com", &state_dir, &ssl_dir).is_none());
+
+        let uci = json!({
+            "cfg01": { ".type": "acme", "state_dir": state_dir.to_str().unwrap() },
+            "mycert": { ".type": "cert", "enabled": "1", "domains": ["gw.example.com"] },
+            "pending": { ".type": "cert", "enabled": "1", "domains": ["pending.example.com"] },
+        });
+        let (_, certs) = discover_acme_certs(
+            uci.as_object(),
+            Some("gw.example.com"),
+            &state_dir,
+            &ssl_dir,
+        );
+        assert_eq!(certs.len(), 2);
+        let gw = certs.iter().find(|c| c.domain == "gw.example.com").unwrap();
+        assert!(gw.ready && gw.active);
+        let pending = certs
+            .iter()
+            .find(|c| c.domain == "pending.example.com")
+            .unwrap();
+        assert!(!pending.ready && !pending.active);
+
+        // Atomic install into target dir succeeds and rejects symlink target.
+        let dest_dir = root.join("etc_luci_rs");
+        let dest_cert = dest_dir.join("cert.pem");
+        let dest_key = dest_dir.join("key.pem");
+        let (src_c, src_k) =
+            resolve_acme_cert_files("gw.example.com", &state_dir, &ssl_dir).unwrap();
+        install_tls_pair_atomic(&src_c, &src_k, &dest_cert, &dest_key, None).unwrap();
+        assert_eq!(fs::read(&dest_cert).unwrap(), SAMPLE_CERT);
+        assert_eq!(fs::read(&dest_key).unwrap(), SAMPLE_KEY);
+        assert_eq!(
+            fs::metadata(&dest_key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

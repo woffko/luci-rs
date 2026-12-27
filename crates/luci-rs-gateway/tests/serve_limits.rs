@@ -32,9 +32,12 @@ fn router() -> Router {
 fn limits() -> ConnLimits {
     ConnLimits {
         max_connections: 8,
+        max_connections_per_ip: 8,
         tls_handshake_timeout: Duration::from_secs(5),
         first_request_timeout: Duration::from_secs(30),
         header_read_timeout: Duration::from_secs(30),
+        idle_timeout: Duration::from_secs(30),
+        active_io_timeout: Duration::from_secs(30),
         h2_keepalive_interval: Duration::from_secs(20),
         h2_keepalive_timeout: Duration::from_secs(20),
     }
@@ -170,4 +173,30 @@ async fn accept_errors_do_not_end_the_listener() {
     assert!(failures.load(Ordering::SeqCst) >= 4);
     assert!(!task.is_finished());
     task.abort();
+}
+
+#[tokio::test]
+async fn per_ip_cap_and_stalled_request_body_are_enforced() {
+    let mut lim = limits();
+    lim.max_connections = 8;
+    lim.max_connections_per_ip = 2;
+    lim.active_io_timeout = Duration::from_millis(250);
+    let (addr, server) = start(lim).await;
+
+    // 1. Stalled POST body is dropped once active_io_timeout elapses.
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\npartial")
+        .await
+        .unwrap();
+    read_until_closed(&mut stalled, Duration::from_secs(2)).await;
+
+    // 2. Per-IP cap rejects connections beyond max_connections_per_ip (2).
+    let _c1 = TcpStream::connect(addr).await.unwrap();
+    let _c2 = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut c3 = TcpStream::connect(addr).await.unwrap();
+    read_until_closed(&mut c3, Duration::from_secs(1)).await;
+
+    server.abort();
 }

@@ -646,7 +646,9 @@ async fn low02_staged_uploads_are_swept() {
         })
         .await;
     assert!(revoked.ok, "{revoked:?}");
-    assert_eq!(staged(&dir).len(), 3);
+    // Revoking a session immediately sweeps its staged uploads instead of
+    // leaving them occupying global slots until the periodic tick.
+    assert_eq!(staged(&dir).len(), 2, "{:?}", staged(&dir));
     eng.sweep_session_state().await;
     assert_eq!(staged(&dir).len(), 2, "{:?}", staged(&dir));
 
@@ -866,5 +868,171 @@ async fn low10_sessions_end_only_after_a_successful_password_change() {
     assert_eq!(st, 200);
     assert!(!alive(&eng, &third).await);
     assert!(alive(&eng, &me).await);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Round 2 HIGH-01: intermediate directory symlinks beneath an allowed prefix
+/// cannot bypass CapabilityFirewall, rpcd ACL, or confirmation checks.
+#[tokio::test]
+async fn round2_high01_intermediate_dir_symlink_blocked_on_upload_and_download() {
+    let root = std::env::temp_dir().join(format!(
+        "luci-rs-audit-regression-{}-r2-h01",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let allowed_dir = root.join("allowed");
+    let secret_dir = root.join("secret");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    let secret_file = secret_dir.join("shadow");
+    std::fs::write(&secret_file, b"root:hash").unwrap();
+    std::os::unix::fs::symlink(&secret_dir, allowed_dir.join("escape")).unwrap();
+
+    let allowed_glob = format!("{}/*", allowed_dir.display());
+    let acl_json = json!({
+        "luci-app-narrow": {
+            "read": { "file": { &allowed_glob: ["read"] }, "cgi-io": ["download"] },
+            "write": { "file": { &allowed_glob: ["write"] }, "cgi-io": ["upload"] }
+        }
+    })
+    .to_string();
+    let mut acls = AclSet::default();
+    acls.merge_file(AclSet::parse_str("luci-app-narrow", &acl_json).unwrap());
+    let menu = MenuIndex::default();
+    let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
+    let eng = BrokerEngine::new(
+        FakeUbus {
+            access: allow_all,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            command_template: "true",
+        },
+        fw,
+        root.join("staging"),
+        None,
+    );
+    let (cookie, csrf) = login(&eng).await;
+
+    let escape_path = allowed_dir.join("escape").join("shadow");
+    let dl = eng
+        .handle(BrokerRequest::AuthorizeDownload {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            app_id: "luci-app-narrow".into(),
+            path: escape_path.display().to_string(),
+        })
+        .await;
+    assert!(!dl.ok, "symlink traversal download must be denied: {dl:?}");
+    assert_eq!(dl.status, 403);
+
+    let ul = eng
+        .handle(BrokerRequest::UploadBegin {
+            cookie,
+            csrf,
+            app_id: "luci-app-narrow".into(),
+            dest_path: escape_path.display().to_string(),
+            mode: Some(0o600),
+            confirm_id: None,
+        })
+        .await;
+    assert!(!ul.ok, "symlink traversal upload must be denied: {ul:?}");
+    assert_eq!(ul.status, 403);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Round 2 HIGH-03 & live nftables bug: CgiExec rejects spaces in `command`
+/// and returns HTTP 404 (not 500) when an optional binary does not exist.
+#[tokio::test]
+async fn round2_high03_cgi_exec_rejects_spaces_and_maps_enoent_to_404() {
+    let (eng, _, dir) = engine("r2-h03", allow_all, "true");
+    let (cookie, csrf) = login(&eng).await;
+
+    let spaced = eng
+        .handle(BrokerRequest::CgiExec {
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
+            app_id: "luci-app-demo".into(),
+            command: "/usr/bin/id extra".into(),
+            args: vec![],
+            timeout_secs: Some(5),
+        })
+        .await;
+    assert_eq!(spaced.status, 400);
+
+    // Grant wildcard exec under /usr/sbin for a test app to prove missing
+    // executable returns 404 (not 500).
+    let mut acls = AclSet::default();
+    acls.merge_file(
+        AclSet::parse_str(
+            "luci-app-probe",
+            r#"{"luci-app-probe":{"read":{"file":{"/usr/sbin/*":["exec"]},"cgi-io":["exec"]}}}"#,
+        )
+        .unwrap(),
+    );
+    let probe_eng = BrokerEngine::new(
+        FakeUbus {
+            access: allow_all,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            command_template: "true",
+        },
+        CapabilityFirewall::new(acls, &MenuIndex::default(), PolicyMode::Enforcing),
+        dir.join("staging"),
+        None,
+    );
+    let (pc, pcsrf) = login(&probe_eng).await;
+    let missing = probe_eng
+        .handle(BrokerRequest::CgiExec {
+            cookie: pc,
+            csrf: pcsrf,
+            app_id: "luci-app-probe".into(),
+            command: "/usr/sbin/luci-rs-nonexistent-iptables-probe".into(),
+            args: vec!["-V".into()],
+            timeout_secs: Some(5),
+        })
+        .await;
+    assert_eq!(missing.status, 404, "{missing:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Round 2 HIGH-04: `file.exec` rejects dangerous `params.env` variables
+/// (`LD_PRELOAD`, `PATH`, `ENV`, `IFS`) while permitting benign `LANG`/`TZ`.
+#[tokio::test]
+async fn round2_high04_file_exec_sanitizes_env() {
+    let (eng, _, dir) = engine("r2-h04", allow_all, "true");
+    let (cookie, csrf) = login(&eng).await;
+
+    for bad_key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "PATH", "ENV", "IFS"] {
+        let mut params = Map::new();
+        params.insert("command".into(), json!("/usr/bin/id"));
+        params.insert("env".into(), json!({ bad_key: "/tmp/evil.so" }));
+        let resp = eng
+            .handle(BrokerRequest::AppRpc {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: "luci-app-demo".into(),
+                object: "file".into(),
+                method: "exec".into(),
+                params,
+                confirm_id: None,
+            })
+            .await;
+        assert_eq!(resp.status, 403, "env key {bad_key} must be rejected");
+    }
+
+    let mut ok_params = Map::new();
+    ok_params.insert("command".into(), json!("/usr/bin/id"));
+    ok_params.insert("env".into(), json!({ "LANG": "C.UTF-8", "TZ": "UTC" }));
+    let resp = eng
+        .handle(BrokerRequest::AppRpc {
+            cookie,
+            csrf,
+            app_id: "luci-app-demo".into(),
+            object: "file".into(),
+            method: "exec".into(),
+            params: ok_params,
+            confirm_id: None,
+        })
+        .await;
+    assert!(resp.ok, "benign LANG/TZ env must pass: {resp:?}");
     let _ = std::fs::remove_dir_all(dir);
 }

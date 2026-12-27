@@ -111,15 +111,24 @@ where
             let sections = sections_of(config);
             match spec {
                 Value::Bool(true) => sections.is_some_and(|s| !s.is_empty()),
+                Value::Bool(false) => sections.is_none_or(|s| s.is_empty()),
                 Value::Object(wanted) => wanted.iter().all(|(section, opts)| {
                     let Some(sections) = sections else {
-                        return false;
+                        return matches!(opts, Value::Bool(false));
                     };
                     if let Some(stype) = section.strip_prefix('@') {
-                        sections.values().any(|s| {
-                            s.get(".type").and_then(Value::as_str) == Some(stype)
-                                && uci_section_matches(s, opts)
-                        })
+                        if matches!(opts, Value::Bool(false)) {
+                            !sections
+                                .values()
+                                .any(|s| s.get(".type").and_then(Value::as_str) == Some(stype))
+                        } else {
+                            sections.values().any(|s| {
+                                s.get(".type").and_then(Value::as_str) == Some(stype)
+                                    && uci_section_matches(s, opts)
+                            })
+                        }
+                    } else if matches!(opts, Value::Bool(false)) {
+                        !sections.contains_key(section)
                     } else {
                         sections
                             .get(section)
@@ -139,10 +148,17 @@ fn uci_section_matches(section: &Value, opts: &Value) -> bool {
     match opts {
         Value::String(stype) => sec.get(".type").and_then(Value::as_str) == Some(stype),
         Value::Bool(true) => sec.keys().any(|k| !k.starts_with('.')),
+        Value::Bool(false) => !sec.keys().any(|k| !k.starts_with('.')),
         Value::Object(wanted) => wanted.iter().all(|(option, value)| match sec.get(option) {
-            Some(Value::Array(list)) => list.iter().any(|item| uci_value_eq(item, value)),
+            Some(Value::Array(list)) => {
+                if matches!(value, Value::Bool(false)) {
+                    list.is_empty()
+                } else {
+                    list.iter().any(|item| uci_value_eq(item, value))
+                }
+            }
             Some(found) => matches!(value, Value::Bool(true)) || uci_value_eq(found, value),
-            None => false,
+            None => matches!(value, Value::Bool(false)),
         }),
         _ => true,
     }
@@ -152,7 +168,10 @@ fn uci_value_eq(found: &Value, wanted: &Value) -> bool {
     match (found, wanted) {
         (Value::String(a), Value::String(b)) => a == b,
         (Value::String(a), Value::Number(b)) => *a == b.to_string(),
-        (Value::String(a), Value::Bool(b)) => (a == "1") == *b,
+        (Value::String(a), Value::Bool(b)) => {
+            let is_truthy = matches!(a.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            is_truthy == *b
+        }
         (a, b) => a == b,
     }
 }
@@ -344,8 +363,14 @@ impl MenuIndex {
                 entry.action.clone_from(&prev.action);
                 entry.app_id.clone_from(&prev.app_id);
             }
-            if entry.depends == MenuDepends::default() {
-                entry.depends = prev.depends.clone();
+            if entry.depends.acl.is_empty() {
+                entry.depends.acl = prev.depends.acl.clone();
+            }
+            if entry.depends.uci.is_empty() {
+                entry.depends.uci = prev.depends.uci.clone();
+            }
+            if entry.depends.fs.is_empty() {
+                entry.depends.fs = prev.depends.fs.clone();
             }
             entry.firstchild_ineligible |= prev.firstchild_ineligible;
         }
@@ -359,15 +384,66 @@ impl MenuIndex {
             .insert(clean, (plugin_id.to_owned(), native_path.to_owned()));
     }
 
-    /// Automatically activates built-in native replacements for the two non-JS
-    /// OpenWrt 25.12 legacy apps (`luci-app-commands` `.ut` dashboard and
-    /// `luci-app-openvpn` Lua CBI), eliminating any need for Lua or `.ut` CGI.
+    /// Automatically activates built-in native replacements for non-JS legacy
+    /// apps (`luci-app-commands` `.ut` dashboard, `luci-app-openvpn` Lua CBI),
+    /// registers the native `Services -> Web Server (luci-rs)` settings page,
+    /// and replaces `Services -> uHTTPd` with a clear notice pointing operators
+    /// to `luci-rs` settings.
     pub fn register_builtin_native_modules(&mut self, acls: &crate::AclSet) {
         if self.entries.contains_key("admin/system/commands/dashboard") {
             self.register_replacement(
                 "admin/system/commands/dashboard",
                 "builtin-commands",
                 "commands",
+            );
+        }
+
+        // Register native `Services -> Web Server (luci-rs)` when the luci-rs
+        // ACL group is installed or a Services menu section already exists.
+        let has_luci_rs_acl = acls.group("luci-rs-admin").is_some();
+        if has_luci_rs_acl || self.entries.contains_key("admin/services") {
+            if !self.entries.contains_key("admin/services") {
+                self.insert(MenuEntry {
+                    route: "admin/services".into(),
+                    app_id: "luci-rs-native".into(),
+                    title: "Services".into(),
+                    order: 40,
+                    action: Some(MenuAction::FirstChild),
+                    depends: MenuDepends::default(),
+                    firstchild_ineligible: false,
+                });
+            }
+            if !self.entries.contains_key("admin/services/luci-rs") {
+                self.insert(MenuEntry {
+                    route: "admin/services/luci-rs".into(),
+                    app_id: "luci-rs-admin".into(),
+                    title: "Web Server (luci-rs)".into(),
+                    order: 5,
+                    action: Some(MenuAction::Native {
+                        plugin_id: "builtin-luci-rs".into(),
+                        path: "luci-rs".into(),
+                    }),
+                    depends: MenuDepends {
+                        acl: if has_luci_rs_acl {
+                            vec!["luci-rs-admin".into()]
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    },
+                    firstchild_ineligible: false,
+                });
+            }
+        }
+
+        // Replace `Services -> uHTTPd` with an explicit notice so operators do
+        // not mistakenly edit legacy uHTTPd settings expecting them to apply to
+        // luci-rs (while still offering a link to legacy uHTTPd in coexistence).
+        if self.entries.contains_key("admin/services/uhttpd") {
+            self.register_replacement(
+                "admin/services/uhttpd",
+                "builtin-uhttpd-notice",
+                "uhttpd-notice",
             );
         }
 

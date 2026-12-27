@@ -1,14 +1,20 @@
 //! Async Unix-socket broker server and request dispatcher.
 
-use crate::cmdline::{display_command_line, is_pipe_operator, split_command_line};
+use crate::acme::{
+    discover_acme_certs, install_tls_pair_atomic, is_valid_acme_domain, resolve_acme_cert_files,
+    DEFAULT_ACME_SSL_DIR, DEFAULT_ACME_STATE_DIR, DEFAULT_TLS_CERT_PATH, DEFAULT_TLS_KEY_PATH,
+};
+use crate::cmdline::{
+    display_command_line, split_command_line, split_command_words, unsupported_template_syntax,
+};
 use crate::confirm::{request_digest, ConfirmOutcome, ConfirmStore};
 use crate::cutover::{
     precheck, run_cutover, CutoverHost, CutoverOutcome, CutoverTimings, InertHost, ServerMode,
 };
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, open_regular_nofollow,
-    read_regular_chunk_locked, run_bounded_command, SafeFsError, DEFAULT_MAX_BACKUP_ENTRIES,
-    DEFAULT_MAX_BACKUP_UNCOMPRESSED, DEFAULT_MAX_EXEC_OUTPUT,
+    read_regular_chunk_locked, resolve_parent_realpath, run_bounded_command, SafeFsError,
+    DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED, DEFAULT_MAX_EXEC_OUTPUT,
 };
 use crate::peercred::{lchown_path, peer_credentials};
 use crate::protocol::{BrokerRequest, BrokerResponse, MAX_IPC_REQUEST_BYTES};
@@ -83,16 +89,93 @@ fn resolve_executable(command: &str, search: &[&str]) -> Option<String> {
     let is_executable_file = |path: &str| {
         std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o100 != 0)
     };
-    if command.is_empty() || command.len() >= 4096 || command.contains('\0') {
+    if command.is_empty()
+        || command.len() >= 4096
+        || command.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
         return None;
     }
     if command.starts_with('/') {
+        if canonical_clean_path(command).as_deref() != Some(command) {
+            return None;
+        }
         return is_executable_file(command).then(|| command.to_owned());
+    }
+    // Reject relative paths containing `/` (e.g. `../../bin/sh`).
+    if command.contains('/') {
+        return None;
     }
     search
         .iter()
         .map(|dir| format!("{dir}/{command}"))
         .find(|candidate| is_executable_file(candidate))
+}
+
+/// Validates and restricts `params.env` for `ubus file.exec`.
+///
+/// `rpcd` passes every key/value in `params.env` directly to `setenv()` before
+/// `execv()`. Only benign locale/display variables are permitted so an app
+/// cannot inject `LD_PRELOAD`, `PATH`, `ENV`, `BASH_ENV`, or `IFS`.
+fn validate_file_exec_env(params: &Map<String, Value>) -> Result<(), &'static str> {
+    let Some(env_val) = params.get("env") else {
+        return Ok(());
+    };
+    let Some(env_map) = env_val.as_object() else {
+        return Err("file.exec env must be an object");
+    };
+    for key in env_map.keys() {
+        let allowed = matches!(
+            key.as_str(),
+            "LANG" | "LANGUAGE" | "TZ" | "TERM" | "COLUMNS" | "LINES" | "NO_COLOR"
+        ) || (key.starts_with("LC_")
+            && key.len() <= 24
+            && key.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
+        if !allowed {
+            return Err("disallowed environment variable in file.exec");
+        }
+    }
+    Ok(())
+}
+
+/// RAII guard ensuring `RateLimiter::inflight` is always decremented even if
+/// an async login/verify future is cancelled or times out mid-flight.
+struct RateLimitGuard<'a> {
+    limiter: &'a std::sync::Mutex<RateLimiter>,
+    ip: String,
+    released: bool,
+}
+
+impl<'a> RateLimitGuard<'a> {
+    fn acquire(limiter: &'a std::sync::Mutex<RateLimiter>, ip: &str, now: Instant) -> Option<Self> {
+        let ok = limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_acquire(ip, now);
+        ok.then(|| Self {
+            limiter,
+            ip: ip.to_owned(),
+            released: false,
+        })
+    }
+
+    fn release(mut self, outcome: AttemptOutcome) {
+        self.limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(&self.ip, outcome, Instant::now());
+        self.released = true;
+    }
+}
+
+impl Drop for RateLimitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(&self.ip, AttemptOutcome::BackendError, Instant::now());
+        }
+    }
 }
 
 /// Deadline for one IPC request including its handling. Must exceed
@@ -177,7 +260,7 @@ impl UploadRegistry {
 pub struct BrokerEngine<T: UbusTransport> {
     ubus: T,
     sessions: Mutex<SessionStore>,
-    limiter: Mutex<RateLimiter>,
+    limiter: std::sync::Mutex<RateLimiter>,
     uploads: Mutex<UploadRegistry>,
     confirms: Mutex<ConfirmStore>,
     firewall: RwLock<CapabilityFirewall>,
@@ -187,6 +270,7 @@ pub struct BrokerEngine<T: UbusTransport> {
     cutover_in_progress: Arc<AtomicBool>,
     cutover_host: Arc<dyn CutoverHost>,
     cutover_timings: CutoverTimings,
+    gateway_gid: Option<u32>,
 }
 
 impl<T: UbusTransport> BrokerEngine<T> {
@@ -199,7 +283,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         Self {
             ubus,
             sessions: Mutex::new(SessionStore::default()),
-            limiter: Mutex::new(RateLimiter::default()),
+            limiter: std::sync::Mutex::new(RateLimiter::default()),
             uploads: Mutex::new(UploadRegistry::default()),
             confirms: Mutex::new(ConfirmStore::default()),
             firewall: RwLock::new(firewall),
@@ -208,7 +292,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
             cutover_in_progress: Arc::new(AtomicBool::new(false)),
             cutover_host: Arc::new(InertHost),
             cutover_timings: CutoverTimings::default(),
+            gateway_gid: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_gateway_gid(mut self, gid: Option<u32>) -> Self {
+        self.gateway_gid = gid;
+        self
     }
 
     /// Installs the host that the server-mode cutover acts on. Without this
@@ -539,6 +630,43 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 )
                 .await
             }
+            BrokerRequest::GetTlsStatus { cookie } => self.handle_get_tls_status(&cookie).await,
+            BrokerRequest::ApplyTlsCert {
+                cookie,
+                csrf,
+                source,
+                acme_domain,
+                confirm_id,
+            } => {
+                self.handle_apply_tls_cert(
+                    &cookie,
+                    &csrf,
+                    &source,
+                    acme_domain.as_deref(),
+                    confirm_id.as_deref(),
+                )
+                .await
+            }
+            BrokerRequest::SetServerConfig {
+                cookie,
+                csrf,
+                listen_addr,
+                policy_mode,
+                allowed_hosts,
+                ttyd_upstream,
+                confirm_id,
+            } => {
+                self.handle_set_server_config(
+                    &cookie,
+                    &csrf,
+                    &listen_addr,
+                    &policy_mode,
+                    &allowed_hosts,
+                    &ttyd_upstream,
+                    confirm_id.as_deref(),
+                )
+                .await
+            }
         }
     }
 
@@ -639,17 +767,29 @@ impl<T: UbusTransport> BrokerEngine<T> {
             if !valid {
                 return BrokerResponse::err(400, "invalid ACL group name");
             }
-            match rpcd_access(&self.ubus, &sess.rpcd_sid, "access-group", group, "read").await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return BrokerResponse::err(403, format!("rpcd denied ACL group {group}"));
-                }
+            let can_read = match rpcd_access(
+                &self.ubus,
+                &sess.rpcd_sid,
+                "access-group",
+                group,
+                "read",
+            )
+            .await
+            {
+                Ok(v) => v,
                 Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            };
+            let can_write =
+                match rpcd_access(&self.ubus, &sess.rpcd_sid, "access-group", group, "write").await
+                {
+                    Ok(v) => v,
+                    Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+                };
+            if !can_read && !can_write {
+                return BrokerResponse::err(403, format!("rpcd denied ACL group {group}"));
             }
-            match rpcd_access(&self.ubus, &sess.rpcd_sid, "access-group", group, "write").await {
-                Ok(true) => {}
-                Ok(false) => write = false,
-                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            if !can_write {
+                write = false;
             }
         }
         BrokerResponse::ok(json!({
@@ -711,6 +851,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
         };
         let (coexist, https_port, http_port, redirect_https) =
             self.read_server_mode_uci(&sess.rpcd_sid).await;
+        let (listen_addr, policy_mode, allowed_hosts, ttyd_upstream) =
+            self.read_server_extra_uci(&sess.rpcd_sid).await;
         let uhttpd_path = Path::new("/etc/init.d/uhttpd");
         let uhttpd_installed = uhttpd_path.is_file();
         let uhttpd_running = if uhttpd_installed {
@@ -730,9 +872,254 @@ impl<T: UbusTransport> BrokerEngine<T> {
             "https_port": https_port,
             "http_port": http_port,
             "redirect_https": redirect_https,
+            "listen_addr": listen_addr,
+            "policy_mode": policy_mode,
+            "allowed_hosts": allowed_hosts,
+            "ttyd_upstream": ttyd_upstream,
             "uhttpd_installed": uhttpd_installed,
             "uhttpd_running": uhttpd_running,
             "cutover_in_progress": self.cutover_in_progress.load(Ordering::Acquire),
+        }))
+    }
+
+    async fn read_server_extra_uci(&self, rpcd_sid: &str) -> (String, String, Vec<String>, String) {
+        let mut listen_addr = "0.0.0.0".to_owned();
+        let mut policy_mode = "enforcing".to_owned();
+        let mut allowed_hosts = Vec::new();
+        let mut ttyd_upstream = "ws://127.0.0.1:7681/ws".to_owned();
+
+        let mut args = Map::new();
+        args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(rpcd_sid.to_owned()),
+        );
+        args.insert("config".into(), Value::String("luci-rs".into()));
+        args.insert("section".into(), Value::String("main".into()));
+        if let Ok(map) = self
+            .ubus
+            .call("uci", "get", args, Duration::from_secs(2))
+            .await
+        {
+            if let Some(vals) = map.get("values").and_then(Value::as_object) {
+                if let Some(v) = vals.get("listen_addr").and_then(Value::as_str) {
+                    if !v.trim().is_empty() {
+                        listen_addr = v.trim().to_owned();
+                    }
+                }
+                if let Some(v) = vals.get("policy_mode").and_then(Value::as_str) {
+                    if matches!(v, "enforcing" | "learning" | "admin-unrestricted") {
+                        policy_mode = v.to_owned();
+                    }
+                }
+                if let Some(v) = vals.get("ttyd_upstream").and_then(Value::as_str) {
+                    if !v.trim().is_empty() {
+                        ttyd_upstream = v.trim().to_owned();
+                    }
+                }
+                match vals.get("allowed_host") {
+                    Some(Value::Array(arr)) => {
+                        for h in arr.iter().filter_map(Value::as_str) {
+                            let clean = h.trim();
+                            if !clean.is_empty() {
+                                allowed_hosts.push(clean.to_owned());
+                            }
+                        }
+                    }
+                    Some(Value::String(s)) => {
+                        for h in s.split_whitespace() {
+                            allowed_hosts.push(h.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (listen_addr, policy_mode, allowed_hosts, ttyd_upstream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_set_server_config(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        listen_addr_raw: &str,
+        policy_mode_raw: &str,
+        allowed_hosts_raw: &[String],
+        ttyd_upstream_raw: &str,
+        confirm_id: Option<&str>,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        for (scope, obj, func) in [
+            ("uci", "luci-rs", "write"),
+            ("ubus", "luci", "setInitAction"),
+        ] {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, obj, func).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return BrokerResponse::err(403, format!("rpcd denied {scope}:{obj}:{func}"));
+                }
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+
+        let listen_clean = listen_addr_raw.trim().trim_matches(['[', ']']);
+        let Ok(listen_ip) = listen_clean.parse::<std::net::IpAddr>() else {
+            return BrokerResponse::err(
+                400,
+                "listen_addr must be a valid IPv4 or IPv6 address (e.g. 0.0.0.0, ::, 192.168.1.1)",
+            );
+        };
+        let listen_addr = listen_ip.to_string();
+
+        let policy_mode = policy_mode_raw.trim();
+        if !matches!(policy_mode, "enforcing" | "learning" | "admin-unrestricted") {
+            return BrokerResponse::err(
+                400,
+                "policy_mode must be 'enforcing', 'learning', or 'admin-unrestricted'",
+            );
+        }
+
+        let ttyd_upstream = ttyd_upstream_raw.trim();
+        if ttyd_upstream.is_empty()
+            || ttyd_upstream.len() > 128
+            || !(ttyd_upstream.starts_with("ws://") || ttyd_upstream.starts_with("wss://"))
+            || ttyd_upstream
+                .bytes()
+                .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'\'' | b'"' | b';' | b'$' | b'`'))
+        {
+            return BrokerResponse::err(
+                400,
+                "ttyd_upstream must be a valid ws:// or wss:// URL without whitespace",
+            );
+        }
+
+        let mut allowed_hosts = Vec::new();
+        if allowed_hosts_raw.len() > 32 {
+            return BrokerResponse::err(400, "at most 32 allowed_host entries are supported");
+        }
+        for raw in allowed_hosts_raw {
+            let h = raw.trim().trim_matches(['[', ']']);
+            if h.is_empty() {
+                continue;
+            }
+            let valid_ip = h.parse::<std::net::IpAddr>().is_ok();
+            let valid_dns = is_valid_acme_domain(h);
+            if !valid_ip && !valid_dns {
+                return BrokerResponse::err(
+                    400,
+                    format!("invalid allowed_host entry '{h}' (must be a hostname or IP address)"),
+                );
+            }
+            if !allowed_hosts
+                .iter()
+                .any(|x: &String| x.eq_ignore_ascii_case(h))
+            {
+                allowed_hosts.push(h.to_owned());
+            }
+        }
+
+        if let Some(resp) = self
+            .confirmation_gate(
+                cookie,
+                confirm_id,
+                &json!([
+                    "server-config",
+                    listen_addr,
+                    policy_mode,
+                    allowed_hosts,
+                    ttyd_upstream
+                ]),
+                "changing luci-rs listener or security policy settings requires confirmation in the main shell",
+            )
+            .await
+        {
+            return resp;
+        }
+
+        let (prev_listen, prev_policy, prev_hosts, prev_ttyd) =
+            self.read_server_extra_uci(&sess.rpcd_sid).await;
+
+        let mut set_args = Map::new();
+        set_args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
+        set_args.insert("config".into(), Value::String("luci-rs".into()));
+        set_args.insert("section".into(), Value::String("main".into()));
+        let mut values = Map::new();
+        values.insert("listen_addr".into(), Value::String(listen_addr.clone()));
+        values.insert("policy_mode".into(), Value::String(policy_mode.to_owned()));
+        values.insert(
+            "ttyd_upstream".into(),
+            Value::String(ttyd_upstream.to_owned()),
+        );
+        if !allowed_hosts.is_empty() {
+            values.insert(
+                "allowed_host".into(),
+                Value::Array(allowed_hosts.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        set_args.insert("values".into(), Value::Object(values));
+        if let Err(e) = self
+            .ubus
+            .call("uci", "set", set_args, Duration::from_secs(3))
+            .await
+        {
+            return BrokerResponse::err(502, format!("failed to update luci-rs UCI: {e}"));
+        }
+        if allowed_hosts.is_empty() {
+            let mut del_args = Map::new();
+            del_args.insert(
+                "ubus_rpc_session".into(),
+                Value::String(sess.rpcd_sid.clone()),
+            );
+            del_args.insert("config".into(), Value::String("luci-rs".into()));
+            del_args.insert("section".into(), Value::String("main".into()));
+            del_args.insert("option".into(), Value::String("allowed_host".into()));
+            let _ = self
+                .ubus
+                .call("uci", "delete", del_args, Duration::from_secs(3))
+                .await;
+        }
+        let mut commit_args = Map::new();
+        commit_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+        commit_args.insert("config".into(), Value::String("luci-rs".into()));
+        if let Err(e) = self
+            .ubus
+            .call("uci", "commit", commit_args, Duration::from_secs(3))
+            .await
+        {
+            return BrokerResponse::err(502, format!("failed to commit luci-rs UCI: {e}"));
+        }
+
+        let need_broker_reload = prev_policy != policy_mode;
+        let need_gateway_restart =
+            prev_listen != listen_addr || prev_hosts != allowed_hosts || prev_ttyd != ttyd_upstream;
+
+        if need_broker_reload && self.cutover_host.has_service("luci-rs-broker") {
+            let _ = self
+                .cutover_host
+                .service_action("luci-rs-broker", "reload")
+                .await;
+        }
+        if need_gateway_restart && self.cutover_host.has_service("luci-rs") {
+            let host = Arc::clone(&self.cutover_host);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = host.service_action("luci-rs", "restart").await;
+            });
+        }
+
+        BrokerResponse::ok(json!({
+            "listen_addr": listen_addr,
+            "policy_mode": policy_mode,
+            "allowed_hosts": allowed_hosts,
+            "ttyd_upstream": ttyd_upstream,
+            "restarting_gateway": need_gateway_restart,
+            "reloaded_broker": need_broker_reload,
         }))
     }
 
@@ -782,6 +1169,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::err(409, msg);
         }
 
+        if self.cutover_in_progress.load(Ordering::Acquire) {
+            return BrokerResponse::err(409, "port cutover is already in progress");
+        }
         if let Some(resp) = self
             .confirmation_gate(
                 cookie,
@@ -843,13 +1233,24 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
 
         let mut commit_args = Map::new();
-        commit_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+        commit_args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
         commit_args.insert("config".into(), Value::String("luci-rs".into()));
         if let Err(e) = self
             .ubus
             .call("uci", "commit", commit_args, Duration::from_secs(3))
             .await
         {
+            // Clean up staged `luci-rs` changes so they are not left dangling.
+            let mut rev_args = Map::new();
+            rev_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+            rev_args.insert("config".into(), Value::String("luci-rs".into()));
+            let _ = self
+                .ubus
+                .call("uci", "revert", rev_args, Duration::from_secs(3))
+                .await;
             self.cutover_in_progress.store(false, Ordering::Release);
             return BrokerResponse::err(502, format!("failed to commit luci-rs UCI: {e}"));
         }
@@ -890,6 +1291,282 @@ impl<T: UbusTransport> BrokerEngine<T> {
             "http_port": target.http_port,
             "redirect_https": target.redirect_https,
             "redirect_delay_ms": 2200,
+        }))
+    }
+
+    async fn read_tls_uci(&self, rpcd_sid: &str) -> (String, String, Option<String>) {
+        let mut tls_cert = DEFAULT_TLS_CERT_PATH.to_owned();
+        let mut tls_key = DEFAULT_TLS_KEY_PATH.to_owned();
+        let mut acme_domain = None;
+
+        let mut args = Map::new();
+        args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(rpcd_sid.to_owned()),
+        );
+        args.insert("config".into(), Value::String("luci-rs".into()));
+        args.insert("section".into(), Value::String("main".into()));
+        if let Ok(map) = self
+            .ubus
+            .call("uci", "get", args, Duration::from_secs(2))
+            .await
+        {
+            if let Some(vals) = map.get("values").and_then(Value::as_object) {
+                if let Some(c) = vals.get("tls_cert").and_then(Value::as_str) {
+                    if let Some(clean) = canonical_clean_path(c) {
+                        tls_cert = clean;
+                    }
+                }
+                if let Some(k) = vals.get("tls_key").and_then(Value::as_str) {
+                    if let Some(clean) = canonical_clean_path(k) {
+                        tls_key = clean;
+                    }
+                }
+                if let Some(d) = vals
+                    .get("acme_domain")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|d| is_valid_acme_domain(d))
+                {
+                    acme_domain = Some(d.to_owned());
+                }
+            }
+        }
+        (tls_cert, tls_key, acme_domain)
+    }
+
+    async fn read_acme_uci(&self, rpcd_sid: &str) -> Option<Map<String, Value>> {
+        let mut args = Map::new();
+        args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(rpcd_sid.to_owned()),
+        );
+        args.insert("config".into(), Value::String("acme".into()));
+        self.ubus
+            .call("uci", "get", args, Duration::from_secs(2))
+            .await
+            .ok()
+            .and_then(|mut m| m.remove("values"))
+            .and_then(|v| match v {
+                Value::Object(o) => Some(o),
+                _ => None,
+            })
+    }
+
+    async fn handle_get_tls_status(&self, cookie: &str) -> BrokerResponse {
+        let sess = match self.lookup_session(cookie, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let (tls_cert, tls_key, acme_domain) = self.read_tls_uci(&sess.rpcd_sid).await;
+        let acme_uci = self.read_acme_uci(&sess.rpcd_sid).await;
+        let active_clone = acme_domain.clone();
+        let acme_has_uci = acme_uci.is_some();
+
+        let (acme_installed, state_dir, acme_certs) = tokio::task::spawn_blocking(move || {
+            let installed = acme_has_uci
+                || Path::new("/etc/init.d/acme").is_file()
+                || Path::new("/etc/config/acme").is_file()
+                || Path::new(DEFAULT_ACME_SSL_DIR).is_dir();
+            let (sd, certs) = discover_acme_certs(
+                acme_uci.as_ref(),
+                active_clone.as_deref(),
+                Path::new(DEFAULT_ACME_STATE_DIR),
+                Path::new(DEFAULT_ACME_SSL_DIR),
+            );
+            (installed, sd, certs)
+        })
+        .await
+        .unwrap_or_else(|_| (false, PathBuf::from(DEFAULT_ACME_STATE_DIR), Vec::new()));
+
+        let tls_source = if acme_domain.is_some() {
+            "acme"
+        } else if tls_cert != DEFAULT_TLS_CERT_PATH || tls_key != DEFAULT_TLS_KEY_PATH {
+            "custom"
+        } else {
+            "self-signed"
+        };
+
+        BrokerResponse::ok(json!({
+            "tls_cert": tls_cert,
+            "tls_key": tls_key,
+            "tls_source": tls_source,
+            "acme_domain": acme_domain,
+            "acme_installed": acme_installed,
+            "acme_state_dir": state_dir.display().to_string(),
+            "acme_certs": acme_certs,
+        }))
+    }
+
+    async fn handle_apply_tls_cert(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        source: &str,
+        acme_domain: Option<&str>,
+        confirm_id: Option<&str>,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_authed_csrf(cookie, csrf).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        if !matches!(source, "acme" | "self-signed" | "reload") {
+            return BrokerResponse::err(400, "source must be 'acme', 'self-signed', or 'reload'");
+        }
+        for (scope, obj, func) in [
+            ("uci", "luci-rs", "write"),
+            ("ubus", "luci", "setInitAction"),
+        ] {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, scope, obj, func).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return BrokerResponse::err(403, format!("rpcd denied {scope}:{obj}:{func}"));
+                }
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+
+        if source == "reload" {
+            let _ = self.cutover_host.service_action("luci-rs", "sighup").await;
+            return BrokerResponse::ok(json!({ "reloaded": true }));
+        }
+
+        let (tls_cert, tls_key, _) = self.read_tls_uci(&sess.rpcd_sid).await;
+        // Restrict broker-managed certificate writes strictly inside `/etc/luci-rs/`.
+        if !tls_cert.starts_with("/etc/luci-rs/") || !tls_key.starts_with("/etc/luci-rs/") {
+            return BrokerResponse::err(
+                400,
+                "managed TLS installation requires tls_cert and tls_key inside /etc/luci-rs/",
+            );
+        }
+
+        if source == "acme" {
+            let Some(domain) = acme_domain
+                .map(str::trim)
+                .filter(|d| is_valid_acme_domain(d))
+            else {
+                return BrokerResponse::err(400, "valid acme_domain is required");
+            };
+            let acme_uci = self.read_acme_uci(&sess.rpcd_sid).await;
+            let domain_owned = domain.to_owned();
+            let resolved = tokio::task::spawn_blocking(move || {
+                let (state_dir, _) = discover_acme_certs(
+                    acme_uci.as_ref(),
+                    None,
+                    Path::new(DEFAULT_ACME_STATE_DIR),
+                    Path::new(DEFAULT_ACME_SSL_DIR),
+                );
+                resolve_acme_cert_files(&domain_owned, &state_dir, Path::new(DEFAULT_ACME_SSL_DIR))
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some((cert_src, key_src)) = resolved else {
+                return BrokerResponse::err(
+                    404,
+                    format!(
+                        "issued ACME certificate for '{domain}' was not found; issue it first in Services -> ACME"
+                    ),
+                );
+            };
+
+            if let Some(resp) = self
+                .confirmation_gate(
+                    cookie,
+                    confirm_id,
+                    &json!(["tls-cert", "acme", domain]),
+                    "installing an ACME TLS certificate requires confirmation in the main shell",
+                )
+                .await
+            {
+                return resp;
+            }
+
+            let dest_cert = PathBuf::from(&tls_cert);
+            let dest_key = PathBuf::from(&tls_key);
+            let gid = self.gateway_gid;
+            let install_res = tokio::task::spawn_blocking(move || {
+                install_tls_pair_atomic(&cert_src, &key_src, &dest_cert, &dest_key, gid)
+            })
+            .await;
+            match install_res {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => return BrokerResponse::err(422, msg),
+                Err(e) => return BrokerResponse::err(500, format!("TLS install failed: {e}")),
+            }
+
+            let mut set_args = Map::new();
+            set_args.insert(
+                "ubus_rpc_session".into(),
+                Value::String(sess.rpcd_sid.clone()),
+            );
+            set_args.insert("config".into(), Value::String("luci-rs".into()));
+            set_args.insert("section".into(), Value::String("main".into()));
+            set_args.insert("values".into(), json!({ "acme_domain": domain }));
+            let _ = self
+                .ubus
+                .call("uci", "set", set_args, Duration::from_secs(3))
+                .await;
+            let mut commit_args = Map::new();
+            commit_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+            commit_args.insert("config".into(), Value::String("luci-rs".into()));
+            let _ = self
+                .ubus
+                .call("uci", "commit", commit_args, Duration::from_secs(3))
+                .await;
+
+            let _ = self.cutover_host.service_action("luci-rs", "sighup").await;
+            info!(
+                domain,
+                "installed ACME TLS certificate and signalled luci-rs reload"
+            );
+            return BrokerResponse::ok(json!({
+                "source": "acme",
+                "acme_domain": domain,
+                "reloaded": true,
+            }));
+        }
+
+        // source == "self-signed"
+        if let Some(resp) = self
+            .confirmation_gate(
+                cookie,
+                confirm_id,
+                &json!(["tls-cert", "self-signed"]),
+                "regenerating a self-signed TLS certificate requires confirmation in the main shell",
+            )
+            .await
+        {
+            return resp;
+        }
+        let mut del_args = Map::new();
+        del_args.insert(
+            "ubus_rpc_session".into(),
+            Value::String(sess.rpcd_sid.clone()),
+        );
+        del_args.insert("config".into(), Value::String("luci-rs".into()));
+        del_args.insert("section".into(), Value::String("main".into()));
+        del_args.insert("option".into(), Value::String("acme_domain".into()));
+        let _ = self
+            .ubus
+            .call("uci", "delete", del_args, Duration::from_secs(3))
+            .await;
+        let mut commit_args = Map::new();
+        commit_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+        commit_args.insert("config".into(), Value::String("luci-rs".into()));
+        let _ = self
+            .ubus
+            .call("uci", "commit", commit_args, Duration::from_secs(3))
+            .await;
+
+        let _ = self
+            .cutover_host
+            .service_action("luci-rs", "regen_cert")
+            .await;
+        info!("reverted to self-signed TLS certificate and signalled luci-rs reload");
+        BrokerResponse::ok(json!({
+            "source": "self-signed",
+            "reloaded": true,
         }))
     }
 
@@ -974,19 +1651,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
         client_ip: &str,
         user_agent: &str,
     ) -> BrokerResponse {
-        let now = Instant::now();
-        {
-            let mut limiter = self.limiter.lock().await;
-            if !limiter.try_acquire(client_ip, now) {
-                return BrokerResponse::err(429, "too many login attempts");
-            }
-        }
+        let Some(guard) = RateLimitGuard::acquire(&self.limiter, client_ip, Instant::now()) else {
+            return BrokerResponse::err(429, "too many login attempts");
+        };
 
         let login_res = rpcd_login(&self.ubus, username, password).await;
-        {
-            let mut limiter = self.limiter.lock().await;
-            limiter.release(client_ip, attempt_outcome(&login_res), Instant::now());
-        }
+        guard.release(attempt_outcome(&login_res));
 
         let rpcd_sid = match login_res {
             Ok(sid) => sid,
@@ -1149,6 +1819,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         };
         if let Some(sid) = sid {
             rpcd_destroy(&self.ubus, &sid).await;
+            self.sweep_session_state().await;
             BrokerResponse::ok(json!({"revoked": true}))
         } else {
             BrokerResponse::err(404, "session not found")
@@ -1166,17 +1837,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        {
-            let mut limiter = self.limiter.lock().await;
-            if !limiter.try_acquire(client_ip, Instant::now()) {
-                return BrokerResponse::err(429, "too many verification attempts");
-            }
-        }
+        let Some(guard) = RateLimitGuard::acquire(&self.limiter, client_ip, Instant::now()) else {
+            return BrokerResponse::err(429, "too many verification attempts");
+        };
         let res = rpcd_login(&self.ubus, &sess.username, password).await;
-        {
-            let mut limiter = self.limiter.lock().await;
-            limiter.release(client_ip, attempt_outcome(&res), Instant::now());
-        }
+        guard.release(attempt_outcome(&res));
         match res {
             Ok(probe_sid) => {
                 rpcd_destroy(&self.ubus, &probe_sid).await;
@@ -1241,26 +1906,36 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
 
         // `rpcd` resolves the executable of `file.exec` before it looks at
-        // the ACL. A command that names no executable file is "not found"
-        // there, not a permission problem (views probe optional tools this
-        // way), and a bare name is checked under its full path.
-        let mut resolved_params = None;
+        // the ACL. Only apps holding at least one `file:exec` grant may probe
+        // executable presence (preventing root-FS existence oracles from
+        // zero-grant apps); the resolved path is forwarded to both ACL checks
+        // and `ubus.call` so checked and executed binaries never diverge.
         if object == "file" && method == "exec" {
-            if let Some(cmd) = params.get("command").and_then(Value::as_str) {
-                let Some(resolved) = resolve_executable(cmd, RPCD_EXEC_PATH) else {
-                    return ubus_status_response(UBUS_STATUS_NOT_FOUND);
-                };
-                if resolved != cmd {
-                    let mut p = params.clone();
-                    p.insert("command".into(), Value::String(resolved));
-                    resolved_params = Some(p);
+            if let Err(msg) = validate_file_exec_env(&params) {
+                return BrokerResponse::err(403, msg);
+            }
+            let may_probe = self.firewall.read().await.may_probe_file_exec(app_id);
+            if may_probe {
+                if let Some(cmd) = params.get("command").and_then(Value::as_str) {
+                    let cmd_owned = cmd.to_owned();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        resolve_executable(&cmd_owned, RPCD_EXEC_PATH)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let Some(resolved) = resolved else {
+                        return ubus_status_response(UBUS_STATUS_NOT_FOUND);
+                    };
+                    if resolved != cmd {
+                        params.insert("command".into(), Value::String(resolved));
+                    }
                 }
             }
         }
 
         // 1. Evaluate Per-App Capability Firewall on all extracted checks.
-        let checks =
-            extract_rpc_checks(object, method, resolved_params.as_ref().unwrap_or(&params));
+        let checks = extract_rpc_checks(object, method, &params);
         let mut audit_violation: Option<Violation> = None;
         {
             let fw = self.firewall.read().await;
@@ -1381,6 +2056,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             for old_sid in evicted {
                 rpcd_destroy(&self.ubus, &old_sid).await;
             }
+            self.sweep_session_state().await;
         }
 
         // 6. Never leak any `ubus_rpc_session` token back out of the broker.
@@ -1514,6 +2190,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 {
                     return ubus_failure("uci commit", &e);
                 }
+                let mut store = self.sessions.lock().await;
+                store.clear_staged(cookie, Some(config));
             }
         }
         let mut args = Map::new();
@@ -1623,8 +2301,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        if !command.starts_with('/') || command.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return BrokerResponse::err(400, "command must be an absolute path");
+        if !command.starts_with('/')
+            || command.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || canonical_clean_path(command).as_deref() != Some(command)
+        {
+            return BrokerResponse::err(400, "command must be a clean absolute path");
         }
         let mut full_cmd = command.to_owned();
         for a in args {
@@ -1635,15 +2316,42 @@ impl<T: UbusTransport> BrokerEngine<T> {
             full_cmd.push_str(a);
         }
 
-        let exec_check = RpcCheck::File {
-            path: full_cmd.clone(),
-            perm: FilePerm::Exec,
+        // Resolve intermediate parent-directory symlinks (HIGH-01) so a symlink
+        // directory beneath an allowed prefix cannot traverse to another binary.
+        let cmd_for_resolve = command.to_owned();
+        let parent_res =
+            tokio::task::spawn_blocking(move || resolve_parent_realpath(&cmd_for_resolve)).await;
+        let (resolved_cmd, has_untrusted_symlink) = match parent_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
+                return BrokerResponse::err(404, "command not found");
+            }
+            Ok(Err(e)) => return BrokerResponse::err(400, e.to_string()),
+            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
         };
-        let cgi_check = RpcCheck::CgiIo { op: "exec".into() };
+        let mut resolved_full_cmd = resolved_cmd.clone();
+        for a in args {
+            resolved_full_cmd.push(' ');
+            resolved_full_cmd.push_str(a);
+        }
+
+        let mut checks = vec![
+            RpcCheck::CgiIo { op: "exec".into() },
+            RpcCheck::File {
+                path: full_cmd.clone(),
+                perm: FilePerm::Exec,
+            },
+        ];
+        if has_untrusted_symlink {
+            checks.push(RpcCheck::File {
+                path: resolved_full_cmd.clone(),
+                perm: FilePerm::Exec,
+            });
+        }
         let mut audit = None;
         {
             let fw = self.firewall.read().await;
-            for check in [&cgi_check, &exec_check] {
+            for check in &checks {
                 match fw.evaluate(app_id, check) {
                     Decision::Allow => {}
                     Decision::AllowWithAudit(v) => {
@@ -1660,25 +2368,48 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(false) => return BrokerResponse::err(403, "rpcd denied command execution"),
             Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
         }
+        if has_untrusted_symlink {
+            match rpcd_access(
+                &self.ubus,
+                &sess.rpcd_sid,
+                "file",
+                &resolved_full_cmd,
+                "exec",
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => return BrokerResponse::err(403, "rpcd denied resolved command"),
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
 
         let timeout =
             Duration::from_secs(timeout_secs.unwrap_or(30).clamp(1, MAX_EXEC_TIMEOUT_SECS));
-        match run_bounded_command(command, args, timeout, DEFAULT_MAX_EXEC_OUTPUT).await {
+        match run_bounded_command(&resolved_cmd, args, timeout, DEFAULT_MAX_EXEC_OUTPUT).await {
             Ok(out) => {
+                let is_utf8 = std::str::from_utf8(&out.stdout).is_ok();
                 let mut res = json!({
                     "code": out.code,
-                    "stdout": String::from_utf8_lossy(&out.stdout),
+                    // For binary output, omit lossy UTF-8 expansion so up to
+                    // 16 MiB binary payloads never overflow the 24 MiB IPC cap.
+                    "stdout": if is_utf8 {
+                        String::from_utf8_lossy(&out.stdout).into_owned()
+                    } else {
+                        String::new()
+                    },
                     "stderr": String::from_utf8_lossy(&out.stderr),
                 });
-                // Output that is not text (an image from rrdtool, an archive)
-                // also travels unchanged, for `fs.exec_direct(…, 'blob')`.
-                if std::str::from_utf8(&out.stdout).is_err() {
+                if !is_utf8 {
                     res["stdout_b64"] = Value::String(BASE64.encode(&out.stdout));
                 }
                 match audit {
                     Some(v) => BrokerResponse::ok_with_audit(res, v),
                     None => BrokerResponse::ok(res),
                 }
+            }
+            Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                BrokerResponse::err(404, "command not found")
             }
             Err(e) => BrokerResponse::err(500, e.to_string()),
         }
@@ -1715,14 +2446,21 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(false) => return BrokerResponse::err(403, "rpcd denied backup upload inspection"),
             Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
         }
-        match inspect_backup_tar_gz(
-            p,
-            self.staging_expected_uid,
-            DEFAULT_MAX_BACKUP_UNCOMPRESSED,
-            DEFAULT_MAX_BACKUP_ENTRIES,
-        ) {
-            Ok(entries) => BrokerResponse::ok(json!({"valid": true, "entries": entries})),
-            Err(e) => BrokerResponse::err(422, e.to_string()),
+        let p_owned = p.to_path_buf();
+        let expected_uid = self.staging_expected_uid;
+        match tokio::task::spawn_blocking(move || {
+            inspect_backup_tar_gz(
+                &p_owned,
+                expected_uid,
+                DEFAULT_MAX_BACKUP_UNCOMPRESSED,
+                DEFAULT_MAX_BACKUP_ENTRIES,
+            )
+        })
+        .await
+        {
+            Ok(Ok(entries)) => BrokerResponse::ok(json!({"valid": true, "entries": entries})),
+            Ok(Err(e)) => BrokerResponse::err(422, e.to_string()),
+            Err(e) => BrokerResponse::err(500, format!("backup inspection failed: {e}")),
         }
     }
 
@@ -1764,7 +2502,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let Some(canonical) = canonical_clean_path(raw_path) else {
             return BrokerResponse::err(400, "invalid download path");
         };
-        let checks = [
+        let can_for_res = canonical.clone();
+        let (resolved, has_untrusted_symlink) = match tokio::task::spawn_blocking(move || {
+            resolve_parent_realpath(&can_for_res)
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
+                return BrokerResponse::err(404, "file not found");
+            }
+            Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
+            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
+        };
+        let mut checks = vec![
             RpcCheck::CgiIo {
                 op: "download".into(),
             },
@@ -1773,6 +2524,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 perm: FilePerm::Read,
             },
         ];
+        if has_untrusted_symlink {
+            checks.push(RpcCheck::File {
+                path: resolved.clone(),
+                perm: FilePerm::Read,
+            });
+        }
         {
             let fw = self.firewall.read().await;
             for check in &checks {
@@ -1793,19 +2550,31 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
             }
         }
-        let file = match open_regular_nofollow(Path::new(&canonical), None) {
-            Ok(f) => f,
-            Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+        if has_untrusted_symlink {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &resolved, "read").await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return BrokerResponse::err(403, format!("rpcd denied file:{resolved}.read"));
+                }
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+        let open_path = PathBuf::from(&resolved);
+        let meta = match tokio::task::spawn_blocking(move || {
+            let file = open_regular_nofollow(&open_path, None)?;
+            file.metadata().map_err(SafeFsError::Io)
+        })
+        .await
+        {
+            Ok(Ok(m)) => m,
+            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
                 return BrokerResponse::err(404, "file not found");
             }
-            Err(e) => return BrokerResponse::err(403, e.to_string()),
-        };
-        let meta = match file.metadata() {
-            Ok(m) => m,
+            Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
             Err(e) => return BrokerResponse::err(500, e.to_string()),
         };
         BrokerResponse::ok(json!({
-            "path": canonical,
+            "path": resolved,
             "size": meta.len(),
             "dev": meta.dev(),
             "ino": meta.ino(),
@@ -1830,10 +2599,23 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let Some(canonical) = canonical_clean_path(raw_path) else {
             return BrokerResponse::err(400, "invalid download path");
         };
+        let can_for_res = canonical.clone();
+        let (resolved, has_untrusted_symlink) = match tokio::task::spawn_blocking(move || {
+            resolve_parent_realpath(&can_for_res)
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
+                return BrokerResponse::err(404, "file not found");
+            }
+            Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
+            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
+        };
         // Re-verify policy and rpcd access on every chunk (defense in depth).
         {
             let fw = self.firewall.read().await;
-            for check in [
+            let mut checks = vec![
                 RpcCheck::CgiIo {
                     op: "download".into(),
                 },
@@ -1841,8 +2623,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     path: canonical.clone(),
                     perm: FilePerm::Read,
                 },
-            ] {
-                if let Decision::Deny(v) = fw.evaluate(app_id, &check) {
+            ];
+            if has_untrusted_symlink {
+                checks.push(RpcCheck::File {
+                    path: resolved.clone(),
+                    perm: FilePerm::Read,
+                });
+            }
+            for check in &checks {
+                if let Decision::Deny(v) = fw.evaluate(app_id, check) {
                     return BrokerResponse::denied_policy(v);
                 }
             }
@@ -1852,26 +2641,33 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(false) => return BrokerResponse::err(403, "rpcd denied file read"),
             Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
         }
+        if has_untrusted_symlink {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &resolved, "read").await {
+                Ok(true) => {}
+                Ok(false) => return BrokerResponse::err(403, "rpcd denied resolved file read"),
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
 
         let capped = max_len.clamp(1, MAX_CHUNK_BYTES);
-        match read_regular_chunk_locked(
-            Path::new(&canonical),
-            expected_dev,
-            expected_ino,
-            offset,
-            capped,
-        ) {
-            Ok((bytes, eof)) => BrokerResponse::ok(json!({
+        let read_path = PathBuf::from(&resolved);
+        match tokio::task::spawn_blocking(move || {
+            read_regular_chunk_locked(&read_path, expected_dev, expected_ino, offset, capped)
+        })
+        .await
+        {
+            Ok(Ok((bytes, eof))) => BrokerResponse::ok(json!({
                 "data_b64": BASE64.encode(&bytes),
                 "read": bytes.len(),
                 "eof": eof,
             })),
-            Err(SafeFsError::FileChanged) => {
+            Ok(Err(SafeFsError::FileChanged)) => {
                 BrokerResponse::err(409, "file changed during download")
             }
-            Err(SafeFsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
                 BrokerResponse::err(404, "file not found")
             }
+            Ok(Err(e)) => BrokerResponse::err(500, e.to_string()),
             Err(e) => BrokerResponse::err(500, e.to_string()),
         }
     }
@@ -1892,7 +2688,22 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let Some(canonical) = canonical_clean_path(raw_dest) else {
             return BrokerResponse::err(400, "invalid upload destination path");
         };
-        let checks = [
+        // Resolve intermediate parent-directory symlinks (HIGH-01) so a symlink
+        // under an allowed prefix cannot traverse into a sensitive directory.
+        let can_for_res = canonical.clone();
+        let (resolved, has_untrusted_symlink) = match tokio::task::spawn_blocking(move || {
+            resolve_parent_realpath(&can_for_res)
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(SafeFsError::Io(e))) if e.kind() == std::io::ErrorKind::NotFound => {
+                return BrokerResponse::err(400, "upload parent directory does not exist");
+            }
+            Ok(Err(e)) => return BrokerResponse::err(403, e.to_string()),
+            Err(e) => return BrokerResponse::err(500, format!("path check failed: {e}")),
+        };
+        let mut checks = vec![
             RpcCheck::CgiIo {
                 op: "upload".into(),
             },
@@ -1901,6 +2712,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 perm: FilePerm::Write,
             },
         ];
+        if has_untrusted_symlink {
+            checks.push(RpcCheck::File {
+                path: resolved.clone(),
+                perm: FilePerm::Write,
+            });
+        }
         {
             let fw = self.firewall.read().await;
             for check in &checks {
@@ -1921,12 +2738,27 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
             }
         }
-        if checks.iter().any(requires_shell_confirm) {
+        if has_untrusted_symlink {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, "file", &resolved, "write").await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return BrokerResponse::err(403, format!("rpcd denied file:{resolved}.write"));
+                }
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+        let resolved_confirm_check = RpcCheck::File {
+            path: resolved.clone(),
+            perm: FilePerm::Write,
+        };
+        if checks.iter().any(requires_shell_confirm)
+            || requires_shell_confirm(&resolved_confirm_check)
+        {
             if let Some(resp) = self
                 .confirmation_gate(
                     cookie,
                     confirm_id,
-                    &json!(["upload", app_id, canonical, mode]),
+                    &json!(["upload", app_id, resolved, mode]),
                     "overwriting this sensitive file requires confirmation in the main shell",
                 )
                 .await
@@ -1941,20 +2773,33 @@ impl<T: UbusTransport> BrokerEngine<T> {
         };
         let staged_name = format!("upload-{upload_id}.part");
 
-        let mut reg = self.uploads.lock().await;
-        reg.prune(Instant::now());
-        if reg.uploads.len() >= MAX_CONCURRENT_UPLOADS {
-            return BrokerResponse::err(429, "too many concurrent uploads");
+        {
+            let mut reg = self.uploads.lock().await;
+            reg.prune(Instant::now());
+            if reg.uploads.len() >= MAX_CONCURRENT_UPLOADS {
+                return BrokerResponse::err(429, "too many concurrent uploads");
+            }
         }
-        let staged_path = match create_staging_file(&self.staging_dir, &staged_name) {
-            Ok(p) => p,
+        let staging_dir = self.staging_dir.clone();
+        let staged_path = match tokio::task::spawn_blocking(move || {
+            create_staging_file(&staging_dir, &staged_name)
+        })
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => return BrokerResponse::err(500, format!("staging failed: {e}")),
             Err(e) => return BrokerResponse::err(500, format!("staging failed: {e}")),
         };
+        let mut reg = self.uploads.lock().await;
+        if reg.uploads.len() >= MAX_CONCURRENT_UPLOADS {
+            let _ = fs::remove_file(&staged_path);
+            return BrokerResponse::err(429, "too many concurrent uploads");
+        }
         reg.uploads.insert(
             upload_id.clone(),
             StagedUpload {
                 owner_cookie: cookie.to_owned(),
-                dest_path: PathBuf::from(&canonical),
+                dest_path: PathBuf::from(&resolved),
                 staged_path,
                 mode,
                 written: 0,
@@ -1985,35 +2830,48 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::err(413, "chunk exceeds maximum size");
         }
 
-        let mut reg = self.uploads.lock().await;
-        reg.prune(Instant::now());
-        let Some(entry) = reg.uploads.get_mut(upload_id) else {
-            return BrokerResponse::err(404, "upload session not found or expired");
+        // Reserve bytes and extract path under the lock, then perform file I/O
+        // off the single-threaded Tokio worker so other sessions never stall.
+        let (staged_path, next_total) = {
+            let mut reg = self.uploads.lock().await;
+            reg.prune(Instant::now());
+            let Some(entry) = reg.uploads.get_mut(upload_id) else {
+                return BrokerResponse::err(404, "upload session not found or expired");
+            };
+            if !ct_eq(entry.owner_cookie.as_bytes(), cookie.as_bytes()) {
+                return BrokerResponse::err(403, "upload belongs to another session");
+            }
+            let next_total = entry.written.saturating_add(decoded.len() as u64);
+            if next_total > MAX_UPLOAD_BYTES {
+                reg.uploads.remove(upload_id);
+                return BrokerResponse::err(413, "upload exceeded maximum allowed size");
+            }
+            entry.written = next_total;
+            entry.last_activity = Instant::now();
+            (entry.staged_path.clone(), next_total)
         };
-        if !ct_eq(entry.owner_cookie.as_bytes(), cookie.as_bytes()) {
-            return BrokerResponse::err(403, "upload belongs to another session");
-        }
-        let next_total = entry.written.saturating_add(decoded.len() as u64);
-        if next_total > MAX_UPLOAD_BYTES {
-            // Drop removes the staged file immediately.
-            reg.uploads.remove(upload_id);
-            return BrokerResponse::err(413, "upload exceeded maximum allowed size");
-        }
-        let write_res = (|| -> std::io::Result<()> {
+
+        let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             let mut f = OpenOptions::new()
                 .append(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&entry.staged_path)?;
+                .open(&staged_path)?;
             f.write_all(&decoded)?;
             Ok(())
-        })();
-        if let Err(e) = write_res {
-            reg.uploads.remove(upload_id);
-            return BrokerResponse::err(500, format!("upload write failed: {e}"));
+        })
+        .await;
+
+        match write_res {
+            Ok(Ok(())) => BrokerResponse::ok(json!({"written": next_total})),
+            Ok(Err(e)) => {
+                self.uploads.lock().await.uploads.remove(upload_id);
+                BrokerResponse::err(500, format!("upload write failed: {e}"))
+            }
+            Err(e) => {
+                self.uploads.lock().await.uploads.remove(upload_id);
+                BrokerResponse::err(500, format!("upload write failed: {e}"))
+            }
         }
-        entry.written = next_total;
-        entry.last_activity = Instant::now();
-        BrokerResponse::ok(json!({"written": entry.written}))
     }
 
     async fn handle_upload_finish(&self, cookie: &str, upload_id: &str) -> BrokerResponse {
@@ -2022,6 +2880,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
         let mut entry = {
             let mut reg = self.uploads.lock().await;
+            reg.prune(Instant::now());
             let Some(existing) = reg.uploads.get(upload_id) else {
                 return BrokerResponse::err(404, "upload session not found or expired");
             };
@@ -2033,14 +2892,29 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 None => return BrokerResponse::err(404, "upload session not found"),
             }
         };
-        match commit_staged_file(&entry.staged_path, &entry.dest_path, entry.mode) {
-            Ok(size) => {
+        let staged = entry.staged_path.clone();
+        let dest = entry.dest_path.clone();
+        let mode = entry.mode;
+        let commit_res = tokio::task::spawn_blocking(move || {
+            // Re-verify parent directory realpath has not been swapped since UploadBegin.
+            if let Some(dest_str) = dest.to_str() {
+                let (recheck, _) = resolve_parent_realpath(dest_str)?;
+                if recheck != dest_str {
+                    return Err(SafeFsError::FileChanged);
+                }
+            }
+            commit_staged_file(&staged, &dest, mode)
+        })
+        .await;
+        match commit_res {
+            Ok(Ok(size)) => {
                 entry.committed = true;
                 BrokerResponse::ok(json!({
                     "path": entry.dest_path.display().to_string(),
                     "size": size,
                 }))
             }
+            Ok(Err(e)) => BrokerResponse::err(500, format!("upload commit failed: {e}")),
             Err(e) => BrokerResponse::err(500, format!("upload commit failed: {e}")),
         }
     }
@@ -2227,7 +3101,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
             .is_ok()
         {
             let mut commit_ui = Map::new();
-            commit_ui.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+            commit_ui.insert(
+                "ubus_rpc_session".into(),
+                Value::String(sess.rpcd_sid.clone()),
+            );
             commit_ui.insert("config".into(), Value::String("luci-rs".into()));
             let _ = self
                 .ubus
@@ -2235,17 +3112,45 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 .await;
         }
 
+        // Probe HA cluster role so toggling `ha_role_accent` reflects the
+        // active role palette immediately without requiring a page reload.
+        let ha_role = if ha_role_accent {
+            let mut ha_args = Map::new();
+            ha_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
+            match self
+                .ubus
+                .call("ha-cluster", "status", ha_args, Duration::from_secs(1))
+                .await
+            {
+                Ok(map) => map
+                    .get("role")
+                    .or_else(|| map.get("state"))
+                    .and_then(Value::as_str)
+                    .and_then(|r| match r.to_ascii_lowercase().as_str() {
+                        "master" | "primary" | "active" => Some(HaRole::Master),
+                        "backup" | "standby" | "secondary" => Some(HaRole::Backup),
+                        "maintenance" | "fault" | "degraded" => Some(HaRole::Maintenance),
+                        _ => None,
+                    }),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         let cfg = ThemeConfig {
             mode,
             surface,
             accent: accent.clone(),
             ha_role_accent,
         };
+        let effective = cfg.effective_accent(ha_role);
         BrokerResponse::ok(json!({
             "config": cfg,
             "accent_token": accent.as_token(),
-            "effective_accent": accent.as_token(),
-            "palette": accent.palette(),
+            "effective_accent": effective.as_token(),
+            "palette": effective.palette(),
+            "ha_role": ha_role,
         }))
     }
 
@@ -2330,17 +3235,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if cmd_template.bytes().any(|b| b == 0) {
             return BrokerResponse::err(400, "command definition contains NUL");
         }
-        let mut argv = split_command_line(cmd_template);
-        if argv.is_empty() {
+        let template_words = split_command_words(cmd_template);
+        if template_words.is_empty() || template_words[0].value.is_empty() {
             return BrokerResponse::err(400, "command definition is empty");
         }
-        if argv.iter().any(|w| is_pipe_operator(w)) {
+        if let Some(kind) = template_words.iter().find_map(unsupported_template_syntax) {
             return BrokerResponse::err(
                 400,
-                "shell pipelines are not supported in command definitions; \
-                 put the pipeline into a script and configure the script",
+                format!(
+                    "{kind} are not supported in command definitions; \
+                     put the shell command into a script and configure the script"
+                ),
             );
         }
+        let mut argv: Vec<String> = template_words.into_iter().map(|w| w.value).collect();
         argv.extend(split_command_line(extra));
         if argv.len() > MAX_COMMAND_ARGS {
             return BrokerResponse::err(400, "too many command arguments");

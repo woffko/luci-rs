@@ -18,11 +18,16 @@ use futures_util::{SinkExt, StreamExt};
 use luci_rs_broker::protocol::BrokerRequest;
 use serde_json::json;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
 use tracing::warn;
 
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const WS_SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 pub async fn ws_app_handler<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
@@ -60,7 +65,7 @@ pub async fn ws_app_handler<B: BrokerClient>(
     let auth = match state
         .broker
         .send(BrokerRequest::AuthorizeWs {
-            cookie,
+            cookie: cookie.clone(),
             app_id: app_id.clone(),
         })
         .await
@@ -90,33 +95,40 @@ pub async fn ws_app_handler<B: BrokerClient>(
         }
     };
 
-    let requested_subproto = headers
+    let requested_tty = headers
         .get("sec-websocket-protocol")
         .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+        .is_some_and(|p| p.split(',').any(|s| s.trim() == "tty"));
 
-    let ws_configured = if requested_subproto
-        .as_deref()
-        .is_some_and(|p| p.split(',').any(|s| s.trim() == "tty"))
-    {
+    let negotiated_subproto = requested_tty.then(|| "tty".to_owned());
+    let ws_configured = if requested_tty {
         ws.protocols(["tty"]).max_message_size(MAX_WS_FRAME_BYTES)
     } else {
         ws.max_message_size(MAX_WS_FRAME_BYTES)
     };
 
+    let state_for_ws = Arc::clone(&state);
     ws_configured.on_upgrade(move |client_socket| async move {
-        if let Err(err) =
-            proxy_bidirectional(client_socket, &upstream_url, requested_subproto).await
+        if let Err(err) = proxy_bidirectional(
+            client_socket,
+            &upstream_url,
+            negotiated_subproto,
+            state_for_ws,
+            cookie,
+        )
+        .await
         {
             warn!(app = %app_id, error = %err, "WebSocket proxy session ended");
         }
     })
 }
 
-async fn proxy_bidirectional(
+async fn proxy_bidirectional<B: BrokerClient>(
     client_ws: WebSocket,
     upstream_url: &str,
     subprotocol: Option<String>,
+    state: Arc<AppState<B>>,
+    cookie: String,
 ) -> Result<(), String> {
     let mut req = upstream_url
         .into_client_request()
@@ -127,15 +139,22 @@ async fn proxy_bidirectional(
         }
     }
 
-    let (upstream_ws, _resp) = tokio_tungstenite::connect_async(req)
-        .await
-        .map_err(|e| format!("upstream connect failed: {e}"))?;
+    let (upstream_ws, _resp) = tokio::time::timeout(
+        UPSTREAM_CONNECT_TIMEOUT,
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| "upstream WebSocket connect timed out".to_owned())?
+    .map_err(|e| format!("upstream connect failed: {e}"))?;
 
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = upstream_ws.split();
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
 
+    let act_c = Arc::clone(&last_activity);
     let c_to_u = async {
         while let Some(Ok(msg)) = client_rx.next().await {
+            *act_c.lock().await = Instant::now();
             let mapped = match msg {
                 AxumMsg::Text(t) => TungMsg::Text(t.to_string().into()),
                 AxumMsg::Binary(b) => TungMsg::Binary(b),
@@ -152,8 +171,10 @@ async fn proxy_bidirectional(
         }
     };
 
+    let act_u = Arc::clone(&last_activity);
     let u_to_c = async {
         while let Some(Ok(msg)) = up_rx.next().await {
+            *act_u.lock().await = Instant::now();
             let mapped = match msg {
                 TungMsg::Text(t) => AxumMsg::Text(t.to_string().into()),
                 TungMsg::Binary(b) => AxumMsg::Binary(b),
@@ -172,9 +193,34 @@ async fn proxy_bidirectional(
         let _ = client_tx.flush().await;
     };
 
+    // Periodically verify the broker session is still alive and enforce idle timeout.
+    let act_w = Arc::clone(&last_activity);
+    let session_watchdog = async {
+        let mut tick = tokio::time::interval(WS_SESSION_CHECK_INTERVAL);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if act_w.lock().await.elapsed() >= WS_IDLE_TIMEOUT {
+                break;
+            }
+            let alive = state
+                .broker
+                .send(BrokerRequest::SessionInfo {
+                    cookie: cookie.clone(),
+                    touch: false,
+                })
+                .await
+                .is_ok_and(|r| r.ok);
+            if !alive {
+                break;
+            }
+        }
+    };
+
     tokio::select! {
         _ = c_to_u => {},
         _ = u_to_c => {},
+        _ = session_watchdog => {},
     }
     Ok(())
 }

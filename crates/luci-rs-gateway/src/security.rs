@@ -118,9 +118,14 @@ pub fn parse_host_port(raw_host: &str, allowed_hosts: &[String]) -> Option<(Stri
     };
 
     if !allowed_hosts.is_empty()
-        && !allowed_hosts
-            .iter()
-            .any(|a| a.trim_matches(['[', ']']).eq_ignore_ascii_case(&host_bare))
+        && !allowed_hosts.iter().any(|a| {
+            let trimmed = a.trim().trim_matches(['[', ']']);
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                ip.to_string().eq_ignore_ascii_case(&host_bare)
+            } else {
+                trimmed.eq_ignore_ascii_case(&host_bare)
+            }
+        })
     {
         return None;
     }
@@ -323,7 +328,44 @@ pub const SANDBOX_FLAGS: &str = "allow-scripts allow-forms allow-downloads allow
 /// Strict per-app Content-Security-Policy for a `null`-origin sandboxed iframe
 /// (NO `'unsafe-eval'`, NO inline scripts; narrow `connect-src`/`frame-src` per `CspProfile`).
 pub fn sandbox_csp(app_id: &str) -> String {
-    let profile = CspProfile::for_app(app_id);
+    sandbox_csp_for_request(app_id, None, RequestScheme::Https, None, false)
+}
+
+/// Request-aware variant of [`sandbox_csp`]:
+/// - When `luci-app-attendedsysupgrade`'s `11_upgrades.js` status card is
+///   installed, permits `luci-mod-status-index` to query
+///   `https://downloads.openwrt.org`.
+/// - For `luci-app-ttyd`, allows framing the validated same-host `ttyd` port
+///   (never `*`, never external hosts, and never an `http://` downgrade when
+///   served over HTTPS).
+pub fn sandbox_csp_for_request(
+    app_id: &str,
+    request_host: Option<&str>,
+    scheme: RequestScheme,
+    ttyd_port: Option<u16>,
+    allow_overview_upgrades: bool,
+) -> String {
+    let mut profile = CspProfile::for_app(app_id);
+    if app_id == "luci-mod-status-index" && allow_overview_upgrades {
+        let dl = "https://downloads.openwrt.org".to_owned();
+        if !profile.connect_src.contains(&dl) {
+            profile.connect_src.push(dl);
+        }
+    }
+    if app_id == "luci-app-ttyd" {
+        if let (Some(host), Some(port)) = (request_host, ttyd_port) {
+            if port > 0 && validate_host_header(host, &[]).is_some() {
+                let proto = match scheme {
+                    RequestScheme::Https => "https",
+                    RequestScheme::Http => "http",
+                };
+                let origin = format!("{proto}://{host}:{port}");
+                if !profile.frame_src.contains(&origin) {
+                    profile.frame_src.push(origin);
+                }
+            }
+        }
+    }
     let connect = if profile.connect_src.is_empty() {
         "'none'".to_owned()
     } else {

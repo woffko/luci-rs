@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 
 /// Lifetime of a pending or approved confirmation.
 pub const CONFIRM_TTL: Duration = Duration::from_secs(120);
-/// Pending confirmations kept per session; the oldest is evicted beyond this.
-pub const MAX_PENDING_PER_SESSION: usize = 8;
+/// Pending confirmations kept per session; the oldest unapproved is evicted beyond this.
+pub const MAX_PENDING_PER_SESSION: usize = 32;
 /// Hard cap over all sessions.
-const MAX_PENDING_TOTAL: usize = 512;
+const MAX_PENDING_TOTAL: usize = 1024;
 
 #[derive(Debug)]
 struct Pending {
@@ -92,11 +92,13 @@ impl ConfirmStore {
             if !over_session && !over_total {
                 break;
             }
+            // Prefer evicting unapproved entries before already-approved ones
+            // so another session cannot evict an in-flight approval.
             let victim = self
                 .entries
                 .iter()
                 .filter(|(_, p)| !over_session || p.cookie == cookie)
-                .min_by_key(|(_, p)| p.created)
+                .min_by_key(|(_, p)| (p.approved, p.created))
                 .map(|(k, _)| k.clone());
             match victim {
                 Some(k) => {

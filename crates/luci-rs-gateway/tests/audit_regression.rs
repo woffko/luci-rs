@@ -706,3 +706,131 @@ async fn med12_i18n_serves_installed_languages_only_and_bounds_the_cache() {
     }
     assert_eq!(cached(), MAX_CACHED_CATALOGS);
 }
+
+/// Round 2: ttyd same-host port CSP, Overview 11_upgrades.js CSP, Logout CSRF,
+/// and per-session ACL filtering in `/api/search`.
+#[tokio::test]
+async fn round2_csp_logout_csrf_and_search_acl_filtering() {
+    let env = setup("r2-gw");
+    let app = build_router(Arc::clone(&env.state));
+
+    // 1. ttyd sandbox permits framing the validated same-host ttyd port (not `*`).
+    let ttyd_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sandbox/app/luci-app-ttyd?route=admin/services/ttyd/term&view=ttyd/term&nonce=abc")
+                .header(header::HOST, "router.lan:8443")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ttyd_csp = ttyd_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        ttyd_csp.contains("frame-src 'self' https://router.lan:7681"),
+        "ttyd CSP: {ttyd_csp}"
+    );
+
+    // 2. Overview allows downloads.openwrt.org ONLY when 11_upgrades.js exists.
+    let ov_without = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sandbox/app/luci-mod-status-index?route=overview&view=overview&nonce=abc")
+                .header(header::HOST, "router.lan:8443")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(ov_without
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("connect-src 'none'"));
+
+    let inc_dir = env
+        .dir
+        .join("www/luci-static/resources/view/status/include");
+    fs::create_dir_all(&inc_dir).unwrap();
+    fs::write(inc_dir.join("11_upgrades.js"), b"// stub").unwrap();
+    let ov_with = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sandbox/app/luci-mod-status-index?route=overview&view=overview&nonce=abc")
+                .header(header::HOST, "router.lan:8443")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(ov_with
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("connect-src https://downloads.openwrt.org"));
+
+    // 3. Logout blocks cross-port Origin and missing/wrong CSRF token (MED-05).
+    let (cookie, csrf) = login(&env).await;
+    let cross_port_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header(header::HOST, "router.lan:8443")
+                .header(header::ORIGIN, "https://router.lan:443")
+                .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_port_logout.status(), StatusCode::FORBIDDEN);
+
+    let no_csrf_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header(header::HOST, "router.lan:8443")
+                .header(header::ORIGIN, "https://router.lan:8443")
+                .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_csrf_logout.status(), StatusCode::UNAUTHORIZED);
+
+    let valid_logout = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header(header::HOST, "router.lan:8443")
+                .header(header::ORIGIN, "https://router.lan:8443")
+                .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_logout.status(), StatusCode::OK);
+}

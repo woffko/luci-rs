@@ -6,23 +6,31 @@
 //! quoting rules and executes the resulting argument vector directly, so no
 //! character has a special meaning beyond quoting.
 
-/// Splits `input` into arguments.
+/// A single parsed word from a command line, remembering whether any
+/// character in it was quoted or backslash-escaped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedWord {
+    pub value: String,
+    pub quoted: bool,
+}
+
+/// Splits `input` into arguments, recording whether each word had quoting.
 ///
 /// - Unquoted whitespace separates arguments.
-/// - `'…'`, `"…"` and `` `…` `` group characters into one argument; the quote
-///   characters themselves are removed. Inside single quotes everything is
-///   literal.
+/// - `'…'` and `"…"` group characters into one argument; the quote characters
+///   themselves are removed. Inside single quotes everything is literal.
 /// - Outside quotes a backslash makes the next character literal. Inside
-///   double quotes or backticks it does so only before `"`, `\`, `$` and
-///   `` ` ``; otherwise the backslash is kept.
+///   double quotes it does so only before `"`, `\`, `$` and `` ` ``; otherwise
+///   the backslash is kept.
 /// - Nothing is expanded: `$VAR`, `$(…)`, globs, `;`, `|`, `&`, `<`, `>` are
 ///   plain characters of an argument.
 /// - An unterminated quote extends to the end of the input; a trailing lone
-///   backslash is dropped.
-pub fn split_command_line(input: &str) -> Vec<String> {
+///   backslash outside quotes is dropped without creating an empty word.
+pub fn split_command_words(input: &str) -> Vec<ParsedWord> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
+    let mut was_quoted = false;
     let mut quote: Option<char> = None;
     let mut chars = input.chars();
 
@@ -54,15 +62,21 @@ pub fn split_command_line(input: &str) -> Vec<String> {
             None => {
                 if c.is_ascii_whitespace() || c == '\u{b}' {
                     if in_token {
-                        args.push(std::mem::take(&mut current));
+                        args.push(ParsedWord {
+                            value: std::mem::take(&mut current),
+                            quoted: was_quoted,
+                        });
                         in_token = false;
+                        was_quoted = false;
                     }
-                } else if matches!(c, '\'' | '"' | '`') {
+                } else if matches!(c, '\'' | '"') {
                     quote = Some(c);
                     in_token = true;
+                    was_quoted = true;
                 } else if c == '\\' {
-                    in_token = true;
                     if let Some(next) = chars.next() {
+                        in_token = true;
+                        was_quoted = true;
                         current.push(next);
                     }
                 } else {
@@ -73,15 +87,50 @@ pub fn split_command_line(input: &str) -> Vec<String> {
         }
     }
     if in_token {
-        args.push(current);
+        args.push(ParsedWord {
+            value: current,
+            quoted: was_quoted,
+        });
     }
     args
+}
+
+/// Splits `input` into plain argument strings.
+pub fn split_command_line(input: &str) -> Vec<String> {
+    split_command_words(input)
+        .into_iter()
+        .map(|w| w.value)
+        .collect()
 }
 
 /// Returns `true` for a word that the stock controller would hand to the
 /// shell as a pipe operator (`|`, `||`). The broker cannot honour it.
 pub fn is_pipe_operator(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|b| b == b'|')
+}
+
+/// Returns `Some(reason)` if an unquoted template word contains shell control
+/// syntax (pipelines, command chaining, redirection, command substitution) that
+/// direct `execve` cannot faithfully reproduce. Quoted literals such as
+/// `awk -F "|"` or `grep -E "a|b"` are accepted.
+pub fn unsupported_template_syntax(word: &ParsedWord) -> Option<&'static str> {
+    if word.quoted {
+        return None;
+    }
+    let s = word.value.as_str();
+    if is_pipe_operator(s) || s.contains('|') {
+        return Some("shell pipelines");
+    }
+    if matches!(s, ";" | "&" | "&&") || s.ends_with(';') || s.contains("&&") || s.contains("||") {
+        return Some("shell command chaining");
+    }
+    if s.contains('>') || s.contains('<') {
+        return Some("shell redirections");
+    }
+    if s.contains("$(") || s.contains('`') {
+        return Some("shell command substitution");
+    }
+    None
 }
 
 /// Renders an argument vector for display (never executed).
@@ -133,9 +182,11 @@ mod tests {
             split("  ping   -c 3\t8.8.8.8 \n"),
             vec!["ping", "-c", "3", "8.8.8.8"]
         );
-        assert_eq!(split(r#"a "" 'b c' `d e`"#), vec!["a", "", "b c", "d e"]);
+        assert_eq!(split(r#"a "" 'b c'"#), vec!["a", "", "b c"]);
         assert!(split("   ").is_empty());
         assert!(split("").is_empty());
+        assert_eq!(split("echo \\"), vec!["echo"]);
+        assert!(split("\\").is_empty());
     }
 
     #[test]
@@ -175,6 +226,19 @@ mod tests {
         assert!(is_pipe_operator("||"));
         assert!(!is_pipe_operator("a|b"));
         assert!(!is_pipe_operator(""));
+        // Quoted pipes stay allowed, while unquoted shell operators are rejected.
+        let quoted = split_command_words(r#"awk -F "|" '{print $1}'"#);
+        assert!(quoted
+            .iter()
+            .all(|w| unsupported_template_syntax(w).is_none()));
+        let unquoted = split_command_words("dmesg | tail");
+        assert!(unquoted
+            .iter()
+            .any(|w| unsupported_template_syntax(w).is_some()));
+        let redir = split_command_words("cat /proc/uptime >/tmp/out");
+        assert!(redir
+            .iter()
+            .any(|w| unsupported_template_syntax(w).is_some()));
         assert_eq!(
             display_command_line(&["echo".into(), "a b".into(), "it's".into(), String::new()]),
             "echo 'a b' 'it'\\''s' ''"

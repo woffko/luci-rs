@@ -306,17 +306,23 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             "action",
             "open:server",
             "luci-rs",
-            "Web Server & Port 443",
-            "luci-rs / Web Server (Port 443)",
+            "Web Server (luci-rs) — Port 443 & ACME TLS",
+            "Services / Web Server (luci-rs)",
             &[
                 "Replace LuCI on port 443",
                 "Restore LuCI coexistence (port 8443)",
+                "Install ACME TLS certificate",
                 "Stop and disable uhttpd",
                 "HTTPS port 443 & HTTP port 80 redirect",
-                "Automatic rollback",
+                "Listen address & allowed hosts",
+                "Capability Firewall policy mode",
+                "Active WebUI sessions",
                 "Заменить LuCI на порту 443",
             ],
-            &["443", "8443", "80", "uhttpd", "coexist", "https", "port", "redirect", "tls"],
+            &[
+                "443", "8443", "80", "uhttpd", "coexist", "https", "port", "redirect", "tls",
+                "acme", "cert", "certificate", "listen_addr", "policy_mode", "sessions", "ttyd",
+            ],
         ),
         make(
             "action",
@@ -362,6 +368,35 @@ fn native_extra_terms(native_path: &str) -> (Vec<(String, String)>, Vec<String>)
                 ),
             ],
             vec!["commands".into(), "exec".into(), "shell".into()],
+        ),
+        "luci-rs" => (
+            vec![
+                (
+                    "Web Server & Port 443 Takeover".into(),
+                    "web server & port 443 takeover".into(),
+                ),
+                ("ACME TLS Certificate".into(), "acme tls certificate".into()),
+                (
+                    "Capability Firewall Policy Mode".into(),
+                    "capability firewall policy mode".into(),
+                ),
+                (
+                    "Listen Address & Allowed Hosts".into(),
+                    "listen address & allowed hosts".into(),
+                ),
+                ("Active Sessions".into(), "active sessions".into()),
+            ],
+            vec![
+                "luci-rs".into(),
+                "acme".into(),
+                "tls".into(),
+                "443".into(),
+                "8443".into(),
+                "uhttpd".into(),
+                "listen_addr".into(),
+                "policy_mode".into(),
+                "sessions".into(),
+            ],
         ),
         "openvpn" => (
             vec![

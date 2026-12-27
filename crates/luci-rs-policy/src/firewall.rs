@@ -204,17 +204,58 @@ impl CapabilityFirewall {
     /// Binds status card names to the apps that ship them (`luci-app-<name>`,
     /// `luci-mod-<name>`, `luci-proto-<name>`, `luci-<name>`), keeping only
     /// apps known from `menu.d` or `acl.d`.
+    ///
+    /// Core multi-group modules (`luci-mod-system`, `luci-mod-network`) are
+    /// excluded because stock status cards (`10_system.js`, `30_network.js`)
+    /// rely solely on base/status grants; pulling those modules wholesale
+    /// would grant the dashboard unrelated SSH/cron/diagnostic read ACLs.
     pub fn with_status_includes(mut self, names: impl IntoIterator<Item = String>) -> Self {
         self.status_include_apps.clear();
         for name in names {
             for prefix in ["luci-app-", "luci-mod-", "luci-proto-", "luci-"] {
                 let app = format!("{prefix}{name}");
-                if app != DASHBOARD_APP_ID && self.app_groups.contains_key(&app) {
+                if app != DASHBOARD_APP_ID
+                    && app != "luci-mod-system"
+                    && app != "luci-mod-network"
+                    && self.app_groups.contains_key(&app)
+                {
                     self.status_include_apps.insert(app);
                 }
             }
         }
         self
+    }
+
+    /// Returns `true` when `app_id` (or its base/status-include grants) holds
+    /// at least one `FilePerm::Exec` grant, used to gate executable path lookup
+    /// before authorization.
+    pub fn may_probe_file_exec(&self, app_id: &str) -> bool {
+        if self.mode_for(app_id) != PolicyMode::Enforcing {
+            return true;
+        }
+        if self.has_any_file_grant(app_id, FilePerm::Exec) {
+            return true;
+        }
+        if BASE_GROUPS
+            .iter()
+            .filter_map(|name| self.acls.group(name))
+            .any(|g| g.read.file.values().any(|p| p.contains(&FilePerm::Exec)))
+        {
+            return true;
+        }
+        if app_id == DASHBOARD_APP_ID
+            && self.status_include_apps.iter().any(|inc| {
+                self.app_groups.get(inc).is_some_and(|groups| {
+                    groups
+                        .iter()
+                        .filter_map(|n| self.acls.group(n))
+                        .any(|g| g.read.file.values().any(|p| p.contains(&FilePerm::Exec)))
+                })
+            })
+        {
+            return true;
+        }
+        false
     }
 
     /// `depends` of every menu entry that declares any, keyed by route.
@@ -367,18 +408,30 @@ impl CapabilityFirewall {
     }
 
     /// Evaluates the stock base ACL groups of the device (`luci-base.json`).
-    /// Staging and applying UCI changes is never granted here: that is decided
-    /// per config (`RpcCheck::Uci`) and by the config-less rule in `evaluate`.
+    /// Only the `read` section of base groups is ever inherited across apps;
+    /// staging/applying UCI changes or any `write` grants added to a base group
+    /// are never propagated to unrelated sandboxed apps.
     fn base_groups_allow(&self, check: &RpcCheck) -> bool {
-        if let RpcCheck::Ubus { object, method } = check {
-            if object == "uci" && !matches!(method.as_str(), "changes" | "get" | "configs") {
-                return false;
+        let allowed_read = match check {
+            RpcCheck::Ubus { object, method } => {
+                !(object == "uci" && !matches!(method.as_str(), "changes" | "get" | "configs"))
             }
+            RpcCheck::Uci { write, .. } => !write,
+            RpcCheck::File { perm, .. } => !matches!(perm, FilePerm::Write | FilePerm::Remove),
+            RpcCheck::CgiIo { op } => op != "upload",
+        };
+        if !allowed_read {
+            return false;
         }
         BASE_GROUPS
             .iter()
             .filter_map(|name| self.acls.group(name))
-            .any(|group| group_allows(group, check))
+            .any(|group| match check {
+                RpcCheck::Ubus { object, method } => scope_allows_ubus(&group.read, object, method),
+                RpcCheck::Uci { config, .. } => scope_allows_uci(&group.read, config, "read"),
+                RpcCheck::File { path, perm } => scope_allows_file(&group.read, path, *perm),
+                RpcCheck::CgiIo { op } => group.read.cgi_io.contains(op),
+            })
     }
 
     /// `true` when one of `app_id`'s ACL groups grants `perm` on any file
@@ -466,6 +519,7 @@ const CONFIRM_FILES: &[&str] = &[
     "/etc/rc.local",
     "/etc/profile",
     "/etc/sysupgrade.conf",
+    "/etc/apk/repositories",
     "/etc/config/rpcd",
     "/etc/config/dropbear",
     "/etc/config/luci-rs",
@@ -474,11 +528,15 @@ const CONFIRM_FILES: &[&str] = &[
 /// Directory trees (the directory itself and everything below it).
 const CONFIRM_TREES: &[&str] = &[
     "/etc/init.d",
+    "/etc/rc.d",
     "/etc/hotplug.d",
     "/etc/dropbear",
     "/etc/crontabs",
     "/etc/uci-defaults",
+    "/etc/profile.d",
     "/etc/apk/keys",
+    "/etc/apk/repositories.d",
+    "/etc/luci-rs",
     "/root/.ssh",
     "/usr",
     "/bin",
@@ -1039,9 +1097,11 @@ mod tests {
             "/etc/config/dropbear",
             "/etc/init.d/custom",
             "/etc/init.d",
+            "/etc/rc.d/S99backdoor",
             "/etc/hotplug.d/iface/99-x",
             "/etc/rc.local",
             "/etc/profile",
+            "/etc/profile.d/x.sh",
             "/etc/passwd",
             "/etc/shadow",
             "/etc/dropbear/authorized_keys",
@@ -1050,6 +1110,9 @@ mod tests {
             "/etc/crontabs/nobody",
             "/etc/uci-defaults/99-x",
             "/etc/apk/keys/k.pem",
+            "/etc/apk/repositories",
+            "/etc/apk/repositories.d/custom.list",
+            "/etc/luci-rs/key.pem",
             "/etc/sysupgrade.conf",
             "/root/.ssh/authorized_keys",
             "/usr/bin/x",
@@ -1073,7 +1136,7 @@ mod tests {
             "/etc/config/rpcd.bak",
             "/etc/init.dx/y",
             "/etc/hosts",
-            "/etc/profile.d/x.sh",
+            "/etc/profile.dx/x.sh",
             "/tmp/upload.bin",
             "/tmp/usr/bin/x",
             "/libexec",

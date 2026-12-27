@@ -109,26 +109,6 @@
     </div>
   </div>
 
-  <!-- Web Server (Port 443 Takeover / Coexistence) Popover -->
-  <div id="server-popover" class="popover popover-server hidden" role="dialog" aria-label="Web Server Settings">
-    <div class="popover-title">Web Server (luci-rs)</div>
-    <div class="server-meta">
-      <div class="server-meta-row">
-        <span class="muted">Active mode</span>
-        <strong id="server-mode-text">Coexistence (:8443)</strong>
-      </div>
-      <div class="server-meta-row">
-        <span class="muted">Legacy LuCI (uhttpd)</span>
-        <span id="server-uhttpd-text" class="muted">Checking...</span>
-      </div>
-    </div>
-    <p id="server-action-desc" class="server-desc muted">
-      Stops and disables uhttpd, moves luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound.
-    </p>
-    <div id="server-error" class="banner banner-danger hidden" role="alert"></div>
-    <button id="server-switch-btn" type="button" class="btn-primary btn-full">Replace LuCI on port 443</button>
-  </div>
-
   <!-- Theme & luci.main.accent Popover -->
   <div id="theme-popover" class="popover hidden" role="dialog" aria-label="Theme and Accent">
     <div class="popover-title">Appearance &amp; Color Accent</div>

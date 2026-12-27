@@ -201,6 +201,35 @@ pub enum BrokerRequest {
         #[serde(default)]
         confirm_id: Option<String>,
     },
+    /// Reads active `luci-rs` TLS configuration and discovers OpenWrt `acme` certificates.
+    GetTlsStatus {
+        cookie: String,
+    },
+    /// Installs a discovered OpenWrt `acme` certificate into `/etc/luci-rs`,
+    /// reverts to a freshly generated self-signed certificate, or reloads TLS.
+    ApplyTlsCert {
+        cookie: String,
+        csrf: String,
+        /// `"acme"` | `"self-signed"` | `"reload"`
+        source: String,
+        #[serde(default)]
+        acme_domain: Option<String>,
+        #[serde(default)]
+        confirm_id: Option<String>,
+    },
+    /// Updates non-cutover `luci-rs.main` server settings (`listen_addr`,
+    /// `policy_mode`, `allowed_hosts`, `ttyd_upstream`) with broker-held confirmation.
+    SetServerConfig {
+        cookie: String,
+        csrf: String,
+        listen_addr: String,
+        policy_mode: String,
+        #[serde(default)]
+        allowed_hosts: Vec<String>,
+        ttyd_upstream: String,
+        #[serde(default)]
+        confirm_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

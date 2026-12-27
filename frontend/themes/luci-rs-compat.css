@@ -155,6 +155,7 @@ pre code { padding: 0; background: none; }
   margin: 0 0 18px;
   box-shadow: var(--shadow-sm);
   min-width: 0;
+  overflow-x: auto;
 }
 
 /* Card header: the section title, alone or (status overview) in .cbi-title.
@@ -238,6 +239,16 @@ pre code { padding: 0; background: none; }
 }
 .cbi-value:last-child { border-bottom: none; }
 .cbi-value > .cbi-value-field:only-child { grid-column: 1 / -1; }
+/* Untitled .cbi-value (including form.SectionValue / CBI.ContainerValue in
+ * Backup/Flash and DHCP Static Leases) has no .cbi-value-title label: let its
+ * content span the full row instead of squeezing into the 270px label column. */
+.cbi-value:not(:has(> .cbi-value-title)),
+.cbi-value[data-widget="CBI.ContainerValue"] {
+  display: block;
+}
+.cbi-value > :not(.cbi-value-title):not(.cbi-value-field) {
+  grid-column: 1 / -1;
+}
 
 .cbi-value-title {
   padding-top: 8px;
@@ -326,12 +337,47 @@ input[readonly]:not([type="checkbox"]):not([type="radio"]) {
   gap: 6px;
   max-width: 100%;
 }
-.control-group > input { flex: 1 1 auto; min-width: 0; }
+.control-group > input:not([type="button"]):not([type="submit"]):not([type="reset"]) {
+  flex: 1 1 120px;
+  width: auto;
+  min-width: 0;
+}
+.control-group > .btn,
+.control-group > .cbi-button,
+.control-group > button,
+.control-group > .cbi-dropdown.btn,
+.control-group > .cbi-dropdown.cbi-button {
+  flex: 0 0 auto;
+  width: auto;
+}
 
-.cbi-value-field > .cbi-button + .cbi-button,
-.cbi-value-field > .btn + .btn,
-.cbi-value-field > input + .cbi-button,
-.cbi-value-field > input + .btn {
+/* Network -> Diagnostics inline input + ComboButton/button row. */
+.diag-action {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+}
+.diag-action > input[type="text"],
+.diag-action > input:not([type]) {
+  flex: 1 1 120px;
+  width: auto !important;
+  min-width: 80px;
+}
+.diag-action > .btn,
+.diag-action > .cbi-button,
+.diag-action > .cbi-dropdown.btn,
+.diag-action > .cbi-dropdown.cbi-button {
+  flex: 0 0 auto;
+  width: auto !important;
+  min-width: 0 !important;
+}
+
+.cbi-value-field > :is(.cbi-button, .btn, button, .cbi-dropdown) + :is(.cbi-button, .btn, button, .cbi-dropdown),
+.cbi-value-field > :is(input, select) + :is(.cbi-button, .btn, button, .cbi-dropdown),
+.cbi-value-field > :is(.cbi-button, .btn, button) + :is(input, select) {
   margin-left: 8px;
 }
 
@@ -517,12 +563,16 @@ input[type="radio"] {
 .cbi-dropdown.cbi-button {
   width: auto;
   min-width: 0;
+  min-height: 34px;
   padding: 0;
   border-radius: var(--radius-pill);
 }
 .cbi-dropdown.btn > ul > li,
 .cbi-dropdown.cbi-button > ul > li {
-  padding: 7px 6px 7px 16px;
+  min-height: 32px;
+  padding: 5px 6px 5px 15px;
+  font-size: 13px;
+  line-height: 1.4;
 }
 .cbi-dropdown.btn[open] > ul.dropdown,
 .cbi-dropdown.cbi-button[open] > ul.dropdown {
@@ -530,8 +580,15 @@ input[type="radio"] {
   font-weight: 500;
 }
 .cbi-dropdown.cbi-button-apply > .open,
+.cbi-dropdown.cbi-button-action > .open,
+.cbi-dropdown.cbi-button-save > .open,
 .cbi-dropdown.cbi-button-positive > .open,
-.cbi-dropdown.cbi-button-negative.important > .open { color: inherit; }
+.cbi-dropdown.cbi-button-edit > .open,
+.cbi-dropdown.btn.primary > .open,
+.cbi-dropdown.btn.important > .open,
+.cbi-dropdown.cbi-button.important > .open,
+.cbi-dropdown.cbi-button-negative.important > .open,
+.cbi-dropdown.cbi-button-remove.important > .open { color: inherit; }
 
 /* ui.DynamicList */
 .cbi-dynlist {
@@ -637,7 +694,7 @@ input[type="radio"] {
   padding: 4px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
-  border-radius: 20px;
+  border-radius: var(--radius-md);
 }
 .cbi-tabmenu > li { margin: 0; position: relative; }
 .cbi-tabmenu > li > a {
@@ -694,10 +751,10 @@ input[type="radio"] {
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: middle;
   text-align: left;
-  /* Long tokens (URLs, keys, addresses) may break anywhere, so a table never
-   * grows wider than its card. Header cells break only between words, which
-   * keeps every column at least as wide as the longest word of its title. */
-  overflow-wrap: anywhere;
+  /* Break only genuinely overflowing tokens (long URLs/keys), never short
+   * words, IPv4 addresses, or MAC addresses ("none" -> "non/e"). */
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 /* The first column usually holds a name: keep it in one piece. */
 .td:first-child { overflow-wrap: break-word; }
@@ -755,12 +812,14 @@ input[type="radio"] {
 .col-9 { width: 54%; }
 .col-10 { width: 60%; }
 
-/* Controls inside table cells are compact and take the cell's width. */
+/* Controls inside table cells are compact and take the cell's width,
+ * EXCEPT ComboButtons (.cbi-dropdown.btn / .cbi-dropdown.cbi-button), which
+ * stay content-sized like normal buttons and never get double-padded. */
 .td input[type="text"],
 .td input[type="password"],
 .td input:not([type]),
 .td select,
-.td .cbi-dropdown,
+.td .cbi-dropdown:not(.btn):not(.cbi-button),
 .td .cbi-dynlist {
   width: 100%;
   min-width: 90px;
@@ -772,8 +831,22 @@ input[type="radio"] {
   min-height: 32px;
   padding: 5px 9px;
 }
-.td .cbi-dropdown { min-height: 32px; }
-.td .cbi-dropdown > ul > li { min-height: 30px; padding: 4px 9px; }
+.td .cbi-dropdown:not(.btn):not(.cbi-button) { min-height: 32px; }
+.td .cbi-dropdown:not(.btn):not(.cbi-button) > ul > li { min-height: 30px; padding: 4px 9px; }
+.td .cbi-dropdown.btn,
+.td .cbi-dropdown.cbi-button {
+  width: auto;
+  min-width: 0;
+  min-height: 30px;
+  padding: 0;
+}
+.td .cbi-dropdown.btn > ul > li,
+.td .cbi-dropdown.cbi-button > ul > li {
+  min-height: 28px;
+  padding: 4px 4px 4px 12px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
 .td .cbi-value-description { margin-top: 3px; }
 
 .cbi-section-table-row[draggable="true"] > .td:first-child,
@@ -781,7 +854,8 @@ input[type="radio"] {
 .tr.drag-over-above > .td { box-shadow: inset 0 3px 0 var(--primary-color-high); }
 .tr.drag-over-below > .td { box-shadow: inset 0 -3px 0 var(--primary-color-high); }
 
-/* Row buttons (Edit, Delete, ...) stay on one line, right-aligned. */
+/* Row buttons (Edit, Delete, ...) stay on one line, right-aligned with
+ * consistent minimum widths across rows. */
 .td.cbi-section-actions,
 .th.cbi-section-actions {
   width: 1%;
@@ -790,28 +864,39 @@ input[type="radio"] {
 }
 .td.cbi-section-actions > div,
 .td.cbi-section-actions > * > div {
-  display: inline-flex;
+  display: flex;
   flex-wrap: nowrap;
   justify-content: flex-end;
   align-items: center;
   gap: 6px;
 }
-.td .btn,
-.td .cbi-button {
+.td .btn:not(.cbi-dropdown),
+.td .cbi-button:not(.cbi-dropdown) {
   padding: 5px 12px;
   font-size: 12.5px;
+  min-height: 30px;
+}
+.td.cbi-section-actions .btn:not(.cbi-dropdown):not(.cbi-button-up):not(.cbi-button-down),
+.td.cbi-section-actions .cbi-button:not(.cbi-dropdown):not(.cbi-button-up):not(.cbi-button-down) {
+  min-width: 62px;
+}
+/* Fallback gap when a view puts sibling buttons directly inside a .td
+ * (Status -> Processes, System -> Startup) without a flex wrapper. */
+.td > :is(.btn, .cbi-button, .cbi-dropdown.btn, button) + :is(.btn, .cbi-button, .cbi-dropdown.btn, button) {
+  margin-left: 6px;
 }
 
 /* --------------------------------------------------------------- buttons */
 
 .btn,
 .cbi-button,
-button {
+button:not([class]) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
   padding: 7px 15px;
+  min-height: 34px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
@@ -829,7 +914,7 @@ a.btn:hover,
 a.cbi-button:hover { text-decoration: none; }
 .btn:hover,
 .cbi-button:hover,
-button:hover {
+button:not([class]):hover {
   background: var(--bg-subtle);
 }
 .btn:focus-visible,
@@ -868,10 +953,27 @@ button[disabled] {
   background: var(--primary-color-medium);
 }
 
+/* Inside dense action tables (Startup, Processes), secondary action buttons
+ * use a restrained soft-accent fill so Enabled/Start/Hang Up do not visually
+ * scream louder than Stop/Terminate/Kill. */
+.td .cbi-button-action:not(.important) {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--primary-color-high) 35%, transparent);
+  color: var(--primary-color-high);
+}
+.td .cbi-button-action:not(.important):hover {
+  background: var(--accent-soft-strong);
+}
+
 .cbi-button-add {
   border-color: color-mix(in srgb, var(--ok-color) 45%, transparent);
   color: var(--ok-color);
   background: var(--ok-soft);
+}
+.cbi-button-add:hover,
+.cbi-button.cbi-button-add:hover {
+  background: color-mix(in srgb, var(--ok-color) 22%, transparent);
+  border-color: color-mix(in srgb, var(--ok-color) 55%, transparent);
 }
 
 .cbi-button-remove,
@@ -884,21 +986,72 @@ button[disabled] {
 }
 .cbi-button-remove:hover,
 .cbi-button-negative:hover,
+.cbi-button.cbi-button-reset.important:hover,
 .btn.danger:hover {
   background: color-mix(in srgb, var(--danger-color) 20%, transparent);
+  color: var(--danger-color);
 }
 .cbi-button-negative.important,
-.cbi-button-remove.important {
+.cbi-button-remove.important,
+.cbi-button.cbi-button-negative.important,
+.cbi-button.cbi-button-remove.important {
   background: var(--danger-color);
   border-color: transparent;
   color: #ffffff;
 }
+.cbi-button-negative.important:hover,
+.cbi-button-remove.important:hover,
+.cbi-button.cbi-button-negative.important:hover,
+.cbi-button.cbi-button-remove.important:hover {
+  background: color-mix(in srgb, var(--danger-color) 85%, #000000);
+  color: #ffffff;
+}
+
+/* Package Manager pagination bar (prevents giant 306px flex-grown « / » buttons). */
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin: 14px 0;
+}
+.pager > .btn,
+.pager > .cbi-button,
+.pager > .prev,
+.pager > .next {
+  flex: 0 0 auto !important;
+  min-width: 44px;
+  padding: 6px 16px;
+}
+
+/* Toolbar & modal button rows (Statistics -> Graphs, Software, dialogs). */
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+/* Spacing fallback for inline select + button toolbars (Statistics -> Graphs). */
+select + :is(.btn, .cbi-button),
+:is(.btn, .cbi-button) + select,
+:is(.btn, .cbi-button) + :is(.btn, .cbi-button) {
+  margin-left: 6px;
+}
+:is(.cbi-page-actions, .button-row, .controls, .pager, .control-group, .diag-action, .td.cbi-section-actions > div, .td.cbi-section-actions > * > div) > * {
+  margin-left: 0 !important;
+}
 
 /* Buttons in a right-aligned row (dialogs, notifications). */
-.right > .btn + .btn,
-.right > .cbi-button + .cbi-button,
-.right > .btn + .cbi-dropdown,
-.right > .cbi-dropdown + .btn {
+.right > :is(.btn, .cbi-button, button, .cbi-dropdown) + :is(.btn, .cbi-button, button, .cbi-dropdown) {
   margin-left: 8px;
 }
 
@@ -929,10 +1082,12 @@ button[disabled] {
 .alert-message > :last-child { margin-bottom: 0; }
 .alert-message > h4,
 .alert-message > h5 { margin-bottom: 6px; }
+/* Use a neutral cool-blue tint for informational notices so they never look
+ * like red error banners on HA Backup nodes using the red accent. */
 .alert-message.info,
 .alert-message.notice {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--primary-color-high) 30%, transparent);
+  background: rgba(2, 132, 199, 0.10);
+  border-color: rgba(2, 132, 199, 0.30);
 }
 .alert-message.success {
   background: var(--ok-soft);
@@ -1015,7 +1170,7 @@ button[disabled] {
 .cbi-progressbar > div {
   height: 100%;
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--primary-color-high) 55%, transparent);
+  background: color-mix(in srgb, var(--primary-color-high) 70%, transparent);
   transition: width 0.3s ease;
 }
 .cbi-progressbar::after {
@@ -1318,5 +1473,6 @@ svg { max-width: 100%; }
     color: var(--text-muted);
   }
   .td.cbi-section-actions { width: auto; text-align: left; white-space: normal; }
-  .td.cbi-section-actions > div { flex-wrap: wrap; justify-content: flex-start; }
+  .td.cbi-section-actions > div,
+  .td.cbi-section-actions > * > div { flex-wrap: wrap; justify-content: flex-start; }
 }

@@ -50,6 +50,43 @@ pub enum SafeFsError {
     Timeout,
     #[error("command output exceeded cap ({0} bytes)")]
     OutputTooLarge(usize),
+    #[error("path resolution failed: {0}")]
+    InvalidPath(String),
+}
+
+/// Resolves intermediate directory symlinks in `clean_path` (which must already
+/// be lexically canonical and absolute) without following a final-component
+/// symlink.
+///
+/// Returns `(resolved_path, has_untrusted_symlink)`:
+/// - `resolved_path` is the canonicalized parent directory joined with the
+///   final file name (or `"/"` if `clean_path == "/"`).
+/// - `has_untrusted_symlink` is `true` when resolving the parent directory
+///   followed any symlink OTHER than OpenWrt's standard top-level `/var -> /tmp`
+///   or `/var/run -> /run` OS aliases. Callers must enforce ACLs and
+///   confirmation checks on `resolved_path` whenever `has_untrusted_symlink` is
+///   `true` (and always check confirmation on both lexical and resolved paths).
+pub fn resolve_parent_realpath(clean_path: &str) -> Result<(String, bool), SafeFsError> {
+    let path = Path::new(clean_path);
+    let Some(parent) = path.parent() else {
+        return Ok((clean_path.to_owned(), false));
+    };
+    let Some(name) = path.file_name() else {
+        return Ok((clean_path.to_owned(), false));
+    };
+    let canon_parent = fs::canonicalize(parent)?;
+    let resolved = canon_parent.join(name);
+    let Some(resolved_str) = resolved.to_str() else {
+        return Err(SafeFsError::InvalidPath("non-UTF-8 resolved path".into()));
+    };
+    if resolved_str == clean_path {
+        return Ok((resolved_str.to_owned(), false));
+    }
+    let only_os_var_alias = (clean_path.starts_with("/var/")
+        && resolved_str == format!("/tmp/{}", &clean_path[5..]))
+        || (clean_path.starts_with("/var/run/")
+            && resolved_str == format!("/run/{}", &clean_path[9..]));
+    Ok((resolved_str.to_owned(), !only_os_var_alias))
 }
 
 /// Opens an existing file strictly with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
@@ -266,6 +303,25 @@ pub fn read_regular_chunk_locked(
         return Err(SafeFsError::FileChanged);
     }
     let file_len = meta.len();
+    if file_len == 0 {
+        // Pseudo-files under /proc report st_size == 0 even when readable.
+        if offset > 0 {
+            let _ = file.seek(SeekFrom::Start(offset));
+        }
+        let mut buf = vec![0u8; max_len];
+        let mut filled = 0usize;
+        let mut hit_eof = false;
+        while filled < max_len {
+            let n = file.read(&mut buf[filled..])?;
+            if n == 0 {
+                hit_eof = true;
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        return Ok((buf, hit_eof));
+    }
     if offset >= file_len {
         return Ok((Vec::new(), true));
     }
@@ -331,6 +387,9 @@ pub fn commit_staged_file(
     // Final mode goes onto the staged inode through its descriptor before the
     // name changes, so the destination never appears with another mode.
     src.set_permissions(fs::Permissions::from_mode(safe_mode))?;
+    // Flush staged data before renaming on the same filesystem so a crash
+    // cannot leave an empty/corrupt file at `dest_path`.
+    let _ = src.sync_all();
 
     match fs::rename(staged_path, dest_path) {
         Ok(()) => {

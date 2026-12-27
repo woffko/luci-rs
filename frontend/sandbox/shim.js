@@ -442,8 +442,18 @@
     return null;
   }
 
+  function isSameOriginOrRelativeUrl(url) {
+    try {
+      const u = new URL(String(url || ""), window.location.href);
+      return u.host === window.location.host;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function isInterceptedUrl(url) {
     const s = String(url || "");
+    if (!isSameOriginOrRelativeUrl(s)) return false;
     return (
       UCI_ACTION_RE.test(s) ||
       staticResourcePath(s) !== null ||
@@ -522,6 +532,17 @@
             return null;
           }
         }
+        if (st.responseType === "document") {
+          try {
+            const mime = (st.contentType || "text/html").split(";")[0].trim();
+            return new DOMParser().parseFromString(
+              st.responseText,
+              mime.includes("xml") ? "application/xml" : "text/html"
+            );
+          } catch (_) {
+            return null;
+          }
+        }
         const bytes = st.bytes || new TextEncoder().encode(st.responseText);
         if (st.responseType === "arraybuffer") {
           return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
@@ -534,6 +555,12 @@
         if (this.__lrs) {
           this.__lrs.aborted = true;
           this.__lrs.readyState = 4;
+          const abEv = new ProgressEvent("abort");
+          if (typeof this.onabort === "function") this.onabort(abEv);
+          this.dispatchEvent(abEv);
+          const endEv = new ProgressEvent("loadend");
+          if (typeof this.onloadend === "function") this.onloadend(endEv);
+          this.dispatchEvent(endEv);
           return;
         }
         return super.abort();
@@ -548,8 +575,13 @@
             st.statusText = res.status === 200 ? "OK" : "Error";
             st.contentType = res.contentType || "application/json";
             st.bytes = res.bytes || null;
+            const wantBinary = st.responseType === "blob" || st.responseType === "arraybuffer";
             st.responseText =
-              res.text != null ? res.text : res.bytes ? new TextDecoder().decode(res.bytes) : "";
+              res.text != null
+                ? res.text
+                : !wantBinary && res.bytes
+                  ? new TextDecoder().decode(res.bytes)
+                  : "";
             st.readyState = 4;
             const ev = new Event("readystatechange");
             if (typeof this.onreadystatechange === "function") this.onreadystatechange(ev);
@@ -557,6 +589,9 @@
             const loadEv = new ProgressEvent("load");
             if (typeof this.onload === "function") this.onload(loadEv);
             this.dispatchEvent(loadEv);
+            const endEv = new ProgressEvent("loadend");
+            if (typeof this.onloadend === "function") this.onloadend(endEv);
+            this.dispatchEvent(endEv);
           })
           .catch(() => {
             if (st.aborted) return;
@@ -565,19 +600,26 @@
             const errEv = new ProgressEvent("error");
             if (typeof this.onerror === "function") this.onerror(errEv);
             this.dispatchEvent(errEv);
+            const endEv = new ProgressEvent("loadend");
+            if (typeof this.onloadend === "function") this.onloadend(endEv);
+            this.dispatchEvent(endEv);
           });
       }
     }
     window.XMLHttpRequest = SandboxedXHR;
   }
 
-  // Intercept `fetch` for `/ubus` and `/cgi-bin/cgi-*`
+  // Intercept `fetch` for `/ubus`, `/luci-static/`, and `/cgi-bin/cgi-*`
   const origFetch = typeof window.fetch === "function" ? window.fetch.bind(window) : null;
   if (origFetch) {
     window.fetch = async function (input, init) {
       const url = typeof input === "string" ? input : (input && input.url) || "";
       if (isInterceptedUrl(url)) {
-        const res = await handleBridgeHttp((init && init.method) || "POST", url, init && init.body);
+        const reqMethod =
+          (init && init.method) ||
+          (input && typeof input === "object" && input.method) ||
+          "GET";
+        const res = await handleBridgeHttp(reqMethod, url, init && init.body);
         if (res) {
           return new Response(res.bytes || res.text || "", {
             status: res.status,

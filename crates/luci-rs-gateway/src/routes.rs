@@ -13,9 +13,9 @@ use crate::config::GatewayConfig;
 use crate::js_wrap::{ModuleWrapper, WrapError};
 use crate::search::SearchIndex;
 use crate::security::{
-    build_clear_cookie, build_session_cookie, extract_request_host, extract_session_cookie,
-    is_valid_app_id, sandbox_csp, shell_csp, validate_host_header, validate_same_origin,
-    DownloadTicketStore, RequestScheme,
+    build_clear_cookie, build_session_cookie, ct_eq, extract_request_host, extract_session_cookie,
+    is_valid_app_id, sandbox_csp_for_request, shell_csp, validate_host_header,
+    validate_same_origin, DownloadTicketStore, RequestScheme,
 };
 use crate::tls::CertMeta;
 use crate::ws_proxy::ws_app_handler;
@@ -191,6 +191,11 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
             "/api/server/mode",
             get(api_get_server_mode::<B>).post(api_set_server_mode::<B>),
         )
+        .route(
+            "/api/server/tls",
+            get(api_get_tls_status::<B>).post(api_apply_tls_cert::<B>),
+        )
+        .route("/api/server/config", post(api_set_server_config::<B>))
         .route("/api/uci/pending", get(api_uci_pending::<B>))
         .route("/api/uci/apply", post(api_uci_apply::<B>))
         .route("/api/uci/confirm", post(api_uci_confirm::<B>))
@@ -394,9 +399,27 @@ struct SandboxQuery {
     nonce: String,
 }
 
+fn parse_upstream_port(url: &str) -> Option<u16> {
+    let after_scheme = url
+        .strip_prefix("ws://")
+        .or_else(|| url.strip_prefix("wss://"))
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("https://"))?;
+    let authority = after_scheme.split('/').next()?;
+    let port_str = if let Some((_, rest)) = authority.rsplit_once("]:") {
+        rest
+    } else {
+        authority.rsplit_once(':')?.1
+    };
+    port_str.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
 async fn sandbox_app_handler<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
     Query(q): Query<SandboxQuery>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
@@ -409,6 +432,19 @@ async fn sandbox_app_handler<B: BrokerClient>(
         .join("resources")
         .join("luci.js")
         .is_file();
+    let has_upgrades_card = state
+        .config
+        .www_root
+        .join("luci-static")
+        .join("resources")
+        .join("view")
+        .join("status")
+        .join("include")
+        .join("11_upgrades.js")
+        .is_file();
+    let req_host = extract_request_host(&headers, &uri)
+        .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts));
+    let ttyd_port = parse_upstream_port(&state.config.ttyd_upstream).or(Some(7681));
     let html = render_sandbox_html(&app_id, &q.route, &q.view, &q.nonce, has_luci_base);
     let mut resp = (StatusCode::OK, html).into_response();
     let h = resp.headers_mut();
@@ -421,7 +457,14 @@ async fn sandbox_app_handler<B: BrokerClient>(
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
     );
-    if let Ok(csp) = HeaderValue::from_str(&sandbox_csp(&app_id)) {
+    let csp_str = sandbox_csp_for_request(
+        &app_id,
+        req_host.as_deref(),
+        scheme,
+        ttyd_port,
+        has_upgrades_card,
+    );
+    if let Ok(csp) = HeaderValue::from_str(&csp_str) {
         h.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
     resp
@@ -552,8 +595,38 @@ async fn api_login<B: BrokerClient>(
 async fn api_logout<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
 ) -> Response {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin logout blocked");
+    }
     if let Some(cookie) = extract_session_cookie(&headers) {
+        // Require a valid CSRF token when destroying an active session so a
+        // cross-port same-site page cannot trigger Logout CSRF.
+        let Some(csrf) = extract_csrf(&headers) else {
+            return api_error(StatusCode::UNAUTHORIZED, "missing CSRF token");
+        };
+        if let Ok(info) = state
+            .broker
+            .send(BrokerRequest::SessionInfo {
+                cookie: cookie.clone(),
+                touch: false,
+            })
+            .await
+        {
+            if info.ok {
+                let expected = info
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.get("csrf"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !ct_eq(expected.as_bytes(), csrf.as_bytes()) {
+                    return api_error(StatusCode::FORBIDDEN, "invalid CSRF token");
+                }
+            }
+        }
         let _ = state.broker.send(BrokerRequest::Logout { cookie }).await;
     }
     let mut http_resp = (StatusCode::OK, Json(json!({"ok": true}))).into_response();
@@ -611,8 +684,13 @@ struct RevokeBody {
 async fn api_revoke_session<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<RevokeBody>,
 ) -> Response {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin revoke blocked");
+    }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
     else {
         return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
@@ -639,9 +717,14 @@ struct VerifyBody {
 async fn api_verify_password<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
     ext: Extensions,
     Json(body): Json<VerifyBody>,
 ) -> Response {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin verify blocked");
+    }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
     else {
         return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
@@ -685,7 +768,6 @@ async fn api_bootstrap<B: BrokerClient>(
     // The broker evaluates the menu `depends` (fs, uci, acl). `excluded` holds
     // for every session and also filters the search index; `denied` is what
     // this session's ACL groups do not cover.
-    let mut excluded_routes = std::collections::HashSet::new();
     let mut hidden_routes = std::collections::HashSet::new();
     if let Ok(resp) = state
         .broker
@@ -708,16 +790,25 @@ async fn api_bootstrap<B: BrokerClient>(
                     })
                     .unwrap_or_default()
             };
-            excluded_routes.extend(list("excluded"));
+            let excluded_routes: HashSet<String> = list("excluded").into_iter().collect();
             hidden_routes.extend(list("denied"));
+            hidden_routes.extend(excluded_routes.iter().cloned());
+            // Only overwrite cached exclusions on a successful broker response.
+            *state
+                .excluded_routes
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = excluded_routes;
         }
+    } else {
+        hidden_routes.extend(
+            state
+                .excluded_routes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned(),
+        );
     }
-    hidden_routes.extend(excluded_routes.iter().cloned());
-
-    *state
-        .excluded_routes
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = excluded_routes;
 
     let menu_tree = state
         .menu
@@ -775,15 +866,27 @@ async fn api_search<B: BrokerClient>(
     let Some(cookie) = extract_session_cookie(&headers) else {
         return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
     };
+    // Evaluate per-session route visibility so restricted accounts never see
+    // ACL-denied admin routes or setting titles in search results.
+    let mut hidden = state
+        .excluded_routes
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     match state
         .broker
-        .send(BrokerRequest::SessionInfo {
-            cookie,
-            touch: false,
-        })
+        .send(BrokerRequest::FilterMenuRoutes { cookie })
         .await
     {
-        Ok(r) if r.ok => {}
+        Ok(r) if r.ok => {
+            if let Some(res) = r.result.as_ref() {
+                for key in ["excluded", "denied"] {
+                    if let Some(arr) = res.get(key).and_then(Value::as_array) {
+                        hidden.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                }
+            }
+        }
         Ok(r) => return broker_json_response(r),
         Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
@@ -801,17 +904,12 @@ async fn api_search<B: BrokerClient>(
         None
     };
 
-    let excluded = state
-        .excluded_routes
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
     let limit = sq.limit.unwrap_or(14).clamp(1, 30);
     let (total_docs, hits) = {
         let idx = state.search.read().unwrap_or_else(|e| e.into_inner());
         (
             idx.doc_count(),
-            idx.query(&sq.q, catalog.as_deref(), &excluded, limit),
+            idx.query(&sq.q, catalog.as_deref(), &hidden, limit),
         )
     };
 
@@ -984,6 +1082,125 @@ async fn api_set_theme<B: BrokerClient>(
             surface: body.surface,
             accent: body.accent,
             ha_role_accent: body.ha_role_accent,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn api_get_tls_status<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    let mut resp = match state
+        .broker
+        .send(BrokerRequest::GetTlsStatus { cookie })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+    if resp.ok {
+        let cert_meta = state
+            .cert_meta
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let (Some(Value::Object(ref mut obj)), Some(meta)) = (&mut resp.result, cert_meta) {
+            obj.insert("fingerprint".into(), Value::String(meta.sha256_fingerprint));
+            obj.insert("cert_count".into(), Value::from(meta.cert_count));
+            obj.insert("loaded_at_unix".into(), Value::from(meta.loaded_at_unix));
+            obj.insert(
+                "ephemeral_self_signed".into(),
+                Value::Bool(meta.self_signed),
+            );
+        }
+    }
+    broker_json_response(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyTlsBody {
+    source: String,
+    #[serde(default)]
+    acme_domain: Option<String>,
+    #[serde(default)]
+    confirm_id: Option<String>,
+}
+
+async fn api_apply_tls_cert<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
+    Json(body): Json<ApplyTlsBody>,
+) -> Response {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, true) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin TLS update blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::ApplyTlsCert {
+            cookie,
+            csrf,
+            source: body.source,
+            acme_domain: body.acme_domain,
+            confirm_id: body.confirm_id,
+        })
+        .await
+    {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SetServerConfigBody {
+    listen_addr: String,
+    policy_mode: String,
+    #[serde(default)]
+    allowed_hosts: Vec<String>,
+    ttyd_upstream: String,
+    #[serde(default)]
+    confirm_id: Option<String>,
+}
+
+async fn api_set_server_config<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
+    Json(body): Json<SetServerConfigBody>,
+) -> Response {
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, true) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "cross-origin server config update blocked",
+        );
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    match state
+        .broker
+        .send(BrokerRequest::SetServerConfig {
+            cookie,
+            csrf,
+            listen_addr: body.listen_addr,
+            policy_mode: body.policy_mode,
+            allowed_hosts: body.allowed_hosts,
+            ttyd_upstream: body.ttyd_upstream,
+            confirm_id: body.confirm_id,
         })
         .await
     {
@@ -1219,7 +1436,7 @@ async fn api_confirm<B: BrokerClient>(
     }
 }
 
-const MAX_RPC_BATCH_SIZE: usize = 32;
+const MAX_RPC_BATCH_SIZE: usize = 64;
 
 #[derive(Debug, Deserialize)]
 struct AppRpcBatchItem {
@@ -1259,7 +1476,7 @@ async fn api_app_rpc_batch<B: BrokerClient>(
     if body.calls.is_empty() || body.calls.len() > MAX_RPC_BATCH_SIZE {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "RPC batch must contain between 1 and 32 calls",
+            format!("RPC batch must contain between 1 and {MAX_RPC_BATCH_SIZE} calls"),
         );
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
@@ -1502,6 +1719,7 @@ async fn api_download_stream<B: BrokerClient>(
 
     let filename = ticket.filename.clone();
     let content_len = ticket.size;
+    let is_pseudo_fs = ticket.path.starts_with("/proc/") || ticket.path.starts_with("/sys/");
     let stream_state = (Arc::clone(&state), cookie, ticket, 0u64, false);
 
     let body_stream = stream::unfold(stream_state, |(st, ck, tk, offset, done)| async move {
@@ -1565,8 +1783,13 @@ async fn api_download_stream<B: BrokerClient>(
     if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
         h.insert(header::CONTENT_DISPOSITION, cd);
     }
-    if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {
-        h.insert(header::CONTENT_LENGTH, cl);
+    // Pseudo-files (/proc, /sys) report st_size == 0 or 4096 while streaming
+    // dynamic bytes; omit Content-Length so chunked/HTTP2 framing delivers the
+    // full payload without truncation.
+    if !is_pseudo_fs && content_len > 0 {
+        if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {
+            h.insert(header::CONTENT_LENGTH, cl);
+        }
     }
     resp
 }
@@ -1810,10 +2033,15 @@ async fn api_inspect_backup<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
     headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
     Json(body): Json<InspectBackupBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, false) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin backup inspect blocked");
     }
     let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
     else {

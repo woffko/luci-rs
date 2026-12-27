@@ -92,6 +92,8 @@
     // document can never speak for another app.
     channelNonce: null,
     channelAppId: null,
+    channelReady: false,
+    channelWindow: null,
     // route -> { node, trail: [ancestor nodes..., node] }
     routeIndex: new Map(),
     serverMode: {
@@ -99,9 +101,14 @@
       httpsPort: 8443,
       httpPort: 80,
       redirectHttps: true,
+      listenAddr: "0.0.0.0",
+      policyMode: "enforcing",
+      allowedHosts: [],
+      ttydUpstream: "ws://127.0.0.1:7681/ws",
       uhttpdInstalled: false,
       uhttpdRunning: false,
     },
+    tlsStatus: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -174,8 +181,16 @@
 
   function syncThemeToSandbox() {
     const frame = $("sandbox-frame");
-    if (!frame || !frame.contentWindow || !state.channelNonce) return;
-    frame.contentWindow.postMessage(
+    if (
+      !frame ||
+      !state.channelReady ||
+      !state.channelNonce ||
+      !state.channelWindow ||
+      frame.contentWindow !== state.channelWindow
+    ) {
+      return;
+    }
+    state.channelWindow.postMessage(
       {
         type: "theme.sync",
         nonce: state.channelNonce,
@@ -202,6 +217,7 @@
   }
 
   function showLogin(errorMsg) {
+    cancelAllShellConfirms();
     $("app-shell").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     const err = $("login-error");
@@ -368,14 +384,33 @@
     box.classList.toggle("hidden", rows === 0);
   }
 
+  // Replaces `#sandbox-frame` with a fresh DOM iframe so a previously mounted
+  // document's `contentWindow` can never overlap or receive replies/theme.sync
+  // belonging to the newly mounted app (CRIT-01).
+  function replaceSandboxFrame(hidden) {
+    const oldFrame = $("sandbox-frame");
+    const fresh = document.createElement("iframe");
+    fresh.id = "sandbox-frame";
+    fresh.className = hidden ? "sandbox-frame hidden" : "sandbox-frame";
+    fresh.setAttribute("sandbox", "allow-scripts allow-forms allow-downloads allow-modals");
+    fresh.setAttribute("referrerpolicy", "no-referrer");
+    fresh.setAttribute("title", "Sandboxed LuCI Application");
+    if (oldFrame && oldFrame.parentNode) {
+      oldFrame.parentNode.replaceChild(fresh, oldFrame);
+    }
+    return fresh;
+  }
+
   // Loads a sandbox document for `appId` and binds the message channel to it.
   function mountSandbox(appId, params) {
-    const frame = $("sandbox-frame");
+    cancelAllShellConfirms();
     state.channelNonce = randomNonce();
     state.channelAppId = appId;
+    state.channelReady = false;
+    state.channelWindow = null;
     params.set("nonce", state.channelNonce);
     $("overview-host").classList.add("hidden");
-    frame.classList.remove("hidden");
+    const frame = replaceSandboxFrame(false);
     frame.src = `/sandbox/app/${encodeURIComponent(appId)}?${params.toString()}`;
   }
 
@@ -383,11 +418,12 @@
   // not a sandbox page calls this: a merely hidden iframe would keep running
   // and keep a valid channel.
   function unmountSandbox() {
-    const frame = $("sandbox-frame");
+    cancelAllShellConfirms();
     state.channelNonce = null;
     state.channelAppId = null;
-    frame.classList.add("hidden");
-    if (frame.getAttribute("src") !== "about:blank") frame.src = "about:blank";
+    state.channelReady = false;
+    state.channelWindow = null;
+    replaceSandboxFrame(true);
   }
 
   // -------------------------------------------------------------------------
@@ -878,7 +914,8 @@
     }
     highlightActiveNav();
 
-    // Dispatch built-in native replacements (`replaces` for commands.ut, openvpn.lua, and declarative SDK plugins)
+    // Dispatch built-in native replacements (`replaces` for commands.ut, openvpn.lua,
+    // Web Server (luci-rs), uHTTPd notice, and declarative SDK plugins)
     if (entry.action && entry.action.type === "native") {
       if (entry.action.path === "commands") {
         openNativeCommands();
@@ -886,6 +923,14 @@
       }
       if (entry.action.path === "openvpn") {
         openNativeOpenVpn();
+        return;
+      }
+      if (entry.action.path === "luci-rs") {
+        openNativeLuciRsSettings();
+        return;
+      }
+      if (entry.action.path === "uhttpd-notice") {
+        openNativeUhttpdNotice();
         return;
       }
       if (entry.action.path && entry.action.path.startsWith("plugin:")) {
@@ -903,13 +948,30 @@
     mountSandbox(entry.appId, params);
   }
 
-  // Out-of-iframe confirmation modal. Prompts are shown one at a time in the
-  // order they were requested: a new prompt never replaces one that is still
-  // open, so "Confirm" always belongs to the request that is on screen.
+  // Out-of-iframe confirmation modal. Prompts are bounded, shown one at a time,
+  // and cancelled immediately on navigation (`unmountSandbox`) or logout so a
+  // prompt from an unmounted app can never approve over another screen.
+  const MAX_CONFIRM_QUEUE = 16;
   const confirmQueue = [];
   let confirmOpen = false;
+  let activeConfirmCancel = null;
+
+  function cancelAllShellConfirms() {
+    if (typeof activeConfirmCancel === "function") {
+      const fn = activeConfirmCancel;
+      activeConfirmCancel = null;
+      fn();
+    }
+    while (confirmQueue.length) {
+      const item = confirmQueue.shift();
+      if (item && typeof item.resolve === "function") item.resolve(false);
+    }
+  }
 
   function requestShellConfirm(title, message, detailObj) {
+    if (confirmQueue.length >= MAX_CONFIRM_QUEUE) {
+      return Promise.resolve(false);
+    }
     return new Promise((resolve) => {
       confirmQueue.push({ title, message, detailObj, resolve });
       showNextShellConfirm();
@@ -930,7 +992,11 @@
       typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj, null, 2);
     backdrop.classList.remove("hidden");
 
+    let settled = false;
     const cleanup = (val) => {
+      if (settled) return;
+      settled = true;
+      activeConfirmCancel = null;
       backdrop.classList.add("hidden");
       $("confirm-ok").onclick = null;
       $("confirm-cancel").onclick = null;
@@ -938,6 +1004,7 @@
       next.resolve(val);
       showNextShellConfirm();
     };
+    activeConfirmCancel = () => cleanup(false);
     $("confirm-ok").onclick = () => cleanup(true);
     $("confirm-cancel").onclick = () => cleanup(false);
   }
@@ -1023,38 +1090,32 @@
       httpsPort: livePort,
       httpPort: Number(r.http_port || 80),
       redirectHttps: r.redirect_https !== false,
+      listenAddr: String(r.listen_addr || "0.0.0.0"),
+      policyMode: String(r.policy_mode || "enforcing"),
+      allowedHosts: Array.isArray(r.allowed_hosts) ? r.allowed_hosts : [],
+      ttydUpstream: String(r.ttyd_upstream || "ws://127.0.0.1:7681/ws"),
       uhttpdInstalled: Boolean(r.uhttpd_installed),
       uhttpdRunning: Boolean(r.uhttpd_running),
     };
     renderServerControls();
   }
 
+  async function refreshTlsStatus() {
+    const { ok, json } = await apiFetch("/api/server/tls");
+    if (ok && json && json.ok && json.result) {
+      state.tlsStatus = json.result;
+      renderServerControls();
+    }
+    return state.tlsStatus;
+  }
+
   function renderServerControls() {
     const s = state.serverMode;
-    $("server-label").textContent = s.coexist ? `Port ${s.httpsPort}` : `Port ${s.httpsPort} · Primary`;
+    const acmeTag = state.tlsStatus && state.tlsStatus.acme_domain ? " · ACME" : "";
+    $("server-label").textContent = s.coexist
+      ? `Port ${s.httpsPort}${acmeTag}`
+      : `Port ${s.httpsPort} · Primary${acmeTag}`;
     $("server-dot").classList.toggle("primary", !s.coexist);
-    $("server-mode-text").textContent = s.coexist
-      ? `Coexistence (:${s.httpsPort})`
-      : `Primary WebUI (:${s.httpsPort})`;
-    $("server-uhttpd-text").textContent = !s.uhttpdInstalled
-      ? "Not installed"
-      : s.uhttpdRunning
-      ? "Running"
-      : "Stopped";
-
-    const btn = $("server-switch-btn");
-    const desc = $("server-action-desc");
-    if (s.coexist) {
-      btn.textContent = "Replace LuCI on port 443";
-      btn.className = "btn-primary btn-full";
-      desc.textContent =
-        "Stops and disables uhttpd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Automatically rolls back to :8443 if port 443 cannot be bound.";
-    } else {
-      btn.textContent = "Restore LuCI coexistence (port 8443)";
-      btn.className = "btn-ghost btn-full";
-      desc.textContent =
-        "Moves luci-rs back to HTTPS :8443, re-enables uhttpd on :80/:443 (if installed), and redirects your browser to :8443.";
-    }
   }
 
   function buildTargetOriginUrl(targetPort) {
@@ -1065,12 +1126,13 @@
     return `https://${host}${portSuffix}/${hash}`;
   }
 
-  async function triggerServerModeSwitch() {
+  async function triggerServerModeSwitch(errBox, btn) {
     const replaceLuci = state.serverMode.coexist;
     const targetPort = replaceLuci ? 443 : 8443;
-    const errBox = $("server-error");
-    errBox.classList.add("hidden");
-    errBox.textContent = "";
+    if (errBox) {
+      errBox.classList.add("hidden");
+      errBox.textContent = "";
+    }
 
     const confirmed = await requestShellConfirm(
       replaceLuci ? "Replace LuCI on port 443?" : "Restore LuCI coexistence on port 8443?",
@@ -1087,8 +1149,7 @@
     );
     if (!confirmed) return;
 
-    const btn = $("server-switch-btn");
-    btn.disabled = true;
+    if (btn) btn.disabled = true;
     const { res } = await withBrokerConfirm(
       (confirmId) =>
         apiFetch("/api/server/mode", {
@@ -1105,11 +1166,13 @@
       null,
       true
     );
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
 
     if (!res.ok || !res.json || !res.json.ok) {
-      errBox.textContent = (res.json && res.json.error) || "Failed to switch server port";
-      errBox.classList.remove("hidden");
+      if (errBox) {
+        errBox.textContent = (res.json && res.json.error) || "Failed to switch server port";
+        errBox.classList.remove("hidden");
+      }
       return;
     }
 
@@ -1119,7 +1182,6 @@
     const targetUrl = buildTargetOriginUrl(finalPort);
     const healthUrl = `${targetUrl.split("#")[0]}api/health`;
 
-    $("server-popover").classList.add("hidden");
     $("redirect-title").textContent = replaceLuci
       ? "Replacing LuCI on port 443…"
       : "Restoring coexistence on port 8443…";
@@ -1130,9 +1192,6 @@
     link.textContent = `Open ${targetUrl} now`;
     $("redirect-backdrop").classList.remove("hidden");
 
-    // Smart hybrid redirect: redirect immediately once the new port answers `no-cors`
-    // health probe (trusted CA/ACME cert), or navigate directly after `delayMs` so
-    // self-signed certificates on the new port transition seamlessly.
     let navigated = false;
     const go = () => {
       if (navigated) return;
@@ -1152,6 +1211,560 @@
         }
       }
     }, 1000);
+  }
+
+  // Native Module: Services -> Web Server (luci-rs)
+  async function openNativeLuciRsSettings() {
+    unmountSandbox();
+    const host = $("overview-host");
+    host.classList.remove("hidden");
+    host.textContent = "";
+    host.appendChild(
+      el(
+        "div",
+        { class: "lrs-page" },
+        el("div", { class: "lrs-card" }, el("span", { class: "muted" }, "Loading luci-rs Web Server settings…"))
+      )
+    );
+
+    const [, tls, sessRes] = await Promise.all([
+      refreshServerMode(),
+      refreshTlsStatus(),
+      apiFetch("/api/auth/sessions"),
+    ]);
+    if (state.activeRoute !== "admin/services/luci-rs") return;
+
+    const s = state.serverMode;
+    const t = tls || {};
+    const sessions = (sessRes.ok && sessRes.json && sessRes.json.result && sessRes.json.result.sessions) || [];
+
+    host.textContent = "";
+    const page = el("div", { class: "lrs-page" });
+    const topGrid = el("div", { class: "lrs-grid-2" });
+
+    // Card 1: Port & Coexistence Mode
+    const modeErr = el("div", { class: "banner banner-danger hidden", role: "alert" });
+    const switchBtn = el(
+      "button",
+      {
+        type: "button",
+        class: s.coexist ? "btn-primary" : "btn-ghost",
+        onclick: () => triggerServerModeSwitch(modeErr, switchBtn),
+      },
+      s.coexist ? "Replace LuCI on port 443" : "Restore LuCI coexistence (port 8443)"
+    );
+    topGrid.appendChild(
+      el("section", { class: "lrs-card" }, [
+        el("div", { class: "lrs-card-head" }, [
+          el("h3", {}, "Web Server & Port Mode"),
+          el(
+            "span",
+            { class: s.coexist ? "lrs-badge" : "lrs-badge lrs-badge-ok" },
+            s.coexist ? `Coexistence (:${s.httpsPort})` : `Primary (:${s.httpsPort})`
+          ),
+        ]),
+        el("div", { class: "lrs-kv" }, [
+          el("div", { class: "lrs-kv-row" }, [
+            el("span", { class: "muted" }, "Active HTTPS port"),
+            el("code", {}, `${s.listenAddr}:${s.httpsPort}`),
+          ]),
+          el("div", { class: "lrs-kv-row" }, [
+            el("span", { class: "muted" }, "HTTP redirect"),
+            el(
+              "span",
+              {},
+              s.coexist
+                ? "Handled by uHTTPd"
+                : s.redirectHttps
+                ? `Port ${s.httpPort} → HTTPS ${s.httpsPort}`
+                : "Disabled"
+            ),
+          ]),
+          el("div", { class: "lrs-kv-row" }, [
+            el("span", { class: "muted" }, "Legacy LuCI (uHTTPd)"),
+            el(
+              "span",
+              { class: s.uhttpdRunning ? "lrs-badge lrs-badge-ok" : "lrs-badge" },
+              !s.uhttpdInstalled ? "Not installed" : s.uhttpdRunning ? "Running" : "Stopped"
+            ),
+          ]),
+        ]),
+        el(
+          "p",
+          { class: "server-desc muted" },
+          s.coexist
+            ? "Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound."
+            : "Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed)."
+        ),
+        modeErr,
+        el("div", { class: "lrs-actions" }, [switchBtn]),
+      ])
+    );
+
+    // Card 2: TLS Certificate & ACME Integration
+    const tlsErr = el("div", { class: "banner banner-danger hidden", role: "alert" });
+    const tlsOk = el("div", { class: "banner banner-ok hidden", role: "status" });
+    const runTlsAction = async (source, domain, title, msg) => {
+      tlsErr.classList.add("hidden");
+      tlsOk.classList.add("hidden");
+      const needPrompt = source !== "reload";
+      const { res, cancelled } = await withBrokerConfirm(
+        (confirmId) =>
+          apiFetch("/api/server/tls", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              source,
+              acme_domain: domain || null,
+              confirm_id: confirmId,
+            }),
+          }),
+        needPrompt
+          ? {
+              title,
+              message: msg,
+              detail: {
+                action: source,
+                acme_domain: domain || null,
+                target: t.tls_cert || "/etc/luci-rs/cert.pem",
+              },
+            }
+          : null,
+        !needPrompt
+      );
+      if (cancelled) return;
+      if (!res.ok || !res.json || !res.json.ok) {
+        tlsErr.textContent = (res.json && res.json.error) || "TLS update failed";
+        tlsErr.classList.remove("hidden");
+        return;
+      }
+      tlsOk.textContent =
+        source === "acme"
+          ? `ACME certificate for ${domain} installed and reloaded. Future renewals sync automatically.`
+          : source === "self-signed"
+          ? "Self-signed certificate regenerated and reloaded."
+          : "TLS certificate reloaded from disk.";
+      tlsOk.classList.remove("hidden");
+      setTimeout(() => openNativeLuciRsSettings(), 900);
+    };
+
+    const acmeCerts = Array.isArray(t.acme_certs) ? t.acme_certs : [];
+    const tlsBadgeText = t.acme_domain
+      ? `ACME: ${t.acme_domain}`
+      : t.tls_source === "custom"
+      ? "Custom PEM"
+      : "Self-signed";
+
+    const tlsChildren = [
+      el("div", { class: "lrs-card-head" }, [
+        el("h3", {}, "TLS Certificate & ACME"),
+        el("span", { class: t.acme_domain ? "lrs-badge lrs-badge-ok" : "lrs-badge" }, tlsBadgeText),
+      ]),
+      el("div", { class: "lrs-kv" }, [
+        el("div", { class: "lrs-kv-row" }, [
+          el("span", { class: "muted" }, "Certificate file"),
+          el("code", {}, t.tls_cert || "/etc/luci-rs/cert.pem"),
+        ]),
+        el("div", { class: "lrs-kv-row" }, [
+          el("span", { class: "muted" }, "SHA-256 fingerprint"),
+          el("code", {}, t.fingerprint ? `${t.fingerprint.slice(0, 24)}…` : "—"),
+        ]),
+        el("div", { class: "lrs-kv-row" }, [
+          el("span", { class: "muted" }, "OpenWrt ACME package"),
+          el(
+            "span",
+            { class: t.acme_installed ? "lrs-badge lrs-badge-ok" : "lrs-badge" },
+            t.acme_installed ? "Installed" : "Not installed"
+          ),
+        ]),
+      ]),
+    ];
+
+    if (t.acme_installed) {
+      if (acmeCerts.length) {
+        const sel = el(
+          "select",
+          { class: "input-select" },
+          acmeCerts.map((c) => {
+            const label = `${c.domain} — ${c.ready ? (c.active ? "Active" : "Ready") : "Not issued yet"}`;
+            const opt = el("option", { value: c.domain }, label);
+            if (c.active) opt.selected = true;
+            return opt;
+          })
+        );
+        const installBtn = el(
+          "button",
+          {
+            type: "button",
+            class: "btn-primary btn-sm",
+            onclick: () => {
+              const domain = sel.value;
+              runTlsAction(
+                "acme",
+                domain,
+                "Install ACME TLS certificate?",
+                `Copy the issued ACME certificate for ${domain} into /etc/luci-rs and hot-reload luci-rs TLS (auto-renewals will sync via /etc/hotplug.d/acme/99-luci-rs).`
+              );
+            },
+          },
+          "Install ACME Certificate"
+        );
+        const syncInstallState = () => {
+          const cur = acmeCerts.find((c) => c.domain === sel.value);
+          installBtn.disabled = !(cur && cur.ready);
+        };
+        sel.addEventListener("change", syncInstallState);
+        syncInstallState();
+
+        tlsChildren.push(
+          el("div", { class: "lrs-field" }, [
+            el("label", {}, "Discovered ACME Certificates"),
+            sel,
+            el(
+              "small",
+              {},
+              "Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal."
+            ),
+          ]),
+          el("div", { class: "lrs-actions" }, [
+            installBtn,
+            resolveRouteEntry("admin/services/acme")
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn-ghost btn-sm",
+                    onclick: () => openRoute("admin/services/acme"),
+                  },
+                  "Open Services › ACME"
+                )
+              : null,
+          ])
+        );
+      } else {
+        tlsChildren.push(
+          el(
+            "p",
+            { class: "server-desc muted" },
+            "OpenWrt ACME is installed, but no issued certificates were found yet. Configure and issue a domain certificate in Services › ACME, then install it here with one click."
+          ),
+          resolveRouteEntry("admin/services/acme")
+            ? el("div", { class: "lrs-actions" }, [
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "btn-primary btn-sm",
+                    onclick: () => openRoute("admin/services/acme"),
+                  },
+                  "Configure in Services › ACME"
+                ),
+              ])
+            : null
+        );
+      }
+    } else {
+      tlsChildren.push(
+        el(
+          "p",
+          { class: "server-desc muted" },
+          "Install OpenWrt's acme + luci-app-acme packages to manage Let's Encrypt certificates here, or place your own PEM files in /etc/luci-rs/cert.pem and /etc/luci-rs/key.pem."
+        )
+      );
+    }
+
+    const tlsFooterBtns = [
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn-ghost btn-sm",
+          onclick: () => runTlsAction("reload", null),
+        },
+        "Reload TLS from Disk"
+      ),
+    ];
+    if (t.acme_domain || t.tls_source !== "self-signed") {
+      tlsFooterBtns.push(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn-ghost btn-sm",
+            onclick: () =>
+              runTlsAction(
+                "self-signed",
+                null,
+                "Revert to self-signed TLS certificate?",
+                "Disconnects ACME sync for luci-rs, generates a new self-signed certificate in /etc/luci-rs, and reloads TLS."
+              ),
+          },
+          "Revert to Self-Signed"
+        )
+      );
+    }
+    tlsChildren.push(tlsErr, tlsOk, el("div", { class: "lrs-actions" }, tlsFooterBtns));
+    topGrid.appendChild(el("section", { class: "lrs-card" }, tlsChildren));
+    page.appendChild(topGrid);
+
+    // Card 3: Listener, Security Policy & Terminal Settings
+    const cfgErr = el("div", { class: "banner banner-danger hidden", role: "alert" });
+    const cfgOk = el("div", { class: "banner banner-ok hidden", role: "status" });
+    const listenInput = el("input", { type: "text", value: s.listenAddr, placeholder: "0.0.0.0" });
+    const policySelect = el("select", {}, [
+      el("option", { value: "enforcing" }, "Enforcing — strict per-app Capability Firewall (Recommended)"),
+      el("option", { value: "learning" }, "Learning — allow & log ACL suggestions"),
+      el("option", { value: "admin-unrestricted" }, "Admin Unrestricted — operator rpcd ACL only"),
+    ]);
+    policySelect.value = s.policyMode || "enforcing";
+    const ttydInput = el("input", {
+      type: "text",
+      value: s.ttydUpstream,
+      placeholder: "ws://127.0.0.1:7681/ws",
+    });
+    const hostsInput = el(
+      "textarea",
+      { placeholder: "One hostname or IP per line (leave empty to allow any valid Host header)" },
+      (s.allowedHosts || []).join("\n")
+    );
+
+    const saveCfgBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "btn-primary",
+        onclick: async () => {
+          cfgErr.classList.add("hidden");
+          cfgOk.classList.add("hidden");
+          const hosts = hostsInput.value
+            .split(/[\s,]+/)
+            .map((x) => x.trim())
+            .filter(Boolean);
+          saveCfgBtn.disabled = true;
+          const { res, cancelled } = await withBrokerConfirm(
+            (confirmId) =>
+              apiFetch("/api/server/config", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  listen_addr: listenInput.value.trim(),
+                  policy_mode: policySelect.value,
+                  allowed_hosts: hosts,
+                  ttyd_upstream: ttydInput.value.trim(),
+                  confirm_id: confirmId,
+                }),
+              }),
+            {
+              title: "Save luci-rs Server Settings?",
+              message:
+                "Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway.",
+              detail: {
+                listen_addr: listenInput.value.trim(),
+                policy_mode: policySelect.value,
+                allowed_hosts: hosts,
+                ttyd_upstream: ttydInput.value.trim(),
+              },
+            }
+          );
+          saveCfgBtn.disabled = false;
+          if (cancelled) return;
+          if (!res.ok || !res.json || !res.json.ok) {
+            cfgErr.textContent = (res.json && res.json.error) || "Failed to save settings";
+            cfgErr.classList.remove("hidden");
+            return;
+          }
+          const r = res.json.result || {};
+          cfgOk.textContent = r.restarting_gateway
+            ? "Settings saved. Gateway is restarting to apply listener changes…"
+            : "Settings saved and applied.";
+          cfgOk.classList.remove("hidden");
+          refreshServerMode();
+        },
+      },
+      "Save Server Settings"
+    );
+
+    page.appendChild(
+      el("section", { class: "lrs-card" }, [
+        el("div", { class: "lrs-card-head" }, [
+          el("h3", {}, "Listener, Security Policy & Terminal"),
+          el("span", { class: "lrs-badge" }, "/etc/config/luci-rs"),
+        ]),
+        el("div", { class: "lrs-form" }, [
+          el("label", { class: "lrs-field" }, [
+            "Listen address",
+            listenInput,
+            el(
+              "small",
+              {},
+              "0.0.0.0 (all IPv4), :: (IPv4+IPv6), or a specific LAN IP to keep the WebUI off WAN."
+            ),
+          ]),
+          el("label", { class: "lrs-field" }, [
+            "Capability Firewall policy mode",
+            policySelect,
+            el("small", {}, "Applies immediately on broker reload without dropping active sessions."),
+          ]),
+          el("label", { class: "lrs-field" }, [
+            "ttyd WebSocket upstream",
+            ttydInput,
+            el("small", {}, "Local ttyd endpoint used by Services › Terminal and /ws/app/luci-app-ttyd."),
+          ]),
+          el("label", { class: "lrs-field" }, [
+            "Allowed Host headers (optional)",
+            hostsInput,
+            el("small", {}, "Restricts accepted Host/:authority values and adds them to generated TLS SANs."),
+          ]),
+        ]),
+        cfgErr,
+        cfgOk,
+        el("div", { class: "lrs-actions" }, [
+          saveCfgBtn,
+          el(
+            "button",
+            {
+              type: "button",
+              class: "btn-ghost",
+              onclick: () => $("theme-popover").classList.remove("hidden"),
+            },
+            "Appearance & Color Accent…"
+          ),
+        ]),
+      ])
+    );
+
+    // Card 4: Active WebUI Sessions
+    const sessRows = sessions.map((item) => {
+      const mins = Math.max(0, Math.round(Number(item.remaining_secs || 0) / 60));
+      return el("tr", {}, [
+        el("td", {}, [
+          el("strong", {}, item.username || "—"),
+          item.current
+            ? el("span", { class: "lrs-badge lrs-badge-ok", style: "margin-left:8px" }, "Current")
+            : null,
+        ]),
+        el("td", {}, el("code", {}, item.client_ip || "—")),
+        el("td", { class: "muted" }, `${mins} min left`),
+        el(
+          "td",
+          { style: "text-align:right" },
+          item.current
+            ? el("span", { class: "muted" }, "This browser")
+            : el(
+                "button",
+                {
+                  type: "button",
+                  class: "btn-danger btn-sm",
+                  onclick: async () => {
+                    const r = await apiFetch("/api/auth/sessions/revoke", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({ mgmt_id: item.mgmt_id }),
+                    });
+                    if (r.ok) openNativeLuciRsSettings();
+                  },
+                },
+                "Revoke"
+              )
+        ),
+      ]);
+    });
+    page.appendChild(
+      el("section", { class: "lrs-card" }, [
+        el("div", { class: "lrs-card-head" }, [
+          el("h3", {}, "Active WebUI Sessions"),
+          el("span", { class: "lrs-badge" }, `${sessions.length} active`),
+        ]),
+        sessions.length
+          ? el("table", { class: "lrs-table" }, [
+              el(
+                "thead",
+                {},
+                el("tr", {}, [
+                  el("th", {}, "Account"),
+                  el("th", {}, "Client IP"),
+                  el("th", {}, "Remaining"),
+                  el("th", { style: "text-align:right" }, "Action"),
+                ])
+              ),
+              el("tbody", {}, sessRows),
+            ])
+          : el("p", { class: "muted" }, "No active sessions reported."),
+      ])
+    );
+
+    host.appendChild(page);
+  }
+
+  // Native Notice: Services -> uHTTPd (explains uHTTPd is legacy LuCI only)
+  async function openNativeUhttpdNotice() {
+    unmountSandbox();
+    const host = $("overview-host");
+    host.classList.remove("hidden");
+    host.textContent = "";
+    await refreshServerMode();
+    if (state.activeRoute !== "admin/services/uhttpd") return;
+
+    const s = state.serverMode;
+    const actions = [
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn-primary",
+          onclick: () => openRoute("admin/services/luci-rs"),
+        },
+        "Open Web Server (luci-rs) Settings"
+      ),
+    ];
+    if (s.coexist && s.uhttpdRunning) {
+      actions.push(
+        el(
+          "button",
+          {
+            type: "button",
+            class: "btn-ghost",
+            onclick: () => {
+              const params = new URLSearchParams({
+                route: "admin/services/uhttpd",
+                view: "uhttpd/uhttpd",
+                lang: state.lang,
+              });
+              mountSandbox("luci-app-uhttpd", params);
+            },
+          },
+          "Open legacy uHTTPd settings anyway"
+        )
+      );
+    }
+
+    host.appendChild(
+      el("div", { class: "lrs-notice-box" }, [
+        el("section", { class: "lrs-card" }, [
+          el("div", { class: "lrs-card-head" }, [
+            el("h3", {}, "Legacy LuCI Web Server (uHTTPd)"),
+            el(
+              "span",
+              { class: s.uhttpdRunning ? "lrs-badge lrs-badge-warn" : "lrs-badge" },
+              s.uhttpdRunning ? "Running (Coexistence)" : "Stopped (Replaced by luci-rs)"
+            ),
+          ]),
+          el(
+            "p",
+            {},
+            "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
+          ),
+          el(
+            "p",
+            { class: "muted" },
+            s.coexist
+              ? "luci-rs is currently running alongside uHTTPd. To switch luci-rs to port 443, install an ACME certificate, or adjust listener settings, use Services › Web Server (luci-rs)."
+              : "uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs)."
+          ),
+          el("div", { class: "lrs-actions" }, actions),
+        ]),
+      ])
+    );
   }
 
   // One staged change as rpcd reports it: [op, section, option?, value?].
@@ -1248,6 +1861,7 @@
         body: "{}",
         signal: ctl.signal,
       });
+      if (res.status === 401) return "unauth";
       if (res.ok && res.json && res.json.result) {
         return res.json.result.confirmed === true ? "confirmed" : "nothing";
       }
@@ -1276,6 +1890,11 @@
         await sleep(1000);
       }
       clearInterval(tick);
+      if (outcome === "unauth") {
+        applyState.phase = "idle";
+        showLogin("Session expired during apply confirmation. Please sign in again.");
+        return false;
+      }
       if (outcome === "confirmed") {
         applyState.phase = "confirmed";
         setPendingStatus("ok", "Configuration changes applied.");
@@ -1326,12 +1945,26 @@
   }
 
   async function uciRevert(appId) {
+    if (applyState.phase === "confirming") {
+      return {
+        ok: false,
+        status: 409,
+        json: { ok: false, error: "cannot revert while an apply is being confirmed" },
+      };
+    }
     const res = await apiFetch("/api/uci/revert", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ app_id: appId }),
     });
+    if (res.status === 401) {
+      showLogin("Session expired. Please sign in again.");
+      return res;
+    }
     if (res.ok) {
+      if (applyState.phase === "confirmed" || applyState.phase === "rolled-back") {
+        applyState.phase = "idle";
+      }
       setPendingStatus("", "Pending changes were reverted.");
     } else {
       setPendingStatus("err", `Revert failed: ${(res.json && res.json.error) || res.status}`);
@@ -1414,6 +2047,7 @@
   }
 
   // postMessage Bridge from null-origin sandbox iframe
+  const RPC_BATCH_CHUNK = 32;
   window.addEventListener("message", async (ev) => {
     const frame = $("sandbox-frame");
     if (!frame || ev.source !== frame.contentWindow) return;
@@ -1421,21 +2055,32 @@
     if (!msg || typeof msg !== "object") return;
     if (!state.channelNonce || !state.channelAppId || msg.nonce !== state.channelNonce) return;
 
-    // The identity the sandbox document was mounted with. It never follows
-    // later navigation: opening another view unloads the document first.
+    // Bind both identity and channel nonce/window at receipt time (CRIT-01):
+    // if another app mounts while this request is in flight, `reply()` drops
+    // the stale response and NEVER discloses the new mount's channel nonce.
+    const boundNonce = state.channelNonce;
+    const boundWindow = ev.source;
     const appId = state.channelAppId;
     const reply = (payload, transfer) => {
-      if (frame.contentWindow) {
-        frame.contentWindow.postMessage(
-          { type: "reply", id: msg.id, nonce: state.channelNonce, ...payload },
-          "*",
-          transfer || []
-        );
+      const curFrame = $("sandbox-frame");
+      if (
+        !curFrame ||
+        state.channelNonce !== boundNonce ||
+        curFrame.contentWindow !== boundWindow
+      ) {
+        return;
       }
+      boundWindow.postMessage(
+        { type: "reply", id: msg.id, nonce: boundNonce, ...payload },
+        "*",
+        transfer || []
+      );
     };
 
     try {
       if (msg.type === "sandbox.ready") {
+        state.channelReady = true;
+        state.channelWindow = boundWindow;
         syncThemeToSandbox();
         reply({ ok: true, i18n: state.i18n, lang: state.lang });
         return;
@@ -1467,27 +2112,46 @@
       }
 
       if (msg.type === "rpc.batch" && Array.isArray(msg.calls)) {
-        // Forward only the call fields; nothing else a sandboxed app puts
-        // into an item reaches the gateway.
+        // Forward only the call fields; chunk into <= 32-call slices so apps
+        // reading many files at once (e.g. luci-app-acl across 25+ packages)
+        // never hit the gateway's per-request batch limit.
         const calls = msg.calls.map((c) => ({
           id: c && c.id,
           object: String((c && c.object) || ""),
           method: String((c && c.method) || ""),
           params: c && c.params && typeof c.params === "object" ? c.params : {},
         }));
-        const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ calls }),
-        });
-        if (res.status === 401) {
-          showLogin("Session expired. Please sign in again.");
-          return;
+        const rawResults = [];
+        let batchOk = true;
+        let lastStatus = 200;
+        for (let off = 0; off < calls.length; off += RPC_BATCH_CHUNK) {
+          const slice = calls.slice(off, off + RPC_BATCH_CHUNK);
+          const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ calls: slice }),
+          });
+          lastStatus = res.status;
+          if (res.status === 401) {
+            showLogin("Session expired. Please sign in again.");
+            return;
+          }
+          if (!res.ok || !res.json || !res.json.ok) {
+            batchOk = false;
+            for (const c of slice) {
+              rawResults.push({
+                id: c.id,
+                ok: false,
+                status: res.status,
+                error: (res.json && res.json.error) || "RPC batch failed",
+              });
+            }
+          } else {
+            const chunkRes = Array.isArray(res.json.results) ? res.json.results : [];
+            for (const r of chunkRes) rawResults.push(r);
+          }
         }
-        const rawResults = (res.json && res.json.results) || [];
-        // Items that need the operator's confirmation. One save usually
-        // stages several calls: they are shown together in one dialog, each
-        // with exactly the fields that will be sent.
+
         const needConfirm = [];
         for (let i = 0; i < rawResults.length; i++) {
           const item = rawResults[i] || {};
@@ -1495,17 +2159,15 @@
         }
         let batchAccepted = false;
         if (needConfirm.length > 1) {
+          const summaryLines = needConfirm.map((i, idx) => {
+            const c = calls[i];
+            const reason = (rawResults[i] && rawResults[i].error) || "Requires confirmation";
+            return `${idx + 1}. ${c.object}.${c.method} — ${reason}\n   ${JSON.stringify(c.params)}`;
+          });
           batchAccepted = await requestShellConfirm(
-            `Confirm ${appId} actions`,
-            `${needConfirm.length} privileged actions require confirmation.`,
-            {
-              app: appId,
-              calls: needConfirm.map((i) => ({
-                object: calls[i].object,
-                method: calls[i].method,
-                params: calls[i].params,
-              })),
-            }
+            `Confirm ${appId} actions (${needConfirm.length})`,
+            `Review all ${needConfirm.length} privileged actions before confirming:`,
+            summaryLines.join("\n\n")
           );
         }
         const results = [];
@@ -1513,14 +2175,14 @@
           let item = rawResults[i] || {};
           const call = calls[i];
           if (item.status === 428 && item.requires_confirm && call) {
-            // Repeat only this call through the single-call endpoint: with
-            // its own dialog when it is the only one, without when the
-            // operator has just accepted the list, not at all when they
-            // declined it.
             const single =
               needConfirm.length > 1 && !batchAccepted
                 ? { cancelled: true }
                 : await brokerRpcCall(appId, call.object, call.method, call.params, batchAccepted);
+            if (!single.cancelled && single.res && single.res.status === 401) {
+              showLogin("Session expired. Please sign in again.");
+              return;
+            }
             if (single.cancelled) {
               item = { id: item.id, ok: false, status: 403, error: "Cancelled by operator" };
             } else {
@@ -1535,7 +2197,6 @@
               };
             }
           }
-          // Confirmation internals never go into the sandbox.
           results.push({
             id: item.id,
             ok: Boolean(item.ok),
@@ -1554,7 +2215,7 @@
         if (msg.calls.some((c) => c.object === "uci" && c.method !== "get" && c.method !== "changes")) {
           refreshPending();
         }
-        reply({ ok: Boolean(res.ok && res.json && res.json.ok), status: res.status, results });
+        reply({ ok: batchOk, status: lastStatus, results });
         return;
       }
 
@@ -1724,6 +2385,10 @@
       // buttons of every page (`ui.changes`).
       if (msg.type === "uci.apply") {
         const res = await uciApply(appId, msg.rollback !== false);
+        if (res.status === 401) {
+          showLogin("Session expired. Please sign in again.");
+          return;
+        }
         const result = res.ok && res.json && res.json.result;
         if (res.status === 403 && res.json && res.json.audit_violation) {
           showPolicyBanner(`Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`);
@@ -1743,6 +2408,7 @@
       }
       if (msg.type === "uci.revert") {
         const res = await uciRevert(appId);
+        if (res.status === 401) return;
         reply({ ok: res.ok, status: res.status, error: res.json ? res.json.error : "revert failed" });
         return;
       }
@@ -1764,12 +2430,10 @@
     if (hit.kind === "action") {
       if (hit.target === "open:server") {
         $("theme-popover").classList.add("hidden");
-        $("server-popover").classList.remove("hidden");
-        refreshServerMode();
+        openRoute("admin/services/luci-rs");
         return;
       }
       if (hit.target === "open:theme") {
-        $("server-popover").classList.add("hidden");
         $("theme-popover").classList.remove("hidden");
         return;
       }
@@ -2002,6 +2666,7 @@
     showShell();
     refreshPending();
     refreshServerMode();
+    refreshTlsStatus();
 
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
     if (hashRoute && resolveRouteEntry(hashRoute)) {
@@ -2052,18 +2717,11 @@
   });
 
   $("theme-btn").addEventListener("click", () => {
-    $("server-popover").classList.add("hidden");
     $("theme-popover").classList.toggle("hidden");
   });
   $("server-btn").addEventListener("click", () => {
     $("theme-popover").classList.add("hidden");
-    const pop = $("server-popover");
-    const opening = pop.classList.contains("hidden");
-    pop.classList.toggle("hidden");
-    if (opening) refreshServerMode();
-  });
-  $("server-switch-btn").addEventListener("click", () => {
-    triggerServerModeSwitch();
+    openRoute("admin/services/luci-rs");
   });
   document.querySelectorAll("#mode-group button").forEach((b) => {
     b.addEventListener("click", () => persistTheme({ mode: b.dataset.mode }));
@@ -2129,7 +2787,6 @@
       $("cmdk-backdrop").classList.add("hidden");
       $("sidebar-search-results").classList.add("hidden");
       $("theme-popover").classList.add("hidden");
-      $("server-popover").classList.add("hidden");
       $("pending-drawer").classList.add("hidden");
     }
   });

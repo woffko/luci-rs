@@ -77,6 +77,12 @@ pub trait CutoverHost: Send + Sync + std::fmt::Debug + 'static {
         action: &'a str,
     ) -> BoxFuture<'a, Option<i32>>;
     fn port_owner(&self, port: u16) -> BoxFuture<'_, PortOwner>;
+    /// Current PIDs of the luci-rs gateway process(es), if observable.
+    /// Used to verify that `procd` actually spawned a fresh gateway after
+    /// `restart` when `prev` and `target` share a listening port.
+    fn gateway_pids(&self) -> BoxFuture<'_, BTreeSet<u32>> {
+        Box::pin(async { BTreeSet::new() })
+    }
     /// Writes and commits the listener settings (rollback path).
     fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, ()>;
 }
@@ -116,6 +122,9 @@ pub enum CutoverOutcome {
 /// must be free, already the gateway's, or (when uhttpd is being replaced)
 /// held by uhttpd, which the cutover stops.
 pub async fn precheck(host: &dyn CutoverHost, target: &ServerMode) -> Result<(), String> {
+    if target.coexist && target.https_port == 443 && host.has_service("uhttpd") {
+        return Err("port 443 is reserved for uhttpd in coexistence mode".to_owned());
+    }
     for port in target.listen_ports() {
         match host.port_owner(port).await {
             PortOwner::Free | PortOwner::Gateway => {}
@@ -169,12 +178,15 @@ pub async fn run_cutover(
     let uhttpd_present = host.has_service("uhttpd");
     let uhttpd_was_running =
         uhttpd_present && host.service_action("uhttpd", "running").await == Some(0);
+    let uhttpd_was_enabled =
+        uhttpd_present && host.service_action("uhttpd", "enabled").await == Some(0);
+    let old_gateway_pids = host.gateway_pids().await;
 
     if target.coexist {
         // Back next to uhttpd: move the gateway first (this releases the
         // standard ports), start uhttpd only once the gateway has moved.
         host.service_action("luci-rs", "restart").await;
-        if let Err(owner) = wait_for_gateway(host, &target, timings).await {
+        if let Err(owner) = wait_for_gateway(host, &target, &old_gateway_pids, timings).await {
             let reason = format!(
                 "luci-rs does not own port {} after the restart (held by {})",
                 owner.0,
@@ -220,13 +232,13 @@ pub async fn run_cutover(
             );
             error!("{reason}; rolling back");
             host.restore_mode(prev).await;
-            restore_uhttpd(host, uhttpd_present, uhttpd_was_running).await;
+            restore_uhttpd(host, uhttpd_present, uhttpd_was_running, uhttpd_was_enabled).await;
             return CutoverOutcome::RolledBack(reason);
         }
     }
 
     host.service_action("luci-rs", "restart").await;
-    if let Err(owner) = wait_for_gateway(host, &target, timings).await {
+    if let Err(owner) = wait_for_gateway(host, &target, &old_gateway_pids, timings).await {
         let reason = format!(
             "luci-rs does not own port {} after the restart (held by {})",
             owner.0,
@@ -235,19 +247,35 @@ pub async fn run_cutover(
         error!("{reason}; rolling back");
         host.restore_mode(prev).await;
         host.service_action("luci-rs", "restart").await;
-        restore_uhttpd(host, uhttpd_present, uhttpd_was_running).await;
+        restore_uhttpd(host, uhttpd_present, uhttpd_was_running, uhttpd_was_enabled).await;
         return CutoverOutcome::RolledBack(reason);
     }
     info!(https_port = target.https_port, "luci-rs replaced uhttpd");
     CutoverOutcome::Switched
 }
 
-/// Waits until the gateway owns every port of `mode`.
+/// Waits until a restarted gateway owns every port of `mode`.
+///
+/// When `old_pids` is non-empty, also waits for the running gateway PID set to
+/// differ from `old_pids` so an asynchronous `procd restart` cannot falsely
+/// succeed while the previous process is still exiting on a shared port.
 async fn wait_for_gateway(
     host: &dyn CutoverHost,
     mode: &ServerMode,
+    old_pids: &BTreeSet<u32>,
     timings: CutoverTimings,
 ) -> Result<(), (u16, PortOwner)> {
+    if !old_pids.is_empty() {
+        for attempt in 0..timings.bind_polls.max(1) {
+            let cur = host.gateway_pids().await;
+            if !cur.is_empty() && cur.is_disjoint(old_pids) {
+                break;
+            }
+            if attempt + 1 < timings.bind_polls {
+                tokio::time::sleep(timings.poll_interval).await;
+            }
+        }
+    }
     for port in mode.listen_ports() {
         wait_for_owner(host, port, timings.bind_polls, timings.poll_interval, |o| {
             *o == PortOwner::Gateway
@@ -258,9 +286,19 @@ async fn wait_for_gateway(
     Ok(())
 }
 
-async fn restore_uhttpd(host: &dyn CutoverHost, present: bool, was_running: bool) {
-    if present && was_running {
+async fn restore_uhttpd(
+    host: &dyn CutoverHost,
+    present: bool,
+    was_running: bool,
+    was_enabled: bool,
+) {
+    if !present {
+        return;
+    }
+    if was_enabled || was_running {
         host.service_action("uhttpd", "enable").await;
+    }
+    if was_running {
         host.service_action("uhttpd", "start").await;
     }
 }
@@ -383,6 +421,17 @@ impl CutoverHost for SystemHost {
         })
     }
 
+    fn gateway_pids(&self) -> BoxFuture<'_, BTreeSet<u32>> {
+        let gateway = self.gateway.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                gateway_pids_from_proc(Path::new("/proc"), &gateway)
+            })
+            .await
+            .unwrap_or_default()
+        })
+    }
+
     fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             let flag = |b: bool| if b { 1 } else { 0 };
@@ -392,23 +441,73 @@ impl CutoverHost for SystemHost {
                 format!("luci-rs.main.http_port={}", mode.http_port),
                 format!("luci-rs.main.redirect_https={}", flag(mode.redirect_https)),
             ] {
-                let _ = run_bounded_command(
+                if let Err(e) = run_bounded_command(
                     "/sbin/uci",
-                    &["set".to_owned(), arg],
+                    &["set".to_owned(), arg.clone()],
                     Duration::from_secs(3),
                     4096,
                 )
-                .await;
+                .await
+                {
+                    error!(arg, "rollback uci set failed: {e}");
+                }
             }
-            let _ = run_bounded_command(
+            if let Err(e) = run_bounded_command(
                 "/sbin/uci",
                 &["commit".to_owned(), "luci-rs".to_owned()],
                 Duration::from_secs(3),
                 4096,
             )
-            .await;
+            .await
+            {
+                error!("rollback uci commit failed: {e}");
+            }
         })
     }
+}
+
+/// Lists all PIDs under `proc_root` matching the luci-rs gateway identity.
+pub fn gateway_pids_from_proc(proc_root: &Path, gateway: &GatewayIdentity) -> BTreeSet<u32> {
+    let mut pids = BTreeSet::new();
+    let Ok(procs) = fs::read_dir(proc_root) else {
+        return pids;
+    };
+    for entry in procs.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname
+            .to_str()
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let proc_dir = proc_root.join(pid_str);
+        let exe: Option<PathBuf> = fs::read_link(proc_dir.join("exe")).ok().map(|p| {
+            match p.to_str().and_then(|t| t.strip_suffix(" (deleted)")) {
+                Some(stripped) => PathBuf::from(stripped),
+                None => p,
+            }
+        });
+        let name = exe
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                fs::read_to_string(proc_dir.join("comm"))
+                    .ok()
+                    .map(|c| c.trim().to_owned())
+                    .filter(|c| !c.is_empty())
+            })
+            .unwrap_or_default();
+        let uid = fs::metadata(&proc_dir).ok().map(|m| m.uid());
+        if gateway.matches(exe.as_deref(), &name, uid) {
+            pids.insert(pid);
+        }
+    }
+    pids
 }
 
 /// Socket inodes of the TCP sockets listening on `port` (IPv4 and IPv6),

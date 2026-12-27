@@ -865,6 +865,7 @@ dependencies = [
  "base64",
  "flate2",
  "libc",
+ "luci-rs-plugin-sdk",
  "luci-rs-policy",
  "luci-rs-ubus",
  "serde",

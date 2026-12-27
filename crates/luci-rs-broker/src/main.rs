@@ -5,6 +5,7 @@ use luci_rs_broker::fs_safe::run_bounded_command;
 use luci_rs_broker::peercred::lookup_account;
 use luci_rs_broker::server::{serve, BrokerEngine};
 use luci_rs_broker::ubus_bridge::NativeUbus;
+use luci_rs_plugin_sdk::{PluginRegistry, DEFAULT_PLUGINS_DIR};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::DEFAULT_SOCKET as DEFAULT_UBUS_SOCKET;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ struct Config {
     ubus_socket: PathBuf,
     menu_dir: PathBuf,
     acl_dir: PathBuf,
+    plugins_dir: PathBuf,
     staging_dir: PathBuf,
     gateway_user: String,
     policy_mode: PolicyMode,
@@ -35,6 +37,7 @@ impl Default for Config {
             ubus_socket: PathBuf::from(DEFAULT_UBUS_SOCKET),
             menu_dir: PathBuf::from(DEFAULT_MENU_DIR),
             acl_dir: PathBuf::from(DEFAULT_ACL_DIR),
+            plugins_dir: PathBuf::from(DEFAULT_PLUGINS_DIR),
             staging_dir: PathBuf::from(DEFAULT_STAGING_DIR),
             gateway_user: DEFAULT_GATEWAY_USER.to_owned(),
             policy_mode: PolicyMode::Enforcing,
@@ -104,6 +107,7 @@ fn parse_args() -> Result<Config, String> {
             "--ubus" => cfg.ubus_socket = PathBuf::from(next_val("--ubus")?),
             "--menu-dir" => cfg.menu_dir = PathBuf::from(next_val("--menu-dir")?),
             "--acl-dir" => cfg.acl_dir = PathBuf::from(next_val("--acl-dir")?),
+            "--plugins-dir" => cfg.plugins_dir = PathBuf::from(next_val("--plugins-dir")?),
             "--staging-dir" => cfg.staging_dir = PathBuf::from(next_val("--staging-dir")?),
             "--gateway-user" => cfg.gateway_user = next_val("--gateway-user")?,
             "--policy-mode" => {
@@ -146,7 +150,7 @@ async fn main() {
         }
     };
 
-    let (menu, menu_errs) = MenuIndex::load_dir(&cfg.menu_dir);
+    let (mut menu, menu_errs) = MenuIndex::load_dir(&cfg.menu_dir);
     for err in &menu_errs {
         warn!("menu load: {err}");
     }
@@ -154,11 +158,18 @@ async fn main() {
     for err in &acl_errs {
         warn!("acl load: {err}");
     }
+    menu.register_builtin_native_modules(&acls);
+    let (plugins, plugin_errs) = PluginRegistry::load_dir(&cfg.plugins_dir);
+    for err in &plugin_errs {
+        warn!("plugin load: {err}");
+    }
+    plugins.apply_to_menu(&mut menu);
     info!(
         routes = menu.entries.len(),
         acl_groups = acls.groups.len(),
+        plugins = plugins.summaries().len(),
         mode = ?cfg.policy_mode,
-        "loaded OpenWrt menu.d and acl.d"
+        "loaded OpenWrt menu.d, acl.d, and native plugins"
     );
 
     let mut allowed_uids = vec![0u32];
@@ -195,7 +206,8 @@ async fn main() {
         .with_cutover_host(
             Arc::new(SystemHost::new(gateway_uid)),
             CutoverTimings::default(),
-        ),
+        )
+        .with_gateway_gid(socket_gid),
     );
 
     // Handle SIGHUP gracefully (e.g. `uci commit luci-rs` procd reload trigger) by
@@ -204,6 +216,7 @@ async fn main() {
         let eng_reload = Arc::clone(&engine);
         let menu_dir = cfg.menu_dir.clone();
         let acl_dir = cfg.acl_dir.clone();
+        let plugins_dir = cfg.plugins_dir.clone();
         let mut mode = cfg.policy_mode;
         tokio::spawn(async move {
             let Ok(mut sighup) =
@@ -217,15 +230,28 @@ async fn main() {
                     info!(from = ?mode, to = ?next_mode, "policy mode changed on reload");
                     mode = next_mode;
                 }
-                let (next_menu, _) = MenuIndex::load_dir(&menu_dir);
-                let (next_acls, _) = AclSet::load_dir(&acl_dir);
-                let next_fw = CapabilityFirewall::new(next_acls, &next_menu, mode);
-                eng_reload.reload_firewall(next_fw).await;
-                info!(
-                    routes = next_menu.entries.len(),
-                    mode = ?mode,
-                    "reloaded OpenWrt menu.d and acl.d on SIGHUP (sessions preserved)"
-                );
+                let md = menu_dir.clone();
+                let ad = acl_dir.clone();
+                let pd = plugins_dir.clone();
+                let load_res = tokio::task::spawn_blocking(move || {
+                    let (mut next_menu, _) = MenuIndex::load_dir(&md);
+                    let (next_acls, _) = AclSet::load_dir(&ad);
+                    next_menu.register_builtin_native_modules(&next_acls);
+                    let (next_plugins, _) = PluginRegistry::load_dir(&pd);
+                    next_plugins.apply_to_menu(&mut next_menu);
+                    let routes = next_menu.entries.len();
+                    let next_fw = CapabilityFirewall::new(next_acls, &next_menu, mode);
+                    (routes, next_fw)
+                })
+                .await;
+                if let Ok((routes, next_fw)) = load_res {
+                    eng_reload.reload_firewall(next_fw).await;
+                    info!(
+                        routes,
+                        mode = ?mode,
+                        "reloaded OpenWrt menu.d, acl.d, and native plugins on SIGHUP (sessions preserved)"
+                    );
+                }
             }
         });
     }

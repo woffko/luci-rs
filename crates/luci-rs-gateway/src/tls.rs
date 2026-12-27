@@ -198,8 +198,9 @@ const DEFAULT_CERT_NAMES: &[&str] = &["localhost", "127.0.0.1", "::1"];
 const MAX_CERT_NAMES: usize = 32;
 /// Validity of a generated certificate. Apple platforms refuse a server
 /// certificate that is valid for more than 825 days, even one the user
-/// trusted by hand.
-const CERT_VALIDITY_DAYS: i64 = 825;
+/// trusted by hand. Since `not_before` starts yesterday (`today - 1`),
+/// `not_after = today + (CERT_VALIDITY_DAYS - 1)` gives a strict 824-day span.
+const CERT_VALIDITY_DAYS: i64 = 824;
 
 /// Calendar date (year, month, day) of a day number counted from 1970-01-01.
 fn civil_from_days(days: i64) -> (i32, u8, u8) {
@@ -238,7 +239,7 @@ fn certificate_names(names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in names
         .iter()
-        .map(|n| n.trim().to_ascii_lowercase())
+        .map(|n| n.trim().trim_matches(['[', ']']).to_ascii_lowercase())
         .chain(DEFAULT_CERT_NAMES.iter().map(|n| (*n).to_owned()))
     {
         if out.len() >= MAX_CERT_NAMES {
@@ -272,7 +273,7 @@ fn self_signed(names: &[String]) -> Result<(rcgen::Certificate, rcgen::KeyPair),
         .unwrap_or(0);
     let (y, m, d) = civil_from_days(today - 1);
     params.not_before = rcgen::date_time_ymd(y, m, d);
-    let (y, m, d) = civil_from_days(today + CERT_VALIDITY_DAYS);
+    let (y, m, d) = civil_from_days(today + CERT_VALIDITY_DAYS - 1);
     params.not_after = rcgen::date_time_ymd(y, m, d);
     let key = rcgen::KeyPair::generate().map_err(|e| TlsError::CertGen(e.to_string()))?;
     let cert = params
@@ -340,7 +341,10 @@ pub fn generate_persistent(
 ) -> Result<CertMeta, TlsError> {
     let (cert, key) = self_signed(names)?;
     write_new_file(key_path, key.serialize_pem().as_bytes(), 0o600)?;
-    write_new_file(cert_path, cert.pem().as_bytes(), 0o644)?;
+    if let Err(e) = write_new_file(cert_path, cert.pem().as_bytes(), 0o644) {
+        let _ = std::fs::remove_file(key_path);
+        return Err(e);
+    }
     Ok(build_tls_state(cert_path, key_path)?.meta)
 }
 
