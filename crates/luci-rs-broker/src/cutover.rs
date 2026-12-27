@@ -222,8 +222,12 @@ pub async fn run_cutover(
         host.service_action("uhttpd", "disable").await;
     }
     // The ports must now be free (or the gateway's already). If something
-    // else still holds one, the gateway could not bind it: put uhttpd back
-    // and leave the running gateway alone.
+    // else still holds one, the gateway could not bind it: write the old
+    // mode back, start the gateway in it, then put uhttpd back. The restart
+    // is needed although this function has not restarted the gateway yet:
+    // the commit of the new mode made procd define the service anew (the
+    // reload trigger of the init script), so by now it is running, or
+    // failing to start, in the new mode.
     for port in target.listen_ports() {
         let released = wait_for_owner(
             host,
@@ -240,6 +244,7 @@ pub async fn run_cutover(
             );
             error!("{reason}; rolling back");
             host.restore_mode(prev).await;
+            host.service_action("luci-rs", "restart").await;
             restore_uhttpd(host, uhttpd_present, uhttpd_was_running, uhttpd_was_enabled).await;
             return CutoverOutcome::RolledBack(reason);
         }
@@ -858,17 +863,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn takeover_rolls_back_without_restart_when_the_port_is_not_released() {
+    async fn takeover_rolls_back_into_the_old_mode_when_the_port_is_not_released() {
         // Another program takes 443 the moment uhttpd lets go of it.
         let host = FakeHost::new(COEXIST, true, TAKEOVER);
         host.model().squatter = Some(443);
         let out = run_cutover(&host, COEXIST, TAKEOVER, fast()).await;
         assert!(matches!(out, CutoverOutcome::RolledBack(_)), "{out:?}");
-        // The running gateway was never restarted and still serves 8443.
         assert_eq!(host.owner(8443), PortOwner::Gateway);
-        assert!(!host.log().contains(&"luci-rs restart".to_owned()));
         assert_eq!(host.model().uci, COEXIST);
         assert!(host.model().uhttpd_running && host.model().uhttpd_enabled);
+        // The gateway is started in the old mode after the settings are
+        // back and before uhttpd returns: on a device the commit of the new
+        // mode has already made procd restart it for the new ports.
+        let log = host.log();
+        let pos = |what: &str| log.iter().rposition(|l| l == what).unwrap();
+        assert!(pos("luci-rs restart") < pos("uhttpd start"), "{log:?}");
     }
 
     #[tokio::test]
