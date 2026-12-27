@@ -834,6 +834,7 @@ a.btn-primary { text-decoration: none; }
   align-items: center;
 }
 .custom-hex-row input[type="color"] {
+  flex: none;
   width: 34px;
   height: 32px;
   padding: 0;
@@ -843,6 +844,7 @@ a.btn-primary { text-decoration: none; }
 }
 .custom-hex-row input[type="text"] {
   flex: 1;
+  min-width: 0;
   height: 32px;
   padding: 0 10px;
   border-radius: var(--radius-sm);

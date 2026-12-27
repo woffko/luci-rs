@@ -95,6 +95,16 @@ browserTest("a colour applied on the System page shows at once", {}, async (h) =
   await h.until(async () => !(await h.page.$('#accent-swatches .swatch[title="emerald"]')), "it leaves them again");
 });
 
+for (const viewport of [undefined, PHONE]) {
+  browserTest(`the picker of the theme panel is not squeezed${viewport ? " on a phone" : ""}`, { viewport }, async (h) => {
+    await h.start();
+    await h.page.click("#theme-btn");
+    const [picker, button, panel] = [await h.box("#custom-hex-picker"), await h.box("#custom-hex-apply"), await h.box("#theme-popover")];
+    assert.equal(Math.round(picker.right - picker.left), 34);
+    assert.ok(button.right <= panel.right, "the row stays in the panel");
+  });
+}
+
 const contrast = (where, selector) =>
   where.$eval(selector, (node) => {
     // Any colour the browser computes, as the bytes a canvas shows for it.
