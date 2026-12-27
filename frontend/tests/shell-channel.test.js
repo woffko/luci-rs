@@ -95,7 +95,7 @@ test("R3-S2 a page starts without its stored values when the storage is switched
   await flush();
   assert.equal(ready.reply().ok, true);
   assert.deepEqual(ready.reply().i18n, { deadbeef: "x" });
-  assert.deepEqual(ready.reply().storage, {});
+  assert.deepEqual(ready.reply().storage, { local: {}, session: {} });
 });
 
 test("R3-S2 the operator is told of a confirmation that its page did not wait for", async () => {

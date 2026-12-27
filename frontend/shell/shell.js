@@ -221,9 +221,7 @@
   function showLogin(errorMsg) {
     cancelAllShellConfirms();
     // What the pages of the session that just ended kept in this tab.
-    for (const k of Object.keys(sessionStorage)) {
-      if (k.startsWith("luci-rs:")) sessionStorage.removeItem(k);
-    }
+    pageStore.clear("luci-rs:");
     // Its page too: behind the login form it would keep running and polling.
     if (state.channelNonce) unmountSandbox();
     $("app-shell").classList.add("hidden");
@@ -2538,6 +2536,47 @@
   const STORAGE_MAX_KEYS = 64;
   const STORAGE_MAX_KEY = 256;
   const STORAGE_MAX_VALUE = 65536;
+  // Characters, names and values, that one app may keep in both of its stores
+  // together. A browser gives the whole tab about five million.
+  const STORAGE_MAX_TOTAL = 256 * 1024;
+
+  // What pages keep in this browser tab. With the storage switched off
+  // nothing is kept, and nothing else fails.
+  const pageStore = {
+    keys(prefix) {
+      try {
+        return Object.keys(sessionStorage).filter((k) => k.startsWith(prefix));
+      } catch (_) {
+        return [];
+      }
+    },
+    get(key) {
+      try {
+        return sessionStorage.getItem(key);
+      } catch (_) {
+        return null;
+      }
+    },
+    // Says whether the value was stored.
+    set(key, value) {
+      try {
+        sessionStorage.setItem(key, value);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
+    remove(key) {
+      try {
+        sessionStorage.removeItem(key);
+      } catch (_) {
+        // Nothing was kept.
+      }
+    },
+    clear(prefix) {
+      for (const k of this.keys(prefix)) this.remove(k);
+    },
+  };
 
   function storagePrefix(appId, kind) {
     return `luci-rs:${appId}:${kind}:`;
@@ -2548,10 +2587,9 @@
     const out = {};
     for (const kind of ["local", "session"]) {
       const prefix = storagePrefix(appId, kind);
-      out[kind] = {};
-      for (const k of Object.keys(sessionStorage)) {
-        if (k.startsWith(prefix)) out[kind][k.slice(prefix.length)] = sessionStorage.getItem(k);
-      }
+      // No prototype: "__proto__" is a name like any other here.
+      out[kind] = Object.create(null);
+      for (const k of pageStore.keys(prefix)) out[kind][k.slice(prefix.length)] = pageStore.get(k);
     }
     return out;
   }
@@ -2582,12 +2620,7 @@
         state.channelPort = port;
         port.onmessage = (e) => handlePageMessage(e.data, port);
         syncThemeToSandbox();
-        let storage = {};
-        try {
-          storage = storedItems(state.channelAppId);
-        } catch (_) {
-          // Storage switched off: the page starts without its values.
-        }
+        const storage = storedItems(state.channelAppId);
         port.postMessage({ type: "reply", id: msg.id, ok: true, i18n: state.i18n, lang: state.lang, storage });
       } else {
         remountSandbox();
@@ -2995,29 +3028,34 @@
         const kind = msg.store === "local" ? "local" : "session";
         const prefix = storagePrefix(appId, kind);
         const key = String(msg.key == null ? "" : msg.key);
-        const own = () => Object.keys(sessionStorage).filter((k) => k.startsWith(prefix));
         if (msg.op === "get") {
-          reply({ ok: true, value: sessionStorage.getItem(prefix + key) });
+          reply({ ok: true, value: pageStore.get(prefix + key) });
         } else if (msg.op === "set") {
           // A page keeps small things here. The store is shared by all apps
           // of the shell, so one of them may not fill it.
           const value = String(msg.value);
-          const known = sessionStorage.getItem(prefix + key) !== null;
-          if (
-            key.length > STORAGE_MAX_KEY ||
-            value.length > STORAGE_MAX_VALUE ||
-            (!known && own().length >= STORAGE_MAX_KEYS)
-          ) {
-            reply({ ok: false, error: "storage limit" });
-          } else {
-            sessionStorage.setItem(prefix + key, value);
-            reply({ ok: true });
+          let total = key.length + value.length;
+          for (const store of ["local", "session"]) {
+            const other = storagePrefix(appId, store);
+            for (const k of pageStore.keys(other)) {
+              if (k !== prefix + key) total += k.length - other.length + pageStore.get(k).length;
+            }
           }
+          const own = pageStore.keys(prefix);
+          const fits =
+            key.length <= STORAGE_MAX_KEY &&
+            value.length <= STORAGE_MAX_VALUE &&
+            total <= STORAGE_MAX_TOTAL &&
+            (own.includes(prefix + key) || own.length < STORAGE_MAX_KEYS);
+          // The page keeps its own copy, so a refusal costs it nothing before
+          // it is opened again.
+          if (fits && pageStore.set(prefix + key, value)) reply({ ok: true });
+          else reply({ ok: false, error: "storage limit" });
         } else if (msg.op === "remove") {
-          sessionStorage.removeItem(prefix + key);
+          pageStore.remove(prefix + key);
           reply({ ok: true });
         } else if (msg.op === "clear") {
-          own().forEach((k) => sessionStorage.removeItem(k));
+          pageStore.clear(prefix);
           reply({ ok: true });
         }
         return;
