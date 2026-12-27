@@ -25,6 +25,8 @@ pub enum TlsError {
     Rustls(String),
     #[error("self-signed generation failed: {0}")]
     CertGen(String),
+    #[error("certificate or key file is missing: {0}")]
+    Missing(String),
 }
 
 /// Cached certificate metadata exposed to the UI without per-request parsing.
@@ -85,17 +87,29 @@ impl TlsManager {
     }
 
     /// Hot-reloads TLS cert/key from disk (e.g. on `SIGHUP` after `acme` renewal).
-    /// When no cert/key files exist on disk and an ephemeral self-signed certificate
-    /// is already active, preserves the active certificate across unrelated reloads
-    /// (such as `uci commit luci`).
+    ///
+    /// A reload never creates a certificate. When a file is missing, unreadable
+    /// or invalid, the running certificate stays in use: an error is returned
+    /// if it came from disk (the pair may be in the middle of being replaced),
+    /// and the temporary self-signed certificate of this process is kept
+    /// silently across unrelated reloads (such as `uci commit luci`).
     pub fn reload(&self) -> Result<CertMeta, TlsError> {
         if !(self.cert_path.exists() && self.key_path.exists()) {
             let current = self.meta();
             if current.self_signed {
                 return Ok(current);
             }
+            let missing = if self.cert_path.exists() {
+                &self.key_path
+            } else {
+                &self.cert_path
+            };
+            return Err(TlsError::Missing(missing.display().to_string()));
         }
-        let next = build_tls_state(&self.cert_path, &self.key_path)?;
+        // Not `build_tls_state`: that one generates a certificate when a file
+        // has disappeared since the check above.
+        let (certs, key) = load_cert_key_pair(&self.cert_path, &self.key_path)?;
+        let next = tls_state_from_pair(certs, key, false)?;
         let meta = next.meta.clone();
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = next;
         info!(fingerprint = %meta.sha256_fingerprint, "reloaded TLS certificate");
@@ -130,7 +144,14 @@ fn build_tls_state(cert_path: &Path, key_path: &Path) -> Result<TlsState, TlsErr
         let (c, k) = generate_ephemeral_self_signed()?;
         (c, k, true)
     };
+    tls_state_from_pair(certs, key, self_signed)
+}
 
+fn tls_state_from_pair(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    self_signed: bool,
+) -> Result<TlsState, TlsError> {
     let fingerprint = certs
         .first()
         .map(|c| sha256_hex(c.as_ref()))
@@ -458,5 +479,87 @@ mod tests {
         assert!(has(&[192, 0, 2, 1]));
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Round 2 (gateway F8): a reload while the pair on disk is incomplete or
+    /// broken keeps the running certificate and reports an error. It used to
+    /// swap in a temporary self-signed certificate.
+    #[cfg(feature = "tls-ring")]
+    #[test]
+    fn reload_keeps_the_running_certificate_when_the_pair_on_disk_is_unusable() {
+        let dir = std::env::temp_dir().join(format!("luci-rs-tls-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        let made = generate_persistent(&cert, &key, &["router.lan".to_owned()]).expect("generate");
+        let mgr = TlsManager::load_or_generate(&cert, &key).expect("load");
+        let cert_pem = std::fs::read(&cert).expect("cert");
+        let key_pem = std::fs::read(&key).expect("key");
+        let unchanged = |what: &str| {
+            let meta = mgr.meta();
+            assert_eq!(meta.sha256_fingerprint, made.sha256_fingerprint, "{what}");
+            assert!(!meta.self_signed, "{what}");
+        };
+
+        // The key is gone (for example between `rm` and `mv` of a renewal).
+        std::fs::remove_file(&key).expect("rm key");
+        assert!(matches!(mgr.reload(), Err(TlsError::Missing(_))));
+        unchanged("missing key");
+
+        // Both are gone.
+        std::fs::remove_file(&cert).expect("rm cert");
+        assert!(matches!(mgr.reload(), Err(TlsError::Missing(_))));
+        unchanged("missing pair");
+
+        // Present but not a certificate, or empty.
+        std::fs::write(&key, &key_pem).expect("key back");
+        std::fs::write(&cert, b"").expect("empty cert");
+        assert!(mgr.reload().is_err());
+        unchanged("empty certificate");
+        std::fs::write(&cert, b"-----BEGIN CERTIFICATE-----\nnot base64\n").expect("bad cert");
+        assert!(mgr.reload().is_err());
+        unchanged("broken certificate");
+
+        // A certificate with the key of another one.
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).expect("dir");
+        generate_persistent(
+            &other.join("cert.pem"),
+            &other.join("key.pem"),
+            &["router.lan".to_owned()],
+        )
+        .expect("second pair");
+        std::fs::write(&cert, &cert_pem).expect("cert back");
+        std::fs::copy(other.join("key.pem"), &key).expect("foreign key");
+        assert!(mgr.reload().is_err());
+        unchanged("mismatched pair");
+
+        // The complete pair loads again; a new pair replaces the old one.
+        std::fs::write(&key, &key_pem).expect("own key");
+        let again = mgr.reload().expect("valid pair");
+        assert_eq!(again.sha256_fingerprint, made.sha256_fingerprint);
+        std::fs::copy(other.join("cert.pem"), &cert).expect("new cert");
+        std::fs::copy(other.join("key.pem"), &key).expect("new key");
+        let renewed = mgr.reload().expect("renewed pair");
+        assert_ne!(renewed.sha256_fingerprint, made.sha256_fingerprint);
+        assert!(!renewed.self_signed);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The temporary certificate of a start without files survives reloads.
+    #[cfg(feature = "tls-ring")]
+    #[test]
+    fn reload_without_files_keeps_the_temporary_certificate() {
+        let mgr = TlsManager::load_or_generate(
+            Path::new("/nonexistent/luci-rs-reload.crt"),
+            Path::new("/nonexistent/luci-rs-reload.key"),
+        )
+        .expect("tls");
+        let before = mgr.meta();
+        let after = mgr.reload().expect("kept");
+        assert!(after.self_signed);
+        assert_eq!(after.sha256_fingerprint, before.sha256_fingerprint);
     }
 }
