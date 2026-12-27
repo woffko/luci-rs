@@ -429,9 +429,24 @@
   // LuCI's dispatcher actions behind "Save & Apply" and "Reset"
   // (`ui.changes`): `admin/uci/{apply_rollback,apply_unchecked,confirm,revert}`.
   // Status codes follow the stock controller.
-  const UCI_ACTION_RE = /\/admin\/uci\/(apply_rollback|apply_unchecked|confirm|revert)(?:[/?#]|$)/;
+  const UCI_ACTION_RE = /\/admin\/uci\/(apply_rollback|apply_unchecked|confirm|revert)(?:\/|$)/;
   // LuCI's menu document (`ui.menu.load()`).
-  const MENU_RE = /\/cgi-bin\/luci\/admin\/menu(?:[?#]|$)/;
+  const MENU_RE = /\/cgi-bin\/luci\/admin\/menu\/?$/;
+  // `L.env.ubuspath`, and `L.url("admin/ubus")`, which rpc.js falls back to.
+  const UBUS_RE = /^(?:\/cgi-bin\/luci\/admin)?\/ubus(?:\/|$)/;
+  const CGI_RE = /\/cgi-bin\/(cgi-exec|cgi-upload|cgi-download)\/?$/;
+
+  // The path of an address of this server, or null for any other address.
+  // Requests are told apart by it: a query may hold any text.
+  function ownPath(url) {
+    try {
+      const u = new URL(String(url || ""), window.location.href);
+      const own = u.protocol === window.location.protocol && u.host === window.location.host;
+      return own ? u.pathname : null;
+    } catch (_) {
+      return null;
+    }
+  }
 
   async function handleUciAction(action) {
     const plain = (status, text) => ({ status, contentType: "text/plain", text: text || "" });
@@ -457,27 +472,19 @@
     };
   }
 
-  // Path of a static LuCI resource on this host (`L.resource(...)`), or null.
-  // Views read some of them with XHR, e.g. the SVG templates of the graphs.
-  function staticResourcePath(url) {
-    try {
-      const u = new URL(String(url || ""), window.location.href);
-      if (u.host !== window.location.host) return null;
-      return u.pathname.startsWith("/luci-static/") ? u.pathname : null;
-    } catch (_) {
-      return null;
-    }
-  }
+  // A static LuCI resource (`L.resource(...)`). Views read some of them with
+  // XHR, e.g. the SVG templates of the graphs.
+  const isStaticPath = (path) => path.startsWith("/luci-static/");
 
   async function handleBridgeHttp(method, url, body) {
     await storageBack;
-    const cleanUrl = String(url || "");
-    const uciAction = UCI_ACTION_RE.exec(cleanUrl);
+    const path = ownPath(url) || "";
+    const uciAction = UCI_ACTION_RE.exec(path);
     if (uciAction) {
       return handleUciAction(uciAction[1]);
     }
     // `ui.menu.load()`: the menu tree of this session, from the shell.
-    if (MENU_RE.test(cleanUrl)) {
+    if (MENU_RE.test(path)) {
       const res = await postBridge({ type: "menu.get" });
       return {
         status: res && res.ok ? 200 : (res && res.status) || 502,
@@ -485,24 +492,24 @@
         text: JSON.stringify((res && res.menu) || {}),
       };
     }
-    const staticPath = staticResourcePath(cleanUrl);
-    if (staticPath) {
+    if (isStaticPath(path)) {
       if (String(method || "GET").toUpperCase() !== "GET") {
         return { status: 405, contentType: "text/plain", text: "" };
       }
-      const res = await postBridge({ type: "static.get", path: staticPath });
+      const res = await postBridge({ type: "static.get", path });
       return {
         status: (res && res.status) || 502,
         contentType: (res && res.contentType) || "text/plain",
         text: (res && res.text) || "",
       };
     }
-    if (cleanUrl.includes("/ubus")) {
+    if (UBUS_RE.test(path)) {
       return handleJsonRpcPayload(body);
     }
 
     // `fs.exec_direct()`: the output of a command, as text or as a blob.
-    if (cleanUrl.includes("/cgi-bin/cgi-exec")) {
+    const cgi = (CGI_RE.exec(path) || [])[1];
+    if (cgi === "cgi-exec") {
       const parts = splitCommandLine(formParam(body, "command").trim());
       const res = await postBridge({ type: "cgi.exec", command: parts[0] || "", args: parts.slice(1) });
       if (!res.ok) {
@@ -535,7 +542,7 @@
 
     // `fs.read_direct()`: the content of a file for the page. (A download
     // into the browser is a form submission, see below.)
-    if (cleanUrl.includes("/cgi-bin/cgi-download")) {
+    if (cgi === "cgi-download") {
       const res = await postBridge({ type: "cgi.read", path: formParam(body, "path") });
       if (!res.ok) {
         return { status: res.status || 403, contentType: "text/plain", text: String(res.error || "") };
@@ -548,7 +555,7 @@
       };
     }
 
-    if (cleanUrl.includes("/cgi-bin/cgi-upload") && body instanceof FormData) {
+    if (cgi === "cgi-upload" && body instanceof FormData) {
       const filename = String(body.get("filename") || body.get("path") || "");
       const chmod = String(body.get("chmod") || body.get("mode") || "");
       const file = body.get("filedata") || body.get("file");
@@ -570,27 +577,24 @@
     return null;
   }
 
-  function isSameOriginOrRelativeUrl(url) {
-    try {
-      const u = new URL(String(url || ""), window.location.href);
-      return u.host === window.location.host;
-    } catch (_) {
-      return false;
-    }
+  function isInterceptedUrl(url) {
+    const path = ownPath(url);
+    return (
+      path !== null &&
+      (UCI_ACTION_RE.test(path) ||
+        MENU_RE.test(path) ||
+        isStaticPath(path) ||
+        UBUS_RE.test(path) ||
+        CGI_RE.test(path))
+    );
   }
 
-  function isInterceptedUrl(url) {
-    const s = String(url || "");
-    if (!isSameOriginOrRelativeUrl(s)) return false;
-    return (
-      UCI_ACTION_RE.test(s) ||
-      MENU_RE.test(s) ||
-      staticResourcePath(s) !== null ||
-      s.includes("/ubus") ||
-      s.includes("/cgi-bin/cgi-exec") ||
-      s.includes("/cgi-bin/cgi-upload") ||
-      s.includes("/cgi-bin/cgi-download")
-    );
+  // The body of `fetch(new Request(...))` in the form an XHR would send it.
+  function requestBody(request) {
+    if (request.method === "GET" || request.method === "HEAD") return undefined;
+    const type = request.headers.get("content-type") || "";
+    const copy = request.clone();
+    return /^multipart\/form-data\b/i.test(type) ? copy.formData() : copy.text();
   }
 
   // Intercept XMLHttpRequest (used by `luci.js` `Request.request` & `ui.uploadFile`)
@@ -752,7 +756,9 @@
           (init && init.method) ||
           (input && typeof input === "object" && input.method) ||
           "GET";
-        const res = await handleBridgeHttp(reqMethod, url, init && init.body);
+        let body = init && init.body;
+        if (body == null && input instanceof Request) body = await requestBody(input);
+        const res = await handleBridgeHttp(reqMethod, url, body);
         if (res) {
           // A response with one of these codes may not carry a body.
           const bodyless = [204, 205, 304].includes(res.status);

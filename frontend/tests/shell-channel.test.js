@@ -152,3 +152,30 @@ test("R3-S5 the banner never shows text of a page", async () => {
     assert.equal(sh.location.hash, "#/admin/services/demo");
   }
 });
+
+test("R3-S12 the start page of LuCI is the Dashboard", async () => {
+  for (const route of ["", "/", "admin", "admin/", "admin/status/overview"]) {
+    for (const type of ["nav.push", "nav.request"]) {
+      const sh = await demo();
+      if (type === "nav.push") sh.send({ type, route });
+      else sh.post({ type, route });
+      await flush();
+      assert.equal(sh.frameApp(), "luci-mod-status-index", `${type} ${route}`);
+      assert.equal(banner(sh), null);
+    }
+  }
+});
+
+test("R3-S12 a relative address leads from the open page, a query alone to itself", async () => {
+  const sh = await demo();
+  sh.post({ type: "nav.request", relative: "other" });
+  await flush();
+  assert.equal(sh.location.hash, "#/admin/services/other");
+  const first = nonce(sh);
+  // "?x=y" asked from "/sandbox/app/luci-app-other".
+  sh.post({ type: "nav.request", relative: "luci-app-other" });
+  await flush();
+  assert.equal(sh.location.hash, "#/admin/services/other");
+  assert.notEqual(nonce(sh), first);
+  assert.equal(banner(sh), null);
+});

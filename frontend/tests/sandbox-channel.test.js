@@ -401,3 +401,92 @@ browserTest("R3-S5 a page that went to a missing address once is there again", a
   assert.equal(await h.banner(), UNAVAILABLE);
   assert.equal(await h.page.evaluate(() => window.location.hash), `#/${PAGE}`);
 });
+
+// ---- R3-S12: addresses of LuCI inside the frame, requests of a page ---------
+
+browserTest("R3-S12 the start page of LuCI is the Dashboard", async (h) => {
+  await h.start(PAGE);
+  const onDashboard = () =>
+    h.until(async () => {
+      const now = await h.current();
+      return now && appOf(now) === "luci-mod-status-index";
+    }, "the Dashboard is open");
+  for (const address of ["/cgi-bin/luci", "/cgi-bin/luci/", "/cgi-bin/luci/admin", "/cgi-bin/luci/admin/status/overview", "/"]) {
+    await leave(await h.current(), address);
+    await onDashboard();
+    assert.equal(await h.banner(), null, address);
+    assert.equal(await h.page.textContent("#breadcrumb"), "Dashboard›Overview");
+    await h.open(PAGE);
+  }
+  for (const address of ["/cgi-bin/luci/", "/cgi-bin/luci/admin/status/overview"]) {
+    const frame = await h.current();
+    await h.setView(frame, `<a id="home" href="${address}">home</a>`);
+    await frame.click("#home");
+    await onDashboard();
+    assert.equal(await h.banner(), null, address);
+    await h.open(PAGE);
+  }
+});
+
+browserTest("R3-S12 relative addresses lead from the page of the menu", async (h) => {
+  const frame = await h.start("admin/statistics/graphs");
+  // LuCI's graphs page does this when nothing is set up yet.
+  await leave(frame, "collectd");
+  await h.until(() => h.page.evaluate(() => window.location.hash === "#/admin/statistics/collectd"), "the neighbour page is open");
+  const setup = await h.current();
+  assert.equal(await setup.getAttribute("[data-test-view]", "data-test-view"), "statistics/collectd");
+  // A query alone is the page itself.
+  const same = await h.reloadFrame(setup, "location.href = '?tab=2';");
+  assert.equal(await same.getAttribute("[data-test-view]", "data-test-view"), "statistics/collectd");
+  assert.equal(await h.banner(), null);
+});
+
+browserTest("R3-S12 a Request object carries its body", async (h) => {
+  h.gw.rpc("system", "board", (call) => ({ got: call.params }));
+  const frame = await h.start(PAGE);
+  const board = await frame.evaluate(async () => {
+    const call = { jsonrpc: "2.0", id: 7, method: "call", params: ["0".repeat(32), "system", "board", { a: 1 }] };
+    const r = await fetch(new Request("/ubus", { method: "POST", body: JSON.stringify(call) }));
+    return r.json();
+  });
+  assert.deepEqual(board.result, [0, { got: { a: 1 } }]);
+
+  const status = await frame.evaluate(async () => {
+    const form = new FormData();
+    form.append("filename", "/tmp/demo.bin");
+    form.append("filedata", new Blob(["hello"]));
+    return (await fetch(new Request("/cgi-bin/cgi-upload", { method: "POST", body: form }))).status;
+  });
+  assert.equal(status, 200);
+  assert.deepEqual(
+    h.gw.uploads.map((u) => [u.app, u.path, u.data.toString()]),
+    [[PAGE_APP, "/tmp/demo.bin", "hello"]]
+  );
+});
+
+browserTest("R3-S12 only the path decides what the bridge answers", async (h) => {
+  // The policy of the page refuses what the bridge leaves alone.
+  h.allow(/Content Security Policy/, /Fetch API cannot load/);
+  h.gw.rpc("system", "board", { model: "demo" });
+  const frame = await h.start(PAGE);
+  const post = (address) =>
+    frame.evaluate(async (to) => {
+      const call = { jsonrpc: "2.0", id: 1, method: "call", params: ["0".repeat(32), "system", "board", {}] };
+      try {
+        const r = await fetch(to, { method: "POST", body: JSON.stringify(call) });
+        return (await r.json()).result;
+      } catch (_) {
+        return "left alone";
+      }
+    }, address);
+  const answer = [0, { model: "demo" }];
+  // rpc.js adds the names of a batch to the path; `L.url("admin/ubus")` is
+  // what it uses without `L.env.ubuspath`.
+  for (const own of ["/ubus", "/ubus/", "/ubus/uci.get;system.board", "/ubus?1766800000", "/cgi-bin/luci/admin/ubus"]) {
+    assert.deepEqual(await post(own), answer, own);
+  }
+  for (const other of ["/x?next=/ubus", "/x#/ubus", "/api/x/ubus", "/ubusx", "/x?to=/cgi-bin/cgi-exec", "http://127.0.0.1:9/ubus"]) {
+    assert.equal(await post(other), "left alone", other);
+  }
+  assert.equal(h.gw.rpcCalls("system", "board").length, 5);
+});

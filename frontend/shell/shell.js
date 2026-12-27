@@ -1158,6 +1158,13 @@
     return pagePath(state.activeRoute, state.activeArgs);
   }
 
+  // The start page of LuCI: "/cgi-bin/luci", "/cgi-bin/luci/admin" and the
+  // status overview, which has a page of its own here.
+  const HOME_ROUTES = ["", "admin", "admin/status/overview"];
+  function isHomeRoute(route) {
+    return HOME_ROUTES.includes(route) && !resolveRouteEntry(route);
+  }
+
   // Never the address itself: a page chose it, and the banner speaks for the
   // interface.
   function showPageUnavailable(route) {
@@ -1165,11 +1172,17 @@
     showPolicyBanner("This page is not available on this device.");
   }
 
-  // Where an address of stock LuCI leads: the path of a page, or null when
-  // this device has none there.
+  // Where an address of stock LuCI leads: the path of a page, "overview" for
+  // the Dashboard, null when this device has no page there.
   function pathForPage(route) {
+    if (isHomeRoute(route)) return "overview";
     const found = resolveRouteWithArgs(route);
     return found && pagePath(found.entry.route, found.args);
+  }
+
+  function openPath(path) {
+    if (path === "overview") openOverview();
+    else openRoute(path);
   }
 
   // A link inside a page. Unlike a hand-typed address, a link to a page this
@@ -1177,7 +1190,7 @@
   function followPageLink(raw) {
     const route = trimRoute(raw);
     const path = pathForPage(route);
-    if (path) openRoute(path);
+    if (path) openPath(path);
     else showPageUnavailable(route);
   }
 
@@ -1189,6 +1202,11 @@
     let route = msg.route;
     if (typeof route !== "string") {
       const relative = typeof msg.relative === "string" ? msg.relative : "";
+      // "?x=y" asked from a page is the page itself.
+      if (!relative || relative === state.channelAppId) {
+        remountSandbox();
+        return;
+      }
       // "plugins/x" asked from "admin/statistics/collectd" is
       // "admin/statistics/plugins/x", as in the address bar of stock LuCI.
       const parent = state.channelParams.get("route").split("/").slice(0, -1).join("/");
@@ -1197,7 +1215,7 @@
     route = trimRoute(route.slice(0, 512));
     const path = pathForPage(route);
     if (path && path !== activePath()) {
-      openRoute(path);
+      openPath(path);
       return;
     }
     remountSandbox();
