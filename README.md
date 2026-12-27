@@ -1,37 +1,192 @@
 # luci-rs
 
-A modern, compact, privilege-separated Rust WebUI engine, sandbox runtime, and `ubus` broker for **OpenWrt 25.12+ (`apk`)**, engineered for **zero modification to existing `luci-app-*` packages**, strong browser-side isolation, and gradual migration to native modules.
+**A modern, compact, privilege-separated Rust WebUI engine, browser sandbox runtime, and `ubus` broker for OpenWrt 25.12+ (`apk`).**
 
-## Key Goals
+[![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20MSRV%201.82-orange?logo=rust)](Cargo.toml)
+[![OpenWrt](https://img.shields.io/badge/OpenWrt-25.12%2B%20(apk)-00B5E2?logo=openwrt)](openwrt/luci-rs/Makefile)
+[![Gateway Safety](https://img.shields.io/badge/gateway-%23!%5Bforbid(unsafe__code)%5D-brightgreen)](crates/luci-rs-gateway/src/main.rs)
+[![License](https://img.shields.io/badge/License-GPL--2.0--only-blue)](Cargo.toml)
 
-- **Drop-in `luci-app-*` compatibility:** Runs unmodified OpenWrt 25.12 JavaScript LuCI apps (`menu.d`, `acl.d`, `view/**/*.js`, `.lmo`, `rpcd-mod-ucode`, `status/include/*.js`), plus built-in native replacements for `luci-app-commands` and `luci-app-openvpn`, without requiring `uhttpd`, `uhttpd-mod-ubus`, or `cgi-io`.
-- **Security by construction:**
-  - Two-process privilege separation: unprivileged `luci-rs` gateway (HTTPS/HTTP2/WS, `#![forbid(unsafe_code)]`, `procd` `ujail`, **zero access to `ubusd`**) ↔ privileged `luci-rs-broker` (`root:root`, `SO_PEERCRED`).
-  - Real `rpcd` session IDs (`ubus_rpc_session`) **never leave `luci-rs-broker`** and are never exposed to the browser or web gateway memory.
-  - Every `luci-app-*` executes inside a `null`-origin sandbox (`<iframe sandbox="allow-scripts allow-forms allow-downloads">` without `allow-same-origin`) behind a `postMessage` RPC bridge and a **Per-App Capability Firewall**: `Allowed = OperatorACL ∩ AppPolicy(app_id)`.
-  - Zero `'unsafe-eval'`: server-side LuCI JS module wrapping (`__luci_rs_define`) executes real `luci-base` (`cbi.js`, `luci.js`, `rpc.js`, `uci.js`, `fs.js`, `validation.js`) under strict `script-src 'self'`.
-- **Modern UI & color accents (`luci-color-patch` compatible):** Unified Trusted App Shell with `auto`/`light`/`dark` modes, 4 surface palettes (`neutral`, `sand`, `tokyo-night`, `catppuccin-mocha`), all 6 canonical `luci.main.accent` presets (`blue`, `sky`, `green`, `red`, `yellow`, `orange`) + 4 extended presets + validated `#RRGGBB` custom colors + optional HA cluster role tinting, `Ctrl+K` Command Palette, and centralized Pending Changes / Diff / 30s Rollback.
-- **Compact & multi-architecture:** Release binaries stripped with LTO + `opt-level = "z"` (`luci-rs` ~3.7 MB / ~1.3 MB SquashFS, `luci-rs-broker` ~1.6 MB / ~0.6 MB SquashFS); supports `aarch64_generic`, `x86_64`, `arm_cortex-*`, `mips`/`mipsel` (pure-Rust `tls-rustcrypto`), and `riscv64`.
-- **Gradual native evolution:** Declarative JSON manifests (`/usr/share/luci-rs/apps/*.json`) and Unix-socket plugins (`luci-rs-plugin-sdk`) with `replaces` shadowing allow replacing legacy LuCI screens one at a time.
+`luci-rs` replaces `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, and legacy LuCI themes with a two-process Rust architecture that runs **unmodified OpenWrt 25.12 `luci-app-*` packages** inside per-app `null`-origin browser sandboxes—while delivering an OPNsense-inspired interface, instant full-text settings search, orthogonal light/dark/accent theming, one-click Port 443 takeover with rollback, and native OpenWrt ACME TLS integration.
 
-## Documentation
+<p align="center">
+  <img src="docs/screenshots/dashboard-light-sidebar.png" alt="luci-rs Dashboard — Light Theme with Sidebar Navigation" width="100%" />
+</p>
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — full architecture, privilege-separation boundary, Capability Firewall, zero-eval JS runtime, theming system, native Plugin SDK, and packaging design.
-- [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — compatibility tiers, required `luci-base` JS SDK surface, and package notes for OpenWrt 25.12.
-- [docs/AUDIT_BRIEF.md](docs/AUDIT_BRIEF.md) — independent external security & architecture audit brief.
-- [docker/README.md](docker/README.md) — unprivileged OpenWrt 25.12 container lab instructions.
+---
 
-## Quick Start (Development & Testing)
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Dark Mode (Tokyo Night) + Classic Top Menu Bar</strong><br />
+      <img src="docs/screenshots/dashboard-dark-classic.png" alt="Dark Tokyo Night with Classic Top Menu Bar" />
+    </td>
+    <td width="50%">
+      <strong>Appearance, Surfaces, Accents &amp; Menu Switcher</strong><br />
+      <img src="docs/screenshots/theme-picker.png" alt="Appearance and Color Accent Picker" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Unmodified LuCI Firewall Modal &amp; Multi-Select Chips</strong><br />
+      <img src="docs/screenshots/firewall-modal-dropdown.png" alt="Firewall Traffic Rule Modal with Multi-Select Protocol Dropdown" />
+    </td>
+    <td width="50%">
+      <strong>Native Web Server Settings, Port 443 Cutover &amp; ACME TLS</strong><br />
+      <img src="docs/screenshots/webserver-acme.png" alt="Services — Web Server (luci-rs) Settings Page" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Full-Text Settings Search (<code>Ctrl+K</code>)</strong><br />
+      <img src="docs/screenshots/search-cmdk.png" alt="Full-Text Command Palette Search" />
+    </td>
+    <td width="50%" align="center">
+      <strong>Mobile Responsive Layout (390 px)</strong><br />
+      <img src="docs/screenshots/mobile-dashboard.png" alt="Mobile Responsive Dashboard" height="320" />
+    </td>
+  </tr>
+</table>
+
+---
+
+## Key Features
+
+### Drop-in OpenWrt 25.12 Compatibility
+- Runs unmodified JavaScript `luci-app-*` and `luci-mod-*` packages (`menu.d`, `acl.d`, `view/**/*.js`, `.lmo` translations, `status/include/*.js`, `rpcd-mod-ucode`, `rpcd-mod-file`) with **zero edits to installed packages**.
+- Built-in native replacements (`replaces`) for legacy non-JS apps (`luci-app-commands` `.ut` dashboard and `luci-app-openvpn` Lua CBI), requiring neither Lua nor `luci-compat`.
+- Full native `.lmo` i18n engine (`SuperFastHash` parity, gettext `Plural-Forms`, RFC 4647 `Accept-Language`).
+- Drop-in OpenWrt `ui.js` widget theme (`luci-rs-compat.css`) covering `ui.Dropdown` (single, multi-select chips, `-- custom --`), `ui.Combobox`, `ui.ComboButton`, `ui.DynamicList`, `ui.FileUpload`, `ui.RangeSlider`, modals, tabs, zone/interface badges, and responsive phone tables.
+
+### Security by Construction
+- **Two-process privilege separation:**
+  - `luci-rs` (**unprivileged gateway**, `luci-rs:luci-rs`, `procd` `ujail`, `#![forbid(unsafe_code)]`, only `CAP_NET_BIND_SERVICE`) handles TLS 1.2/1.3, HTTP/2, static assets, JS module wrapping, and UI serving—with **zero access to `/var/run/ubus`**.
+  - `luci-rs-broker` (**privileged broker**, `root:root`, `SO_PEERCRED` peer authentication) is the sole holder of `ubus_rpc_session` tokens, enforcing ACLs and safe file/exec operations. Real `rpcd` session IDs **never reach the browser or gateway memory**.
+- **Per-app `null`-origin browser sandbox:** Every `luci-app-*` runs inside `<iframe sandbox="allow-scripts allow-forms allow-downloads">` (without `allow-same-origin`) over a `postMessage` bridge bound to an ephemeral per-mount 256-bit nonce and `event.source`.
+- **Zero `'unsafe-eval'`:** Server-side LuCI JS module wrapping (`/sandbox/mod/*.js` → `__luci_rs_define`) runs unmodified OpenWrt `luci-base` (`luci.js`, `form.js`, `ui.js`, `rpc.js`, `uci.js`, `fs.js`, `network.js`) under strict `script-src 'self'`.
+- **Per-App Capability Firewall:** Every RPC is authorized against the intersection $\text{OperatorACL}(\text{rpcd}) \cap \text{AppPolicy}(\text{app\_id})$, with `enforcing` (default), `learning` (logs minimal `acl.d` diffs), and `admin-unrestricted` modes, plus **broker-held out-of-iframe confirmations (`HTTP 428`)** for critical mutations (reboot, sysupgrade, password change, SSH keys, init scripts, TLS/server changes).
+- **Hardened native `cgi-io` replacement:** Streaming chunked uploads/downloads with `O_NOFOLLOW`, single-use 30 s download tickets, gzip-bomb/symlink-safe backup archive inspection, and bounded `process_group(0)` subprocess execution with automatic kill-on-drop.
+
+### Modern UX, Theming & Operations
+- **Dual navigation layouts:** Switch live between the **OPNsense-inspired Sidebar Rail** (with persisted collapsed section state) and a **Classic Top Menu Bar**.
+- **Orthogonal theming (`luci-color-patch` compatible):** `Auto` / `Light` / `Dark` modes × 4 surfaces (`Neutral`, `Sand`, `Tokyo Night`, `Catppuccin Mocha`) × 10 accent presets (syncing bidirectionally with `luci.main.accent`) + validated custom `#RRGGBB` hex colors with WCAG contrast + optional HA cluster role tinting.
+- **Full-text settings search (`Ctrl+K`):** Indexes menu titles, descriptions, and view option labels across installed packages, filtered per session ACL, with direct jump & highlight inside tabs.
+- **Safe coexistence & one-click Port 443 takeover:** Installs cleanly on **`:8443`** alongside existing `uHTTPd` (`:443`) by default. Switch to primary mode (`:443` + HTTP `:80` redirect) from **`Services › Web Server (luci-rs)`** with pre-flight port checks and automatic rollback if `:443` cannot be bound.
+- **OpenWrt ACME TLS integration:** Discovers certificates issued by OpenWrt `acme` (`/etc/ssl/acme/`, `/etc/acme/<domain>{,_ecc}/`), installs them atomically into `/etc/luci-rs/{cert,key}.pem`, and hot-reloads TLS on `SIGHUP` automatically via `/etc/hotplug.d/acme/99-luci-rs` without dropping active connections.
+- **Extensible Plugin SDK:** Declarative JSON manifests (`/usr/share/luci-rs/apps/*.json`) and Unix-socket plugins (`/var/run/luci-rs-plugins/`) with `replaces` route shadowing (`luci-rs-plugin-sdk`).
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    Browser["Browser\nTrusted App Shell + Per-App null-origin iframes\nHttpOnly Cookie + X-CSRF-Token"]
+    Gateway["luci-rs (Gateway)\nu-jail · luci-rs:luci-rs · #![forbid(unsafe_code)]\nTLS/HTTP2 · Zero-eval JS wrap · NO /var/run/ubus"]
+    Broker["luci-rs-broker\nroot:root · SO_PEERCRED · Session Store\nCapability Firewall · Confirmations · Safe FS/Exec"]
+    System["OpenWrt 25.12\nubusd · rpcd · uci · procd · netifd"]
+
+    Browser <-->|"HTTPS (443 / 8443)"| Gateway
+    Gateway <-->|"NDJSON / Unix Socket\n(0750 root:luci-rs)"| Broker
+    Broker <-->|"Native ubus / blobmsg"| System
+```
+
+| Process | User / Isolation | Footprint (`x86_64` musl, stripped + LTO) | Responsibilities |
+|---|---|---|---|
+| `/usr/bin/luci-rs` | `luci-rs:luci-rs` + `procd` `ujail` (`no_new_privs`, `CAP_NET_BIND_SERVICE`) | ~3.7 MB ELF (~1.3 MB SquashFS) | HTTPS/HTTP2 listener, static/wrapped JS serving, Shell UI, search index, body budgets |
+| `/usr/sbin/luci-rs-broker` | `root:root` (`0750 root:luci-rs` socket dir) | ~1.6 MB ELF (~0.6 MB SquashFS) | `SO_PEERCRED`, session store (`cookie <-> rpcd_sid`), Capability Firewall, `ubus` client, streaming uploads/downloads, ACME/cutover |
+
+Supported OpenWrt 25.12 target families: **`x86_64`**, **`aarch64`**, **`arm`**, **`mips`/`mipsel`** (pure-Rust `tls-rustcrypto` + `px5g-mbedtls`), and **`riscv64`**.
+
+---
+
+## Quick Start (OpenWrt 25.12+)
+
+### 1. Build the `.apk` with the OpenWrt 25.12 SDK
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+# Link the package recipe into your OpenWrt 25.12 SDK
+ln -s /path/to/luci-rs/openwrt/luci-rs /path/to/openwrt-sdk/package/luci-rs
 
-# OpenWrt 25.12 container lab (intentionally without --privileged)
+# Compile (uses the tracked Cargo.lock with --locked)
+make -C /path/to/openwrt-sdk package/luci-rs/compile LUCI_RS_REPO=/path/to/luci-rs V=s
+```
+
+### 2. Install in Coexistence Mode (`:8443`)
+
+```sh
+apk add --allow-untrusted /tmp/luci-rs-*.apk
+```
+
+On first install, `luci-rs` starts on **`https://<router-ip>:8443/`** without touching your existing `uHTTPd` (`:80`/`:443`) so you can verify everything safely before switching ports.
+
+### 3. Switch to Port 443 or Install an ACME Certificate
+
+Open **`Services › Web Server (luci-rs)`** in the web interface to:
+- Switch between **Coexistence (`:8443`)** and **Replace LuCI on port `443`** (with automatic rollback on bind failure),
+- Install an existing OpenWrt `acme` certificate (with automatic renewal sync via `/etc/hotplug.d/acme/99-luci-rs`),
+- Configure `listen_addr`, `allowed_host`, and `policy_mode`, or revoke active WebUI sessions.
+
+See [docs/INSTALL.md](docs/INSTALL.md) for the complete UCI configuration reference, multi-architecture builds, and rollback procedures.
+
+---
+
+## UCI Configuration (`/etc/config/luci-rs`)
+
+| Section & Option | Default | Description |
+|---|---|---|
+| `main.enabled` | `1` | Enable or disable the `luci-rs` gateway service |
+| `main.coexist` | `1` | `1`: listen alongside `uHTTPd` on `https_port`; `0`: own `:443` + HTTP `:80` redirect |
+| `main.https_port` | `8443` | HTTPS port (`443` when `coexist '0'`) |
+| `main.http_port` | `80` | HTTP redirect port (used when `coexist '0'`) |
+| `main.redirect_https` | `1` | Redirect HTTP requests to HTTPS (`308`) when `coexist '0'` |
+| `main.listen_addr` | `0.0.0.0` | Bind IPv4/IPv6 literal (`::` or a specific LAN IP to keep WebUI off WAN) |
+| `main.allowed_host` | *(list)* | Optional `Host` header allowlist (also added as SANs to generated TLS certificates) |
+| `main.policy_mode` | `enforcing` | Capability Firewall mode: `enforcing`, `learning`, or `admin-unrestricted` |
+| `main.tls_cert` / `tls_key` | `/etc/luci-rs/{cert,key}.pem` | TLS certificate and private key paths (`0644` / `0640 root:luci-rs`) |
+| `main.acme_domain` | *(unset)* | OpenWrt ACME domain automatically synced on `issued`/`renewed` hotplug events |
+| `ui.mode` | `auto` | Theme mode: `auto`, `light`, or `dark` |
+| `ui.surface` | `neutral` | Surface palette: `neutral`, `sand`, `tokyo-night`, or `catppuccin-mocha` |
+| `ui.accent` | `blue` | Accent preset (`blue`, `sky`, `green`, `red`, `yellow`, `orange`, `purple`, `teal`, `rose`, `slate`) or `#RRGGBB` (synced with `luci.main.accent`) |
+| `ui.menu_layout` | `sidebar` | Navigation layout: `sidebar` or `classic` |
+| `ui.ha_role_accent` | `0` | Tint accent automatically by `ha-cluster` node role (`1` to enable) |
+
+---
+
+## Development & Verification
+
+```bash
+# Formatting, strict Clippy, and full workspace unit + integration test suite
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+
+# Frontend JS & OpenWrt shell script syntax checks
+node --check frontend/shell/shell.js frontend/sandbox/shim.js
+sh -n openwrt/luci-rs/files/luci-rs.init \
+      openwrt/luci-rs/files/luci-rs-broker.init \
+      openwrt/luci-rs/files/luci-rs.acme-hotplug \
+      openwrt/luci-rs/files/luci-rs.uci-defaults
+
+# Unprivileged OpenWrt 25.12 container lab (no --privileged)
 cd docker && docker compose up --build
 ```
 
+---
+
+## Documentation Map
+
+- [docs/INSTALL.md](docs/INSTALL.md) — OpenWrt 25.12 SDK builds, installation, Port 443 cutover, ACME TLS setup, UCI reference, and troubleshooting.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Full architecture, privilege boundary, Capability Firewall, zero-eval JS runtime, theming system, and Plugin SDK.
+- [docs/SECURITY.md](docs/SECURITY.md) — Threat model, security invariants, confirmation policy, hardening checklist, and audit summary.
+- [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — OpenWrt 25.12 `luci-base` JS SDK surface, sandbox tiers, and tested package matrix.
+- [docker/README.md](docker/README.md) — Unprivileged local OpenWrt 25.12 container lab.
+- [examples/plugins/](examples/plugins/) — Example declarative JSON plugin manifests (`avahi.json`, `wol.json`).
+
+---
+
 ## License
 
-`GPL-2.0-only` (see [Cargo.toml](Cargo.toml)).
+`GPL-2.0-only` — see [Cargo.toml](Cargo.toml) and [openwrt/luci-rs/Makefile](openwrt/luci-rs/Makefile).

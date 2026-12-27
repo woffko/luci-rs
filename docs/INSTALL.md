@@ -1,0 +1,162 @@
+# Installation, Packaging & Operations Guide
+
+This guide covers building `luci-rs` for OpenWrt 25.12+ (`apk`), installing safely alongside `uHTTPd`, switching to Port 443, configuring OpenWrt ACME TLS certificates, and rolling back if needed.
+
+---
+
+## 1. Prerequisites (OpenWrt 25.12+)
+
+Runtime dependencies declared by `openwrt/luci-rs/Makefile`:
+- `luci-base` (provides unmodified `luci.js`, `form.js`, `ui.js`, `rpc.js`, `uci.js`, `fs.js`, `network.js`, and icons)
+- `rpcd`, `rpcd-mod-file`, `rpcd-mod-ucode`, `rpcd-mod-luci`
+- `procd-ujail` (mount and capability jail for the unprivileged gateway)
+- `px5g-mbedtls` (automatically added on MIPS/MIPSEL where `tls-rustcrypto` is used instead of `ring`)
+
+`uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, `lua`, and `luci-compat` are **not** required by `luci-rs`.
+
+---
+
+## 2. Building an OpenWrt 25.12 `.apk` Package
+
+### Using the OpenWrt 25.12 SDK
+
+`openwrt/luci-rs/Makefile` uses the standard OpenWrt `feeds/packages/lang/rust/rust-package.mk` integration and builds with `--locked` against the tracked `Cargo.lock`.
+
+```bash
+# 1. Point the SDK at the luci-rs recipe (symlink or copy)
+ln -s /path/to/luci-rs/openwrt/luci-rs /path/to/openwrt-sdk/package/luci-rs
+
+# 2. Ensure the Rust feed is available in the SDK
+# (feeds/packages/lang/rust must exist in your SDK)
+
+# 3. Build the .apk package
+make -C /path/to/openwrt-sdk \
+  package/luci-rs/clean \
+  package/luci-rs/compile \
+  LUCI_RS_REPO=/path/to/luci-rs \
+  V=s -j"$(nproc)"
+```
+
+The resulting package is written to:
+```text
+<sdk>/bin/packages/<arch>/base/luci-rs-0.1.0-r*.apk
+```
+
+### Architecture TLS Provider Selection
+
+`openwrt/luci-rs/Makefile` automatically chooses the appropriate TLS backend per architecture:
+
+| Target Family | Cargo Features | Self-Signed Cert Generation |
+|---|---|---|
+| `x86_64`, `aarch64`, `arm`, `riscv64` | `--features tls-ring` | Built-in (`rcgen` / `ring`, ECDSA P-256, 824-day span) |
+| `mips`, `mipsel`, `mips64`, `mips64el` | `--no-default-features --features tls-rustcrypto` | External fallback (`px5g-mbedtls` / `openssl` in `luci-rs.init`) |
+
+---
+
+## 3. Safe Installation (Coexistence on Port `8443`)
+
+Copy the `.apk` to your router and install it with `apk`:
+
+```sh
+scp -O luci-rs-*.apk root@192.168.1.1:/tmp/
+ssh root@192.168.1.1 'apk add --allow-untrusted /tmp/luci-rs-*.apk && rm -f /tmp/luci-rs-*.apk'
+```
+
+What happens on install:
+1. Creates the unprivileged `luci-rs:luci-rs` system user and group.
+2. Preserves an existing `luci.main.accent` color choice (if `luci-color-patch` was used) on fresh install.
+3. Reloads `rpcd` to pick up `/usr/share/rpcd/acl.d/luci-rs.json`.
+4. Generates a persistent self-signed ECDSA P-256 TLS certificate in `/etc/luci-rs/cert.pem` (`0644`) and `/etc/luci-rs/key.pem` (`0640 root:luci-rs`) covering the router hostname, `allowed_host` entries, and global IPs.
+5. Starts `luci-rs-broker` (`root:root`) and `luci-rs` (jailed `luci-rs:luci-rs`) on **`https://<router-ip>:8443/`**.
+6. Leaves your existing `uHTTPd` on ports `80` / `443` untouched.
+
+Verify both daemons and listener state:
+
+```sh
+ps w | grep luci-rs | grep -v grep
+logread -e luci-rs | tail -n 20
+```
+
+---
+
+## 4. Switching Between Coexistence (`:8443`) and Primary (`:443`)
+
+### Via the Web Interface
+
+Navigate to **`Services › Web Server (luci-rs)`**:
+1. Click **Replace LuCI on port 443** and confirm in the Trusted Shell dialog.
+2. `luci-rs-broker` runs a pre-flight check to verify no unexpected daemon owns ports `443`/`80`, stops and disables `uHTTPd`, switches `luci-rs` to `:443` (plus HTTP `:80` → HTTPS `:443` redirect), waits for the gateway to own the ports, and redirects your browser automatically.
+3. If either port cannot be bound, `luci-rs-broker` **automatically rolls back** to `:8443` and restores `uHTTPd`.
+4. To switch back at any time, click **Return to Coexistence (:8443)** on the same page.
+
+### Via SSH (Emergency Rollback)
+
+If you ever need to revert to `uHTTPd` manually over SSH:
+
+```sh
+uci set luci-rs.main.coexist='1'
+uci set luci-rs.main.https_port='8443'
+uci commit luci-rs
+/etc/init.d/luci-rs restart
+/etc/init.d/uhttpd enable
+/etc/init.d/uhttpd start
+```
+
+---
+
+## 5. TLS Certificates & OpenWrt ACME Integration
+
+### Automatic OpenWrt `acme` Integration
+
+If OpenWrt's `acme` package (e.g. `acme-acmesh` + `luci-app-acme`) is installed and has issued a certificate:
+1. Open **`Services › Web Server (luci-rs)`** → **TLS Certificate & ACME**.
+2. Select the discovered domain and click **Install ACME Certificate**.
+3. `luci-rs-broker` validates the PEM certificate and private key, stages both files atomically into `/etc/luci-rs/cert.pem` (`0644`) and `/etc/luci-rs/key.pem` (`0640 root:luci-rs`), stores `luci-rs.main.acme_domain`, and sends `SIGHUP` to `luci-rs` for zero-downtime TLS hot-reload.
+4. Future renewals are automatically synced by `/etc/hotplug.d/acme/99-luci-rs` on `issued` and `renewed` ACME hotplug events.
+
+### Custom PEM Certificate Pair
+
+Place your certificate chain and unencrypted private key in `/etc/luci-rs/`:
+
+```sh
+install -o root -g luci-rs -m 0644 fullchain.pem /etc/luci-rs/cert.pem
+install -o root -g luci-rs -m 0640 privkey.pem /etc/luci-rs/key.pem
+/etc/init.d/luci-rs sighup
+```
+
+### Regenerating the Self-Signed Certificate
+
+```sh
+/etc/init.d/luci-rs regen_cert
+```
+
+---
+
+## 6. Hardening Recommendations
+
+- **Bind to your management LAN IP** instead of `0.0.0.0` if you do not rely solely on firewall rules:
+  ```sh
+  uci set luci-rs.main.listen_addr='192.168.1.1'
+  uci commit luci-rs
+  /etc/init.d/luci-rs restart
+  ```
+- **Set `allowed_host`** to the hostname(s) and IP(s) you use to access the router (strictly enforced on every request and redirect):
+  ```sh
+  uci add_list luci-rs.main.allowed_host='router.lan'
+  uci add_list luci-rs.main.allowed_host='192.168.1.1'
+  uci commit luci-rs
+  /etc/init.d/luci-rs restart
+  ```
+- **Keep `policy_mode 'enforcing'`** (the default). If you install a custom third-party `luci-app-*` that triggers a policy denial, inspect the suggested minimal `acl.d` diff logged by `luci-rs-broker` (or switch temporarily to `learning` mode) rather than disabling enforcement globally.
+
+---
+
+## 7. Upgrading & Preserved Files
+
+- `/etc/config/luci-rs` is listed in `conffiles` and preserved across `apk` upgrades and `sysupgrade` (`/lib/upgrade/keep.d/luci-rs`).
+- `/etc/luci-rs/` (TLS certificate and key) is preserved across `sysupgrade`.
+- Hot-reload menus, ACLs, i18n catalogs, and TLS certificates without dropping active connections:
+  ```sh
+  /etc/init.d/luci-rs-broker reload
+  /etc/init.d/luci-rs sighup
+  ```
