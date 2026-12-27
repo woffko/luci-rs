@@ -74,6 +74,22 @@ fn ubus_failure(what: &str, e: &luci_rs_ubus::UbusError) -> BrokerResponse {
     }
 }
 
+/// The section where stock LuCI keeps the colour of its interface.
+const LUCI_MAIN: (&str, &str) = ("luci", "main");
+/// The section with the theme of luci-rs.
+const LUCI_RS_UI: (&str, &str) = ("luci-rs", "ui");
+
+fn theme_response(cfg: &ThemeConfig, ha_role: Option<HaRole>) -> BrokerResponse {
+    let effective = cfg.effective_accent(ha_role);
+    BrokerResponse::ok(json!({
+        "config": cfg,
+        "accent_token": cfg.accent.as_token(),
+        "effective_accent": effective.as_token(),
+        "palette": effective.palette(),
+        "ha_role": ha_role,
+    }))
+}
+
 /// The answer for a call that ended with a ubus status code. That code is
 /// the result of the call, not a transport failure: the page gets it as
 /// LuCI's rpc layer expects it, e.g. 4 for a missing file.
@@ -1199,12 +1215,24 @@ impl<T: UbusTransport> BrokerEngine<T> {
         method: &str,
         extra: Option<(&str, Value)>,
     ) -> Result<Map<String, Value>, luci_rs_ubus::UbusError> {
+        self.call_uci_section(rpcd_sid, method, ("luci-rs", "main"), extra)
+            .await
+    }
+
+    /// A `uci` call on one section, `(config, name)`.
+    async fn call_uci_section(
+        &self,
+        rpcd_sid: &str,
+        method: &str,
+        (config, section): (&str, &str),
+        extra: Option<(&str, Value)>,
+    ) -> Result<Map<String, Value>, luci_rs_ubus::UbusError> {
         let mut args = Map::new();
         args.insert("ubus_rpc_session".into(), Value::from(rpcd_sid));
-        args.insert("config".into(), Value::from("luci-rs"));
+        args.insert("config".into(), Value::from(config));
         // `commit` and `revert` act on the whole config.
         if !matches!(method, "commit" | "revert") {
-            args.insert("section".into(), Value::from("main"));
+            args.insert("section".into(), Value::from(section));
         }
         if let Some((name, value)) = extra {
             args.insert(name.to_owned(), value);
@@ -1253,26 +1281,45 @@ impl<T: UbusTransport> BrokerEngine<T> {
     /// rpcd refuses every commit and every revert; the revert, which has
     /// nothing to do here, tells that in time.
     async fn ensure_luci_rs_is_free(&self, rpcd_sid: &str) -> Result<(), Box<BrokerResponse>> {
+        self.ensure_configs_are_free(rpcd_sid, &["luci-rs"]).await
+    }
+
+    /// [`Self::ensure_luci_rs_is_free`] for a change of several configs.
+    async fn ensure_configs_are_free(
+        &self,
+        rpcd_sid: &str,
+        configs: &[&str],
+    ) -> Result<(), Box<BrokerResponse>> {
         let staged = self.staged_configs(rpcd_sid).await?;
-        if staged.iter().any(|config| config == "luci-rs") {
-            return Err(Box::new(BrokerResponse::err(
-                409,
-                "there are other changes of the luci-rs settings that are not saved yet; \
-                 apply or revert the pending changes first",
-            )));
-        }
-        match self.call_uci_main(rpcd_sid, "revert", None).await {
-            Ok(_) => Ok(()),
-            Err(luci_rs_ubus::UbusError::Status(se))
-                if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED =>
-            {
-                Err(Box::new(BrokerResponse::err(
+        for config in configs {
+            if staged.iter().any(|c| c == config) {
+                return Err(Box::new(BrokerResponse::err(
                     409,
-                    "applied changes are still waiting to be confirmed; try again in a minute or two",
-                )))
+                    format!(
+                        "there are other changes of the {config} settings that are not saved yet; \
+                         apply or revert the pending changes first"
+                    ),
+                )));
             }
-            Err(e) => Err(Box::new(ubus_failure("uci revert", &e))),
         }
+        for config in configs {
+            match self
+                .call_uci_section(rpcd_sid, "revert", (config, ""), None)
+                .await
+            {
+                Ok(_) => {}
+                Err(luci_rs_ubus::UbusError::Status(se))
+                    if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED =>
+                {
+                    return Err(Box::new(BrokerResponse::err(
+                        409,
+                        "applied changes are still waiting to be confirmed; try again in a minute or two",
+                    )));
+                }
+                Err(e) => return Err(Box::new(ubus_failure("uci revert", &e))),
+            }
+        }
+        Ok(())
     }
 
     /// Stores `values` in `luci-rs.main`, removes the option `remove`, and
@@ -3613,113 +3660,59 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        let mut cfg = ThemeConfig::default();
-
-        // 1. Read `luci.main.accent` (100% compatible with `luci-color-patch`).
-        let mut luci_args = Map::new();
-        luci_args.insert(
-            "ubus_rpc_session".into(),
-            Value::String(sess.rpcd_sid.clone()),
-        );
-        luci_args.insert("config".into(), Value::String("luci".into()));
-        luci_args.insert("section".into(), Value::String("main".into()));
-        if let Ok(map) = self
-            .ubus
-            .call("uci", "get", luci_args, Duration::from_secs(2))
-            .await
-        {
-            if let Some(accent_raw) = map
-                .get("values")
-                .and_then(|v| v.get("accent"))
-                .and_then(Value::as_str)
-            {
-                cfg.accent = Accent::parse_or_default(accent_raw);
-            }
+        let shared = self.read_theme_options(&sess.rpcd_sid, LUCI_MAIN).await;
+        let own = self.read_theme_options(&sess.rpcd_sid, LUCI_RS_UI).await;
+        fn text<'a>(options: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
+            options.get(name).and_then(Value::as_str)
         }
-
-        // 2. Read `luci-rs.ui.{mode,surface,accent,ha_role_accent,menu}` if present.
-        let mut ui_args = Map::new();
-        ui_args.insert(
-            "ubus_rpc_session".into(),
-            Value::String(sess.rpcd_sid.clone()),
-        );
-        ui_args.insert("config".into(), Value::String("luci-rs".into()));
-        ui_args.insert("section".into(), Value::String("ui".into()));
-        if let Ok(map) = self
-            .ubus
-            .call("uci", "get", ui_args, Duration::from_secs(2))
-            .await
-        {
-            if let Some(vals) = map.get("values").and_then(Value::as_object) {
-                if let Some(m) = vals.get("mode").and_then(Value::as_str) {
-                    cfg.mode = ThemeMode::parse(m);
-                }
-                if let Some(s) = vals.get("surface").and_then(Value::as_str) {
-                    cfg.surface = Surface::parse(s);
-                }
-                if let Some(a) = vals.get("accent").and_then(Value::as_str) {
-                    if let Some(parsed) = Accent::parse(a) {
-                        cfg.accent = parsed;
-                    }
-                }
-                if let Some(ha) = vals.get("ha_role_accent").and_then(Value::as_str) {
-                    cfg.ha_role_accent = matches!(ha, "1" | "true" | "yes" | "on");
-                }
-                if let Some(m) = vals.get("menu").and_then(Value::as_str) {
-                    cfg.menu = MenuLayout::parse(m);
-                }
-            }
-        }
-
-        // 3. Optionally probe `ha-cluster` role (`MASTER`/`BACKUP`/`MAINTENANCE`).
-        let mut ha_args = Map::new();
-        ha_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
-        let ha_role = match self
-            .ubus
-            .call("ha-cluster", "status", ha_args, Duration::from_secs(1))
-            .await
-        {
-            Ok(map) => map
-                .get("role")
-                .or_else(|| map.get("state"))
-                .and_then(Value::as_str)
-                .and_then(|r| match r.to_ascii_lowercase().as_str() {
-                    "master" | "primary" | "active" => Some(HaRole::Master),
-                    "backup" | "standby" | "secondary" => Some(HaRole::Backup),
-                    "maintenance" | "fault" | "degraded" => Some(HaRole::Maintenance),
-                    _ => None,
-                }),
-            Err(_) => None,
-        };
-
-        let effective = cfg.effective_accent(ha_role);
-        BrokerResponse::ok(json!({
-            "config": cfg,
-            "accent_token": cfg.accent.as_token(),
-            "effective_accent": effective.as_token(),
-            "palette": effective.palette(),
-            "ha_role": ha_role,
-        }))
-    }
-
-    /// The stored `luci-rs.ui.menu`, or the default when it is not set.
-    async fn read_menu_layout(&self, rpcd_sid: &str) -> MenuLayout {
-        let mut args = Map::new();
-        args.insert("ubus_rpc_session".into(), Value::String(rpcd_sid.into()));
-        args.insert("config".into(), Value::String("luci-rs".into()));
-        args.insert("section".into(), Value::String("ui".into()));
-        match self
-            .ubus
-            .call("uci", "get", args, Duration::from_secs(2))
-            .await
-        {
-            Ok(map) => map
-                .get("values")
-                .and_then(|v| v.get("menu"))
-                .and_then(Value::as_str)
+        let cfg = ThemeConfig {
+            mode: text(&own, "mode").map(ThemeMode::parse).unwrap_or_default(),
+            surface: text(&own, "surface")
+                .map(Surface::parse)
+                .unwrap_or_default(),
+            accent: Accent::in_force(text(&shared, "accent"), text(&own, "accent")),
+            ha_role_accent: matches!(
+                text(&own, "ha_role_accent"),
+                Some("1" | "true" | "yes" | "on")
+            ),
+            menu: text(&own, "menu")
                 .map(MenuLayout::parse)
                 .unwrap_or_default(),
-            Err(_) => MenuLayout::default(),
+        };
+        let ha_role = self.probe_ha_role(&sess.rpcd_sid).await;
+        theme_response(&cfg, ha_role)
+    }
+
+    /// The options of a section that holds a part of the theme; none when it
+    /// cannot be read.
+    async fn read_theme_options(
+        &self,
+        rpcd_sid: &str,
+        section: (&str, &str),
+    ) -> Map<String, Value> {
+        match self.call_uci_section(rpcd_sid, "get", section, None).await {
+            Ok(mut reply) => match reply.remove("values") {
+                Some(Value::Object(options)) => options,
+                _ => Map::new(),
+            },
+            Err(_) => Map::new(),
+        }
+    }
+
+    /// The role of this device in an `ha-cluster`, if there is one.
+    async fn probe_ha_role(&self, rpcd_sid: &str) -> Option<HaRole> {
+        let args = Map::from_iter([("ubus_rpc_session".to_owned(), Value::from(rpcd_sid))]);
+        let reply = self
+            .ubus
+            .call("ha-cluster", "status", args, Duration::from_secs(1))
+            .await
+            .ok()?;
+        let role = reply.get("role").or_else(|| reply.get("state"))?.as_str()?;
+        match role.to_ascii_lowercase().as_str() {
+            "master" | "primary" | "active" => Some(HaRole::Master),
+            "backup" | "standby" | "secondary" => Some(HaRole::Backup),
+            "maintenance" | "fault" | "degraded" => Some(HaRole::Maintenance),
+            _ => None,
         }
     }
 
@@ -3752,123 +3745,101 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 return BrokerResponse::err(400, "invalid menu layout (sidebar or classic)");
             }
         };
-        let mode = ThemeMode::parse(mode_raw);
-        let surface = Surface::parse(surface_raw);
-
-        match rpcd_access(&self.ubus, &sess.rpcd_sid, "uci", "luci", "write").await {
-            Ok(true) => {}
-            Ok(false) => return BrokerResponse::err(403, "rpcd denied theme write"),
-            Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+        for (config, _) in [LUCI_MAIN, LUCI_RS_UI] {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, "uci", config, "write").await {
+                Ok(true) => {}
+                Ok(false) => return BrokerResponse::err(403, "rpcd denied theme write"),
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+        let Some(_change) = self.try_begin_server_change() else {
+            return server_change_in_progress();
+        };
+        if let Err(resp) = self
+            .ensure_configs_are_free(&sess.rpcd_sid, &[LUCI_MAIN.0, LUCI_RS_UI.0])
+            .await
+        {
+            return *resp;
         }
 
-        // Persist `luci.main.accent` for full compatibility with `luci-color-patch`.
-        let mut set_luci = Map::new();
-        set_luci.insert(
-            "ubus_rpc_session".into(),
-            Value::String(sess.rpcd_sid.clone()),
-        );
-        set_luci.insert("config".into(), Value::String("luci".into()));
-        set_luci.insert("section".into(), Value::String("main".into()));
-        set_luci.insert("values".into(), json!({"accent": accent.as_token()}));
-        let _ = self
-            .ubus
-            .call("uci", "set", set_luci, Duration::from_secs(3))
-            .await;
-
-        let mut commit_luci = Map::new();
-        commit_luci.insert(
-            "ubus_rpc_session".into(),
-            Value::String(sess.rpcd_sid.clone()),
-        );
-        commit_luci.insert("config".into(), Value::String("luci".into()));
-        let _ = self
-            .ubus
-            .call("uci", "commit", commit_luci, Duration::from_secs(3))
-            .await;
-
-        // Best-effort persist extended preferences into `luci-rs.ui` if config exists.
-        let mut set_ui = Map::new();
-        set_ui.insert(
-            "ubus_rpc_session".into(),
-            Value::String(sess.rpcd_sid.clone()),
-        );
-        set_ui.insert("config".into(), Value::String("luci-rs".into()));
-        set_ui.insert("section".into(), Value::String("ui".into()));
-        let mut ui_values = json!({
-            "mode": mode.as_str(),
-            "surface": surface.as_str(),
-            "accent": accent.as_token(),
-            "ha_role_accent": if ha_role_accent { "1" } else { "0" },
-        });
         // A request without a menu layout (an older page still open in a
         // browser) leaves the stored one alone.
         let menu = match menu_new {
-            Some(layout) => {
-                ui_values["menu"] = Value::String(layout.as_str().into());
-                layout
-            }
-            None => self.read_menu_layout(&sess.rpcd_sid).await,
-        };
-        set_ui.insert("values".into(), ui_values);
-        if self
-            .ubus
-            .call("uci", "set", set_ui, Duration::from_secs(3))
-            .await
-            .is_ok()
-        {
-            let mut commit_ui = Map::new();
-            commit_ui.insert(
-                "ubus_rpc_session".into(),
-                Value::String(sess.rpcd_sid.clone()),
-            );
-            commit_ui.insert("config".into(), Value::String("luci-rs".into()));
-            let _ = self
-                .ubus
-                .call("uci", "commit", commit_ui, Duration::from_secs(3))
-                .await;
-        }
-
-        // Probe HA cluster role so toggling `ha_role_accent` reflects the
-        // active role palette immediately without requiring a page reload.
-        let ha_role = if ha_role_accent {
-            let mut ha_args = Map::new();
-            ha_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
-            match self
-                .ubus
-                .call("ha-cluster", "status", ha_args, Duration::from_secs(1))
+            Some(layout) => layout,
+            None => self
+                .read_theme_options(&sess.rpcd_sid, LUCI_RS_UI)
                 .await
-            {
-                Ok(map) => map
-                    .get("role")
-                    .or_else(|| map.get("state"))
-                    .and_then(Value::as_str)
-                    .and_then(|r| match r.to_ascii_lowercase().as_str() {
-                        "master" | "primary" | "active" => Some(HaRole::Master),
-                        "backup" | "standby" | "secondary" => Some(HaRole::Backup),
-                        "maintenance" | "fault" | "degraded" => Some(HaRole::Maintenance),
-                        _ => None,
-                    }),
-                Err(_) => None,
-            }
-        } else {
-            None
+                .get("menu")
+                .and_then(Value::as_str)
+                .map(MenuLayout::parse)
+                .unwrap_or_default(),
         };
-
         let cfg = ThemeConfig {
-            mode,
-            surface,
-            accent: accent.clone(),
+            mode: ThemeMode::parse(mode_raw),
+            surface: Surface::parse(surface_raw),
+            accent,
             ha_role_accent,
             menu,
         };
-        let effective = cfg.effective_accent(ha_role);
-        BrokerResponse::ok(json!({
-            "config": cfg,
-            "accent_token": accent.as_token(),
-            "effective_accent": effective.as_token(),
-            "palette": effective.palette(),
-            "ha_role": ha_role,
-        }))
+        if let Err(e) = self
+            .store_theme(&sess.rpcd_sid, &cfg, menu_new.is_some())
+            .await
+        {
+            warn!("the theme was not stored: {e}");
+            return BrokerResponse::err(502, format!("storing the theme failed: {e}"));
+        }
+
+        // The role palette shows at once when `ha_role_accent` was switched on.
+        let ha_role = if ha_role_accent {
+            self.probe_ha_role(&sess.rpcd_sid).await
+        } else {
+            None
+        };
+        theme_response(&cfg, ha_role)
+    }
+
+    /// Stores the theme in `luci-rs.ui` and its colour, by name, also in
+    /// `luci.main.accent`, where stock LuCI looks for it. Either both are
+    /// stored or, up to a failure of the last commit, neither.
+    async fn store_theme(
+        &self,
+        rpcd_sid: &str,
+        cfg: &ThemeConfig,
+        with_menu: bool,
+    ) -> Result<(), luci_rs_ubus::UbusError> {
+        let mut own = json!({
+            "mode": cfg.mode.as_str(),
+            "surface": cfg.surface.as_str(),
+            "accent": cfg.accent.as_token(),
+            "ha_role_accent": if cfg.ha_role_accent { "1" } else { "0" },
+        });
+        if with_menu {
+            own["menu"] = Value::from(cfg.menu.as_str());
+        }
+        let shared = json!({ "accent": cfg.accent.nearest_preset().as_str() });
+        let result = async {
+            for (section, values) in [(LUCI_RS_UI, own), (LUCI_MAIN, shared)] {
+                self.call_uci_section(rpcd_sid, "set", section, Some(("values", values)))
+                    .await?;
+            }
+            for section in [LUCI_RS_UI, LUCI_MAIN] {
+                self.call_uci_section(rpcd_sid, "commit", section, None)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            for section in [LUCI_RS_UI, LUCI_MAIN] {
+                if let Err(e) = self
+                    .call_uci_section(rpcd_sid, "revert", section, None)
+                    .await
+                {
+                    warn!("a theme change that was not stored stays in the session: {e}");
+                }
+            }
+        }
+        result
     }
 
     async fn handle_run_configured_command(

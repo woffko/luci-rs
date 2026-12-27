@@ -86,8 +86,7 @@ impl MenuLayout {
     }
 }
 
-/// Canonical accent presets (the 6 `luci-color-patch` accents plus extended
-/// router tints) or a strictly validated `#RRGGBB` hex color.
+/// A named colour or a strictly validated `#RRGGBB` hex color.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
 pub enum Accent {
@@ -95,20 +94,88 @@ pub enum Accent {
     CustomHex(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AccentPreset {
+macro_rules! accent_presets {
+    ($($(#[$meta:meta])* $preset:ident($name:literal, $high:literal, $medium:literal, $low:literal, $on:literal),)+) => {
+        /// The named colours: those of the "Interface Color" field that
+        /// `luci-color-patch` adds to System > System. Stock LuCI falls back
+        /// to blue for any other value of `luci.main.accent`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        pub enum AccentPreset {
+            $($(#[$meta])* $preset,)+
+        }
+
+        impl AccentPreset {
+            pub const ALL: &'static [Self] = &[$(Self::$preset),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$preset => $name,)+
+                }
+            }
+
+            /// High, medium and low shade, and the colour of text on them.
+            fn shades(self) -> [&'static str; 4] {
+                match self {
+                    $(Self::$preset => [$high, $medium, $low, $on],)+
+                }
+            }
+        }
+    };
+}
+
+accent_presets! {
+    // Offered in the theme panel of luci-rs, with its own shades.
     #[default]
-    Blue,
-    Sky,
-    Green,
-    Red,
-    Yellow,
-    Orange,
-    Purple,
-    Teal,
-    Rose,
-    Slate,
+    Blue("blue", "#0069d6", "#0059b8", "#004a99", "#ffffff"),
+    Sky("sky", "#23a8e0", "#168ec1", "#0f739e", "#ffffff"),
+    Green("green", "#2f9f5a", "#26884b", "#1d6b3a", "#ffffff"),
+    Red("red", "#d84b4b", "#c53a3a", "#a92a2a", "#ffffff"),
+    Yellow("yellow", "#b08a00", "#967500", "#7b5f00", "#ffffff"),
+    Orange("orange", "#cf7a12", "#b8670b", "#965106", "#ffffff"),
+    Purple("purple", "#7c4dff", "#6535e8", "#5025c4", "#ffffff"),
+    Teal("teal", "#0d9488", "#0f766e", "#115e59", "#ffffff"),
+    Rose("rose", "#e11d48", "#be123c", "#9f1239", "#ffffff"),
+    Slate("slate", "#475569", "#334155", "#1e293b", "#ffffff"),
+    // The other colours of the System page, with the shades of its swatches.
+    Cyan("cyan", "#06b6d4", "#0891b2", "#0e7490", "#ffffff"),
+    Emerald("emerald", "#10b981", "#059669", "#047857", "#ffffff"),
+    Mint("mint", "#34d399", "#10b981", "#059669", "#111827"),
+    Lime("lime", "#84cc16", "#65a30d", "#4d7c0f", "#111827"),
+    Amber("amber", "#f59e0b", "#d97706", "#b45309", "#111827"),
+    Coral("coral", "#f97316", "#ea580c", "#c2410c", "#ffffff"),
+    Pink("pink", "#ec4899", "#db2777", "#be185d", "#ffffff"),
+    Fuchsia("fuchsia", "#d946ef", "#c026d3", "#a21caf", "#ffffff"),
+    Violet("violet", "#8b5cf6", "#7c3aed", "#6d28d9", "#ffffff"),
+    Indigo("indigo", "#6366f1", "#4f46e5", "#4338ca", "#ffffff"),
+    Navy("navy", "#2563eb", "#1d4ed8", "#1e40af", "#ffffff"),
+    Zinc("zinc", "#71717a", "#52525b", "#3f3f46", "#ffffff"),
+    Stone("stone", "#78716c", "#57534e", "#44403c", "#ffffff"),
+    Brown("brown", "#8b5e34", "#704923", "#56361a", "#ffffff"),
+    White("white", "#f8fafc", "#e2e8f0", "#cbd5e1", "#111827"),
+    Silver("silver", "#cbd5e1", "#94a3b8", "#64748b", "#111827"),
+    Gray("gray", "#6b7280", "#4b5563", "#374151", "#ffffff"),
+    Charcoal("charcoal", "#374151", "#1f2937", "#111827", "#ffffff"),
+    Black("black", "#18181b", "#09090b", "#000000", "#ffffff"),
+    Cream("cream", "#fff7ed", "#ffedd5", "#fed7aa", "#111827"),
+    Sand("sand", "#e7e5e4", "#d6d3d1", "#a8a29e", "#111827"),
+    Tan("tan", "#d2b48c", "#b88746", "#8b5e34", "#111827"),
+    Gold("gold", "#facc15", "#eab308", "#ca8a04", "#111827"),
+    Tangerine("tangerine", "#fb923c", "#f97316", "#ea580c", "#111827"),
+    Scarlet("scarlet", "#ef4444", "#dc2626", "#b91c1c", "#ffffff"),
+    Crimson("crimson", "#dc143c", "#b01030", "#8c1028", "#ffffff"),
+    Maroon("maroon", "#7f1d1d", "#631717", "#450a0a", "#ffffff"),
+    Orchid("orchid", "#e879f9", "#d946ef", "#c026d3", "#ffffff"),
+    Plum("plum", "#a21caf", "#86198f", "#701a75", "#ffffff"),
+    Mauve("mauve", "#c084fc", "#a855f7", "#9333ea", "#ffffff"),
+    Lavender("lavender", "#ddd6fe", "#c4b5fd", "#a78bfa", "#111827"),
+    Periwinkle("periwinkle", "#818cf8", "#6366f1", "#4f46e5", "#ffffff"),
+    Cobalt("cobalt", "#3b82f6", "#2563eb", "#1d4ed8", "#ffffff"),
+    Azure("azure", "#0ea5e9", "#0284c7", "#0369a1", "#ffffff"),
+    Ocean("ocean", "#0891b2", "#0e7490", "#155e75", "#ffffff"),
+    Petrol("petrol", "#0f766e", "#115e59", "#134e4a", "#ffffff"),
+    Forest("forest", "#15803d", "#166534", "#14532d", "#ffffff"),
+    Olive("olive", "#6b8e23", "#556b2f", "#3f4f24", "#ffffff"),
 }
 
 /// High / medium / low hex shades matching `luci-color-patch` CSS variables
@@ -129,55 +196,20 @@ impl Default for Accent {
 
 impl AccentPreset {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "blue" => Some(Self::Blue),
-            "sky" => Some(Self::Sky),
-            "green" => Some(Self::Green),
-            "red" => Some(Self::Red),
-            "yellow" => Some(Self::Yellow),
-            "orange" => Some(Self::Orange),
-            "purple" | "indigo" => Some(Self::Purple),
-            "teal" | "cyan" => Some(Self::Teal),
-            "rose" | "pink" => Some(Self::Rose),
-            "slate" => Some(Self::Slate),
-            _ => None,
-        }
+        let name = raw.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|p| p.as_str().eq_ignore_ascii_case(name))
     }
 
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Blue => "blue",
-            Self::Sky => "sky",
-            Self::Green => "green",
-            Self::Red => "red",
-            Self::Yellow => "yellow",
-            Self::Orange => "orange",
-            Self::Purple => "purple",
-            Self::Teal => "teal",
-            Self::Rose => "rose",
-            Self::Slate => "slate",
-        }
-    }
-
-    /// Exact color shades for the 6 `luci-color-patch` presets plus extended tints.
     pub fn palette(self) -> AccentPalette {
-        let (h, m, l) = match self {
-            Self::Blue => ("#0069d6", "#0059b8", "#004a99"),
-            Self::Sky => ("#23a8e0", "#168ec1", "#0f739e"),
-            Self::Green => ("#2f9f5a", "#26884b", "#1d6b3a"),
-            Self::Red => ("#d84b4b", "#c53a3a", "#a92a2a"),
-            Self::Yellow => ("#b08a00", "#967500", "#7b5f00"),
-            Self::Orange => ("#cf7a12", "#b8670b", "#965106"),
-            Self::Purple => ("#7c4dff", "#6535e8", "#5025c4"),
-            Self::Teal => ("#0d9488", "#0f766e", "#115e59"),
-            Self::Rose => ("#e11d48", "#be123c", "#9f1239"),
-            Self::Slate => ("#475569", "#334155", "#1e293b"),
-        };
+        let [high, medium, low, on_primary] = self.shades().map(str::to_owned);
         AccentPalette {
-            high: h.to_owned(),
-            medium: m.to_owned(),
-            low: l.to_owned(),
-            on_primary: "#ffffff".to_owned(),
+            high,
+            medium,
+            low,
+            on_primary,
         }
     }
 }
@@ -196,11 +228,47 @@ impl Accent {
         None
     }
 
-    pub fn parse_or_default(raw: &str) -> Self {
-        Self::parse(raw).unwrap_or_default()
+    /// The accent in force. `shared` is `luci.main.accent`, which the System
+    /// page of LuCI sets as well, `own` is `luci-rs.ui.accent`.
+    ///
+    /// The shared one decides, except that it can hold a name only: for a
+    /// colour chosen by its value luci-rs stores the nearest name there (see
+    /// [`Self::nearest_preset`]). As long as that name stands, nobody has
+    /// chosen another colour since, and the exact one counts.
+    pub fn in_force(shared: Option<&str>, own: Option<&str>) -> Self {
+        let shared = shared.and_then(Self::parse);
+        let own = own.and_then(Self::parse);
+        match (shared, own) {
+            (Some(Self::Preset(name)), Some(Self::CustomHex(hex)))
+                if Self::CustomHex(hex.clone()).nearest_preset() == name =>
+            {
+                Self::CustomHex(hex)
+            }
+            (Some(shared), _) => shared,
+            (None, own) => own.unwrap_or_default(),
+        }
     }
 
-    /// Returns the string stored in `luci.main.accent` / `data-accent`.
+    /// The named colour that looks most like this one.
+    pub fn nearest_preset(&self) -> AccentPreset {
+        let hex = match self {
+            Self::Preset(p) => return *p,
+            Self::CustomHex(hex) => hex,
+        };
+        let [r, g, b] = rgb(hex).map(i32::from);
+        // The eye tells shades of green apart best and those of red least.
+        let distance = |p: &AccentPreset| {
+            let [pr, pg, pb] = rgb(p.shades()[0]).map(i32::from);
+            2 * (r - pr).pow(2) + 4 * (g - pg).pow(2) + 3 * (b - pb).pow(2)
+        };
+        AccentPreset::ALL
+            .iter()
+            .copied()
+            .min_by_key(distance)
+            .unwrap_or_default()
+    }
+
+    /// The name or the `#rrggbb` value.
     pub fn as_token(&self) -> &str {
         match self {
             Self::Preset(p) => p.as_str(),
@@ -254,10 +322,15 @@ fn is_valid_hex6(s: &str) -> bool {
     bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
 }
 
+/// The parts of a `#rrggbb` value that [`is_valid_hex6`] accepts.
+fn rgb(hex: &str) -> [u8; 3] {
+    let value = u32::from_str_radix(&hex[1..], 16).unwrap_or(0);
+    let [_, r, g, b] = value.to_be_bytes();
+    [r, g, b]
+}
+
 fn derive_hex_palette(hex: &str) -> AccentPalette {
-    let r = u8::from_str_radix(&hex[1..3], 16).unwrap_or(0);
-    let g = u8::from_str_radix(&hex[3..5], 16).unwrap_or(105);
-    let b = u8::from_str_radix(&hex[5..7], 16).unwrap_or(214);
+    let [r, g, b] = rgb(hex);
 
     let scale =
         |c: u8, factor: f32| -> u8 { (f32::from(c) * factor).round().clamp(0.0, 255.0) as u8 };
@@ -301,6 +374,47 @@ mod tests {
         assert_eq!(Accent::parse("red; background: url(evil)"), None);
         assert_eq!(Accent::parse("#123"), None);
         assert_eq!(Accent::parse("javascript:alert(1)"), None);
+    }
+
+    #[test]
+    fn knows_every_colour_of_the_system_page() {
+        assert_eq!(AccentPreset::ALL.len(), 48);
+        for preset in AccentPreset::ALL {
+            let accent = Accent::Preset(*preset);
+            assert_eq!(Accent::parse(preset.as_str()), Some(accent.clone()));
+            let p = accent.palette();
+            for shade in [&p.high, &p.medium, &p.low, &p.on_primary] {
+                assert!(is_valid_hex6(shade), "{preset:?}: {shade}");
+            }
+            assert_eq!(
+                serde_json::to_value(preset).expect("json"),
+                serde_json::json!(preset.as_str())
+            );
+        }
+        // Once other names of teal, rose and purple; now colours of their own.
+        for name in ["cyan", "pink", "indigo"] {
+            assert_eq!(Accent::parse(name).expect("preset").as_token(), name);
+        }
+    }
+
+    #[test]
+    fn the_colour_chosen_last_counts_in_both_interfaces() {
+        let token = |shared, own| Accent::in_force(shared, own).as_token().to_owned();
+        // Chosen on the System page after one was chosen in luci-rs.
+        assert_eq!(token(Some("emerald"), Some("blue")), "emerald");
+        // Nothing usable there: the setting of luci-rs, then the default.
+        assert_eq!(token(None, Some("teal")), "teal");
+        assert_eq!(token(Some("url(x)"), Some("teal")), "teal");
+        assert_eq!(token(None, None), "blue");
+        // A colour by its value stands beside the nearest name ...
+        let custom = Accent::parse("#ff6600").expect("hex");
+        let name = custom.nearest_preset().as_str();
+        assert_eq!(name, "coral");
+        assert_eq!(token(Some(name), Some("#ff6600")), "#ff6600");
+        // ... until another one is chosen.
+        assert_eq!(token(Some("green"), Some("#ff6600")), "green");
+        // Releases before this one stored the value itself.
+        assert_eq!(token(Some("#123456"), Some("#123456")), "#123456");
     }
 
     #[test]
