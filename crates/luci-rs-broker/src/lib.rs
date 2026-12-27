@@ -19,4 +19,5 @@ pub mod peercred;
 pub mod protocol;
 pub mod server;
 pub mod session;
+pub mod tls_pair;
 pub mod ubus_bridge;

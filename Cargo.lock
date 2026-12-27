@@ -868,6 +868,7 @@ dependencies = [
  "luci-rs-plugin-sdk",
  "luci-rs-policy",
  "luci-rs-ubus",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",

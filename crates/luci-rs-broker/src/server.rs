@@ -490,6 +490,29 @@ fn parse_server_config(options: &Map<String, Value>) -> ServerConfig {
     }
 }
 
+/// The TLS part of `luci-rs.main`.
+#[derive(Debug)]
+struct TlsOptions {
+    tls_cert: String,
+    tls_key: String,
+    acme_domain: Option<String>,
+}
+
+/// The configured paths as they are: the init script reads the same options,
+/// so a value that is not a clean path must be seen (and refused) by the
+/// caller, not replaced by the default.
+fn parse_tls_options(options: &Map<String, Value>) -> TlsOptions {
+    let text = |name: &str| options.get(name).and_then(Value::as_str);
+    TlsOptions {
+        tls_cert: text("tls_cert").unwrap_or(DEFAULT_TLS_CERT_PATH).to_owned(),
+        tls_key: text("tls_key").unwrap_or(DEFAULT_TLS_KEY_PATH).to_owned(),
+        acme_domain: text("acme_domain")
+            .map(str::trim)
+            .filter(|d| is_valid_acme_domain(d))
+            .map(str::to_owned),
+    }
+}
+
 /// A `listen_addr`, with or without brackets. A mapped IPv4 address becomes
 /// the IPv4 address it is.
 fn parse_listen_addr(text: &str) -> Option<IpAddr> {
@@ -1569,46 +1592,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }))
     }
 
-    async fn read_tls_uci(&self, rpcd_sid: &str) -> (String, String, Option<String>) {
-        let mut tls_cert = DEFAULT_TLS_CERT_PATH.to_owned();
-        let mut tls_key = DEFAULT_TLS_KEY_PATH.to_owned();
-        let mut acme_domain = None;
-
-        let mut args = Map::new();
-        args.insert(
-            "ubus_rpc_session".into(),
-            Value::String(rpcd_sid.to_owned()),
-        );
-        args.insert("config".into(), Value::String("luci-rs".into()));
-        args.insert("section".into(), Value::String("main".into()));
-        if let Ok(map) = self
-            .ubus
-            .call("uci", "get", args, Duration::from_secs(2))
-            .await
-        {
-            if let Some(vals) = map.get("values").and_then(Value::as_object) {
-                // The configured text as it is: the init script reads the
-                // same option, so a value that is not a clean path must be
-                // seen (and refused) here, not replaced by the default.
-                if let Some(c) = vals.get("tls_cert").and_then(Value::as_str) {
-                    tls_cert = c.to_owned();
-                }
-                if let Some(k) = vals.get("tls_key").and_then(Value::as_str) {
-                    tls_key = k.to_owned();
-                }
-                if let Some(d) = vals
-                    .get("acme_domain")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|d| is_valid_acme_domain(d))
-                {
-                    acme_domain = Some(d.to_owned());
-                }
-            }
-        }
-        (tls_cert, tls_key, acme_domain)
-    }
-
     async fn read_acme_uci(&self, rpcd_sid: &str) -> Option<Map<String, Value>> {
         let mut args = Map::new();
         args.insert(
@@ -1632,7 +1615,16 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        let (tls_cert, tls_key, acme_domain) = self.read_tls_uci(&sess.rpcd_sid).await;
+        let TlsOptions {
+            tls_cert,
+            tls_key,
+            acme_domain,
+        } = parse_tls_options(
+            &self
+                .read_main_options(&sess.rpcd_sid)
+                .await
+                .unwrap_or_default(),
+        );
         let acme_uci = self.read_acme_uci(&sess.rpcd_sid).await;
         let active_clone = acme_domain.clone();
         let acme_has_uci = acme_uci.is_some();
@@ -1705,7 +1697,16 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::ok(json!({ "reloaded": code == Some(0) }));
         }
 
-        let (tls_cert, tls_key, _) = self.read_tls_uci(&sess.rpcd_sid).await;
+        let Some(_change) = self.try_begin_server_change() else {
+            return server_change_in_progress();
+        };
+        let options = match self.read_baseline(&sess.rpcd_sid).await {
+            Ok(options) => options,
+            Err(resp) => return *resp,
+        };
+        let TlsOptions {
+            tls_cert, tls_key, ..
+        } = parse_tls_options(&options);
         // The broker and the init script replace TLS files only directly
         // inside `/etc/luci-rs/`.
         if !is_managed_tls_path(&tls_cert) || !is_managed_tls_path(&tls_key) {
@@ -1713,6 +1714,17 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 400,
                 "managed TLS installation requires tls_cert and tls_key to be plain file names directly inside /etc/luci-rs/",
             );
+        }
+        // Both files would be renamed to the one name, the certificate last:
+        // the key would be gone.
+        if tls_cert == tls_key {
+            return BrokerResponse::err(
+                400,
+                "tls_cert and tls_key must be two different files; nothing was changed",
+            );
+        }
+        if let Err(resp) = self.ensure_luci_rs_is_free(&sess.rpcd_sid).await {
+            return *resp;
         }
 
         if source == "acme" {
@@ -1770,36 +1782,28 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Err(e) => return BrokerResponse::err(500, format!("TLS install failed: {e}")),
             }
 
-            let mut set_args = Map::new();
-            set_args.insert(
-                "ubus_rpc_session".into(),
-                Value::String(sess.rpcd_sid.clone()),
-            );
-            set_args.insert("config".into(), Value::String("luci-rs".into()));
-            set_args.insert("section".into(), Value::String("main".into()));
-            set_args.insert("values".into(), json!({ "acme_domain": domain }));
-            let _ = self
-                .ubus
-                .call("uci", "set", set_args, Duration::from_secs(3))
-                .await;
-            let mut commit_args = Map::new();
-            commit_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
-            commit_args.insert("config".into(), Value::String("luci-rs".into()));
-            let _ = self
-                .ubus
-                .call("uci", "commit", commit_args, Duration::from_secs(3))
-                .await;
-
+            // The certificate stays in place when its choice cannot be stored:
+            // it is valid, and only the takeover of renewals needs the option.
+            let values = Map::from_iter([("acme_domain".to_owned(), Value::from(domain))]);
+            let stored = self.store_main_options(&sess.rpcd_sid, values, None).await;
             let reloaded = self.cutover_host.service_action("luci-rs", "sighup").await == Some(0);
             info!(
                 domain,
                 reloaded, "installed ACME TLS certificate and signalled luci-rs reload"
             );
-            return BrokerResponse::ok(json!({
+            let mut result = json!({
                 "source": "acme",
                 "acme_domain": domain,
                 "reloaded": reloaded,
-            }));
+            });
+            if let Err(e) = stored {
+                warn!(domain, "acme_domain was not stored: {e}");
+                result["warning"] = Value::from(format!(
+                    "The certificate is installed, but the choice of {domain} could not be stored. \
+                     Renewed certificates will not be taken over until it is installed again."
+                ));
+            }
+            return BrokerResponse::ok(result);
         }
 
         // source == "self-signed"
@@ -1828,30 +1832,22 @@ impl<T: UbusTransport> BrokerEngine<T> {
             );
         }
 
-        let mut del_args = Map::new();
-        del_args.insert(
-            "ubus_rpc_session".into(),
-            Value::String(sess.rpcd_sid.clone()),
-        );
-        del_args.insert("config".into(), Value::String("luci-rs".into()));
-        del_args.insert("section".into(), Value::String("main".into()));
-        del_args.insert("option".into(), Value::String("acme_domain".into()));
-        let _ = self
-            .ubus
-            .call("uci", "delete", del_args, Duration::from_secs(3))
-            .await;
-        let mut commit_args = Map::new();
-        commit_args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
-        commit_args.insert("config".into(), Value::String("luci-rs".into()));
-        let _ = self
-            .ubus
-            .call("uci", "commit", commit_args, Duration::from_secs(3))
+        let stored = self
+            .store_main_options(&sess.rpcd_sid, Map::new(), Some("acme_domain"))
             .await;
         info!("reverted to self-signed TLS certificate and signalled luci-rs reload");
-        BrokerResponse::ok(json!({
+        let mut result = json!({
             "source": "self-signed",
             "reloaded": true,
-        }))
+        });
+        if let Err(e) = stored {
+            warn!("acme_domain was not removed: {e}");
+            result["warning"] = Value::from(
+                "The self-signed certificate is in use, but the ACME setting could not be removed. \
+                 The next renewal of the ACME certificate will replace it.",
+            );
+        }
+        BrokerResponse::ok(result)
     }
 
     /// Evaluates the `depends` of the menu entries the broker itself loaded

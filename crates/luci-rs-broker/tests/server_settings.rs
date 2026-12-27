@@ -1,4 +1,4 @@
-//! The requests that change `luci-rs.main` (listener, mode),
+//! The requests that change `luci-rs.main` (listener, mode, certificate),
 //! against a small model of rpcd's staged and stored settings.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -240,6 +240,20 @@ impl Fixture {
         }
     }
 
+    fn tls(&self, source: &str, domain: Option<&str>, confirm_id: Option<String>) -> BrokerRequest {
+        BrokerRequest::ApplyTlsCert {
+            cookie: self.cookie.clone(),
+            csrf: self.csrf.clone(),
+            source: source.into(),
+            acme_domain: domain.map(str::to_owned),
+            confirm_id,
+        }
+    }
+
+    fn self_signed(&self, confirm_id: Option<String>) -> BrokerRequest {
+        self.tls("self-signed", None, confirm_id)
+    }
+
     /// Sends the request and, when it asks for one, a confirmed repeat.
     async fn confirmed(&self, req: impl Fn(Option<String>) -> BrokerRequest) -> BrokerResponse {
         let first = self.eng.handle(req(None)).await;
@@ -456,10 +470,68 @@ async fn round3_a_server_change_waits_for_an_unconfirmed_apply() {
     for r in [
         t.confirmed(|id| t.config("0.0.0.0", "learning", id)).await,
         t.confirmed(|id| t.takeover(id)).await,
+        t.confirmed(|id| t.self_signed(id)).await,
     ] {
         assert_eq!(r.status, 409, "{r:?}");
         assert!(r.error.unwrap().contains("waiting to be confirmed"));
     }
     assert_eq!(t.rpcd.count("uci.set"), 0);
+    assert!(t.router.log.lock().unwrap().is_empty());
+}
+
+/// R3-B8: the certificate would take the place of the key.
+#[tokio::test]
+async fn round3_one_file_for_certificate_and_key_is_refused() {
+    let one = "/etc/luci-rs/server.pem";
+    let t = Fixture::new(json!({ "tls_cert": one, "tls_key": one })).await;
+    for (source, domain) in [("self-signed", None), ("acme", Some("gw.example.com"))] {
+        let r = t.eng.handle(t.tls(source, domain, None)).await;
+        assert_eq!(r.status, 400, "{source}: {r:?}");
+        assert!(r.error.unwrap().contains("two different files"));
+    }
+    assert!(t.router.log.lock().unwrap().is_empty());
+    assert_eq!(t.rpcd.count("uci.set") + t.rpcd.count("uci.delete"), 0);
+}
+
+/// The new certificate is in use, whatever becomes of the setting: the
+/// answer is a success that names what is left to do.
+#[tokio::test]
+async fn round3_a_certificate_whose_setting_cannot_be_stored_comes_with_a_warning() {
+    for failing in [None, Some("delete"), Some("commit")] {
+        let t = Fixture::new(json!({ "acme_domain": "gw.example.com" })).await;
+        if let Some(method) = failing {
+            t.rpcd.state().fail.insert(method, 9);
+        }
+        let r = t.confirmed(|id| t.self_signed(id)).await;
+        assert!(r.ok, "{failing:?}: {r:?}");
+        let result = r.result.unwrap();
+        assert_eq!(result["source"], json!("self-signed"));
+        assert_eq!(*t.router.log.lock().unwrap(), ["luci-rs regen_cert"]);
+        let s = t.rpcd.state();
+        assert!(s.staged.is_empty(), "{failing:?}: {:?}", s.staged);
+        assert_eq!(s.stored.is_empty(), failing.is_none());
+        match failing {
+            None => assert!(result.get("warning").is_none(), "{result}"),
+            Some(_) => assert!(
+                result["warning"].as_str().unwrap().contains("next renewal"),
+                "{result}"
+            ),
+        }
+    }
+    // Without an ACME setting there is nothing to remove and nothing to say.
+    let t = Fixture::new(json!({})).await;
+    let r = t.confirmed(|id| t.self_signed(id)).await;
+    assert!(r.result.unwrap().get("warning").is_none());
+    assert_eq!(t.rpcd.count("uci.commit"), 0);
+}
+
+/// The paths decide which files are replaced. The defaults are no answer
+/// when they cannot be read.
+#[tokio::test]
+async fn round3_a_certificate_is_not_replaced_without_the_configured_paths() {
+    let t = Fixture::new(json!({ "tls_cert": "/etc/luci-rs/own.pem" })).await;
+    t.rpcd.state().fail.insert("get", 9);
+    let r = t.confirmed(|id| t.self_signed(id)).await;
+    assert_eq!(r.status, 502, "{r:?}");
     assert!(t.router.log.lock().unwrap().is_empty());
 }
