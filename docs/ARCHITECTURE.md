@@ -167,6 +167,7 @@ What a request may cost the gateway before it is refused is decided in `gate.rs`
 - **The log-in form** is the one body that is read without a session: at most 8 KiB, 30 s and two at a time per connection. It shares no budget, so other traffic cannot keep an operator out.
 - **JSON bodies** are at most 512 KiB long (one call to the broker: 256 KiB). All of them together may take 24 MiB, those of one session 4 MiB. A body is charged by its declared length while it arrives, then by an estimate that counts objects, arrays and elements, because `{"":0},` takes 100 times its length when parsed. Over budget: 503 with `Retry-After`; too large for any budget: 413.
 - **A batch** of calls has 120 s in all. The calls run one after the other; those without an answer by then are answered with 504 each.
+- **Commands** wait for their turn: the broker runs eight at a time and refuses the next. The shell sends at most six of one page and keeps the others back; the gateway lets a command wait up to 25 s for one of the eight places, without a connection to the broker.
 - **Uploads** (64 MiB) are streamed and take nothing from the budget, but the session is checked first as well.
 - An HTTP/1 peer that is refused while it still sends gets 10 s to finish, so that it sees the answer.
 
@@ -178,6 +179,7 @@ Each listener (`serve.rs`) has 128 places, at most 32 for one address:
 - A connection on which a live session was seen is never closed for a newcomer. That covers uploads and downloads. A WebSocket leaves the table at the upgrade.
 - A connection without a session is shut down gracefully after 10 minutes. Requests in flight finish; an open log-in page simply connects again.
 - Of a connection with requests in flight, something has to move within 150 s. Each HTTP/2 stream has its own limit of 160 s, which runs only while the peer has to act: a stream whose peer sends no more, or takes no more of its answer, is reset, and the others go on. A handler that works is not cut.
+- An HTTP/2 ping goes out every 20 s and may take 90 s: during a download it waits behind the data on its way, which takes long on a slow line.
 - Not covered: a flood of connections from ever new addresses.
 
 ### 3.8. Responses in Flight
