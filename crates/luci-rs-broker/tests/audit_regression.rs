@@ -1033,6 +1033,31 @@ async fn round2_high04_file_exec_sanitizes_env() {
         assert_eq!(resp.status, 403, "env key {bad_key} must be rejected");
     }
 
+    // What LuCI's fs.exec() sends when the view gave no environment, and a
+    // value that is no object at all.
+    for (env, want) in [
+        (json!(null), 200),
+        (json!("LD_PRELOAD=/x"), 403),
+        (json!([]), 403),
+    ] {
+        let mut params = Map::new();
+        params.insert("command".into(), json!("/usr/bin/id"));
+        params.insert("params".into(), json!(null));
+        params.insert("env".into(), env.clone());
+        let resp = eng
+            .handle(BrokerRequest::AppRpc {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: "luci-app-demo".into(),
+                object: "file".into(),
+                method: "exec".into(),
+                params,
+                confirm_id: None,
+            })
+            .await;
+        assert_eq!(resp.status, want, "env {env}: {resp:?}");
+    }
+
     let mut ok_params = Map::new();
     ok_params.insert("command".into(), json!("/usr/bin/id"));
     ok_params.insert("env".into(), json!({ "LANG": "C.UTF-8", "TZ": "UTC" }));

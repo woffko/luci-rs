@@ -202,7 +202,9 @@ fn is_loopback_ws_url(url: &str) -> bool {
 /// `execv()`. Only benign locale/display variables are permitted so an app
 /// cannot inject `LD_PRELOAD`, `PATH`, `ENV`, `BASH_ENV`, or `IFS`.
 fn validate_file_exec_env(params: &Map<String, Value>) -> Result<(), &'static str> {
-    let Some(env_val) = params.get("env") else {
+    // LuCI's `fs.exec()` sends `"env": null` whenever the caller gave no
+    // environment, which is nearly always.
+    let Some(env_val) = params.get("env").filter(|v| !v.is_null()) else {
         return Ok(());
     };
     let Some(env_map) = env_val.as_object() else {

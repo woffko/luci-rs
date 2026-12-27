@@ -745,6 +745,16 @@ fn app_compat_overlay(app_id: &str, check: &RpcCheck) -> bool {
         ("luci-app-openvpn", RpcCheck::Ubus { object, method }) => {
             (object == "rc" && method == "init") || (object == "service" && method == "list")
         }
+        // `protocol/dhcp.js` of luci-base offers the system host name as the
+        // DHCP client's default. Stock LuCI reads it through the grant of
+        // luci-mod-system, which every session holds there.
+        (
+            "luci-mod-network",
+            RpcCheck::File {
+                path,
+                perm: FilePerm::Read,
+            },
+        ) => canonical_clean_path(path).as_deref() == Some("/proc/sys/kernel/hostname"),
         ("luci-rs-shell", RpcCheck::Ubus { object, method }) => {
             object == "uci" && matches!(method.as_str(), "apply" | "revert" | "commit" | "confirm")
         }
@@ -1034,6 +1044,37 @@ mod tests {
             fw.evaluate(NETWORK_APP_ID, &other),
             Decision::Deny(_)
         ));
+        // The DHCP client handler of luci-base reads the host name.
+        let hostname = |path: &str, perm| RpcCheck::File {
+            path: path.into(),
+            perm,
+        };
+        assert!(matches!(
+            fw.evaluate(
+                NETWORK_APP_ID,
+                &hostname("/proc/sys/kernel/hostname", FilePerm::Read)
+            ),
+            Decision::Allow
+        ));
+        for (app, check) in [
+            (
+                NETWORK_APP_ID,
+                hostname("/proc/sys/kernel/hostname", FilePerm::Write),
+            ),
+            (
+                NETWORK_APP_ID,
+                hostname("/proc/sys/kernel/modprobe", FilePerm::Read),
+            ),
+            (
+                "luci-app-wol",
+                hostname("/proc/sys/kernel/hostname", FilePerm::Read),
+            ),
+        ] {
+            assert!(
+                matches!(fw.evaluate(app, &check), Decision::Deny(_)),
+                "{app} {check:?}"
+            );
+        }
     }
 
     fn sample_firewall(mode: PolicyMode) -> CapabilityFirewall {
