@@ -46,7 +46,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const DOWNLOAD_CHUNK_BYTES: usize = 128 * 1024;
@@ -1617,6 +1617,11 @@ async fn api_confirm<B: BrokerClient>(
 
 const MAX_RPC_BATCH_SIZE: usize = 64;
 
+/// Time for all calls of a batch together. Below the 150 s after which the
+/// listener closes a connection on which nothing moves: the page then gets the
+/// answers that are there instead of a network error.
+const RPC_BATCH_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Debug, Deserialize)]
 struct AppRpcBatchItem {
     #[serde(default)]
@@ -1636,8 +1641,10 @@ struct AppRpcBatchBody {
     calls: Vec<AppRpcBatchItem>,
 }
 
-/// Executes a LuCI JSON-RPC batch (`<= 32` calls) with independent Capability
-/// Firewall + `rpcd` enforcement on every item in the batch.
+/// Executes a LuCI JSON-RPC batch (at most [`MAX_RPC_BATCH_SIZE`] calls) with
+/// independent Capability Firewall + `rpcd` enforcement on every item in the
+/// batch. The calls run one after the other; those that find no time left
+/// answer 504.
 async fn api_app_rpc_batch<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
@@ -1663,11 +1670,13 @@ async fn api_app_rpc_batch<B: BrokerClient>(
         return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
     };
 
+    let deadline = tokio::time::Instant::now() + RPC_BATCH_TIMEOUT;
     let mut results = Vec::with_capacity(body.calls.len());
     for item in body.calls {
-        let resp = match state
-            .broker
-            .send(BrokerRequest::AppRpc {
+        let resp = if tokio::time::Instant::now() >= deadline {
+            BrokerResponse::err(504, "not sent: the calls before it took too long")
+        } else {
+            let call = state.broker.send(BrokerRequest::AppRpc {
                 cookie: cookie.clone(),
                 csrf: csrf.clone(),
                 app_id: app_id.clone(),
@@ -1675,11 +1684,13 @@ async fn api_app_rpc_batch<B: BrokerClient>(
                 method: item.method,
                 params: item.params,
                 confirm_id: item.confirm_id,
-            })
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => BrokerResponse::err(502, e.to_string()),
+            });
+            match tokio::time::timeout_at(deadline, call).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => BrokerResponse::err(502, e.to_string()),
+                // The broker finishes a call it has begun.
+                Err(_) => BrokerResponse::err(504, "no answer in time; it may still take effect"),
+            }
         };
         if resp.status == 401 {
             // The answer to the batch is a 200, so the gate does not see it.
@@ -2466,7 +2477,7 @@ async fn call_socket_plugin(
             .map_err(|e| format!("invalid plugin response JSON: {e}"))
     };
 
-    tokio::time::timeout(std::time::Duration::from_secs(15), fut)
+    tokio::time::timeout(Duration::from_secs(15), fut)
         .await
         .map_err(|_| "plugin timed out".to_owned())?
 }

@@ -1114,12 +1114,13 @@ async fn round2_request_bodies_are_bounded_by_size_deadline_and_budget() {
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
-/// A broker client that counts the questions about sessions and can keep
-/// requests waiting or fail.
+/// A broker client that counts the questions about sessions and the calls of
+/// pages, and can keep requests waiting or fail.
 #[derive(Debug)]
 struct SpyBroker {
     via: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
     questions: Arc<AtomicUsize>,
+    page_calls: Arc<AtomicUsize>,
     delay: fn(&BrokerRequest) -> Duration,
     down: Arc<AtomicBool>,
 }
@@ -1134,8 +1135,14 @@ impl BrokerClient for SpyBroker {
             if self.down.load(Ordering::SeqCst) {
                 return Err(BrokerClientError::Timeout);
             }
-            if matches!(req, BrokerRequest::SessionInfo { .. }) {
-                self.questions.fetch_add(1, Ordering::SeqCst);
+            match req {
+                BrokerRequest::SessionInfo { .. } => {
+                    self.questions.fetch_add(1, Ordering::SeqCst);
+                }
+                BrokerRequest::AppRpc { .. } => {
+                    self.page_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
             }
             let delay = (self.delay)(&req);
             if !delay.is_zero() {
@@ -1152,6 +1159,7 @@ fn spy(env: &Env, delay: fn(&BrokerRequest) -> Duration) -> Arc<AppState<SpyBrok
     let broker = SpyBroker {
         via: Arc::clone(&env.state),
         questions: Arc::default(),
+        page_calls: Arc::default(),
         delay,
         down: Arc::default(),
     };
@@ -1571,6 +1579,50 @@ async fn round3_refused_and_stalled_requests_stay_with_their_connection() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(log_in(client).await.status(), 200);
     server.abort();
+}
+
+/// Round 3: the calls of a batch share one deadline, so a service that hangs
+/// does not outlast the connection, and the answers that are there reach the
+/// page.
+#[tokio::test(start_paused = true)]
+async fn round3_a_batch_ends_in_time() {
+    fn slow_calls(req: &BrokerRequest) -> Duration {
+        match req {
+            BrokerRequest::AppRpc { .. } => Duration::from_secs(50),
+            _ => Duration::ZERO,
+        }
+    }
+    let env = setup("r3-batch");
+    let session = login(&env).await;
+    let state = spy(&env, slow_calls);
+    let app = build_router(Arc::clone(&state));
+    let calls: Vec<Value> = (0..5)
+        .map(|id| json!({"id": id, "object": "luci.demo", "method": "status"}))
+        .collect();
+    let batch = |calls: &[Value]| {
+        let uri = "/api/app/luci-app-demo/rpc-batch";
+        post(uri, &session.0, &session.1, json!({ "calls": calls }))
+    };
+
+    let started = tokio::time::Instant::now();
+    let resp = app.clone().oneshot(batch(&calls)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(started.elapsed().as_secs(), 120);
+    let results = body_json(resp).await["results"].take();
+    let field = |name: &str| -> Vec<Value> {
+        let results = results.as_array().unwrap();
+        results.iter().map(|r| r[name].clone()).collect()
+    };
+    assert_eq!(field("id"), [0, 1, 2, 3, 4]);
+    assert_eq!(field("status"), [200, 200, 504, 504, 504]);
+    // The third was on its way when the time was up; the others never left.
+    assert_eq!(state.broker.page_calls.load(Ordering::SeqCst), 3);
+    assert_ne!(field("error")[2], field("error")[3]);
+
+    // A batch that fits in is not touched.
+    let resp = app.oneshot(batch(&calls[..2])).await.unwrap();
+    let body = body_json(resp).await;
+    assert_eq!(body["results"][1]["status"], json!(200));
 }
 
 /// Reads one HTTP/1.1 answer with a declared length and returns its status.

@@ -155,6 +155,7 @@ What a request may cost the gateway before it is refused is decided in `gate.rs`
 - **No body without a session.** Cookie and CSRF token are checked before a body is read, against an answer of the broker that is at most 60 s old. That the headers are there proves nothing. A refusal always comes from the broker, and after a 401 or a log-out the remembered answer is dropped. The handlers and the broker keep all their own checks.
 - **The log-in form** is the one body that is read without a session: at most 8 KiB, 30 s and two at a time per connection. It shares no budget, so other traffic cannot keep an operator out.
 - **JSON bodies** are at most 512 KiB long (one call to the broker: 256 KiB). All of them together may take 24 MiB, those of one session 4 MiB. A body is charged by its declared length while it arrives, then by an estimate that counts objects, arrays and elements, because `{"":0},` takes 100 times its length when parsed. Over budget: 503 with `Retry-After`; too large for any budget: 413.
+- **A batch** of calls has 120 s in all. The calls run one after the other; those without an answer by then are answered with 504 each.
 - **Uploads** (64 MiB) are streamed and take nothing from the budget, but the session is checked first as well.
 - An HTTP/1 peer that is refused while it still sends gets 10 s to finish, so that it sees the answer.
 
