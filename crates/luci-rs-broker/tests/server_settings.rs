@@ -365,9 +365,34 @@ async fn round3_server_changes_need_a_readable_baseline() {
     assert_eq!(r.status, 502, "{r:?}");
     assert_eq!(t.rpcd.count("uci.set"), 0);
     assert!(t.router.log.lock().unwrap().is_empty());
-    // A view shows the defaults instead: an operator without the grant is
-    // refused the read, and the shell asks at every start.
-    assert_eq!(t.mode().await["https_port"], json!(8443));
+}
+
+/// The Web Server page offers for saving what it shows, so defaults must not
+/// stand for settings that could not be read.
+#[tokio::test]
+async fn round3_settings_that_cannot_be_read_are_not_shown_as_defaults() {
+    let t = Fixture::new(json!({ "listen_addr": "192.0.2.1", "https_port": "9443" })).await;
+    let views = || {
+        [
+            BrokerRequest::GetServerMode {
+                cookie: t.cookie.clone(),
+            },
+            BrokerRequest::GetTlsStatus {
+                cookie: t.cookie.clone(),
+            },
+        ]
+    };
+    t.rpcd.state().fail.insert("get", 9);
+    for view in views() {
+        let r = t.eng.handle(view).await;
+        assert_eq!(r.status, 502, "{r:?}");
+    }
+    // rpcd refuses the read to an operator without the grant, and the shell
+    // asks at every start; a missing section means the defaults.
+    for code in [6, 4] {
+        t.rpcd.state().fail.insert("get", code);
+        assert_eq!(t.mode().await["https_port"], json!(8443));
+    }
 }
 
 /// R3-B4: "::" on a kernel without IPv6 is an address like any other that

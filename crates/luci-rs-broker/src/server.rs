@@ -1244,16 +1244,47 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
     /// The options of `luci-rs.main`. Whoever writes settings has to know
     /// the present ones: a failed read must not pass for a device with the
-    /// defaults. Views that only show them use the defaults instead, because
-    /// rpcd refuses the read to an operator without the `luci-rs` grant.
-    async fn read_main_options(&self, rpcd_sid: &str) -> Result<Map<String, Value>, String> {
-        let mut reply = self
-            .call_uci_main(rpcd_sid, "get", None)
-            .await
-            .map_err(|e| e.to_string())?;
+    /// defaults.
+    async fn read_main_options(
+        &self,
+        rpcd_sid: &str,
+    ) -> Result<Map<String, Value>, luci_rs_ubus::UbusError> {
+        let mut reply = self.call_uci_main(rpcd_sid, "get", None).await?;
         match reply.remove("values") {
             Some(Value::Object(options)) => Ok(options),
-            _ => Err("the reply has no values".to_owned()),
+            _ => Err(luci_rs_ubus::UbusError::Protocol(
+                "the reply has no values".to_owned(),
+            )),
+        }
+    }
+
+    /// [`Self::read_main_options`] for a view. rpcd refuses the read to an
+    /// operator without the `luci-rs` grant, and the section may be missing:
+    /// both get the defaults. Any other failure is reported, because the
+    /// operator saves what the view shows.
+    async fn read_options_to_show(
+        &self,
+        rpcd_sid: &str,
+    ) -> Result<Map<String, Value>, Box<BrokerResponse>> {
+        match self.read_main_options(rpcd_sid).await {
+            Ok(options) => Ok(options),
+            Err(luci_rs_ubus::UbusError::Status(se))
+                if se.phase == luci_rs_ubus::Phase::Invoke
+                    && [
+                        UBUS_STATUS_NOT_FOUND,
+                        luci_rs_ubus::client::STATUS_PERMISSION_DENIED,
+                    ]
+                    .contains(&se.code) =>
+            {
+                Ok(Map::new())
+            }
+            Err(e) => {
+                warn!("reading luci-rs.main failed: {e}");
+                Err(Box::new(BrokerResponse::err(
+                    502,
+                    "rpcd did not answer with the server settings",
+                )))
+            }
         }
     }
 
@@ -1388,10 +1419,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
-        let options = self
-            .read_main_options(&sess.rpcd_sid)
-            .await
-            .unwrap_or_default();
+        let options = match self.read_options_to_show(&sess.rpcd_sid).await {
+            Ok(options) => options,
+            Err(resp) => return *resp,
+        };
         let mode = parse_server_mode(&options);
         let config = parse_server_config(&options);
         let uhttpd_installed = self.cutover_host.has_service("uhttpd");
@@ -1740,12 +1771,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
             tls_cert,
             tls_key,
             acme_domain,
-        } = parse_tls_options(
-            &self
-                .read_main_options(&sess.rpcd_sid)
-                .await
-                .unwrap_or_default(),
-        );
+        } = match self.read_options_to_show(&sess.rpcd_sid).await {
+            Ok(options) => parse_tls_options(&options),
+            Err(resp) => return *resp,
+        };
         let acme_uci = self.read_acme_uci(&sess.rpcd_sid).await;
         let active_clone = acme_domain.clone();
         let acme_has_uci = acme_uci.is_some();
