@@ -9,6 +9,7 @@ use crate::shared_buf::read_bounded;
 use luci_rs_lmo::Catalog;
 use luci_rs_policy::{MenuAction, MenuIndex, NavNode};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -173,11 +174,9 @@ impl SearchIndex {
                 .iter()
                 .map(|(original, lower)| {
                     let shown = catalog.map_or(original.as_str(), |c| c.translate(original, None));
-                    (
-                        shown,
-                        lower,
-                        (shown != original).then(|| shown.to_lowercase()),
-                    )
+                    let shown = without_markup(shown);
+                    let localized = (shown != original.as_str()).then(|| shown.to_lowercase());
+                    (shown, lower, localized)
                 })
                 .collect();
             let mut score: u32 = 0;
@@ -229,7 +228,7 @@ impl SearchIndex {
                         continue;
                     };
                     tok_best = tok_best.max(points);
-                    matched_snippets.push((points, (*shown).to_owned()));
+                    matched_snippets.push((points, shown.to_string()));
                 }
 
                 if tok_best == 0 {
@@ -256,7 +255,7 @@ impl SearchIndex {
                         || localized.as_ref().is_some_and(|s| s.contains(&full_q))
                 }) {
                     score = score.saturating_add(35);
-                    matched_snippets.push((90, (*shown).to_owned()));
+                    matched_snippets.push((90, shown.to_string()));
                 }
             }
 
@@ -290,6 +289,35 @@ impl SearchIndex {
         results.truncate(max_hits);
         results
     }
+}
+
+/// A label as the page shows it. LuCI writes `<abbr title="...">UTC</abbr>`
+/// and the like into its texts, and a hit is found on the page by its text.
+fn without_markup(text: &str) -> Cow<'_, str> {
+    if !text.contains('<') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        let tag = &rest[start + 1..];
+        let end = tag
+            .starts_with(|c: char| c == '/' || c.is_ascii_alphabetic())
+            .then(|| tag.find('>'))
+            .flatten();
+        match end {
+            Some(end) => {
+                out.push_str(&rest[..start]);
+                rest = &tag[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[..=start]);
+                rest = tag;
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// `true` when `route` or one of its ancestors is in `hidden`. The menu drops
@@ -525,7 +553,7 @@ pub fn extract_terms_from_luci_js(source: &str) -> (Vec<(String, String)>, Vec<S
                         && !clean.starts_with("https://")
                         && labels.len() < MAX_LABELS_PER_DOC
                     {
-                        let lc = clean.to_lowercase();
+                        let lc = without_markup(&clean).to_lowercase();
                         if seen_labels.insert(lc.clone()) {
                             labels.push((clean, lc));
                         }
@@ -686,6 +714,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_label_is_shown_as_the_page_shows_it() {
+        for (text, shown) in [
+            (
+                r#"Time in <abbr title="Coordinated Universal Time">UTC</abbr>"#,
+                "Time in UTC",
+            ),
+            ("Lease < 5 min, load > 3", "Lease < 5 min, load > 3"),
+            ("<strong>Note</strong>: a<br />b", "Note: ab"),
+            ("open <tag", "open <tag"),
+            ("Имя <em>узла</em>", "Имя узла"),
+        ] {
+            assert_eq!(without_markup(text), shown);
+        }
+    }
+
+    #[test]
     fn extracts_labels_and_uci_options_from_minified_openwrt_js() {
         let src = r#"'use strict';'require view';'require form';return view.extend({render(){let m=new form.Map('firewall',_('Firewall - Zone Settings'));let s=m.section(form.NamedSection,'defaults','defaults',_('General Settings'));s.tab('general',_('General Settings'));s.option(form.Flag,'syn_flood',_('Enable SYN-flood protection'));s.option(form.ListValue,'flow_offloading',_('Flow offloading type'));}});"#;
         let (labels, idents) = extract_terms_from_luci_js(src);
@@ -707,7 +751,7 @@ mod tests {
         fs::create_dir_all(&view_dir).expect("mkdir");
         fs::write(
             view_dir.join("zones.js"),
-            r#"'use strict';let m=new form.Map('firewall');s.option(form.Flag,'syn_flood',_('Enable SYN-flood protection'));"#,
+            r#"'use strict';let m=new form.Map('firewall');s.option(form.Flag,'syn_flood',_('Enable SYN-flood protection'));s.option(form.Flag,'utc_time',_('Time in <abbr title="Universal">UTC</abbr>'));"#,
         )
         .expect("write");
 
@@ -761,6 +805,12 @@ mod tests {
                 assert_eq!(hits[0].snippets, ["Local label"]);
                 assert_eq!(hits[0].highlight.as_deref(), Some("Local label"));
             }
+        }
+
+        for catalog in [None, Some(&catalog)] {
+            let hits = idx.query("time in utc", catalog, &HashSet::new(), 10);
+            assert_eq!(hits[0].highlight.as_deref(), Some("Time in UTC"));
+            assert!(idx.query("abbr", catalog, &HashSet::new(), 10).is_empty());
         }
 
         let port_hits = idx.query("port 443", None, &HashSet::new(), 10);
