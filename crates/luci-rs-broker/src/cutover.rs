@@ -1423,9 +1423,12 @@ mod tests {
         }
 
         drop(listener);
-        assert_eq!(
-            port_owner_from_proc(proc_root, port, &identity(&me, None)),
-            PortOwner::Free
-        );
+        // Other tests start programs, and such a child has the descriptors of
+        // this process until it runs its own.
+        let free = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            port_owner_from_proc(proc_root, port, &identity(&me, None)) == PortOwner::Free
+        });
+        assert!(free, "the port is free once the listener is gone");
     }
 }

@@ -47,9 +47,11 @@ browserTest("Round 4 a download that fails does not take the place of the shell"
   h.gw.state.files["/tmp/backup.bin"] = "x";
   const gone = h.gw.on("GET /api/download/:ticket", () => reply.fail(404, "download ticket not found or expired"));
   await h.page.evaluate(() => (window.same = true));
-  h.bridge(frame, { type: "cgi.download", path: "/tmp/backup.bin" }, { reply: false });
-  await h.gw.waitForCalls("GET /api/download/*");
-  await h.page.waitForTimeout(300);
+  // The browser lists the failed one too, a moment after the answer.
+  await Promise.all([
+    h.page.waitForEvent("download"),
+    h.bridge(frame, { type: "cgi.download", path: "/tmp/backup.bin" }, { reply: false }),
+  ]);
   assert.equal(await h.page.evaluate(() => window.same), true, "the tab still shows the shell");
   gone();
   // The name is still the one that comes with the file.

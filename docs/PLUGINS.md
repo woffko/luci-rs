@@ -86,7 +86,7 @@ Gateway and broker read the manifests at their start and on `SIGHUP`, rpcd reads
 
 Without the first line, accounts that are signed in do not have the new groups. The menu of an open browser tab changes when the tab is loaded again.
 
-A directory below `/var/run/luci-rs-plugins` belongs to one plugin. Take one of your own, named after your `id` or your daemon. A manifest with a socket in a directory that another plugin has already is refused, and so is a connection if the socket, or a directory on the way to it, is a symbolic link.
+A directory below `/var/run/luci-rs-plugins` belongs to one plugin. Take one of your own, named after your `id` or your daemon. Of two manifests with a socket in the same directory, the one whose file name comes first in the alphabet keeps it, whichever was installed first; the other is refused, and so is a connection if the socket, or a directory on the way to it, is a symbolic link.
 
 `/var/run/luci-rs-plugins` is mounted into the jail of the gateway when the gateway starts. The init script of `luci-rs` creates it first, so a plugin that is installed later works without a restart. Do not delete or replace that directory; create a directory of your own in it.
 

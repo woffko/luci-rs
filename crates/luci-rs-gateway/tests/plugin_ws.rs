@@ -34,6 +34,8 @@ struct OneSession {
     ended: Arc<AtomicBool>,
     /// The operator has none of the groups of any plugin.
     no_groups: Arc<AtomicBool>,
+    /// The answer to that question takes a while.
+    slow: Arc<AtomicBool>,
     asked: Arc<Mutex<Vec<BrokerRequest>>>,
 }
 
@@ -45,7 +47,11 @@ impl BrokerClient for OneSession {
         self.asked.lock().unwrap().push(req.clone());
         let live = !self.ended.load(Ordering::SeqCst);
         let no_groups = self.no_groups.load(Ordering::SeqCst);
+        let slow = self.slow.load(Ordering::SeqCst);
         Box::pin(async move {
+            if slow && matches!(req, BrokerRequest::AuthorizePluginWs { .. }) {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             Ok(match req {
                 BrokerRequest::SessionInfo { cookie, .. } if live && cookie == COOKIE => {
                     BrokerResponse::ok(json!({"username": "root", "csrf": "token"}))
@@ -71,6 +77,7 @@ impl BrokerClient for OneSession {
                         resp
                     }
                 },
+                BrokerRequest::ApproveConfirm { .. } => BrokerResponse::ok(Value::Null),
                 other => panic!("{other:?}"),
             })
         })
@@ -506,6 +513,42 @@ async fn a_ticket_is_asked_for_from_the_same_origin_only() {
         assert!(status == 401 || status == 403, "{status}");
     }
     assert_eq!(asked(&f), before);
+}
+
+/// Round 4 (S1): the broker compares what the operator was shown with what the
+/// confirmation stands for. It can do so only if it is told.
+#[tokio::test]
+async fn an_approval_names_what_the_operator_was_shown() {
+    let f = Fixture::new("approve").await;
+    let head = format!(
+        "POST /api/confirm HTTP/1.1\r\nOrigin: http://{}\r\nContent-Type: application/json\r\n\
+         Cookie: luci_rs_sid={COOKIE}\r\nX-CSRF-Token: token",
+        f.addr
+    );
+    let shown = json!({"plugin_id": "native-console", "profile": "admin"});
+    for (body, expected) in [
+        (json!({"confirm_id": "c1", "plugin_ws": shown}), Some(shown)),
+        (json!({"confirm_id": "c1"}), None),
+    ] {
+        let (status, _, answer) = f.http(&head, &body.to_string()).await;
+        assert_eq!(status, 200, "{answer}");
+        let last = f.broker.asked.lock().unwrap().pop();
+        let Some(BrokerRequest::ApproveConfirm {
+            confirm_id,
+            plugin_ws,
+            ..
+        }) = last
+        else {
+            panic!("{last:?}");
+        };
+        assert_eq!(confirm_id, "c1");
+        let told = plugin_ws.map(|p| json!({"plugin_id": p.plugin_id, "profile": p.profile}));
+        assert_eq!(told, expected);
+    }
+    // Something else in its place is no "nothing was shown".
+    let odd = json!({"confirm_id": "c1", "plugin_ws": {"plugin": "native-console"}});
+    let (status, ..) = f.http(&head, &odd.to_string()).await;
+    assert!((400..500).contains(&status), "{status}");
 }
 
 #[tokio::test]
@@ -1002,6 +1045,14 @@ async fn a_refusal_comes_before_the_upgrade() {
         assert_eq!(status(refused), Some(403));
         assert_eq!(f.state.ws_slots.in_use(), 0);
     }
+    // Not for the time of the question either.
+    f.broker.slow.store(true, Ordering::SeqCst);
+    let mut waiting = Box::pin(f.connect("native-console", COOKIE, &own));
+    let early = timeout(Duration::from_millis(150), &mut waiting).await;
+    assert!(early.is_err(), "the question is still open");
+    assert_eq!(f.state.ws_slots.in_use(), 0);
+    assert_eq!(status(waiting.await), Some(403));
+    f.broker.slow.store(false, Ordering::SeqCst);
     let reached = timeout(Duration::from_millis(100), f.daemon.accept()).await;
     assert!(reached.is_err(), "the daemon was reached");
     f.broker.no_groups.store(false, Ordering::SeqCst);

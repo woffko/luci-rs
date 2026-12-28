@@ -677,6 +677,23 @@ fn serve_notices(socket: PathBuf, pause: Duration) -> (UnboundedReceiver<Value>,
     (rx, most)
 }
 
+/// Puts a second plugin next to the first and gives what its daemon is told.
+async fn second_plugin(f: &Fixture) -> UnboundedReceiver<Value> {
+    let socket = f.dir.join("sockets/other/plugin.sock");
+    fs::create_dir(socket.parent().unwrap()).unwrap();
+    let manifest = json!({
+        "id": "native-other", "title": "Other", "app_id": "native-other",
+        "route": "admin/services/other", "kind": {
+            "type": "socket", "socket_path": socket, "ws_socket": socket,
+            "ticket_key_path": f.dir.join("keys/console.key"),
+            "ws_profiles": { "view": { "acl": "console-view" } },
+        },
+    });
+    fs::write(f.dir.join("apps/other.json"), manifest.to_string()).unwrap();
+    f.reload().await;
+    serve_notices(socket, Duration::ZERO).0
+}
+
 /// The sessions named by the notices that have come so far.
 fn told(notices: &mut UnboundedReceiver<Value>) -> HashSet<String> {
     let next = || notices.try_recv().ok();
@@ -875,6 +892,8 @@ async fn a_daemon_that_does_not_answer_holds_no_logout_up() {
 async fn a_plugin_hears_only_of_sessions_that_had_a_ticket_for_it() {
     let f = Fixture::new("no-ticket").await;
     let mut notices = listen(&f);
+    // Another plugin, for which nobody asks for a ticket.
+    let mut others = second_plugin(&f).await;
     let me = f.enter().await;
     for _ in 0..20 {
         let other = f.login().await;
@@ -887,6 +906,7 @@ async fn a_plugin_hears_only_of_sessions_that_had_a_ticket_for_it() {
     assert_eq!(last.unwrap().unwrap()["session_id"], *me.mgmt_id);
     let more = tokio::time::timeout(Duration::from_millis(200), notices.recv()).await;
     assert!(more.is_err(), "{more:?}");
+    assert_eq!(told(&mut others), HashSet::new());
 }
 
 /// Round 4 (B2): each notice was a connection of its own at once, and enough
@@ -926,19 +946,7 @@ async fn many_notices_wait_for_a_slow_daemon_and_none_is_lost() {
 async fn a_deaf_daemon_does_not_keep_the_notices_of_another_one() {
     let f = Fixture::new("two").await;
     let _deaf = UnixListener::bind(f.socket()).unwrap();
-    let other = f.dir.join("sockets/other/plugin.sock");
-    fs::create_dir(other.parent().unwrap()).unwrap();
-    let manifest = json!({
-        "id": "native-other", "title": "Other", "app_id": "native-other",
-        "route": "admin/services/other", "kind": {
-            "type": "socket", "socket_path": other, "ws_socket": other,
-            "ticket_key_path": f.dir.join("keys/console.key"),
-            "ws_profiles": { "view": { "acl": "console-view" } },
-        },
-    });
-    fs::write(f.dir.join("apps/other.json"), manifest.to_string()).unwrap();
-    f.reload().await;
-    let (mut notices, _) = serve_notices(other, Duration::ZERO);
+    let mut notices = second_plugin(&f).await;
     let mut both = HashSet::new();
     for _ in 0..100 {
         let me = f.enter().await;

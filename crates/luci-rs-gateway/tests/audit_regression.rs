@@ -1257,7 +1257,8 @@ async fn round3_upload_is_aborted_when_its_request_is_dropped() {
             None => Poll::Pending,
         }));
         let request = tokio::spawn(app.oneshot(upload_request(&cookie, &csrf, body)));
-        tokio::time::timeout(Duration::from_secs(5), answered.notified())
+        // The file is synced to the disk at the end, which can take a while.
+        tokio::time::timeout(Duration::from_secs(30), answered.notified())
             .await
             .unwrap_or_else(|_| panic!("never waits for {waits_for}"));
         assert_eq!(
