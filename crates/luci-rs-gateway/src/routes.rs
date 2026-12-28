@@ -17,6 +17,7 @@ use crate::gate::{
     SessionProofs,
 };
 use crate::js_wrap::{ModuleWrapper, WrapError};
+use crate::plugin_ws;
 use crate::search::SearchIndex;
 use crate::security::{
     build_clear_cookie, build_session_cookie, extract_request_host, extract_session_cookie,
@@ -2539,11 +2540,22 @@ async fn api_plugin_manifest<B: BrokerClient>(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&plugin_id)
+        // Not the manifest as it is: its paths are nobody's business.
         .map(|m| {
-            let mut told = json!(m);
-            told["has_ws"] = json!(m.kind.ws_socket().is_some());
-            told["has_static_ui"] = json!(m.kind.static_dir().is_some());
-            told
+            json!({
+                "id": m.id,
+                "title": m.title,
+                "route": m.route,
+                "order": m.order,
+                "replaces": m.replaces,
+                "app_id": m.app_id,
+                "required_acl": m.required_acl,
+                "description": m.description,
+                "sections": m.sections,
+                "is_socket": m.kind.is_socket(),
+                "has_ws": m.kind.ws_socket().is_some(),
+                "has_static_ui": m.kind.static_dir().is_some(),
+            })
         });
     match manifest {
         Some(m) => (
@@ -2644,9 +2656,14 @@ async fn plugin_page<B: BrokerClient>(
         Err(resp) => resp,
     };
     // Every answer, so that no text of an error becomes a page with rights.
-    resp.headers_mut().insert(
+    let h = resp.headers_mut();
+    h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(PLUGIN_PAGE_CSP),
+    );
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
     );
     resp
 }
@@ -2780,50 +2797,59 @@ async fn api_plugin_action<B: BrokerClient>(
             };
             (status, [(header::CACHE_CONTROL, "no-store")], Json(resp)).into_response()
         }
-        Err(msg) => api_error(StatusCode::BAD_GATEWAY, msg),
+        Err((told, why)) => {
+            tracing::warn!(plugin = %plugin_id, "{told}: {why}");
+            api_error(StatusCode::BAD_GATEWAY, told)
+        }
     }
 }
 
+/// Asks the daemon of a plugin. An error is what the browser is told, and what
+/// is for the log only: paths and messages of the system.
 async fn call_socket_plugin(
     socket_root: &std::path::Path,
     socket_path: &str,
     req: &SocketPluginRequest,
-) -> Result<SocketPluginResponse, String> {
+) -> Result<SocketPluginResponse, (&'static str, String)> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
+    use tokio::sync::Semaphore;
 
     const MAX_PLUGIN_RESP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
-                                                          // Connect only to a socket that, with links resolved, lies below the
-                                                          // plugin socket root.
-    let socket_path = luci_rs_plugin_sdk::resolve_socket_path(socket_root, socket_path)
-        .map_err(|e| e.to_string())?;
-    let mut line = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    const NO_ANSWER: &str = "the plugin gave no proper answer";
+    // A daemon that is slow keeps each request, its socket and its answer for
+    // up to 15 s. Without a limit one page could take every descriptor of the
+    // gateway.
+    static PLACES: Semaphore = Semaphore::const_new(32);
+    let mut line = serde_json::to_vec(req).map_err(|e| ("invalid request", e.to_string()))?;
     line.push(b'\n');
 
     let fut = async {
-        let mut stream = UnixStream::connect(socket_path)
+        // The semaphore is never closed.
+        let _place = PLACES.acquire().await;
+        let mut stream = plugin_ws::connect(socket_root, socket_path)
             .await
-            .map_err(|e| format!("plugin connect failed: {e}"))?;
+            .map_err(|e| ("the plugin is not running", e))?;
         stream
             .write_all(&line)
             .await
-            .map_err(|e| format!("plugin write failed: {e}"))?;
-        stream.flush().await.map_err(|e| e.to_string())?;
+            .map_err(|e| (NO_ANSWER, format!("write failed: {e}")))?;
 
         let mut reader = BufReader::new(stream.take((MAX_PLUGIN_RESP_BYTES + 1) as u64));
         let mut buf = Vec::new();
         reader
             .read_until(b'\n', &mut buf)
             .await
-            .map_err(|e| format!("plugin read failed: {e}"))?;
+            .map_err(|e| (NO_ANSWER, format!("read failed: {e}")))?;
         if buf.len() > MAX_PLUGIN_RESP_BYTES {
-            return Err("plugin response exceeded 2 MiB limit".into());
+            let why = format!("{} bytes without an end", buf.len());
+            return Err(("plugin response exceeded 2 MiB limit", why));
         }
         serde_json::from_slice::<SocketPluginResponse>(&buf)
-            .map_err(|e| format!("invalid plugin response JSON: {e}"))
+            // Not the text of the error: it may repeat all of the answer.
+            .map_err(|e| (NO_ANSWER, format!("{:?} error in its JSON", e.classify())))
     };
 
     tokio::time::timeout(Duration::from_secs(15), fut)
         .await
-        .map_err(|_| "plugin timed out".to_owned())?
+        .map_err(|_| ("plugin timed out", "nothing within 15 s".to_owned()))?
 }

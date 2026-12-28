@@ -60,6 +60,9 @@ impl BrokerClient for OneSession {
                         BrokerResponse::ok(json!({"authorized": true}))
                     }
                 }
+                BrokerRequest::AuthorizePlugin { .. } => {
+                    BrokerResponse::ok(json!({"username": "root", "write": true}))
+                }
                 BrokerRequest::IssuePluginWsTicket { confirm_id, .. } => match confirm_id {
                     Some(_) => BrokerResponse::ok(json!({"ticket": "a.b"})),
                     None => {
@@ -289,13 +292,13 @@ async fn pages_are_for_a_session_and_stay_in_their_directory() {
             "cache-control: no-store",
             "x-content-type-options: nosniff",
             "referrer-policy: no-referrer",
+            "x-frame-options: sameorigin",
             "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self' \
              'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; \
              frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
         ] {
             assert_eq!(head.matches(line).count(), 1, "{path}: {line}\n{head}");
         }
-        assert!(!head.contains("x-frame-options: deny"), "{head}");
     }
     let (status, head, _) = f.page("/app/native-console/lib/app.js").await;
     assert!(
@@ -337,7 +340,115 @@ async fn the_shell_learns_what_a_plugin_has() {
         assert_eq!(status, 200);
         assert_eq!(told["result"]["has_ws"], has, "{body}");
         assert_eq!(told["result"]["has_static_ui"], has, "{body}");
+        assert_eq!(told["result"]["app_id"], id, "{body}");
+        // Round 4 (G9): but not where the device keeps it.
+        for path in [
+            "socket_path",
+            "ws_socket",
+            "static_dir",
+            "ticket_key",
+            ".sock",
+            "/www",
+        ] {
+            assert!(!body.contains(path), "{path}: {body}");
+        }
     }
+}
+
+/// Round 4 (G9): the browser was told the path of the socket and the message
+/// of the system.
+#[tokio::test]
+async fn an_action_that_fails_does_not_tell_the_paths() {
+    let f = Fixture::new("action").await;
+    let head = |id: &str| {
+        format!(
+            "POST /api/plugins/{id}/action HTTP/1.1\r\nOrigin: http://{}\r\n\
+             Content-Type: application/json\r\nCookie: luci_rs_sid={COOKIE}\r\n\
+             X-CSRF-Token: token",
+            f.addr
+        )
+    };
+    let (bare, console) = (head("native-bare"), head("native-console"));
+    let status = r#"{"action":"status"}"#;
+    let error = |body: &str| serde_json::from_str::<Value>(body).unwrap()["error"].clone();
+    // The socket is not there, or a file, or nobody listens.
+    let socket = f.dir.join("sockets/bare.sock");
+    for step in 0..3 {
+        match step {
+            0 => {}
+            1 => fs::write(&socket, "").unwrap(),
+            _ => {
+                fs::remove_file(&socket).unwrap();
+                drop(UnixListener::bind(&socket).unwrap());
+            }
+        }
+        let (code, _, body) = f.http(&bare, status).await;
+        assert_eq!(
+            (code, error(&body)),
+            (502, json!("the plugin is not running"))
+        );
+    }
+    // A daemon that answers, first with something else.
+    for (answer, code, told) in [
+        ("secret\n", 502, json!("the plugin gave no proper answer")),
+        ("", 502, json!("the plugin gave no proper answer")),
+        ("{\"ok\":false,\"error\":\"no\"}\n", 400, json!("no")),
+        ("{\"ok\":true}\n", 200, Value::Null),
+    ] {
+        let daemon = async {
+            let (mut stream, _) = f.daemon.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\n") {
+                stream.read_buf(&mut request).await.unwrap();
+            }
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        };
+        let ((), (got, _, body)) = tokio::join!(daemon, f.http(&console, status));
+        assert_eq!((got, error(&body)), (code, told), "{answer}");
+    }
+}
+
+/// Round 4: a signed-in page could open as many connections to a slow daemon
+/// as the gateway has descriptors.
+#[tokio::test]
+async fn a_slow_daemon_does_not_take_all_connections() {
+    let f = Fixture::new("slow-action").await;
+    let head = format!(
+        "POST /api/plugins/native-console/action HTTP/1.1\r\nOrigin: http://{}\r\n\
+         Content-Type: application/json\r\nCookie: luci_rs_sid={COOKIE}\r\n\
+         X-CSRF-Token: token",
+        f.addr
+    );
+    let asked = 50;
+    let ask = async {
+        let one = |_| f.http(&head, r#"{"action":"status"}"#);
+        futures_util::future::join_all((0..asked).map(one)).await
+    };
+    let daemon = async {
+        let (mut open, mut most, mut answered) = (Vec::new(), 0, 0);
+        while answered < asked {
+            // Nobody else should come once all places are taken.
+            let wait = if open.len() < 32.min(asked - answered) {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_millis(300)
+            };
+            match timeout(wait, f.daemon.accept()).await {
+                Ok(next) => open.push(next.unwrap().0),
+                Err(_) => {
+                    most = most.max(open.len());
+                    for mut stream in open.drain(..) {
+                        stream.write_all(b"{\"ok\":true}\n").await.unwrap();
+                        answered += 1;
+                    }
+                }
+            }
+        }
+        most
+    };
+    let (answers, most) = tokio::join!(ask, daemon);
+    assert_eq!(most, 32);
+    assert!(answers.iter().all(|(status, ..)| *status == 200));
 }
 
 #[tokio::test]

@@ -108,7 +108,7 @@ So a daemon that does not run as root gets its key as `0640 root:<own group>`. T
 
 ## 4. Pages
 
-`GET /app/<id>/<file>`, and `/app/<id>/` for `index.html`, serve `static_dir` to a browser with a live session. The headers are `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and
+`GET /app/<id>/<file>`, and `/app/<id>/` for `index.html`, serve `static_dir` to a browser with a live session. The headers are `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: SAMEORIGIN` and
 
 ```
 Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline';
