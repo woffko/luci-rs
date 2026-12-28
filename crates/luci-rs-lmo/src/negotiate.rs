@@ -1,6 +1,12 @@
 //! RFC 4647 / HTTP `Accept-Language` negotiation that properly honors English
 //! (`en`) quality weights instead of forcing an installed non-English catalog.
 
+/// How many languages of a browser are looked at. Anybody may send the header,
+/// before the log-in too, and browsers name a handful.
+const MAX_RANGES: usize = 32;
+/// Longer than any language tag with its weight; the rest is no language.
+const MAX_RANGE_LEN: usize = 64;
+
 /// The only UCI value that may be exposed before login. Preserve LuCI's
 /// spelling for valid codes, including the underscore in e.g. `pt_br`.
 pub fn language_setting(value: &str) -> &str {
@@ -28,7 +34,8 @@ fn normalized(code: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
-pub(crate) fn catalog_code(code: &str) -> String {
+/// The one spelling of a language code, `zh-cn` for `zh_CN`.
+pub fn catalog_code(code: &str) -> String {
     let mut result = String::with_capacity(code.len());
     result.extend(normalized(code));
     result
@@ -72,7 +79,7 @@ pub fn negotiate(header: &str, available: &[String]) -> Option<String> {
     let mut best_q: f64 = -1.0;
     let mut best_exact: bool = false;
 
-    for part in header.split(',') {
+    for part in header.split(',').take(MAX_RANGES) {
         let Some((tag, q)) = parse_range(part) else {
             continue;
         };
@@ -119,6 +126,10 @@ pub fn negotiate(header: &str, available: &[String]) -> Option<String> {
 }
 
 fn parse_range(part: &str) -> Option<(String, f64)> {
+    let part = part.trim();
+    if part.len() > MAX_RANGE_LEN {
+        return None;
+    }
     let mut iter = part.split(';');
     let raw_tag = iter.next()?.trim();
     if raw_tag.is_empty() {
@@ -202,5 +213,32 @@ mod tests {
     fn exact_region_tag_beats_base_tag() {
         let avail = vec!["zh-cn".into(), "zh-tw".into()];
         assert_eq!(negotiate("zh-TW,zh;q=0.8", &avail), Some("zh-tw".into()));
+    }
+
+    /// Round 4 (G6): the work does not grow with the header, and its first
+    /// languages count however long it is.
+    #[test]
+    fn an_over_long_header_is_judged_by_its_first_languages() {
+        let avail = vec!["ru".into(), "pl".into()];
+        let junk = "a,".repeat(32 * 1024);
+        assert_eq!(negotiate(&junk, &avail), None);
+        assert_eq!(negotiate(&format!("{junk}ru"), &avail), None);
+        assert_eq!(
+            negotiate(&format!("de,ru;q=0.5,pl;q=0.7,{junk}ru"), &avail),
+            Some("pl".into())
+        );
+        assert_eq!(negotiate(&format!("en,{junk}ru"), &avail), None);
+        // Sixteen languages in front do not hide the one that is installed.
+        let many = format!("{}ru;q=0.1", "xx-YY;q=0.9,".repeat(16));
+        assert_eq!(negotiate(&many, &avail), Some("ru".into()));
+        // What is too long to be a language is left out, not cut to one.
+        for long in [
+            format!("pl{}", "-aaaaaaaa".repeat(7000)),
+            format!("pl{}", ";q=0.9".repeat(10_000)),
+        ] {
+            assert_eq!(negotiate(&long, &avail), None);
+            let header = format!("{long}, {} ru;q=0.5 ", " ".repeat(100));
+            assert_eq!(negotiate(&header, &avail), Some("ru".into()));
+        }
     }
 }

@@ -43,7 +43,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::stream;
 use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse, PluginWsSession};
-use luci_rs_lmo::negotiate::{choose_language, language_setting};
+use luci_rs_lmo::negotiate::{catalog_code, choose_language, language_setting};
 use luci_rs_lmo::{discover_languages, Catalog};
 use luci_rs_plugin_sdk::{PluginKind, PluginRegistry, SocketPluginRequest, SocketPluginResponse};
 use luci_rs_policy::firewall::DASHBOARD_APP_ID;
@@ -74,7 +74,7 @@ pub struct AppState<B: BrokerClient> {
     pub search: RwLock<SearchIndex>,
     pub plugins: RwLock<PluginRegistry>,
     pub languages: RwLock<Vec<String>>,
-    language_stamp: RwLock<Option<SystemTime>>,
+    language_look: RwLock<LanguageLook>,
     stored_language: StoredLanguage,
     broker_alive: SharedAnswer<bool>,
     pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
@@ -99,7 +99,7 @@ impl<B: BrokerClient> AppState<B> {
         menu.register_builtin_native_modules(&acls);
         let (plugins, _p_errs) = PluginRegistry::load_with_roots(&config.plugin_roots());
         plugins.apply_to_menu(&mut menu);
-        let stamp = language_stamp(&config);
+        let look = LanguageLook::now(&config);
         let languages = discover_languages(&config.lmo_dir);
         let search = SearchIndex::build(&menu, &config.www_root);
         let js_wrapper = ModuleWrapper::new(&config.www_root);
@@ -110,7 +110,7 @@ impl<B: BrokerClient> AppState<B> {
             search: RwLock::new(search),
             plugins: RwLock::new(plugins),
             languages: RwLock::new(languages),
-            language_stamp: RwLock::new(stamp),
+            language_look: RwLock::new(look),
             stored_language: StoredLanguage::default(),
             broker_alive: SharedAnswer::default(),
             catalogs: RwLock::new(HashMap::new()),
@@ -135,22 +135,36 @@ impl<B: BrokerClient> AppState<B> {
         *self.menu.write().unwrap_or_else(|e| e.into_inner()) = menu;
         *self.search.write().unwrap_or_else(|e| e.into_inner()) = search;
         *self.plugins.write().unwrap_or_else(|e| e.into_inner()) = plugins;
-        self.refresh_languages(true);
+        self.reload_languages();
         if let Some(meta) = next_cert_meta {
             *self.cert_meta.write().unwrap_or_else(|e| e.into_inner()) = Some(meta);
         }
     }
 
-    fn refresh_languages(&self, force: bool) {
-        let mut stamp = self
-            .language_stamp
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let current = language_stamp(&self.config);
-        if !force && current == *stamp {
+    /// Notices language packages that were installed or removed. A look that is
+    /// younger than `fresh` will do.
+    fn refresh_languages(&self, fresh: Duration) {
+        let seen = *self.language_look.read().unwrap_or_else(|e| e.into_inner());
+        if seen.at.elapsed() < fresh {
             return;
         }
-        *stamp = current;
+        let now = LanguageLook::now(&self.config);
+        if now.stamp != seen.stamp || !seen.settled {
+            self.reload_languages();
+            return;
+        }
+        *self
+            .language_look
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = now;
+    }
+
+    fn reload_languages(&self) {
+        let mut look = self
+            .language_look
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *look = LanguageLook::now(&self.config);
         *self.languages.write().unwrap_or_else(|e| e.into_inner()) =
             discover_languages(&self.config.lmo_dir);
         self.catalogs
@@ -163,7 +177,7 @@ impl<B: BrokerClient> AppState<B> {
     /// `true` for a language whose catalog files exist in the catalog
     /// directory (as found at start-up or at the last reload).
     pub fn is_installed_language(&self, lang: &str) -> bool {
-        let canonical = lang.replace('_', "-");
+        let canonical = catalog_code(lang);
         self.languages
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -812,7 +826,7 @@ async fn api_login<B: BrokerClient>(
     if let Some(csrf) = csrf_of(Some(&res)) {
         state.proofs.learn(cookie_token, csrf);
     }
-    state.refresh_languages(false);
+    state.refresh_languages(Duration::ZERO);
     let cookie_hdr = build_session_cookie(cookie_token, state.config.secure_cookies);
 
     // Strip raw cookie token from JSON body; browser stores it strictly in HttpOnly cookie.
@@ -988,12 +1002,35 @@ async fn api_verify_password<B: BrokerClient>(
     }
 }
 
-fn language_stamp(config: &GatewayConfig) -> Option<SystemTime> {
-    std::fs::metadata(&config.lmo_dir)
-        .and_then(|m| m.modified())
-        .ok()
+/// A look at the catalog directory.
+#[derive(Debug, Clone, Copy)]
+struct LanguageLook {
+    at: Instant,
+    stamp: Option<SystemTime>,
+    /// The next change will give the directory another stamp. Some file
+    /// systems count in whole seconds, so one file of a package may come
+    /// before a look and the next one after it, with the same stamp.
+    settled: bool,
 }
 
+impl LanguageLook {
+    fn now(config: &GatewayConfig) -> Self {
+        let stamp = std::fs::metadata(&config.lmo_dir)
+            .and_then(|m| m.modified())
+            .ok();
+        // A stamp in the future is no reason to look again and again.
+        let age = stamp.and_then(|stamp| stamp.elapsed().ok());
+        Self {
+            at: Instant::now(),
+            stamp,
+            settled: age.is_none_or(|age| age > Duration::from_secs(2)),
+        }
+    }
+}
+
+/// Anybody may ask for the language, so that alone looks for new ones once in
+/// this time.
+const LANGUAGES_FRESH: Duration = Duration::from_secs(1);
 /// The log-in page does not wait longer for the language set in LuCI.
 const LOGIN_LANGUAGE_WAIT: Duration = Duration::from_millis(250);
 /// With a session it is worth to wait, as for the menu and the theme.
@@ -1021,7 +1058,7 @@ async fn ui_language<B: BrokerClient>(
         }
     };
     let stored = state.stored_language.get(wait, read).await;
-    state.refresh_languages(false);
+    state.refresh_languages(LANGUAGES_FRESH);
     let installed = state
         .languages
         .read()
@@ -1113,6 +1150,8 @@ async fn api_bootstrap<B: BrokerClient>(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .build_tree_excluding("admin", &hidden);
+    // A page that is loaded after an installation has the new language.
+    state.refresh_languages(Duration::ZERO);
     let ui = ui_language(&state, &headers, SESSION_LANGUAGE_WAIT).await;
     let i18n = state.load_catalog(&ui.lang).to_client_map();
     let status_cards = discover_status_cards(&state.config.www_root);
@@ -1177,7 +1216,7 @@ async fn api_search<B: BrokerClient>(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        Some(state.load_catalog(&sq.lang.to_ascii_lowercase()))
+        Some(state.load_catalog(&catalog_code(&sq.lang)))
     } else {
         None
     };
@@ -1228,7 +1267,8 @@ async fn api_i18n<B: BrokerClient>(
     {
         return api_error(StatusCode::BAD_REQUEST, "invalid language code");
     }
-    let clean = lang.to_ascii_lowercase();
+    // One spelling, so that a language is not in the caches more than once.
+    let clean = catalog_code(&lang);
     if clean != "en" && !state.is_installed_language(&clean) {
         return api_error(StatusCode::NOT_FOUND, "language is not installed");
     }

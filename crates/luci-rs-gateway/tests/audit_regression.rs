@@ -721,12 +721,13 @@ async fn med12_i18n_serves_installed_languages_only_and_bounds_the_cache() {
     // English needs no catalog; installed languages are served (any letter case).
     let resp = app.clone().oneshot(get("en".into())).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    for lang in ["zh_hans", "zh_Hans", "ZH_HANS"] {
+    // They are cached once, however their name is written.
+    for lang in ["zh_hans", "zh_Hans", "ZH_HANS", "zh-hans", "zh-Hans"] {
         let resp = app.clone().oneshot(get(lang.into())).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "{lang}");
-        assert_eq!(body_json(resp).await["lang"], json!("zh_hans"));
+        assert_eq!(body_json(resp).await["lang"], json!("zh-hans"));
     }
-    assert_eq!(cached(), 1);
+    assert_eq!((cached(), env.state.i18n_json.len()), (1, 1));
 
     // Every installed language asked for in turn: the cache stays bounded.
     for i in 0..19 {
@@ -3201,6 +3202,65 @@ async fn login_language_and_bootstrap_share_the_setting_and_luci_takes_priority(
     // A language that luci-rs has no texts for gets what LuCI has.
     fs::remove_file(config.shell_lmo_dir.join("luci-rs.ru.lmo")).unwrap();
     assert_eq!(texts("/api/i18n/ru?part=shell").await["00000003"], "page");
+}
+
+/// Round 4 (G6): who only asks for the language does not make the gateway look
+/// at the catalog directory each time. New languages show up all the same.
+#[tokio::test]
+async fn round4_new_languages_are_looked_for_once_a_second_or_with_a_session() {
+    let env = setup("r4-look");
+    let (cookie, _) = login(&env).await;
+    let dir = env.state.config.lmo_dir.clone();
+    let install = |lang: &str| fs::write(dir.join(format!("base.{lang}.lmo")), b"").unwrap();
+    let router = || {
+        build_router(Arc::new(AppState::new(
+            env.state.config.clone(),
+            LanguageBroker {
+                inner: env.state.clone(),
+                setting: Some("auto"),
+                delay: Duration::ZERO,
+                asked: Arc::default(),
+            },
+            None,
+        )))
+    };
+    let ask = |app: &axum::Router, uri: &str, lang: &str| {
+        let req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "router.lan")
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move { body_json(app.oneshot(req).await.unwrap()).await }
+    };
+
+    let started = Instant::now();
+    let app = router();
+    install("ru");
+    let early = ask(&app, "/api/ui/language", "ru").await;
+    // Nothing to see here if the machine was too slow.
+    if started.elapsed() < Duration::from_secs(1) {
+        assert_eq!(early["lang"], "en");
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(ask(&app, "/api/ui/language", "ru").await["lang"], "ru");
+    // A page that is loaded right after an installation has it.
+    install("pl");
+    let boot = ask(&app, "/api/bootstrap", "pl").await;
+    assert_eq!(boot["result"]["lang"], "pl");
+
+    // A file system that counts in whole seconds: one more file, same stamp.
+    let stamp = |time| fs::File::open(&dir).unwrap().set_modified(time).unwrap();
+    let time = std::time::SystemTime::now();
+    stamp(time);
+    let app = router();
+    let settled = time.elapsed().unwrap() > Duration::from_secs(2);
+    install("de");
+    stamp(time);
+    let boot = ask(&app, "/api/bootstrap", "de").await;
+    assert!(settled || boot["result"]["lang"] == "de", "{boot}");
 }
 
 /// A router that answers slowly keeps its language, and those who ask for it
