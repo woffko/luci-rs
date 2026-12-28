@@ -381,6 +381,49 @@ browserTest("R3-S7 Escape says no to a dialog", async (h) => {
   await h.until(async () => (await focused(h)) === "sandbox-frame", "the keyboard is back in the page");
 });
 
+browserTest("Round 4 the keyboard does not leave a dialog", async (h) => {
+  h.gw.confirm("file.write");
+  h.gw.state.pending = { network: [["set", "lan", "mtu", "1500"]] };
+  const frame = await h.start("admin/system/flash");
+  await h.page.click("#pending-btn");
+  await frame.evaluate(() => {
+    document.getElementById("view").innerHTML = '<input id="own">';
+  });
+  const answer = ask(h, frame, "/etc/rc.local");
+  await h.dialog();
+  await h.page.waitForSelector("#confirm-ok:enabled");
+  const seen = new Set();
+  for (const key of ["Tab", "Shift+Tab"]) {
+    for (let i = 0; i < 12; i++) {
+      await h.page.keyboard.press(key);
+      seen.add(await focused(h));
+    }
+  }
+  seen.delete("BODY"); // the bar of the browser would be next
+  assert.deepEqual([...seen].sort(), ["confirm-cancel", "confirm-ok"]);
+  await h.page.focus("#confirm-cancel");
+  await frame.evaluate(() => document.getElementById("own").focus());
+  await h.page.waitForTimeout(100);
+  assert.equal(await focused(h), "confirm-cancel");
+  await h.page.keyboard.press("Escape");
+  assert.equal((await answer).status, 403);
+  // Everything can be used again.
+  await h.page.click("#pending-close");
+  await h.page.focus("#theme-btn");
+  assert.equal(await focused(h), "theme-btn");
+});
+
+browserTest("Round 4 what a dialog has shown does not stay in the document", async (h) => {
+  h.gw.confirm("file.write");
+  const frame = await h.start("admin/system/flash");
+  ask(h, frame, `/etc/${SECRET}`);
+  const dialog = await h.dialog();
+  assert.ok(dialog.detail.includes(SECRET));
+  await dialog.cancel();
+  await h.until(async () => !(await h.visible("#confirm-backdrop")), "the dialog is closed");
+  assert.equal(await h.page.evaluate((s) => document.documentElement.outerHTML.includes(s), SECRET), false);
+});
+
 browserTest("R3-S7 Ctrl+K opens no search under a dialog", async (h) => {
   h.gw.confirm("file.write");
   const frame = await h.start("admin/system/flash");

@@ -279,6 +279,21 @@ test("a command whose output was cut says so", async () => {
   }
 });
 
+test("Round 4 what a page of the shell has shown does not outlive the session", async () => {
+  const commands = ok({ values: { list: { ".type": "command", name: "List", command: "cat key" } } });
+  const sh = await open(COMMANDS, (p) => {
+    if (p.endsWith("/commands/run")) return ok({ exitcode: 0, command: "cat key", stdout: "a secret", stderr: "" });
+    if (p === "/api/auth/logout") return ok();
+    return p.endsWith("/rpc") ? commands : undefined;
+  });
+  click(sh, "Run");
+  await flush();
+  assert.match(host(sh), /a secret/);
+  await sh.$("logout-btn").click();
+  assert.equal(sh.hidden("login-view"), false);
+  assert.equal(host(sh), "");
+});
+
 test("the settings that a second dialog shows are the ones that are sent", async () => {
   // The first confirmation expires while its dialog is open.
   let asked = 0;

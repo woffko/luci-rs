@@ -399,9 +399,11 @@
     // Its page too: behind the login form it would keep running and polling.
     unmountSandbox();
     // And what lies over the page, outside #app-shell. The list of the pending
-    // changes may show passwords: it goes from the document as well.
+    // changes may show passwords, and so may the output of a command: they go
+    // from the document as well.
     closeOverlays();
     $("pending-body").textContent = "";
+    $("overview-host").textContent = "";
     $("app-shell").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     const err = $("login-error");
@@ -1826,6 +1828,16 @@
     });
   }
 
+  // Tab stays in the dialog: what lies behind it gets no key.
+  const BEHIND_DIALOG = ["app-shell", "theme-popover", "pending-drawer", "cmdk-backdrop"];
+  function setBehindDialog(on) {
+    for (const id of BEHIND_DIALOG) $(id).inert = on;
+  }
+  // Enter and Space go to "Cancel" unless the operator moves the focus.
+  function focusConfirm() {
+    $($("confirm-password-row").classList.contains("hidden") ? "confirm-cancel" : "confirm-password").focus();
+  }
+
   // How long "Confirm" stays disabled after a dialog appears, and the pause
   // before the next queued one. A dialog that pops up under a double click, or
   // right where the previous one was, must not be approved by that click.
@@ -1866,9 +1878,9 @@
       }, CONFIRM_ARM_MS);
     };
     arm();
-    // Enter and Space go to "Cancel" unless the operator moves the focus.
     if (!confirmReturnFocus) confirmReturnFocus = document.activeElement;
-    (next.check ? password : $("confirm-cancel")).focus();
+    setBehindDialog(true);
+    focusConfirm();
 
     let settled = false;
     const givenUp = new AbortController();
@@ -1877,11 +1889,14 @@
       settled = true;
       if (!val) givenUp.abort();
       clearTimeout(armTimer);
+      // What was asked may hold a password as well.
+      $("confirm-detail").textContent = "";
       password.value = "";
       password.onkeydown = null;
       okBtn.disabled = password.disabled = false;
       activeConfirmCancel = null;
       backdrop.classList.add("hidden");
+      setBehindDialog(false);
       okBtn.onclick = null;
       $("confirm-cancel").onclick = null;
       next.resolve(val);
@@ -4447,6 +4462,9 @@
     const closeForFrame = (settled) => {
       const at = document.activeElement;
       if (at !== $("sandbox-frame") && !(pluginPage && at === pluginPage.frame)) return;
+      // A page can take the focus by itself. What is typed into a dialog, a
+      // password perhaps, must not go on in the page.
+      if (confirmOpen && settled) focusConfirm();
       $("sidebar-search-results").classList.add("hidden");
       if (!themePopoverOpen() || Date.now() >= themeKeepUntil) closeThemePopover();
       // Taken back during the event, the focus would be in both documents, and
