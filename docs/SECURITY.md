@@ -52,7 +52,7 @@ Out of scope:
 
 ### 2.5. Plugins with Pages and WebSocket Sessions
 - **The gateway cannot make a ticket.** A session of a plugin needs a ticket signed by the broker with the key of that plugin. The key directory is not mounted into the gateway's jail, and the broker refuses a key file that the group `luci-rs` can read.
-- **A taken-over gateway** sees the cookies, the CSRF tokens and the passwords that pass through it. While somebody is signed in it can ask for tickets with the rights of that account, repeat a password it has seen and approve the confirmation itself. It cannot sign a ticket, gets none without a live web session, and none for a profile that rpcd does not grant the account.
+- **A taken-over gateway** sees the cookies, the CSRF tokens and the passwords that pass through it. While somebody is signed in it can ask for tickets with the rights of that account, repeat a password it has seen and approve the confirmation itself. With that password it can also sign in on its own, at any time until the password is changed. It cannot sign a ticket, and it gets none for a profile that rpcd does not grant the account.
 - **What the password and the confirmation protect against:** a page in the sandbox, a mistake, and a browser that was left open. Not a taken-over gateway. A daemon that has to withstand that must limit what its profiles can do.
 - **Browser frames are filtered.** A browser cannot send the notices of the broker or the state messages of the daemon.
 - **Pages of a plugin have the origin of the shell** (`allow-same-origin`) and are therefore as trusted as the shell. The strict CSP keeps out inline scripts and other hosts, not the plugin itself. Manifests are only read from `/usr/share/luci-rs/apps`, which only root can write.
