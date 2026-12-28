@@ -102,3 +102,44 @@ async fn the_broker_sees_that_the_browser_gave_the_password_check_up() {
     server.abort();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The same for a log-in, which makes no session then. It waits at the broker
+/// in a task of its own.
+#[tokio::test]
+async fn the_broker_sees_that_the_browser_gave_the_log_in_up() {
+    let dir = std::env::temp_dir().join(format!("lrs-login-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("broker.sock");
+    let broker = UnixListener::bind(&socket).unwrap();
+    let config = GatewayConfig {
+        secure_cookies: false,
+        ..GatewayConfig::default()
+    };
+    let state = Arc::new(AppState::new(config, UnixBrokerClient::new(&socket), None));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let limits = ConnLimits::default();
+    let server = tokio::spawn(serve_listener(listener, None, build_router(state), limits));
+
+    let body = r#"{"username":"root","password":"pw"}"#;
+    let mut browser = TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "POST /api/auth/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    browser.write_all(request.as_bytes()).await.unwrap();
+    let (stream, _) = timeout(WAIT, broker.accept()).await.unwrap().unwrap();
+    let mut at_broker = BufReader::new(stream);
+    let mut line = String::new();
+    let read = timeout(WAIT, at_broker.read_line(&mut line)).await;
+    read.unwrap().unwrap();
+    assert!(line.contains("\"login\""), "{line}");
+    assert!(still_waits(&mut at_broker).await);
+    drop(browser);
+    assert!(!still_waits(&mut at_broker).await);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}

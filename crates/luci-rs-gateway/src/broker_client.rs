@@ -17,13 +17,13 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 /// Longer than the broker's own request deadline (130 s), which in turn is
@@ -34,7 +34,7 @@ const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(140);
 const MAX_BROKER_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
 
 /// Requests the gateway sends to the broker at the same time: 18 of sessions
-/// and 6 of [`Strangers`]. The broker drops connections beyond its own limit
+/// and 8 of [`Strangers`]. The broker drops connections beyond its own limit
 /// (32), which would turn a burst of one page (several dozen parallel reads)
 /// into random failures; requests above these numbers wait for a free place
 /// instead.
@@ -43,6 +43,9 @@ const SESSION_PLACES: usize = 18;
 /// hand, and rpcd checks one password after the other: more places would not
 /// make them faster.
 const STRANGER_PLACES: usize = 2;
+/// More than the two log-ins that the broker has in progress for one address:
+/// it refuses the next ones of that address at once, so they hold nobody up.
+const LOG_IN_PLACES: usize = 4;
 /// Strangers of one kind that may wait. As many as there can be connections
 /// (128 for each listener): when the queue is full, somebody has several
 /// requests in it, and a client with a single one does not have to leave.
@@ -149,9 +152,9 @@ struct Lane {
 }
 
 impl Lane {
-    fn new() -> Self {
+    fn new(places: usize) -> Self {
         Self {
-            places: Arc::new(Semaphore::new(STRANGER_PLACES)),
+            places: Arc::new(Semaphore::new(places)),
             queue: Queue::new(STRANGER_QUEUE),
         }
     }
@@ -259,9 +262,9 @@ impl UnixBrokerClient {
             socket_path: socket_path.into(),
             sessions: Arc::new(Semaphore::new(SESSION_PLACES)),
             strangers: Arc::new(Strangers {
-                cookies: Lane::new(),
-                log_ins: Lane::new(),
-                open: Lane::new(),
+                cookies: Lane::new(STRANGER_PLACES),
+                log_ins: Lane::new(LOG_IN_PLACES),
+                open: Lane::new(STRANGER_PLACES),
             }),
             known: Arc::default(),
             commands: Arc::new(Semaphore::new(MAX_RUNNING_COMMANDS)),
@@ -294,9 +297,9 @@ impl UnixBrokerClient {
             None => {
                 // Held until the answer is read. The wait counts against the
                 // caller's deadline. The semaphore is never closed.
-                let place = self.sessions.acquire().await;
-                let _place = place.map_err(std::io::Error::other)?;
-                ask(&self.socket_path, &line).await?
+                let place = Arc::clone(&self.sessions).acquire_owned().await;
+                let place = place.map_err(std::io::Error::other)?;
+                self.ask_beside(place, line).await?
             }
             Some(lane) => {
                 let Some(place) = lane.place().await else {
@@ -305,20 +308,32 @@ impl UnixBrokerClient {
                         "too many requests in progress; try again",
                     ));
                 };
-                let socket_path = self.socket_path.clone();
-                // In a task of its own: the broker finishes a request also
-                // when nobody waits for the answer any more. Until then it is
-                // one of the few that strangers may have there.
-                let task = tokio::spawn(async move {
-                    let _place = place;
-                    tokio::time::timeout(BROKER_IO_TIMEOUT, ask(&socket_path, &line)).await
-                });
-                let answer = task.await.map_err(std::io::Error::other)?;
-                answer.map_err(|_| BrokerClientError::Timeout)??
+                self.ask_beside(place, line).await?
             }
         };
         self.learn_from(&answer, news, session);
         Ok(answer)
+    }
+
+    /// Asks in a task of its own: the broker finishes a request also when
+    /// nobody waits for the answer any more, and until then it has its place.
+    /// It is told that the client has left, which stops a command and lets a
+    /// log-in make no session.
+    async fn ask_beside(
+        &self,
+        place: OwnedSemaphorePermit,
+        line: Vec<u8>,
+    ) -> Result<BrokerResponse, BrokerClientError> {
+        let socket_path = self.socket_path.clone();
+        let (_waits, left) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _place = place;
+            let left = async { drop(left.await) };
+            let answer = ask_for(&socket_path, &line, left);
+            tokio::time::timeout(BROKER_IO_TIMEOUT, answer).await
+        });
+        let answer = task.await.map_err(std::io::Error::other)?;
+        answer.map_err(|_| BrokerClientError::Timeout)?
     }
 
     /// Where a request of a stranger waits; `None` for that of a session.
@@ -354,12 +369,25 @@ impl UnixBrokerClient {
     }
 }
 
-/// Sends one request line and reads the answer.
-async fn ask(socket_path: &Path, line: &[u8]) -> Result<BrokerResponse, BrokerClientError> {
-    let mut stream = UnixStream::connect(socket_path).await?;
-    stream.write_all(line).await?;
-    stream.flush().await?;
+/// Sends one request line and reads the answer. The client may leave before
+/// that is there. The broker sees it by the end of what it can read; the answer
+/// is awaited all the same.
+async fn ask_for(
+    socket_path: &Path,
+    line: &[u8],
+    left: impl Future<Output = ()>,
+) -> Result<BrokerResponse, BrokerClientError> {
+    let (reader, mut writer) = UnixStream::connect(socket_path).await?.into_split();
+    writer.write_all(line).await?;
+    let mut answer = pin!(read_answer(reader));
+    tokio::select! {
+        answer = &mut answer => return answer,
+        () = left => drop(writer),
+    }
+    answer.await
+}
 
+async fn read_answer(stream: impl AsyncRead + Unpin) -> Result<BrokerResponse, BrokerClientError> {
     let mut reader = BufReader::new(stream.take((MAX_BROKER_RESPONSE_BYTES + 1) as u64));
     let mut resp_buf = Vec::new();
     let n = reader.read_until(b'\n', &mut resp_buf).await?;
@@ -550,6 +578,91 @@ mod tests {
             listener.accept()
         );
         accepted.expect("the next request");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// So does a session: pages that ask and leave, or are reloaded while rpcd
+    /// is slow, would fill the broker, which then turns everybody away. The
+    /// broker is told that nobody waits.
+    #[tokio::test]
+    async fn a_session_that_leaves_keeps_the_place_and_the_broker_is_told() {
+        let path = std::env::temp_dir().join(format!("luci-rs-gone-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let client = UnixBrokerClient::new(&path);
+        client.known.learn(key("aa"));
+        for _ in 0..2 * SESSION_PLACES {
+            let asked = client.send(session_info("aa"));
+            assert!(tokio::time::timeout(Duration::from_millis(5), asked)
+                .await
+                .is_err());
+        }
+        let mut taken = Vec::new();
+        while let Ok(Ok((stream, _))) =
+            tokio::time::timeout(Duration::from_millis(50), listener.accept()).await
+        {
+            taken.push(stream);
+        }
+        assert_eq!(taken.len(), SESSION_PLACES);
+        for stream in &mut taken {
+            let mut sent = String::new();
+            let read = stream.read_to_string(&mut sent);
+            let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+            read.expect("the end of the request").expect("request");
+            assert!(sent.ends_with('\n'), "{sent}");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The broker refuses the third log-in in progress of one address at once.
+    /// It has to get to see it: the log-ins of one client would otherwise wait
+    /// in front of everybody else's.
+    #[tokio::test]
+    async fn log_ins_of_one_client_do_not_hold_up_another() {
+        let path = std::env::temp_dir().join(format!("luci-rs-logins-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let password = Duration::from_millis(400);
+        let busy = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let busy = Arc::clone(&busy);
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.expect("request");
+                    let flood = line.contains("198.51.100.66");
+                    let mut answer = &b"{\"ok\":false,\"status\":429}\n"[..];
+                    if !flood || busy.fetch_add(1, Ordering::SeqCst) < 2 {
+                        tokio::time::sleep(password).await;
+                        answer = b"{\"ok\":true,\"status\":200}\n";
+                    }
+                    if flood {
+                        busy.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let _ = stream.get_mut().write_all(answer).await;
+                });
+            }
+        });
+        let client = UnixBrokerClient::new(&path);
+        let log_in = |ip: &str| {
+            client.send(BrokerRequest::Login {
+                username: "guest".into(),
+                password: "pw".into(),
+                client_ip: ip.into(),
+                user_agent: String::new(),
+            })
+        };
+        let flood = futures_util::future::join_all((0..32).map(|_| log_in("198.51.100.66")));
+        let other = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let asked = tokio::time::Instant::now();
+            let answer = log_in("192.0.2.1").await.expect("answer");
+            (answer.status, asked.elapsed())
+        };
+        let (_, (status, took)) = tokio::join!(flood, other);
+        assert_eq!(status, 200);
+        assert!(took < 2 * password, "{took:?}");
         let _ = std::fs::remove_file(path);
     }
 
