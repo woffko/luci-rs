@@ -1255,11 +1255,11 @@ msgstr "Ścieżka kopii poza katalogiem roboczym brokera"
 
 #: tools/i18n/messages.json:47
 msgid "blocked by Capability Firewall"
-msgstr "Zablokowano przez zaporę uprawnień"
+msgstr "Zablokowano przez kontrolę uprawnień"
 
 #: tools/i18n/messages.json:116
 msgid "blocked by Per-App Capability Firewall (not declared in app's acl.d)"
-msgstr "Zablokowano przez zaporę uprawnień aplikacji (brak w jej acl.d)"
+msgstr "Zablokowano przez kontrolę uprawnień aplikacji (brak w jej acl.d)"
 
 #: tools/i18n/messages.json:117
 msgid "blue"
@@ -1668,7 +1668,7 @@ msgstr "Cel jest dowiązaniem lub nie jest zwykłym plikiem"
 
 #: frontend/shell/shell.js:231
 msgid "the device did not answer"
-msgstr "Urządzenie nie odpowiedziało"
+msgstr "urządzenie nie odpowiedziało"
 
 #: tools/i18n/messages.json:103
 msgid "the session could not be checked in time"
@@ -1732,7 +1732,7 @@ msgstr "Przekroczono czas wywołania ubus"
 
 #: frontend/shell/shell.js:1790
 msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
-msgstr "Zatrzymuje i wyłącza uhttpd, przenosi luci-rs na HTTPS :443 z przekierowaniem z HTTP :80 → :443 i automatycznie przekierowuje przeglądarkę. Jeśli nie uda się zająć portu 443, luci-rs wróci na :8443."
+msgstr "Usługa uhttpd zostanie zatrzymana i wyłączona. luci-rs przejmie HTTPS :443 i przekieruje ruch z HTTP :80 na :443. Przeglądarka zostanie przekierowana automatycznie. Jeśli nie uda się zająć portu 443, luci-rs wróci na :8443."
 
 #: tools/i18n/messages.json:65
 msgid "upload belongs to another session"

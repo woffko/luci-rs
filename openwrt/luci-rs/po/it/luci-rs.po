@@ -1250,11 +1250,11 @@ msgstr "Percorso di backup fuori dalla cartella temporanea del broker"
 
 #: tools/i18n/messages.json:47
 msgid "blocked by Capability Firewall"
-msgstr "Bloccato dal firewall dei permessi"
+msgstr "Bloccato dal controllo dei permessi"
 
 #: tools/i18n/messages.json:116
 msgid "blocked by Per-App Capability Firewall (not declared in app's acl.d)"
-msgstr "Bloccato dal firewall dei permessi dell’app (non dichiarato nel suo acl.d)"
+msgstr "Bloccato dal controllo dei permessi dell’app (non dichiarato nel suo acl.d)"
 
 #: tools/i18n/messages.json:117
 msgid "blue"
@@ -1663,7 +1663,7 @@ msgstr "La destinazione è un collegamento o non è un file normale"
 
 #: frontend/shell/shell.js:231
 msgid "the device did not answer"
-msgstr "Il dispositivo non ha risposto"
+msgstr "il dispositivo non ha risposto"
 
 #: tools/i18n/messages.json:103
 msgid "the session could not be checked in time"
@@ -1727,7 +1727,7 @@ msgstr "Chiamata ubus scaduta"
 
 #: frontend/shell/shell.js:1790
 msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
-msgstr "Arresta e disabilita uhttpd, sposta luci-rs su HTTPS :443 con reindirizzamento da HTTP :80 → :443 e reindirizza automaticamente il browser. Se non riesce a usare la porta 443, luci-rs torna a :8443."
+msgstr "uhttpd verrà arrestato e disabilitato. luci-rs gestirà HTTPS :443 e reindirizzerà HTTP :80 a :443. Il browser sarà reindirizzato automaticamente. Se non riesce a usare la porta 443, luci-rs tornerà a :8443."
 
 #: tools/i18n/messages.json:65
 msgid "upload belongs to another session"

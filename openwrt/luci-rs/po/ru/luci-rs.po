@@ -1255,11 +1255,11 @@ msgstr "Путь к резервной копии вне временного к
 
 #: tools/i18n/messages.json:47
 msgid "blocked by Capability Firewall"
-msgstr "Заблокировано фильтром полномочий"
+msgstr "Заблокировано системой контроля полномочий"
 
 #: tools/i18n/messages.json:116
 msgid "blocked by Per-App Capability Firewall (not declared in app's acl.d)"
-msgstr "Заблокировано фильтром полномочий приложения (нет в acl.d приложения)"
+msgstr "Заблокировано системой контроля полномочий приложения (нет в acl.d приложения)"
 
 #: tools/i18n/messages.json:117
 msgid "blue"
@@ -1351,7 +1351,7 @@ msgstr "Скачивание фрагмента запрещено"
 
 #: tools/i18n/messages.json:91
 msgid "download ticket expired, invalid, or already consumed"
-msgstr "Талон на скачивание просрочен, недействителен или уже использован"
+msgstr "Разрешение на скачивание просрочено, недействительно или уже использовано"
 
 #: tools/i18n/messages.json:98
 msgid "exactly one `filedata` part is allowed"
@@ -1668,7 +1668,7 @@ msgstr "Целевой путь указывает на ссылку или не
 
 #: frontend/shell/shell.js:231
 msgid "the device did not answer"
-msgstr "Устройство не ответило"
+msgstr "устройство не ответило"
 
 #: tools/i18n/messages.json:103
 msgid "the session could not be checked in time"
@@ -1732,7 +1732,7 @@ msgstr "Истекло время ожидания ответа ubus"
 
 #: frontend/shell/shell.js:1790
 msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
-msgstr "Останавливает и отключает uhttpd, переводит luci-rs на HTTPS :443 с перенаправлением с HTTP :80 → :443 и автоматически перенаправляет браузер. Если занять порт 443 не удастся, luci-rs вернётся на :8443."
+msgstr "Служба uhttpd будет остановлена и отключена. luci-rs займёт порт HTTPS :443 и будет перенаправлять запросы с HTTP :80 на :443. Браузер перейдёт на новый адрес автоматически. Если занять порт 443 не удастся, luci-rs вернётся на :8443."
 
 #: tools/i18n/messages.json:65
 msgid "upload belongs to another session"

@@ -1255,11 +1255,11 @@ msgstr "Шлях до резервної копії поза тимчасови�
 
 #: tools/i18n/messages.json:47
 msgid "blocked by Capability Firewall"
-msgstr "Заблоковано фільтром повноважень"
+msgstr "Заблоковано системою контролю повноважень"
 
 #: tools/i18n/messages.json:116
 msgid "blocked by Per-App Capability Firewall (not declared in app's acl.d)"
-msgstr "Заблоковано фільтром повноважень програми (немає в acl.d програми)"
+msgstr "Заблоковано системою контролю повноважень програми (немає в acl.d програми)"
 
 #: tools/i18n/messages.json:117
 msgid "blue"
@@ -1351,7 +1351,7 @@ msgstr "Завантаження фрагмента заборонено"
 
 #: tools/i18n/messages.json:91
 msgid "download ticket expired, invalid, or already consumed"
-msgstr "Квиток на завантаження прострочений, недійсний або вже використаний"
+msgstr "Дозвіл на завантаження прострочений, недійсний або вже використаний"
 
 #: tools/i18n/messages.json:98
 msgid "exactly one `filedata` part is allowed"
@@ -1668,7 +1668,7 @@ msgstr "Цільовий шлях указує на посилання або н
 
 #: frontend/shell/shell.js:231
 msgid "the device did not answer"
-msgstr "Пристрій не відповів"
+msgstr "пристрій не відповів"
 
 #: tools/i18n/messages.json:103
 msgid "the session could not be checked in time"
@@ -1732,7 +1732,7 @@ msgstr "Минув час очікування відповіді ubus"
 
 #: frontend/shell/shell.js:1790
 msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
-msgstr "Зупиняє й вимикає uhttpd, переводить luci-rs на HTTPS :443 із перенаправленням з HTTP :80 → :443 та автоматично перенаправляє браузер. Якщо не вдасться зайняти порт 443, luci-rs повернеться на :8443."
+msgstr "Службу uhttpd буде зупинено й вимкнено. luci-rs займе порт HTTPS :443 і перенаправлятиме запити з HTTP :80 на :443. Браузер автоматично перейде на нову адресу. Якщо не вдасться зайняти порт 443, luci-rs повернеться на :8443."
 
 #: tools/i18n/messages.json:65
 msgid "upload belongs to another session"

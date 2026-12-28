@@ -1250,11 +1250,11 @@ msgstr "Ruta de copia fuera del directorio temporal del intermediario"
 
 #: tools/i18n/messages.json:47
 msgid "blocked by Capability Firewall"
-msgstr "Bloqueado por el cortafuegos de permisos"
+msgstr "Bloqueado por el control de permisos"
 
 #: tools/i18n/messages.json:116
 msgid "blocked by Per-App Capability Firewall (not declared in app's acl.d)"
-msgstr "Bloqueado por el cortafuegos de permisos de la aplicación (no declarado en su acl.d)"
+msgstr "Bloqueado por el control de permisos de la aplicación (no declarado en su acl.d)"
 
 #: tools/i18n/messages.json:117
 msgid "blue"
@@ -1663,7 +1663,7 @@ msgstr "El destino es un enlace o no es un archivo normal"
 
 #: frontend/shell/shell.js:231
 msgid "the device did not answer"
-msgstr "El dispositivo no respondió"
+msgstr "el dispositivo no respondió"
 
 #: tools/i18n/messages.json:103
 msgid "the session could not be checked in time"
@@ -1727,7 +1727,7 @@ msgstr "Se agotó el tiempo de la llamada ubus"
 
 #: frontend/shell/shell.js:1790
 msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
-msgstr "Detiene y desactiva uhttpd, cambia luci-rs a HTTPS :443 con redirección desde HTTP :80 → :443 y redirige el navegador automáticamente. Si no puede vincular el puerto 443, luci-rs vuelve a :8443."
+msgstr "Se detendrá y desactivará uhttpd. luci-rs se hará cargo de HTTPS :443 y redirigirá HTTP :80 a :443. El navegador se redirigirá automáticamente. Si no se puede vincular el puerto 443, luci-rs volverá a :8443."
 
 #: tools/i18n/messages.json:65
 msgid "upload belongs to another session"

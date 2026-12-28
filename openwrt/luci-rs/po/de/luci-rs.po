@@ -1250,11 +1250,11 @@ msgstr "Sicherungspfad außerhalb des Arbeitsverzeichnisses des Brokers"
 
 #: tools/i18n/messages.json:47
 msgid "blocked by Capability Firewall"
-msgstr "Von der Berechtigungsfirewall blockiert"
+msgstr "Von der Rechteprüfung blockiert"
 
 #: tools/i18n/messages.json:116
 msgid "blocked by Per-App Capability Firewall (not declared in app's acl.d)"
-msgstr "Von der Anwendungsfirewall blockiert (nicht in acl.d der Anwendung deklariert)"
+msgstr "Von der Rechteprüfung der Anwendung blockiert (nicht in acl.d der Anwendung deklariert)"
 
 #: tools/i18n/messages.json:117
 msgid "blue"
@@ -1727,7 +1727,7 @@ msgstr "Zeitüberschreitung beim ubus-Aufruf"
 
 #: frontend/shell/shell.js:1790
 msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
-msgstr "Stoppt und deaktiviert uhttpd, stellt luci-rs auf HTTPS :443 mit Umleitung von HTTP :80 → :443 um und leitet den Browser automatisch weiter. Kann Port 443 nicht gebunden werden, kehrt luci-rs zu :8443 zurück."
+msgstr "uhttpd wird gestoppt und deaktiviert. luci-rs übernimmt HTTPS :443 und leitet HTTP :80 auf :443 um. Der Browser wird automatisch weitergeleitet. Kann Port 443 nicht gebunden werden, kehrt luci-rs zu :8443 zurück."
 
 #: tools/i18n/messages.json:65
 msgid "upload belongs to another session"
