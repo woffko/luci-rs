@@ -48,6 +48,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{debug, error, info, warn};
 
+mod plugin_ws;
+
 const MAX_INFLIGHT_CONNS: usize = 32;
 /// Commands the broker runs itself at one time (`CgiExec`, configured
 /// commands). Each holds one of the [`MAX_INFLIGHT_CONNS`] places for up to
@@ -636,6 +638,7 @@ pub struct BrokerEngine<T: UbusTransport> {
     uploads: Mutex<UploadRegistry>,
     confirms: Mutex<ConfirmStore>,
     firewall: RwLock<CapabilityFirewall>,
+    plugins: RwLock<plugin_ws::Plugins>,
     /// Allowed root-owned staging directory for uploads and `InspectBackup`.
     staging_dir: PathBuf,
     staging_expected_uid: Option<u32>,
@@ -660,6 +663,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             uploads: Mutex::new(UploadRegistry::default()),
             confirms: Mutex::new(ConfirmStore::default()),
             firewall: RwLock::new(firewall),
+            plugins: RwLock::default(),
             staging_dir: staging_dir.into(),
             staging_expected_uid,
             cutover_in_progress: Arc::new(AtomicBool::new(false)),
@@ -710,6 +714,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
         self.sweep_session_state().await;
+        self.announce_ended_sessions().await;
     }
 
     /// Discards staged uploads and pending confirmations that timed out or
@@ -805,6 +810,13 @@ impl<T: UbusTransport> BrokerEngine<T> {
     }
 
     pub async fn handle(&self, req: BrokerRequest) -> BrokerResponse {
+        let resp = self.dispatch(req).await;
+        // Whatever the request was: it may have found a session expired.
+        self.announce_ended_sessions().await;
+        resp
+    }
+
+    async fn dispatch(&self, req: BrokerRequest) -> BrokerResponse {
         match req {
             BrokerRequest::Ping => BrokerResponse::ok(json!({"pong": true})),
             BrokerRequest::Login {
@@ -870,6 +882,24 @@ impl<T: UbusTransport> BrokerEngine<T> {
             } => {
                 self.handle_approve_confirm(&cookie, &csrf, &confirm_id)
                     .await
+            }
+            BrokerRequest::IssuePluginWsTicket {
+                cookie,
+                csrf,
+                plugin_id,
+                requested_profile,
+                confirm_id,
+                client_ip,
+            } => {
+                self.handle_plugin_ws_ticket(
+                    &cookie,
+                    &csrf,
+                    &plugin_id,
+                    requested_profile.as_deref(),
+                    confirm_id.as_deref(),
+                    &client_ip,
+                )
+                .await
             }
             BrokerRequest::UciPending { cookie } => self.handle_uci_pending(&cookie).await,
             BrokerRequest::UciApply {
@@ -2325,6 +2355,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(probe_sid) => {
                 rpcd_destroy(&self.ubus, &probe_sid).await;
                 self.remember_client(client_ip).await;
+                self.note_password_entered(cookie).await;
                 BrokerResponse::ok(json!({"verified": true}))
             }
             Err(LoginError::InvalidCredentials) => BrokerResponse::err(401, "invalid password"),

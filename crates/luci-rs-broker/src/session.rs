@@ -58,6 +58,8 @@ pub struct Session {
     pub created_at: Instant,
     pub created_unix: u64,
     pub last_seen: Instant,
+    /// When the operator last entered the password again (`VerifyPassword`).
+    pub last_verified_at: Option<Instant>,
     /// Configs touched by this session mapped to the `app_id` that staged them.
     pub staged_by_app: BTreeMap<String, BTreeSet<String>>,
 }
@@ -66,6 +68,12 @@ impl Session {
     pub fn is_expired(&self, now: Instant, idle: Duration, absolute: Duration) -> bool {
         now.saturating_duration_since(self.last_seen) > idle
             || now.saturating_duration_since(self.created_at) > absolute
+    }
+
+    /// `true` when the operator has entered the password again within `limit`.
+    pub fn verified_within(&self, limit: Duration, now: Instant) -> bool {
+        self.last_verified_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= limit)
     }
 
     pub fn remaining(&self, now: Instant, idle: Duration, absolute: Duration) -> Duration {
@@ -79,6 +87,8 @@ impl Session {
 #[derive(Debug)]
 pub struct SessionStore {
     sessions: HashMap<String, Session>,
+    /// `mgmt_id` of the sessions that ended since [`Self::take_ended`].
+    ended: Vec<String>,
     idle: Duration,
     absolute: Duration,
 }
@@ -93,8 +103,27 @@ impl SessionStore {
     pub fn new(idle: Duration, absolute: Duration) -> Self {
         Self {
             sessions: HashMap::new(),
+            ended: Vec::new(),
             idle,
             absolute,
+        }
+    }
+
+    /// Every session leaves the store through here.
+    fn end(&mut self, cookie: &str) -> Option<String> {
+        let session = self.sessions.remove(cookie)?;
+        self.ended.push(session.mgmt_id);
+        Some(session.rpcd_sid)
+    }
+
+    /// The sessions that have ended since the last call, whatever ended them.
+    pub fn take_ended(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ended)
+    }
+
+    pub fn mark_verified(&mut self, cookie: &str, now: Instant) {
+        if let Some(session) = self.sessions.get_mut(cookie) {
+            session.last_verified_at = Some(now);
         }
     }
 
@@ -117,9 +146,7 @@ impl SessionStore {
                 .min_by_key(|(_, s)| s.last_seen)
                 .map(|(k, _)| k.clone())
             {
-                if let Some(old) = self.sessions.remove(&oldest_key) {
-                    evicted.push(old.rpcd_sid);
-                }
+                evicted.extend(self.end(&oldest_key));
             }
         }
 
@@ -143,6 +170,7 @@ impl SessionStore {
                 created_at: now,
                 created_unix,
                 last_seen: now,
+                last_verified_at: None,
                 staged_by_app: BTreeMap::new(),
             },
         );
@@ -163,8 +191,7 @@ impl SessionStore {
             .get(cookie)
             .is_some_and(|s| s.is_expired(now, self.idle, self.absolute));
         if expired {
-            let sid = self.sessions.remove(cookie).map(|s| s.rpcd_sid);
-            return (None, sid);
+            return (None, self.end(cookie));
         }
         if let Some(sess) = self.sessions.get_mut(cookie) {
             if touch {
@@ -196,7 +223,7 @@ impl SessionStore {
     }
 
     pub fn destroy(&mut self, cookie: &str) -> Option<String> {
-        self.sessions.remove(cookie).map(|s| s.rpcd_sid)
+        self.end(cookie)
     }
 
     pub fn destroy_by_mgmt_id(&mut self, mgmt_id: &str) -> Option<String> {
@@ -205,7 +232,7 @@ impl SessionStore {
             .iter()
             .find(|(_, s)| ct_eq(s.mgmt_id.as_bytes(), mgmt_id.as_bytes()))
             .map(|(k, _)| k.clone())?;
-        self.sessions.remove(&key).map(|s| s.rpcd_sid)
+        self.end(&key)
     }
 
     pub fn destroy_account_except(&mut self, username: &str, keep_mgmt_id: &str) -> Vec<String> {
@@ -215,17 +242,19 @@ impl SessionStore {
             .filter(|(_, s)| s.username == username && s.mgmt_id != keep_mgmt_id)
             .map(|(k, _)| k.clone())
             .collect();
-        let mut sids = Vec::with_capacity(to_remove.len());
-        for k in to_remove {
-            if let Some(s) = self.sessions.remove(&k) {
-                sids.push(s.rpcd_sid);
-            }
-        }
-        sids
+        to_remove.iter().filter_map(|k| self.end(k)).collect()
     }
 
     pub fn evict_by_rpcd_sid(&mut self, rpcd_sid: &str) {
-        self.sessions.retain(|_, s| s.rpcd_sid != rpcd_sid);
+        let gone: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.rpcd_sid == rpcd_sid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            self.end(&k);
+        }
     }
 
     /// `true` while `cookie` names a session in the store.
@@ -249,13 +278,7 @@ impl SessionStore {
             .filter(|(_, s)| s.is_expired(now, self.idle, self.absolute))
             .map(|(k, _)| k.clone())
             .collect();
-        let mut sids = Vec::with_capacity(expired_keys.len());
-        for k in expired_keys {
-            if let Some(s) = self.sessions.remove(&k) {
-                sids.push(s.rpcd_sid);
-            }
-        }
-        sids
+        expired_keys.iter().filter_map(|k| self.end(k)).collect()
     }
 
     pub fn live_rpcd_sids(&mut self, now: Instant) -> (Vec<String>, Vec<String>) {
@@ -565,6 +588,67 @@ mod tests {
             rl.release(ip, AttemptOutcome::BadCredentials, now);
         }
         accepted
+    }
+
+    fn add(store: &mut SessionStore, name: &str, now: Instant) -> (String, String) {
+        let text = |s: &str| s.to_owned();
+        let (cookie, _, mgmt_id, _) = store
+            .create(text(name), text("root"), text("192.0.2.1"), text(""), now)
+            .unwrap();
+        (cookie, mgmt_id)
+    }
+
+    #[test]
+    fn every_way_out_of_the_store_is_noted() {
+        let hour = Duration::from_secs(3600);
+        let mut store = SessionStore::new(hour, 12 * hour);
+        let now = Instant::now();
+        let ids: Vec<_> = (0..6)
+            .map(|i| add(&mut store, &format!("s{i}"), now))
+            .collect();
+        assert!(store.take_ended().is_empty());
+        store.destroy(&ids[0].0);
+        store.destroy_by_mgmt_id(&ids[1].1);
+        store.evict_by_rpcd_sid("s2");
+        let (_, kept) = add(&mut store, "kept", now + hour);
+        // The others have expired: one is asked for, the rest are swept.
+        let later = now + hour + Duration::from_secs(1);
+        assert_eq!(store.get(&ids[3].0, true, later).1.as_deref(), Some("s3"));
+        store.sweep_expired(later);
+        let mut ended = store.take_ended();
+        ended[4..].sort();
+        let mut want: Vec<_> = ids.iter().map(|(_, id)| id.clone()).collect();
+        want[4..].sort();
+        assert_eq!(ended, want);
+        assert!(store.take_ended().is_empty());
+        // The password was changed from another session; then the store is full.
+        let (_, mine) = add(&mut store, "mine", later);
+        store.destroy_account_except("root", &mine);
+        assert_eq!(store.take_ended(), [kept]);
+        for i in 0..MAX_SESSIONS {
+            add(&mut store, &format!("n{i}"), later + Duration::from_secs(1));
+        }
+        assert_eq!(store.take_ended(), [mine]);
+    }
+
+    #[test]
+    fn an_entered_password_counts_for_a_while() {
+        let mut store = SessionStore::default();
+        let now = Instant::now();
+        let (cookie, _) = add(&mut store, "s", now);
+        let limit = Duration::from_secs(120);
+        let mut fresh = |at| {
+            let session = store.get(&cookie, false, at).0.unwrap();
+            session.verified_within(limit, at)
+        };
+        assert!(!fresh(now));
+        store.mark_verified(&cookie, now);
+        let mut fresh = |at| {
+            let session = store.get(&cookie, false, at).0.unwrap();
+            session.verified_within(limit, at)
+        };
+        assert!(fresh(now + limit));
+        assert!(!fresh(now + limit + Duration::from_millis(1)));
     }
 
     /// A log-in that leaves no live session behind.

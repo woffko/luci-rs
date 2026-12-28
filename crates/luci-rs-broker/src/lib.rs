@@ -16,6 +16,7 @@ pub mod confirm;
 pub mod cutover;
 pub mod fs_safe;
 pub mod peercred;
+pub mod plugin_ticket;
 pub mod protocol;
 pub mod server;
 pub mod session;

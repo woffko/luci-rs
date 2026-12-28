@@ -5,7 +5,7 @@ use luci_rs_broker::fs_safe::run_bounded_command;
 use luci_rs_broker::peercred::lookup_account;
 use luci_rs_broker::server::{serve, BrokerEngine};
 use luci_rs_broker::ubus_bridge::NativeUbus;
-use luci_rs_plugin_sdk::{PluginRegistry, DEFAULT_PLUGINS_DIR};
+use luci_rs_plugin_sdk::{PluginRegistry, PluginRoots, DEFAULT_PLUGINS_DIR};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::DEFAULT_SOCKET as DEFAULT_UBUS_SOCKET;
 use std::path::{Path, PathBuf};
@@ -159,7 +159,11 @@ async fn main() {
         warn!("acl load: {err}");
     }
     menu.register_builtin_native_modules(&acls);
-    let (plugins, plugin_errs) = PluginRegistry::load_dir(&cfg.plugins_dir);
+    let plugin_roots = PluginRoots {
+        apps: cfg.plugins_dir,
+        ..PluginRoots::default()
+    };
+    let (plugins, plugin_errs) = PluginRegistry::load_with_roots(&plugin_roots);
     for err in &plugin_errs {
         warn!("plugin load: {err}");
     }
@@ -209,6 +213,7 @@ async fn main() {
         )
         .with_gateway_gid(socket_gid),
     );
+    engine.reload_plugins(plugins, plugin_roots.clone()).await;
 
     // Handle SIGHUP gracefully (e.g. `uci commit luci-rs` procd reload trigger) by
     // hot-reloading menu.d and acl.d in-place without dropping active user sessions!
@@ -216,7 +221,6 @@ async fn main() {
         let eng_reload = Arc::clone(&engine);
         let menu_dir = cfg.menu_dir.clone();
         let acl_dir = cfg.acl_dir.clone();
-        let plugins_dir = cfg.plugins_dir.clone();
         let mut mode = cfg.policy_mode;
         tokio::spawn(async move {
             let Ok(mut sighup) =
@@ -232,7 +236,7 @@ async fn main() {
                 }
                 let md = menu_dir.clone();
                 let ad = acl_dir.clone();
-                let pd = plugins_dir.clone();
+                let roots = plugin_roots.clone();
                 let load_res = tokio::task::spawn_blocking(move || {
                     let (mut next_menu, menu_errs) = MenuIndex::load_dir(&md);
                     for err in &menu_errs {
@@ -243,19 +247,22 @@ async fn main() {
                         warn!("acl.d load on reload: {err}");
                     }
                     next_menu.register_builtin_native_modules(&next_acls);
-                    let (next_plugins, plugin_errs) = PluginRegistry::load_dir(&pd);
+                    let (next_plugins, plugin_errs) = PluginRegistry::load_with_roots(&roots);
                     for err in &plugin_errs {
                         warn!("plugin load on reload: {err}");
                     }
                     next_plugins.apply_to_menu(&mut next_menu);
                     let routes = next_menu.entries.len();
                     let next_fw = CapabilityFirewall::new(next_acls, &next_menu, mode);
-                    (routes, next_fw)
+                    (routes, next_fw, next_plugins)
                 })
                 .await;
                 match load_res {
-                    Ok((routes, next_fw)) => {
+                    Ok((routes, next_fw, next_plugins)) => {
                         eng_reload.reload_firewall(next_fw).await;
+                        eng_reload
+                            .reload_plugins(next_plugins, plugin_roots.clone())
+                            .await;
                         info!(
                             routes,
                             mode = ?mode,

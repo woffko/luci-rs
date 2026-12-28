@@ -68,6 +68,20 @@ pub enum BrokerRequest {
         csrf: String,
         required_acl: Vec<String>,
     },
+    /// Asks for a signed ticket for one WebSocket session of a socket plugin.
+    /// The manifest of the plugin says what each profile asks of the operator:
+    /// 428 with `step_up_required` in the result means that the password has
+    /// to be entered again (`VerifyPassword`).
+    IssuePluginWsTicket {
+        cookie: String,
+        csrf: String,
+        plugin_id: String,
+        #[serde(default)]
+        requested_profile: Option<String>,
+        #[serde(default)]
+        confirm_id: Option<String>,
+        client_ip: String,
+    },
     UciPending {
         cookie: String,
     },

@@ -1,0 +1,487 @@
+//! WebSocket sessions of plugins: the tickets the broker signs and the notices
+//! that a web session has ended.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
+use luci_rs_broker::server::BrokerEngine;
+use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
+use luci_rs_plugin_sdk::{PluginRegistry, PluginRoots};
+use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
+use luci_rs_ubus::client::{Phase, StatusError};
+use luci_rs_ubus::UbusError;
+use serde_json::{json, Map, Value};
+use sha2::Sha256;
+use std::collections::HashSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
+
+const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
+const TICKET: &str = "luci-rs-plugin-ws-ticket-v1\n";
+const REVOKE: &str = "luci-rs-plugin-ws-revoke-v1\n";
+
+/// rpcd that knows the password "pw" and holds these ACL groups.
+#[derive(Debug, Clone, Default)]
+struct FakeRpcd {
+    groups: Arc<Mutex<HashSet<&'static str>>>,
+    /// Status of every `session.access`, and of renewing a session.
+    broken: Arc<Mutex<Option<i32>>>,
+    logins: Arc<AtomicUsize>,
+}
+
+impl UbusTransport for FakeRpcd {
+    fn call<'a>(
+        &'a self,
+        object: &'a str,
+        method: &'a str,
+        args: Map<String, Value>,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<Map<String, Value>, UbusError>> {
+        let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
+        let answer = match (object, method) {
+            ("session", "login") if text("password") == "pw" => {
+                let n = self.logins.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ubus_rpc_session": format!("rpcd-{n}") }))
+            }
+            ("session", "login") => Err(6),
+            ("session", "access") => match *self.broken.lock().unwrap() {
+                Some(code) => Err(code),
+                None if text("scope") == "access-group" => {
+                    assert_eq!(text("function"), "read");
+                    Ok(json!({"access": self.groups.lock().unwrap().contains(text("object"))}))
+                }
+                None => Ok(json!({"access": true})),
+            },
+            _ => Ok(json!({})),
+        };
+        let call = format!("{object}.{method}");
+        Box::pin(async move {
+            match answer {
+                Ok(v) => Ok(v.as_object().cloned().unwrap_or_default()),
+                Err(code) => Err(UbusError::Status(StatusError {
+                    code,
+                    phase: Phase::Invoke,
+                    call,
+                })),
+            }
+        })
+    }
+}
+
+struct Fixture {
+    dir: PathBuf,
+    rpcd: FakeRpcd,
+    eng: BrokerEngine<FakeRpcd>,
+}
+
+struct Login {
+    cookie: String,
+    csrf: String,
+    mgmt_id: String,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Fixture {
+    async fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("lrs-pw-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["apps", "sockets", "keys"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let rpcd = FakeRpcd::default();
+        rpcd.groups.lock().unwrap().insert("console-view");
+        let firewall = CapabilityFirewall::new(
+            AclSet::default(),
+            &MenuIndex::default(),
+            PolicyMode::Enforcing,
+        );
+        let eng = BrokerEngine::new(rpcd.clone(), firewall, "/nonexistent/staging", None);
+        let f = Self { dir, rpcd, eng };
+        f.write_key(KEY);
+        f.install(json!({
+            "ws_acl_groups": ["console-view", "console-admin", "console-lab"],
+            "require_step_up": true,
+            "ws_profiles": {
+                "view": { "acl": "console-view" },
+                "admin": { "acl": "console-admin", "step_up": true, "confirm": true },
+                "lab": { "acl": "console-lab", "step_up": true }
+            }
+        }))
+        .await;
+        f
+    }
+
+    fn write_key(&self, key: &[u8]) {
+        let path = self.dir.join("keys/console.key");
+        fs::write(&path, key).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.dir.join("sockets/console.sock")
+    }
+
+    /// Installs the plugin "native-console" with these rules and reloads.
+    async fn install(&self, rules: Value) {
+        let mut kind = json!({
+            "type": "socket",
+            "socket_path": self.socket(),
+            "ws_socket": self.socket(),
+            "ticket_key_path": self.dir.join("keys/console.key"),
+        });
+        kind.as_object_mut()
+            .unwrap()
+            .extend(rules.as_object().unwrap().clone());
+        let manifest = json!({
+            "id": "native-console", "title": "Console", "app_id": "native-console",
+            "route": "admin/services/console", "kind": kind,
+        });
+        fs::write(self.dir.join("apps/console.json"), manifest.to_string()).unwrap();
+        let roots = PluginRoots {
+            apps: self.dir.join("apps"),
+            sockets: self.dir.join("sockets"),
+            keys: self.dir.join("keys"),
+        };
+        let (plugins, errors) = PluginRegistry::load_with_roots(&roots);
+        assert!(errors.is_empty(), "{errors:?}");
+        self.eng.reload_plugins(plugins, roots).await;
+    }
+
+    async fn login(&self) -> Login {
+        let answer = self
+            .eng
+            .handle(BrokerRequest::Login {
+                username: "root".into(),
+                password: "pw".into(),
+                client_ip: "192.0.2.10".into(),
+                user_agent: "test".into(),
+            })
+            .await
+            .result
+            .expect("login");
+        let text = |key: &str| answer[key].as_str().unwrap().to_owned();
+        Login {
+            cookie: text("cookie"),
+            csrf: text("csrf"),
+            mgmt_id: text("mgmt_id"),
+        }
+    }
+
+    async fn ask(
+        &self,
+        by: &Login,
+        profile: Option<&str>,
+        confirm: Option<&str>,
+    ) -> BrokerResponse {
+        self.eng
+            .handle(BrokerRequest::IssuePluginWsTicket {
+                cookie: by.cookie.clone(),
+                csrf: by.csrf.clone(),
+                plugin_id: "native-console".into(),
+                requested_profile: profile.map(str::to_owned),
+                confirm_id: confirm.map(str::to_owned),
+                client_ip: "2001:db8::7".into(),
+            })
+            .await
+    }
+
+    async fn enter_password(&self, by: &Login, password: &str) -> BrokerResponse {
+        self.eng
+            .handle(BrokerRequest::VerifyPassword {
+                cookie: by.cookie.clone(),
+                csrf: by.csrf.clone(),
+                password: password.into(),
+                client_ip: "192.0.2.10".into(),
+            })
+            .await
+    }
+}
+
+/// Checks a token the way the daemon of a plugin does.
+fn open(purpose: &str, token: &str) -> Value {
+    let (payload, mac) = token.split_once('.').expect("two parts");
+    let mut check = Hmac::<Sha256>::new_from_slice(KEY).unwrap();
+    check.update(purpose.as_bytes());
+    check.update(payload.as_bytes());
+    check
+        .verify_slice(&URL_SAFE_NO_PAD.decode(mac).unwrap())
+        .expect("signature");
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap()
+}
+
+fn ticket(resp: &BrokerResponse) -> Value {
+    assert!(resp.ok, "{resp:?}");
+    let token = &resp.result.as_ref().unwrap()["ticket"];
+    open(TICKET, token.as_str().unwrap())
+}
+
+fn wants_password(resp: &BrokerResponse) -> bool {
+    resp.status == 428
+        && !resp.requires_confirm
+        && resp.result == Some(json!({"step_up_required": true}))
+}
+
+#[tokio::test]
+async fn a_ticket_names_what_the_operator_may_open_and_nothing_secret() {
+    let f = Fixture::new("ticket").await;
+    let me = f.login().await;
+    f.rpcd.groups.lock().unwrap().insert("console-lab");
+    let claims = ticket(&f.ask(&me, Some("view"), None).await);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let iat = claims["iat"].as_u64().unwrap();
+    assert!(now - iat <= 5, "{claims}");
+    let jti = claims["jti"].as_str().unwrap().to_owned();
+    assert!(jti.len() == 32 && jti.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(
+        claims,
+        json!({
+            "v": 1, "jti": jti, "plugin_id": "native-console", "session_id": me.mgmt_id,
+            "username": "root", "client_ip": "2001:db8::7",
+            "allowed_profiles": ["lab", "view"], "requested_profile": "view",
+            "step_up": false, "iat": iat, "exp": iat + 30
+        })
+    );
+    // Each ticket is another one.
+    assert_ne!(ticket(&f.ask(&me, Some("view"), None).await)["jti"], *jti);
+}
+
+#[tokio::test]
+async fn a_ticket_needs_the_session_the_token_and_the_group() {
+    let f = Fixture::new("acl").await;
+    let me = f.login().await;
+    for profile in ["admin", "lab", "other", "", "console-view"] {
+        let resp = f.ask(&me, Some(profile), None).await;
+        assert_eq!(resp.status, 403, "{profile}: {resp:?}");
+        assert!(resp.result.is_none());
+    }
+    // The only one granted does not have to be named.
+    assert_eq!(
+        ticket(&f.ask(&me, None, None).await)["requested_profile"],
+        "view"
+    );
+    f.rpcd.groups.lock().unwrap().insert("console-lab");
+    assert_eq!(f.ask(&me, None, None).await.status, 400);
+    f.rpcd.groups.lock().unwrap().clear();
+    assert_eq!(f.ask(&me, Some("view"), None).await.status, 403);
+    assert_eq!(f.ask(&me, None, None).await.status, 403);
+
+    // rpcd does not answer: no guess.
+    f.rpcd.groups.lock().unwrap().insert("console-view");
+    *f.rpcd.broken.lock().unwrap() = Some(2);
+    assert_eq!(f.ask(&me, Some("view"), None).await.status, 503);
+    *f.rpcd.broken.lock().unwrap() = None;
+
+    let wrong = |cookie: &str, csrf: &str| Login {
+        cookie: cookie.into(),
+        csrf: csrf.into(),
+        mgmt_id: String::new(),
+    };
+    let no_session = wrong("nobody", &me.csrf);
+    assert_eq!(f.ask(&no_session, Some("view"), None).await.status, 401);
+    let no_token = wrong(&me.cookie, "x");
+    assert_eq!(f.ask(&no_token, Some("view"), None).await.status, 403);
+
+    // Another plugin, one without a WebSocket, an address that is none.
+    let request = |plugin: &str, client: &str| BrokerRequest::IssuePluginWsTicket {
+        cookie: me.cookie.clone(),
+        csrf: me.csrf.clone(),
+        plugin_id: plugin.into(),
+        requested_profile: Some("view".into()),
+        confirm_id: None,
+        client_ip: client.into(),
+    };
+    let other = f.eng.handle(request("other", "192.0.2.1")).await;
+    assert_eq!(other.status, 404);
+    let bad_ip = f.eng.handle(request("native-console", "x y")).await;
+    assert_eq!(bad_ip.status, 400);
+    let plain = r#"{"id": "plain", "title": "Plain", "route": "admin/plain", "app_id": "plain",
+        "kind": {"type": "declarative"}}"#;
+    let mut plugins = PluginRegistry::default();
+    plugins.insert(PluginRegistry::parse_str("plain.json", plain).unwrap());
+    f.eng.reload_plugins(plugins, PluginRoots::default()).await;
+    let plain = f.eng.handle(request("plain", "192.0.2.1")).await;
+    assert_eq!(plain.status, 400);
+    // After the reload the first one is gone.
+    assert_eq!(f.ask(&me, Some("view"), None).await.status, 404);
+}
+
+#[tokio::test]
+async fn password_and_confirmation_are_asked_for_as_the_profile_says() {
+    let f = Fixture::new("stepup").await;
+    let me = f.login().await;
+    let all = ["console-admin", "console-lab"];
+    f.rpcd.groups.lock().unwrap().extend(all);
+
+    // Logging in is not entering the password again, nor is a wrong one.
+    assert!(wants_password(&f.ask(&me, Some("lab"), None).await));
+    assert_eq!(f.enter_password(&me, "no").await.status, 401);
+    assert!(wants_password(&f.ask(&me, Some("lab"), None).await));
+    assert!(f.enter_password(&me, "pw").await.ok);
+    assert_eq!(
+        ticket(&f.ask(&me, Some("lab"), None).await)["step_up"],
+        true
+    );
+    // It counts for this session only.
+    let other = f.login().await;
+    assert!(wants_password(&f.ask(&other, Some("lab"), None).await));
+
+    // The question says what the broker knows, whatever the page claims.
+    let asked = f.ask(&me, Some("admin"), None).await;
+    assert_eq!(asked.status, 428);
+    assert!(asked.requires_confirm);
+    assert_eq!(
+        asked.result,
+        Some(json!({"plugin": "Console", "profile": "admin"}))
+    );
+    let id = asked.confirm_id.expect("confirm_id");
+    let again = f.ask(&me, Some("admin"), Some(&id)).await;
+    assert!(again.requires_confirm, "nobody has confirmed: {again:?}");
+    let id = again.confirm_id.expect("confirm_id");
+    let approve = |by: &Login, id: &str| BrokerRequest::ApproveConfirm {
+        cookie: by.cookie.clone(),
+        csrf: by.csrf.clone(),
+        confirm_id: id.into(),
+    };
+    assert_eq!(f.eng.handle(approve(&other, &id)).await.status, 404);
+    assert!(f.eng.handle(approve(&me, &id)).await.ok);
+    let claims = ticket(&f.ask(&me, Some("admin"), Some(&id)).await);
+    assert_eq!(claims["requested_profile"], "admin");
+    // Once.
+    let used = f.ask(&me, Some("admin"), Some(&id)).await;
+    assert!(used.requires_confirm);
+}
+
+#[tokio::test]
+async fn a_plugin_without_profiles_has_one_for_each_group() {
+    let f = Fixture::new("groups").await;
+    let me = f.login().await;
+    let groups = json!(["console-view", "console-admin"]);
+    f.install(json!({"ws_acl_groups": groups})).await;
+    let claims = ticket(&f.ask(&me, None, None).await);
+    assert_eq!(claims["requested_profile"], "console-view");
+    assert_eq!(claims["allowed_profiles"], json!(["console-view"]));
+    f.install(json!({"ws_acl_groups": groups, "require_step_up": true}))
+        .await;
+    assert!(wants_password(&f.ask(&me, None, None).await));
+    assert!(f.enter_password(&me, "pw").await.ok);
+    assert_eq!(ticket(&f.ask(&me, None, None).await)["step_up"], true);
+}
+
+#[tokio::test]
+async fn without_a_good_key_there_is_no_ticket_and_no_question() {
+    let f = Fixture::new("key").await;
+    let me = f.login().await;
+    f.rpcd.groups.lock().unwrap().insert("console-admin");
+    let path = f.dir.join("keys/console.key");
+    let secret = String::from_utf8(KEY.to_vec()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    for _ in 0..2 {
+        for profile in ["view", "admin"] {
+            let resp = f.ask(&me, Some(profile), None).await;
+            assert_eq!(resp.status, 503, "{resp:?}");
+            let text = serde_json::to_string(&resp).unwrap();
+            assert!(!text.contains(&secret) && !text.contains("console.key"));
+        }
+        let _ = fs::remove_file(&path);
+    }
+    // The daemon has made a new one.
+    f.write_key(KEY);
+    ticket(&f.ask(&me, Some("view"), None).await);
+}
+
+/// The daemon: takes one notice per connection and answers each.
+fn listen(f: &Fixture) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
+    let _ = fs::remove_file(f.socket());
+    let listener = UnixListener::bind(f.socket()).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut frame = vec![0; stream.read_u32().await.unwrap() as usize];
+            stream.read_exact(&mut frame).await.unwrap();
+            assert_eq!(frame[0], 0x04);
+            let message: Value = serde_json::from_slice(&frame[1..]).unwrap();
+            assert_eq!(message["op"], "revoke_session");
+            let answer = b"\x04{\"op\":\"revoked\"}";
+            stream.write_u32(answer.len() as u32).await.unwrap();
+            stream.write_all(answer).await.unwrap();
+            // One frame, and nothing after it.
+            assert_eq!(stream.read(&mut [0; 8]).await.unwrap(), 0);
+            let signed = message["signed_revoke"].as_str().unwrap();
+            tx.send(open(REVOKE, signed)).unwrap();
+        }
+    });
+    rx
+}
+
+#[tokio::test]
+async fn the_daemon_is_told_when_a_session_ends_whatever_ends_it() {
+    let f = Fixture::new("revoke").await;
+    let mut notices = listen(&f);
+    let wait = Duration::from_secs(5);
+
+    let first = f.login().await;
+    let logout = BrokerRequest::Logout {
+        cookie: first.cookie.clone(),
+    };
+    assert!(f.eng.handle(logout.clone()).await.ok);
+    let notice = tokio::time::timeout(wait, notices.recv()).await.unwrap();
+    let notice = notice.unwrap();
+    let iat = notice["iat"].as_u64().unwrap();
+    let jti = notice["jti"].as_str().unwrap().to_owned();
+    assert_eq!(jti.len(), 32);
+    assert_eq!(
+        notice,
+        json!({
+            "v": 1, "jti": jti, "plugin_id": "native-console",
+            "session_id": first.mgmt_id, "iat": iat, "exp": iat + 30
+        })
+    );
+
+    // Another session ends one, then rpcd loses the last one.
+    let (admin, victim) = (f.login().await, f.login().await);
+    let revoke = BrokerRequest::RevokeSession {
+        cookie: admin.cookie.clone(),
+        csrf: admin.csrf.clone(),
+        mgmt_id: victim.mgmt_id.clone(),
+    };
+    assert!(f.eng.handle(revoke).await.ok);
+    let notice = tokio::time::timeout(wait, notices.recv()).await.unwrap();
+    assert_eq!(notice.unwrap()["session_id"], *victim.mgmt_id);
+    *f.rpcd.broken.lock().unwrap() = Some(4);
+    f.eng.renew_tick().await;
+    let notice = tokio::time::timeout(wait, notices.recv()).await.unwrap();
+    assert_eq!(notice.unwrap()["session_id"], *admin.mgmt_id);
+
+    // A session that is gone already ends nothing.
+    assert!(f.eng.handle(logout).await.ok);
+    let more = tokio::time::timeout(Duration::from_millis(200), notices.recv()).await;
+    assert!(more.is_err(), "{more:?}");
+}
+
+#[tokio::test]
+async fn a_daemon_that_does_not_answer_holds_no_logout_up() {
+    let f = Fixture::new("deaf").await;
+    // It takes the connection and says nothing.
+    let _listener = UnixListener::bind(f.socket()).unwrap();
+    let me = f.login().await;
+    let start = Instant::now();
+    let logout = BrokerRequest::Logout { cookie: me.cookie };
+    assert!(f.eng.handle(logout).await.ok);
+    assert!(start.elapsed() < Duration::from_millis(250));
+}
