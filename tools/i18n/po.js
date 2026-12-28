@@ -16,7 +16,18 @@ function key(entry) {
   return JSON.stringify([entry.context, entry.id]);
 }
 
+const FIELDS = ["msgctxt", "msgid", "msgid_plural", "msgstr"];
+
+// po2lmo knows only the escapes \" and \\ and writes the others as they are.
+// In the header it looks for \n at the end of each field.
+function unquote(quoted, header) {
+  const rest = quoted.replace(/\\["\\]/g, "").replace(header ? /\\n/g : /$^/, "");
+  if (rest.includes("\\")) throw new Error("Unsupported escape in " + quoted);
+  return JSON.parse(quoted);
+}
+
 function parse(text) {
+  if (/[\ufeff\ufffd]/.test(text)) throw new Error("Not UTF-8 without a byte order mark");
   const entries = new Map();
   let header;
   for (const block of text.replace(/\r\n/g, "\n").trim().split(/\n[ \t]*\n+/)) {
@@ -35,15 +46,17 @@ function parse(text) {
       if (match[1]) {
         last = match[1];
         if (Object.hasOwn(fields, last)) throw new Error("Duplicate " + last);
+        const rank = name => FIELDS.indexOf(name.replace(/\[.*/, ""));
+        if (Object.keys(fields).some(name => rank(name) > rank(last))) throw new Error(last + " is out of order");
         fields[last] = "";
       }
-      fields[last] += JSON.parse(match[2]);
+      fields[last] += unquote(match[2], last === "msgstr" && fields.msgid === "");
     }
     const { msgid: id, msgctxt: context, msgid_plural: plural } = fields;
     if (!Object.keys(fields).length) continue;
     if (id == null) throw new Error("Missing msgid");
     if (id === "") {
-      if (header || fields.msgstr == null) throw new Error("Invalid PO header");
+      if (header || !fields.msgstr?.endsWith("\n")) throw new Error("Invalid PO header");
       header = { text: fields.msgstr, comments };
       continue;
     }
@@ -126,7 +139,7 @@ function validate(messages, lang, po) {
     if (found.comments.some(line => /^#,.*\bfuzzy\b/.test(line))) throw new Error(id + ": fuzzy translation");
     if (found.values.length !== (plural ? lang.count : 1)) throw new Error(id + ": wrong plural count");
     for (const [i, value] of found.values.entries()) {
-      if (!value.trim()) throw new Error(id + ": empty translation");
+      if (!/[^\p{C}\p{Z}]/u.test(value)) throw new Error(id + ": empty translation");
       if (placeholders(value) !== placeholders(i === 0 ? id : plural)) {
         throw new Error(id + ": changed placeholders in form " + i);
       }

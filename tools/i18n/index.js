@@ -6,6 +6,9 @@ const path = require("node:path");
 const { extract } = require("./extract");
 const { language, parse, render, validate } = require("./po");
 
+// Neither replaces invalid bytes nor drops a byte order mark, as po2lmo.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 function run(command, root) {
   if (!["extract", "merge", "check"].includes(command)) {
     throw new Error("Usage: node tools/i18n extract|merge|check");
@@ -28,7 +31,7 @@ function run(command, root) {
     const file = path.join(dir, code, "luci-rs.po");
     try {
       const lang = language(code);
-      const po = parse(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
+      const po = parse(fs.existsSync(file) ? utf8.decode(fs.readFileSync(file)) : "");
       if (command === "merge") fs.writeFileSync(file, render(messages, lang, po));
       else validate(messages, lang, po);
     } catch (error) {
