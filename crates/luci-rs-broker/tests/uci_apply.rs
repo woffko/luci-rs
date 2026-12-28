@@ -20,6 +20,10 @@ struct FakeRpcd {
     calls: Calls,
     staged: Mutex<Vec<String>>,
     awaiting_confirm: Mutex<bool>,
+    /// What an apply that waits has taken over.
+    snapshot: Mutex<Vec<String>>,
+    /// No block is left on the flash: a file that is written ends up empty.
+    full: bool,
 }
 
 fn obj(v: Value) -> Map<String, Value> {
@@ -72,20 +76,39 @@ impl UbusTransport for FakeRpcd {
                 self.staged.lock().unwrap().retain(|c| *c != cfg);
                 Ok(Map::new())
             }
-            // As rpcd does: "no data" when no staged file is left.
-            ("uci", "apply") if self.staged.lock().unwrap().is_empty() => {
-                Err(UbusError::Status(StatusError {
-                    code: 5,
-                    phase: Phase::Invoke,
-                    call: "uci.apply".into(),
-                }))
-            }
+            // The changes are gone from the session, whatever is in the file.
             ("uci", "apply") => {
-                self.staged.lock().unwrap().clear();
+                let mut staged = self.staged.lock().unwrap();
+                *self.snapshot.lock().unwrap() = std::mem::take(&mut *staged);
                 if args.get("rollback").and_then(Value::as_bool) == Some(true) {
                     *self.awaiting_confirm.lock().unwrap() = true;
                 }
                 Ok(Map::new())
+            }
+            ("uci", "rollback") => {
+                *self.awaiting_confirm.lock().unwrap() = false;
+                *self.staged.lock().unwrap() = self.snapshot.lock().unwrap().drain(..).collect();
+                Ok(Map::new())
+            }
+            // A section without a name gets one from its place and contents,
+            // so the name changes when the changes are written.
+            ("uci", "get") => {
+                let cfg = s("config");
+                let staged = self.staged.lock().unwrap().contains(&cfg);
+                let written = self.snapshot.lock().unwrap().contains(&cfg);
+                Ok(obj(match (staged, written) {
+                    (false, true) if self.full => json!({ "values": {} }),
+                    (false, false) => json!({ "values": {
+                        "s": { ".name": "s", ".anonymous": false, ".index": 0, "o": "old" },
+                    }}),
+                    _ => {
+                        let new = if staged { "cfg02a1b2" } else { "cfg02c3d4" };
+                        json!({ "values": {
+                            new: { ".name": new, ".anonymous": true, ".index": 1, "p": "1" },
+                            "s": { ".name": "s", ".anonymous": false, ".index": 0, "o": "v" },
+                        }})
+                    }
+                }))
             }
             ("uci", "confirm") => {
                 let mut waiting = self.awaiting_confirm.lock().unwrap();
@@ -114,6 +137,10 @@ const ACL: &str = r#"{
 }"#;
 
 fn engine(tag: &str, staged: &[&str]) -> (BrokerEngine<FakeRpcd>, Calls) {
+    engine_with(tag, staged, false)
+}
+
+fn engine_with(tag: &str, staged: &[&str], full: bool) -> (BrokerEngine<FakeRpcd>, Calls) {
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));
     let mut acls = AclSet::default();
     acls.merge_file(AclSet::parse_str("luci-app-demo", ACL).expect("acl"));
@@ -141,6 +168,8 @@ fn engine(tag: &str, staged: &[&str]) -> (BrokerEngine<FakeRpcd>, Calls) {
             calls: Arc::clone(&calls),
             staged: Mutex::new(staged.iter().map(|s| (*s).to_owned()).collect()),
             awaiting_confirm: Mutex::new(false),
+            snapshot: Mutex::new(Vec::new()),
+            full,
         },
         fw,
         dir.join("staging"),
@@ -175,7 +204,7 @@ fn uci_calls(calls: &Calls) -> Vec<(String, Map<String, Value>)> {
         .lock()
         .unwrap()
         .iter()
-        .filter(|(o, m, _)| o == "uci" && m != "changes")
+        .filter(|(o, m, _)| o == "uci" && m != "changes" && m != "get")
         .map(|(_, m, a)| (m.clone(), a.clone()))
         .collect()
 }
@@ -224,7 +253,7 @@ async fn apply_with_rollback_is_confirmed_by_a_second_request() {
 }
 
 #[tokio::test]
-async fn unchecked_apply_commits_every_config_first() {
+async fn an_unchecked_apply_is_confirmed_by_the_broker() {
     let (eng, calls) = engine("unchecked", &["demo", "network"]);
     let (cookie, csrf) = login(&eng).await;
     let r = eng
@@ -239,11 +268,36 @@ async fn unchecked_apply_commits_every_config_first() {
     assert_eq!(r.result.unwrap()["applied"], json!(true));
     let seen = uci_calls(&calls);
     let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
-    assert_eq!(methods, ["commit", "commit", "apply"]);
-    assert_eq!(seen[0].1["config"], json!("demo"));
-    assert_eq!(seen[1].1["config"], json!("network"));
-    assert_eq!(seen[2].1["rollback"], json!(false));
-    assert!(!seen[2].1.contains_key("timeout"));
+    assert_eq!(methods, ["apply", "confirm"]);
+    assert_eq!(seen[1].1, obj(json!({ "ubus_rpc_session": "rpcd-sid" })));
+}
+
+/// rpcd says "done" also when the flash is full, and has given the staged
+/// changes up by then.
+#[tokio::test]
+async fn changes_that_were_not_written_are_not_reported_as_applied() {
+    for rollback in [false, true] {
+        let (eng, calls) = engine_with("full", &["demo", "network"], true);
+        let (cookie, csrf) = login(&eng).await;
+        let apply = || {
+            eng.handle(BrokerRequest::UciApply {
+                cookie: cookie.clone(),
+                csrf: csrf.clone(),
+                app_id: "luci-rs-shell".into(),
+                rollback,
+            })
+        };
+        let r = apply().await;
+        assert_eq!((r.ok, r.status), (false, 507), "{r:?}");
+        let why = r.error.unwrap();
+        assert!(why.contains("demo") && why.contains("put back"), "{why}");
+        let methods =
+            |calls| -> Vec<String> { uci_calls(calls).into_iter().map(|(m, _)| m).collect() };
+        assert_eq!(methods(&calls), ["apply", "rollback"]);
+        // The changes are still staged: the operator can make room and go on.
+        assert_eq!(apply().await.status, 507);
+        assert_eq!(methods(&calls), ["apply", "rollback", "apply", "rollback"]);
+    }
 }
 
 #[tokio::test]

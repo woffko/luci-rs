@@ -2814,12 +2814,48 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
     }
 
-    /// Applies the staged changes of the session the way LuCI's
+    /// The sections of a config in their order, with the staged changes of the
+    /// session. A section without a name of its own gets a new one when the
+    /// file is written, so that is left out.
+    async fn config_as_seen(&self, rpcd_sid: &str, config: &str) -> Result<Vec<Value>, UbusError> {
+        let mut args = Map::new();
+        args.insert("ubus_rpc_session".into(), rpcd_sid.into());
+        args.insert("config".into(), config.into());
+        let mut reply = self
+            .ubus
+            .call("uci", "get", args, Duration::from_secs(5))
+            .await?;
+        let sections = match reply.remove("values") {
+            Some(Value::Object(sections)) => sections,
+            _ => Map::new(),
+        };
+        let mut sections: Vec<(u64, Value)> = sections
+            .into_iter()
+            .map(|(_, mut section)| {
+                let mut place = 0;
+                if let Some(section) = section.as_object_mut() {
+                    place = section
+                        .remove(".index")
+                        .and_then(|i| i.as_u64())
+                        .unwrap_or_default();
+                    if section.get(".anonymous") == Some(&Value::Bool(true)) {
+                        section.remove(".name");
+                    }
+                }
+                (place, section)
+            })
+            .collect();
+        sections.sort_by_key(|(place, _)| *place);
+        Ok(sections.into_iter().map(|(_, section)| section).collect())
+    }
+
+    /// Applies the staged changes of the session, as LuCI's
     /// `admin/uci/apply_rollback` and `admin/uci/apply_unchecked` do.
     ///
-    /// With `rollback`, rpcd keeps a snapshot and restores it unless
-    /// `uci confirm` arrives within `UCI_ROLLBACK_SECS`. The caller has to
-    /// confirm (`UciConfirm`) once it reached the device again.
+    /// rpcd keeps a snapshot and restores it unless `uci confirm` arrives
+    /// within `UCI_ROLLBACK_SECS`. With `rollback`, the caller has to confirm
+    /// (`UciConfirm`) once it reached the device again. Without, the broker
+    /// does, as soon as it has seen that the changes are in the files.
     async fn handle_uci_apply(
         &self,
         cookie: &str,
@@ -2842,40 +2878,48 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::ok(json!({ "applied": false, "configs": [] }));
         }
 
-        let sid = Value::String(sess.rpcd_sid.clone());
-        if !rollback {
-            for config in &configs {
-                let mut args = Map::new();
-                args.insert("ubus_rpc_session".into(), sid.clone());
-                args.insert("config".into(), Value::String(config.clone()));
-                if let Err(e) = self
-                    .ubus
-                    .call("uci", "commit", args, Duration::from_secs(15))
-                    .await
-                {
-                    return ubus_failure("uci commit", &e);
-                }
-                let mut store = self.sessions.lock().await;
-                store.clear_staged(cookie, Some(config));
-            }
+        let mut wanted = Vec::with_capacity(configs.len());
+        for config in &configs {
+            wanted.push(self.config_as_seen(&sess.rpcd_sid, config).await.ok());
         }
+        let call = |method: &'static str, mut args: Map<String, Value>| {
+            let sid = Value::String(sess.rpcd_sid.clone());
+            args.insert("ubus_rpc_session".into(), sid);
+            self.ubus.call("uci", method, args, Duration::from_secs(35))
+        };
         let mut args = Map::new();
-        args.insert("ubus_rpc_session".into(), sid);
-        args.insert("rollback".into(), Value::Bool(rollback));
-        if rollback {
-            args.insert("timeout".into(), Value::from(UCI_ROLLBACK_SECS));
+        args.insert("rollback".into(), Value::Bool(true));
+        args.insert("timeout".into(), Value::from(UCI_ROLLBACK_SECS));
+        if let Err(e) = call("apply", args).await {
+            return ubus_failure("uci apply", &e);
         }
-        match self
-            .ubus
-            .call("uci", "apply", args, Duration::from_secs(35))
-            .await
-        {
-            Ok(_) => {}
-            // Without rollback the commits above have written everything and
-            // told the services, so rpcd finds no staged file any more. LuCI's
-            // `apply_unchecked` counts that answer (204) as success.
-            Err(UbusError::Status(se)) if !rollback && se.code == UBUS_STATUS_NO_DATA => {}
-            Err(e) => return ubus_failure("uci apply", &e),
+        // libuci does not say when it could not write a file, and leaves an
+        // empty one when the flash is full.
+        for (config, wanted) in configs.iter().zip(wanted) {
+            let Some(wanted) = wanted else { continue };
+            let written = match self.config_as_seen(&sess.rpcd_sid, config).await {
+                Ok(written) => written == wanted,
+                Err(UbusError::Status(se)) => se.phase == Phase::Lookup,
+                Err(_) => true,
+            };
+            if written {
+                continue;
+            }
+            error!(%config, "the device did not write the UCI changes");
+            // Files and staged changes are as before then.
+            let end = match call("rollback", Map::new()).await {
+                Ok(_) => "the previous settings were put back".to_owned(),
+                Err(_) => format!("the previous settings come back in {UCI_ROLLBACK_SECS} s"),
+            };
+            return BrokerResponse::err(
+                507,
+                format!("the changes to {config} could not be written (is the flash full?); {end}"),
+            );
+        }
+        if !rollback {
+            if let Err(e) = call("confirm", Map::new()).await {
+                return ubus_failure("uci confirm", &e);
+            }
         }
         {
             let mut store = self.sessions.lock().await;

@@ -127,7 +127,7 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
   - **Pages of the Shell itself** (Commands, OpenVPN, plugins, Web Server) follow the same rules. They share one element of the window, so each asks after every wait whether it is still open.
   - **End of the session:** a 401 stops the open page and brings up the log-in form. `invalid CSRF token` means that the session was renewed in another tab: the Shell loads itself again, once. A log-out that the broker did not confirm is not shown as done, and the browser keeps its cookie.
   - **Menus and panels:** the theme panel is open or a menu is, not both. A click elsewhere closes either; one into the page reaches the Shell only as the loss of the focus. The order of the layers is written down in `shell.css` and tested in `assets.rs`. The log-in form closes all of them and removes the list of the pending changes, which may hold passwords.
-  - **"Save & Apply":** `rpcd` restores the previous configuration unless the Shell confirms within 90 s. The Shell does so as soon as the device answers again, also when the answer to the apply itself was lost.
+  - **"Save & Apply":** `rpcd` restores the previous configuration unless the Shell confirms within 90 s. The Shell does so as soon as the device answers again, also when the answer to the apply itself was lost. `rpcd` does not notice a change that it could not write, and with a full flash an empty file is left. The broker therefore compares the configuration after the apply with the one it had to become; if they differ, it has `rpcd` restore the previous one and answers `507`. "Apply unchecked" goes the same way, but the broker confirms.
 
 ### 3.3. Per-App Capability Firewall
 
