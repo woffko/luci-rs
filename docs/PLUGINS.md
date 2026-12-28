@@ -13,10 +13,12 @@ This document describes the second kind with pages and sessions. `<id>` is the `
 |---|---|
 | Gateway (`luci-rs`) | Serves the pages, checks origin and session, carries frames between browser and daemon, stops frames that a browser must not send. It never sees the key. |
 | Broker (`luci-rs-broker`) | Checks the rights of the account, asks for the password and the confirmation, signs the ticket, tells the daemon when a web session has ended. |
-| Shell | Shows the page in a frame and asks the operator. The password never passes through the page. |
+| Shell | Shows the page in a frame and asks the operator for the page, so that the page needs no field for the password and no dialog of its own. That is no protection from the page, see [Pages](#4-pages). |
 | Daemon of the plugin | Checks the ticket itself, opens the session, enforces its own limits. |
 
 The daemon must not trust the gateway. The gateway only carries the ticket; what counts is the signature of the broker and what the ticket says.
+
+Password and confirmation guard against a mistake, a forgotten tab and a session that somebody else got hold of. They do not guard against the pages of a plugin: these have the origin of the shell, so a hostile one could draw the dialog itself, read what is typed into the real one, or approve a confirmation in the operator's name.
 
 ## 2. Manifest
 
@@ -117,6 +119,8 @@ So there is no inline script, no `eval` and nothing from another host. The shell
 
 **A page of a plugin is as trusted as the shell itself.** It has the origin of the web interface and could reach into it. LuCI applications run in frames without an origin for that reason; a plugin does not. Only packages that may be trusted with root should bring such pages, which holds for every package that installs a daemon.
 
+The shell speaks only with pages below `/app/<id>/` of the plugin that the operator has opened. When the frame goes anywhere else, to another plugin for example, or when a page of it cannot be loaded, the shell closes it and says so. This keeps plugins apart that behave, and nothing more. Links to other places do not belong into the frame.
+
 ### Messages
 
 All messages are objects sent with `postMessage` to the own origin. Both sides check `event.origin` and `event.source`.
@@ -126,7 +130,7 @@ All messages are objects sent with `postMessage` to the own origin. Both sides c
 | Shell | `{type: "luci-rs:theme", mode, surface, dark, colors}` | After the frame has loaded and on every change. `mode`: `auto`, `light`, `dark`. `surface`: the name of the palette; there may be new ones. `dark`: whether the colours are dark ones now. `colors`: the colours in force, as CSS values: `canvas`, `surface`, `elevated`, `subtle`, `input`, `border`, `border_strong`, `text`, `text_secondary`, `text_muted`, `accent`, `on_accent`. A page that uses these needs no palettes of its own. |
 | Shell | `{type: "luci-rs:csrf", csrf}` | After the frame has loaded. |
 | Page | `{type: "luci-rs:plugin:step-up-required", profile}` | The ticket request was answered with `step_up_required`. |
-| Page | `{type: "luci-rs:plugin:confirm-required", profile, confirm_id}` | The ticket request was answered with `requires_confirm`. |
+| Page | `{type: "luci-rs:plugin:confirm-required", profile, confirm_id}` | The ticket request was answered with `requires_confirm`. `profile` is the one that was requested. |
 | Page | `{type: "luci-rs:plugin:session-ended"}` | A request was answered with 401, or with 403 `invalid CSRF token`. The shell looks at the session itself. It shows the log-in form if the session has ended, and loads the whole tab again if somebody has signed in anew in another one. |
 | Shell | `{type: "luci-rs:plugin:step-up-verified", profile}` | The password was right. Ask for the ticket again. |
 | Shell | `{type: "luci-rs:plugin:confirmed", profile, confirm_id}` | The operator agreed. Ask for the ticket again with this `confirm_id`. |
@@ -151,7 +155,7 @@ X-CSRF-Token: <token>
 | 428 | `{"ok": false, "status": 428, "error": "…", "requires_confirm": true, "confirm_id": "…", "result": {"plugin": "…", "profile": "…"}}` |
 | other | `error` says why: 401 no session or no `X-CSRF-Token` in the request (so wait for `luci-rs:csrf`), 403 wrong token, origin or missing right, 404 no such plugin, 502 and 503 the device could not do it. |
 
-The password is asked before the confirmation. An approved confirmation is good for one ticket of the same plugin and profile.
+The password is asked before the confirmation. An approved confirmation is good for one ticket of the same plugin and profile. The dialog names the plugin that is open and the `profile` of the message, and the broker approves a `confirm_id` only if it was given out for exactly these two. For any other the page gets `luci-rs:plugin:cancelled`, and the shell shows the reason.
 
 The ticket is `base64url(payload) "." base64url(mac)`, without padding, with
 

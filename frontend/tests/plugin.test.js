@@ -172,3 +172,47 @@ for (const [name, viewport] of [["desktop", undefined], ["phone", PHONE]]) {
     assert.equal(await frame.evaluate((p) => JSON.stringify(heard).includes(p), h.gw.state.password), false, "the page never sees the password");
   });
 }
+
+const STRAY = "Console went to another address or could not be loaded, and was closed. Open it again from the menu.";
+
+browserTest("Round 4 (S1) a frame that leaves the pages of its plugin is closed", async (h) => {
+  withConsole(h);
+  // Another plugin, which would like to have the token as well.
+  let told = 0;
+  const other = `<!DOCTYPE html><script src="app.js"></script>`;
+  h.gw.on("GET /app/other/index.html", () => reply.raw(200, other, { "content-type": "text/html" }));
+  h.gw.on("GET /app/other/app.js", () => reply.raw(200, 'onmessage = () => fetch("/app/other/told");', { "content-type": "application/javascript" }));
+  h.gw.on("GET /app/other/told", () => (told++, reply.ok({})));
+  h.gw.on("GET /app/native-console/gone.html", () => reply.drop());
+  h.gw.on("GET /app/native-console/help.html", () => reply.raw(200, "<!DOCTYPE html>Help", { "content-type": "text/html" }));
+  h.allow(/Refused to display|refused to connect|X-Frame-Options|frame-ancestors/i);
+  await h.start("admin/services/console");
+  const gone = async () => (await h.page.$('iframe[src^="/app/"]')) === null;
+  // The shell forbids to be shown in a frame; the browser shows an error page.
+  for (const at of ["/app/other/index.html", "/", "gone.html"]) {
+    const frame = await pageOf(h);
+    await frame.evaluate((to) => void setTimeout(() => (location.href = to), 0), at);
+    await h.until(gone, `the frame that went to ${at} is closed`);
+    assert.equal(await h.banner(), STRAY, at);
+    await h.open("admin/services/adblock");
+    await h.page.evaluate(() => (window.location.hash = "#/admin/services/console"));
+  }
+  assert.equal(told, 0, "the other plugin hears nothing");
+  const frame = await pageOf(h);
+  assert.equal(await h.banner(), null, "opened again, it is as good as new");
+  await frame.evaluate(() => void setTimeout(() => (location.href = "help.html"), 0));
+  await h.until(async () => {
+    const el = await h.page.$('iframe[src^="/app/"]');
+    return /help\.html$/.test((await el.contentFrame()).url());
+  }, "another page of its own");
+  await h.page.waitForTimeout(100);
+  assert.equal(await gone(), false);
+});
+
+browserTest("a plugin whose first page does not arrive says so", async (h) => {
+  withConsole(h);
+  h.gw.on("GET /app/native-console/index.html", () => reply.drop());
+  await h.start("admin/services/console");
+  await h.until(async () => (await h.banner()) === STRAY, "the reason is shown");
+  assert.equal(await h.page.$('iframe[src^="/app/"]'), null);
+});

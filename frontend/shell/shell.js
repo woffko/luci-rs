@@ -1376,12 +1376,13 @@
   // -------------------------------------------------------------------------
   // Pages that a plugin brings along (`static_dir`, `/app/<id>/`)
   // -------------------------------------------------------------------------
-  // The open one, `{ title, frame, asking }`, or null. It is not a sandbox: it
-  // has the origin of the shell and all the rights of the session. The shell
+  // The open one, `{ id, title, frame, asking }`, or null. It is not a sandbox:
+  // it has the origin of the shell and all the rights of the session. The shell
   // asks two things for it when the broker wants them before it signs a ticket
   // (`/api/plugins/<id>/ws-ticket`): the password once more, and a
   // confirmation. `asking` is the document in the frame whose question is open.
   let pluginPage = null;
+  const pluginBase = (id) => `/app/${encodeURIComponent(id)}/`;
 
   function openPluginPage(id, title) {
     const frame = el("iframe", {
@@ -1390,16 +1391,40 @@
       referrerpolicy: "no-referrer",
       title,
     });
-    pluginPage = { title, frame, asking: null };
+    pluginPage = { id, title, frame, asking: null };
     // Each time: the page may load itself again.
     frame.addEventListener("load", () => {
       if (!pluginPage || pluginPage.frame !== frame) return;
+      if (closeStrayPlugin()) return;
       dropOldQuestion();
       syncThemeToPlugin();
       tellPlugin({ type: "luci-rs:csrf", csrf: state.csrf });
     });
-    frame.src = `/app/${encodeURIComponent(id)}/index.html?mode=luci-rs`;
+    frame.src = `${pluginBase(id)}index.html?mode=luci-rs`;
     $("stage").appendChild(frame);
+  }
+
+  // Whether the frame shows a page of the plugin that was opened. Before the
+  // first one is there it does not, and an address that may not be read is of
+  // another origin or of the browser's own page for an error.
+  function showsPlugin() {
+    try {
+      const { origin, pathname } = pluginPage.frame.contentWindow.location;
+      return origin === window.location.origin && pathname.startsWith(pluginBase(pluginPage.id));
+    } catch {
+      return false;
+    }
+  }
+
+  // The token, the theme and the questions are for the plugin whose name the
+  // operator has clicked. A frame that has gone elsewhere is closed. This keeps
+  // plugins apart that behave; it stops none, as they are part of this origin.
+  function closeStrayPlugin() {
+    if (showsPlugin()) return false;
+    const { title } = pluginPage;
+    unmountSandbox();
+    showPolicyBanner(format(_("%s went to another address or could not be loaded, and was closed. Open it again from the menu."), title));
+    return true;
   }
 
   // A question is nobody's when the document that asked it is gone. One that
@@ -1415,7 +1440,7 @@
   }
 
   function syncThemeToPlugin() {
-    if (!pluginPage) return;
+    if (!pluginPage || !showsPlugin()) return;
     const { mode, surface } = state.theme;
     tellPlugin({ type: "luci-rs:theme", mode, surface, ...colorsInForce() });
   }
@@ -1452,6 +1477,7 @@
   // A question of the page. It gets one answer in every case, and there is one
   // question at a time.
   async function handlePluginMessage(msg) {
+    if (closeStrayPlugin()) return;
     const page = pluginPage;
     if (msg.type === "luci-rs:plugin:session-ended") {
       checkSession();
@@ -1470,7 +1496,7 @@
     if (!page.asking) {
       page.asking = doc;
       if (pluginNotice && $("policy-banner").textContent === pluginNotice) showPolicyBanner(null);
-      answer = await ask(page.title, profile, msg.confirm_id, alive);
+      answer = await ask(page, profile, msg.confirm_id, alive);
       if (page.asking === doc) page.asking = null;
     }
     if (alive()) tellPlugin(answer || { type: "luci-rs:plugin:cancelled", profile });
@@ -1495,7 +1521,7 @@
 
   // The broker asks rpcd twice for one password and gives it 10 s each time.
   const VERIFY_TIMEOUT_MS = 30000;
-  async function askPluginPassword(title, profile, _confirmId, alive) {
+  async function askPluginPassword({ title }, profile, _confirmId, alive) {
     const message = format(_("%s needs your password again to open a session (%s)."), title, profile);
     let failed = null;
     const check = async (password) => {
@@ -1519,7 +1545,9 @@
     return null;
   }
 
-  async function askPluginConfirm(title, profile, confirmId, alive) {
+  // What the dialog names comes from the page. The broker holds it against the
+  // confirmation, so an id that stands for anything else is not approved.
+  async function askPluginConfirm({ id, title }, profile, confirmId, alive) {
     if (typeof confirmId !== "string") return null;
     const message = format(_("%s is about to open a session with special rights on this device."), title);
     if (!(await requestShellConfirm(_("Confirm Privileged Action"), message, { plugin: title, profile }, alive))) return null;
@@ -1527,7 +1555,7 @@
     const res = await apiFetch("/api/confirm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ confirm_id: confirmId }),
+      body: JSON.stringify({ confirm_id: confirmId, plugin_ws: { plugin_id: id, profile } }),
     });
     if (!alive()) return null;
     if (res.ok) return { type: "luci-rs:plugin:confirmed", profile, confirm_id: confirmId };

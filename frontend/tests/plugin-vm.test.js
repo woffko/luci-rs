@@ -258,7 +258,9 @@ test("a confirmation is approved by the operator only", async () => {
   assert.equal(sh.posts("/api/confirm").length, 0);
   sh.accept();
   await flush();
-  assert.deepEqual(sh.posts("/api/confirm").map((r) => r.body), [{ confirm_id: "c1" }]);
+  // The broker compares what the operator has read with what "c1" stands for.
+  const shown = { plugin_id: "native-console", profile: "admin" };
+  assert.deepEqual(sh.posts("/api/confirm").map((r) => r.body), [{ confirm_id: "c1", plugin_ws: shown }]);
   assert.deepEqual(heard(), [{ type: "luci-rs:plugin:confirmed", profile: "admin", confirm_id: "c1" }]);
 
   say(CONFIRM);
@@ -277,6 +279,80 @@ test("a confirmation that has expired is no confirmation", async () => {
   await flush();
   assert.deepEqual(heard(), [CANCELLED]);
   assert.match(sh.$("policy-banner").textContent, /expired/);
+});
+
+const STRAY = "Console went to another address or could not be loaded, and was closed. Open it again from the menu.";
+/** Where a frame can go: another plugin, whose name may begin alike, the shell
+ * itself, another origin, an error page of the browser (null). */
+const ELSEWHERE = [
+  "/app/other-console/index.html",
+  "/app/native-console-2/index.html",
+  "/app/native-console/../other-console/index.html",
+  "/app/native-console",
+  "/",
+  "https://192.0.2.1/app/native-console/index.html",
+  "about:blank",
+  null,
+];
+
+test("Round 4 (S1) a frame that has left the pages of its plugin learns nothing", async () => {
+  for (const at of ELSEWHERE) {
+    const { sh, frame, win, heard } = await open();
+    await frame.dispatch("load");
+    assert.equal(heard().length, 2);
+    frame.contentDocument = {};
+    win.at = at;
+    await frame.dispatch("load");
+    assert.deepEqual(heard(), [], `${at}`);
+    assert.equal(frame.parentNode, null, "it is closed");
+    assert.equal(sh.$("policy-banner").textContent, STRAY);
+    assert.equal(sh.hidden("policy-banner"), false);
+  }
+  // Any page of its own is as good as the first one.
+  const { frame, win, heard } = await open();
+  win.at = "/app/native-console/help/index.html?x#y";
+  await frame.dispatch("load");
+  assert.deepEqual(heard().map((m) => m.type), ["luci-rs:theme", "luci-rs:csrf"]);
+  assert.ok(frame.parentNode);
+});
+
+test("Round 4 (S1) a frame that has left the pages of its plugin asks nothing", async () => {
+  for (const at of ELSEWHERE) {
+    for (const question of [PASSWORD, CONFIRM]) {
+      const { sh, frame, win, say, heard } = await open();
+      win.at = at;
+      say(question);
+      await flush();
+      assert.equal(sh.dialog(), null, `${at}`);
+      assert.deepEqual(heard(), []);
+      assert.equal(frame.parentNode, null);
+      assert.equal(sh.$("policy-banner").textContent, STRAY);
+    }
+  }
+  // It leaves while its question is open: nothing is approved.
+  const { sh, frame, win, say, heard } = await open();
+  say(CONFIRM);
+  await sh.waitDialog();
+  frame.contentDocument = {};
+  win.at = "/app/other-console/index.html";
+  await frame.dispatch("load");
+  await flush();
+  assert.equal(sh.dialog(), null);
+  assert.deepEqual(heard(), []);
+  assert.equal(sh.posts("/api/confirm").length, 0);
+});
+
+test("a theme that changes before the first page is there is kept for it", async () => {
+  const { sh, frame, win, heard } = await open();
+  win.at = "about:blank";
+  await sh.$("surface-select").dispatch("change", { target: { value: "nord" } });
+  await flush();
+  assert.equal(sh.posts("/api/theme").length, 1);
+  assert.deepEqual(heard(), []);
+  assert.ok(frame.parentNode, "it goes on loading");
+  win.at = undefined;
+  await frame.dispatch("load");
+  assert.equal(heard()[0].surface, "nord");
 });
 
 test("there is one question at a time, and none for others", async () => {
