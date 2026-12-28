@@ -302,14 +302,38 @@ pub struct ExecOutput {
     pub stderr: Vec<u8>,
 }
 
+/// The helper of the Software page. What it installs or removes can be luci-rs
+/// itself, whose scripts stop the gateway and the broker: apk has to get to its
+/// end nevertheless, or neither luci-rs nor uhttpd is started again. An apk
+/// that takes too long is left alone as well, as with stock LuCI: killed, it
+/// leaves a package half installed.
+fn outlives_the_broker(program: &str, args: &[String]) -> bool {
+    program == "/usr/libexec/package-manager-call"
+        && !args.first().is_some_and(|a| a.starts_with("list-"))
+}
+
 /// Runs an executable directly (no shell!) with `env_clear()`, fixed `PATH`,
 /// its own process group (`process_group(0)`), wall-clock deadline, and capped
-/// stdout/stderr. Kills the entire process group on timeout or output overflow.
+/// stdout/stderr. Kills the entire process group on timeout or output overflow,
+/// and when the caller gives up; only the package manager may go on.
 pub async fn run_bounded_command(
     program: &str,
     args: &[String],
     timeout: Duration,
     max_stdout: usize,
+) -> Result<ExecOutput, SafeFsError> {
+    let goes_on = outlives_the_broker(program, args);
+    run_command(program, args, timeout, max_stdout, goes_on).await
+}
+
+/// With `goes_on` neither the end of the wait nor that of the caller stops the
+/// command.
+async fn run_command(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    max_stdout: usize,
+    goes_on: bool,
 ) -> Result<ExecOutput, SafeFsError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -318,7 +342,7 @@ pub async fn run_bounded_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(!goes_on);
     // SAFETY: `process_group(0)` only calls `setpgid(0, 0)` in the forked child.
     cmd.as_std_mut().process_group(0);
 
@@ -330,7 +354,7 @@ pub async fn run_bounded_command(
     // When the caller gives up (its client is gone and this future is
     // dropped), the command and everything it started go with it.
     // `kill_on_drop` alone reaches only the first process.
-    let mut on_drop = KillGroupOnDrop(pgid);
+    let mut on_drop = KillGroupOnDrop(if goes_on { 0 } else { pgid });
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -380,6 +404,7 @@ pub async fn run_bounded_command(
 
     let result = match tokio::time::timeout(timeout, run_future).await {
         Ok(res) => res,
+        Err(_) if goes_on => Err(SafeFsError::Timeout),
         Err(_) => {
             kill_process_group(pgid);
             let _ = child.wait().await;
@@ -750,6 +775,47 @@ mod tests {
     #[tokio::test]
     async fn a_background_child_dies_with_the_dropped_call_after_the_leader_left() {
         assert_child_dies_with_the_call("leaderleft", "sleep 60 & echo $! > \"$1\"").await;
+    }
+
+    /// apk may be replacing luci-rs itself: neither a client that leaves nor a
+    /// broker that stops nor a long download ends it in the middle.
+    #[tokio::test]
+    async fn the_package_manager_gets_to_its_end() {
+        let dir = std::env::temp_dir().join(format!("luci-rs-goes-on-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("dir");
+        let short = Duration::from_millis(100);
+        let run = |mark: &Path, timeout: Duration| {
+            let mark = mark.to_str().expect("utf-8").to_owned();
+            async move {
+                let script = "sleep 0.5; echo done > \"$1\"";
+                let args = ["-c".into(), script.into(), "sh".into(), mark];
+                run_command("/bin/sh", &args, timeout, 1024, true).await
+            }
+        };
+        let (left, late) = (dir.join("left"), dir.join("late"));
+        let given_up = tokio::time::timeout(short, run(&left, Duration::from_secs(60)));
+        assert!(given_up.await.is_err());
+        assert!(matches!(run(&late, short).await, Err(SafeFsError::Timeout)));
+        for mark in [left, late] {
+            let mut waited = 0;
+            while !mark.exists() && waited < 100 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                waited += 1;
+            }
+            assert!(mark.exists(), "{} was not written", mark.display());
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        let helper = "/usr/libexec/package-manager-call";
+        for (program, action, expected) in [
+            (helper, "install", true),
+            (helper, "remove", true),
+            (helper, "list-available", false),
+            ("/bin/ping", "install", false),
+        ] {
+            let args = [action.to_owned(), "luci-rs".to_owned()];
+            assert_eq!(outlives_the_broker(program, &args), expected, "{program}");
+        }
     }
 
     fn commit_dir(tag: &str) -> std::path::PathBuf {

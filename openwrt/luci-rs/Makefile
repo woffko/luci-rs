@@ -178,12 +178,20 @@ define Package/luci-rs/postinst
 if [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd running >/dev/null 2>&1; then
 	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
 fi
+# Started from the Software page of luci-rs, apk runs below the broker, which
+# ended its commands with itself up to 0.1.0-r11: apk was killed in the middle.
+# The restart leaves this process group and waits until apk is through and the
+# page has its answer.
+start-stop-daemon -S -b -m -p "/var/run/luci-rs-restart.$$$$.pid" -x /bin/sh -- -c '
+for i in $$(seq 60); do pidof apk >/dev/null || break; sleep 1; done
+sleep 2
 for svc in luci-rs-broker luci-rs; do
 	[ -x "/etc/init.d/$${svc}" ] || continue
 	if "/etc/init.d/$${svc}" enabled >/dev/null 2>&1 || "/etc/init.d/$${svc}" running >/dev/null 2>&1; then
 		"/etc/init.d/$${svc}" restart >/dev/null 2>&1 || true
 	fi
 done
+'
 exit 0
 endef
 
@@ -202,6 +210,13 @@ if [ -z "$${IPKG_INSTROOT}" ]; then
 			pidof luci-rs >/dev/null || break
 			sleep 1
 		done
+		# The settings stay behind: installed again, luci-rs would ask for the
+		# ports that uhttpd has now.
+		uci -q batch <<-EOC
+			set luci-rs.main.coexist='1'
+			set luci-rs.main.https_port='8443'
+			commit luci-rs
+		EOC
 		/etc/init.d/uhttpd enable
 		/etc/init.d/uhttpd start
 	fi

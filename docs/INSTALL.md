@@ -95,6 +95,10 @@ ps w | grep luci-rs | grep -v grep
 logread -e luci-rs | tail -n 20
 ```
 
+An upgrade takes the same command, or the **Software** page. Both services change to the new version a few seconds after `apk` has finished, and the page asks for your password again. On devices with 0.1.0-r11 or older, *remove* the package over SSH only: there the broker still ends `apk` together with itself, half-way through.
+
+`apk del luci-rs` leaves `/etc/config/luci-rs` and `/etc/luci-rs` behind. If luci-rs was in the place of `uHTTPd`, the removal starts `uHTTPd` again and sets `coexist` and `https_port` back to coexistence on port `8443`, so that a later installation does not ask for the same ports.
+
 ---
 
 ## 4. Switching Between Coexistence (`:8443`) and Primary (`:443`)
