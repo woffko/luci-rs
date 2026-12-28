@@ -2,8 +2,9 @@
 //! OpenWrt LuCI views (`view/**/*.js`), `menu.d` routes, and native `luci-rs`
 //! settings (Web Server port 443 takeover, Theme & Accent, Pending UCI Changes).
 //!
-//! Zero external index dependencies, `<150 KiB` RAM on a typical router, rebuilt
-//! cleanly on startup and `SIGHUP`.
+//! Zero external index dependencies, about 400 KiB of memory with the pages of a
+//! typical router (1.6 MiB with all of LuCI), rebuilt cleanly on startup and
+//! `SIGHUP`.
 
 use crate::shared_buf::read_bounded;
 use luci_rs_lmo::{canon_hash, Catalog};
@@ -15,8 +16,10 @@ use std::fs;
 use std::path::Path;
 
 const MAX_VIEW_BYTES: u64 = 1024 * 1024; // 1 MiB cap per JS file
-const MAX_LABELS_PER_DOC: usize = 160;
-const MAX_IDENT_TOKENS_PER_DOC: usize = 64;
+/// The pages for interfaces and wireless networks have 340.
+const MAX_LABELS_PER_DOC: usize = 400;
+/// The page for wireless networks has 120.
+const MAX_IDENT_TOKENS_PER_DOC: usize = 160;
 const MAX_QUERY_LEN: usize = 128;
 
 #[derive(Debug, Clone, Serialize)]
@@ -647,11 +650,16 @@ pub fn extract_terms_from_luci_js(source: &str) -> (Vec<(String, String)>, Vec<S
             }
         }
 
-        // 2. Detect `.option(form.X, 'opt_name'` or `new form.Map('cfg_name'` or `.tab('tab_id'`.
+        // 2. Detect `.option(form.X, 'opt_name'`, `.taboption('tab_id', form.X, 'opt_name'`,
+        //    `new form.Map('cfg_name'` or `.tab('tab_id'`.
         if bytes[i] == b'.' && idents.len() < MAX_IDENT_TOKENS_PER_DOC {
             if let Some(rest) = source.get(i + 1..) {
                 if rest.starts_with("option(") {
                     if let Some(opt) = extract_nth_string_arg(source, i + 8, 2) {
+                        push_ident(&opt, &mut idents, &mut seen_idents);
+                    }
+                } else if rest.starts_with("taboption(") {
+                    if let Some(opt) = extract_nth_string_arg(source, i + 11, 3) {
                         push_ident(&opt, &mut idents, &mut seen_idents);
                     }
                 } else if rest.starts_with("Map(") || rest.starts_with("tab(") {
@@ -908,6 +916,25 @@ mod tests {
         assert!(idents.contains(&"syn_flood".to_owned()));
         assert!(idents.contains(&"flow_offloading".to_owned()));
         assert!(idents.contains(&"general".to_owned()));
+    }
+
+    /// Most options of the network pages stand in tabs, and these pages have
+    /// more labels than any other.
+    #[test]
+    fn finds_the_options_in_tabs_and_all_labels_of_a_large_page() {
+        let (_, idents) = extract_terms_from_luci_js(
+            "s.taboption('advanced', form.Flag, 'mtu_fix', _('MSS clamping'));\
+             s.taboption(tab, pick(form.Value, 'x'), \"masq\");s.taboption('general');",
+        );
+        assert_eq!(idents, ["mtu_fix", "masq"]);
+        let page: String = (0..340)
+            .map(|i| format!("s.taboption('t', form.Value, 'opt{i}', _('Label {i}'));"))
+            .collect();
+        let (labels, idents) = extract_terms_from_luci_js(&page);
+        assert_eq!(
+            (labels.len(), idents.len()),
+            (340, MAX_IDENT_TOKENS_PER_DOC)
+        );
     }
 
     #[test]
