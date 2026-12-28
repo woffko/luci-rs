@@ -12,7 +12,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-# What the crates in Cargo.lock need, the TLS provider for MIPS included.
+# What the crates in Cargo.lock need, the TLS provider for MIPS included. The CI
+# builds with this version.
 rust-version = "1.89"
 license = "GPL-2.0-only"
 repository = "https://github.com/woffko/luci-rs"
@@ -31,7 +32,8 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 tar = "0.4"
 
 [workspace.lints.rust]
-unsafe_code = "warn"
+# Allowed in one file only: crates/luci-rs-broker/src/peercred.rs.
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]

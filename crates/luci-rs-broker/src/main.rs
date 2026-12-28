@@ -1,5 +1,7 @@
 //! `luci-rs-broker` privileged companion daemon entrypoint.
 
+#![forbid(unsafe_code)]
+
 use luci_rs_broker::cutover::{CutoverTimings, SystemHost};
 use luci_rs_broker::fs_safe::run_bounded_command;
 use luci_rs_broker::peercred::lookup_account;

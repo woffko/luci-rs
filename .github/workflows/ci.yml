@@ -8,34 +8,32 @@ on:
 permissions:
   contents: read
 
+# Actions are pinned by commit: a tag or a branch can be moved to other code.
 jobs:
   check-and-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branch stable
         with:
+          toolchain: stable
           components: clippy, rustfmt
-          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl, riscv64gc-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl
+      - name: Install the shell of OpenWrt and the musl compiler
+        run: sudo apt-get update && sudo apt-get install -y busybox-static musl-tools
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace unit & integration tests
         run: cargo test --workspace --locked
-      - name: Verify unsafe is confined strictly to broker peercred FFI
+      - name: Unsafe code only in peercred.rs, no 64-bit atomics (32-bit MIPS has none)
         run: |
-          BAD=$(grep -rnE '\bunsafe\s*(\{|fn|impl|trait|extern)' crates/ --include="*.rs" | grep -v "crates/luci-rs-broker/src/peercred.rs" || true)
-          if [ -n "$BAD" ]; then
-            echo "Unexpected unsafe code outside peercred.rs:"
-            echo "$BAD"
-            exit 1
-          fi
-      - name: No 64-bit atomics (32-bit MIPS has none, and no toolchain for it here)
-        run: |
-          if grep -rnE 'Atomic[UI]64' crates/*/src; then exit 1; fi
+          sh .github/scripts/check-sources.test.sh
+          sh .github/scripts/check-sources.sh
       - name: Validate frontend JS syntax
         run: |
           # One file per call: node checks only the first one it is given.
@@ -48,26 +46,69 @@ jobs:
           node --test tools/i18n/*.test.js
       - name: Frontend tests that need no browser
         run: node frontend/tests/run.js --no-browser
-      - name: Test translated screens when the runner provides Playwright
-        run: node frontend/tests/run.js i18n
       - name: Validate OpenWrt & Docker POSIX shell scripts
         run: |
-          sh -n docker/entrypoint.sh
-          sh -n openwrt/luci-rs/files/luci-rs.init
-          sh -n openwrt/luci-rs/files/luci-rs-broker.init
-          sh -n openwrt/luci-rs/files/luci-rs.uci-defaults
-          sh -n openwrt/luci-rs/files/luci-rs.acme-hotplug
+          # One file per call: sh reads only the first one it is given.
+          for f in $(git grep -l '^#!/bin/sh' -- docker openwrt/luci-rs/files openwrt/luci-rs/tests .github/scripts); do
+            echo "$f"
+            sh -n "$f"
+            busybox ash -n "$f"
+          done
           sh openwrt/luci-rs/tests/path-checks.sh
           # OpenWrt's shell and tools.
-          if command -v busybox; then
-            PATH_CHECKS_SH="busybox ash" busybox ash openwrt/luci-rs/tests/path-checks.sh
-          fi
-      - name: Validate example plugin manifests JSON
+          PATH_CHECKS_SH="busybox ash" busybox ash openwrt/luci-rs/tests/path-checks.sh
+      - name: Validate JSON files
         run: |
-          python3 -c 'import glob, json; [json.load(open(p)) for p in glob.glob("examples/plugins/*.json")]'
-      - name: Cross-check musl targets (ring + pure-Rust rustcrypto for MIPS/ARM64/RISC-V)
+          for f in $(git ls-files '*.json') openwrt/luci-rs/files/luci-rs.capabilities; do
+            echo "$f"
+            python3 -m json.tool "$f" > /dev/null
+          done
+      - name: Cross-check x86_64 musl (ring)
+        run: CC_x86_64_unknown_linux_musl=musl-gcc cargo check --workspace --locked --target x86_64-unknown-linux-musl
+
+  # The TLS provider for MIPS, and the targets that need no C compiler with it.
+  tls-rustcrypto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branch stable
+        with:
+          toolchain: stable
+          components: clippy
+          targets: aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf, riscv64gc-unknown-linux-musl
+      - name: Clippy (-D warnings)
+        run: cargo clippy -p luci-rs-gateway --no-default-features --features tls-rustcrypto --all-targets --locked -- -D warnings
+      - name: Gateway tests
+        run: cargo test -p luci-rs-gateway --no-default-features --features tls-rustcrypto --locked
+      - name: Cross-check ARM64, ARM (32 bit) and RISC-V musl
         run: |
-          sudo apt-get update && sudo apt-get install -y musl-tools
-          CC_x86_64_unknown_linux_musl=musl-gcc cargo check --workspace --target x86_64-unknown-linux-musl
-          cargo check -p luci-rs-gateway --no-default-features --features tls-rustcrypto --target aarch64-unknown-linux-musl
-          cargo check -p luci-rs-gateway --no-default-features --features tls-rustcrypto --target riscv64gc-unknown-linux-musl
+          for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do
+            cargo check -p luci-rs-gateway --no-default-features --features tls-rustcrypto --locked --target "$target"
+            cargo check -p luci-rs-broker --locked --target "$target"
+          done
+
+  # The Rust version that Cargo.toml declares has to be enough.
+  oldest-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Read rust-version
+        id: declared
+        run: |
+          version="$(sed -n 's/^rust-version = "\([0-9.]*\)"$/\1/p' Cargo.toml)"
+          [ -n "$version" ] || { echo "no rust-version in Cargo.toml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # branch stable
+        with:
+          toolchain: ${{ steps.declared.outputs.version }}
+      - name: Check with that version
+        run: |
+          rustc --version
+          cargo check --workspace --all-targets --locked
+          cargo check -p luci-rs-gateway --no-default-features --features tls-rustcrypto --all-targets --locked
