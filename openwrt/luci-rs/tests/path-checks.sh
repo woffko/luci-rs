@@ -46,7 +46,7 @@ root="$(mktemp -d "${TMPDIR:-/tmp}/luci-rs-path-checks.XXXXXX")" || exit 1
 trap 'rm -rf "$root"' EXIT
 log="$root/log"
 # A script with its paths moved below the directory $1.
-moved() { sed "s|/etc/|$1/etc/|g;s|/usr/sbin/px5g|$1/px5g|;s|/usr/bin/openssl|$1/openssl|"; }
+moved() { sed "s|/etc/|$1/etc/|g;s|/var/run/luci-rs-plugins|$1/run/luci-rs-plugins|g;s|/usr/sbin/px5g|$1/px5g|;s|/usr/bin/openssl|$1/openssl|"; }
 
 # --- init script: stand-ins for rc.common, procd.sh and uci ---
 # T_CERT and T_KEY are the UCI values. Jail mounts go to one file, whatever
@@ -65,10 +65,11 @@ config_get() {
 }
 config_get_bool() { eval "$1=\$4"; }
 config_list_foreach() { :; }
-for f in procd_open_instance procd_close_instance procd_set_param procd_append_param procd_add_jail procd_add_jail_mount_rw; do
+for f in procd_open_instance procd_close_instance procd_set_param procd_append_param procd_add_jail; do
 	eval "$f() { :; }"
 done
 procd_add_jail_mount() { for m in "$@"; do echo "$m" >>"$root/mounts"; done; }
+procd_add_jail_mount_rw() { for m in "$@"; do echo "$m" >>"$root/mounts-rw"; done; }
 running=0
 procd_running() { return "$running"; }
 # The real one exits 0 as well when procd does not know the service.
@@ -125,6 +126,7 @@ start() { # want cert key; nothing but files and TLS_DIR may get into the jail
 	T_CERT="$2" T_KEY="$3"
 	: >"$log"
 	: >"$root/mounts"
+	: >"$root/mounts-rw"
 	if start_service; then r=0; else r=1; fi
 	[ "$r" = "$1" ] || bad "start_service cert=$2 key=$3 -> $r, want $1"
 	while read -r m; do
@@ -144,7 +146,7 @@ warned "$tls/cert.pem" && bad "a warning about a plain certificate"
 start 0 "$ssl/r.crt" "$ssl/r.key"
 mounted "$ssl/r.crt"
 mounted "$ssl/r.key"
-grep -q "^chown" "$log" && bad "a pair outside TLS_DIR was re-owned"
+grep "^chown" "$log" | grep -qv "/luci-rs-plugins$" && bad "a pair outside TLS_DIR was re-owned"
 start 0 "$ssl/link.crt" "$tls/key.pem"
 mounted "$ssl/link.crt"
 start 0 "$tls/sub/s.crt" "$tls/key.pem"
@@ -180,6 +182,27 @@ warned "$tls/out.pem" || bad "no warning about a link that leads out of TLS_DIR"
 start 0 "$tls/in.pem" "$tls/key.pem"
 warned "$tls/in.pem" && bad "a warning about a link that stays in TLS_DIR"
 rm -f "$tls/out.pem" "$tls/in.pem"
+
+# The directory with the sockets of plugins is there before any plugin is, and
+# the gateway never gets the keys. Nothing else can be written in the jail.
+plugins="$root/run/luci-rs-plugins"
+for again in first second; do
+	[ "$again" = first ] && rm -rf "$root/run"
+	start 0 "$tls/cert.pem" "$tls/key.pem"
+	eq "$again start: mounts that can be written" "$(tr '\n' ' ' <"$root/mounts-rw")" "/var/run/luci-rs-broker $plugins "
+	eq "$again start: mode of the plugin directory" "$(mode_of "$plugins")" "drwxr-x---"
+	grep -qxF "chown root:luci-rs $plugins" "$log" || bad "$again start: the plugin directory is not the gateway's to enter"
+	mkdir -p "$plugins/console"
+done
+[ -d "$plugins/console" ] || bad "a restart removed the directory of a plugin"
+grep -q broker-keys "$root/mounts" "$root/mounts-rw" && bad "the gateway can read the keys of plugins"
+grep '^[^#]*broker-keys' "$init" && bad "the init script touches the keys of plugins"
+# Without it the gateway starts all the same.
+rm -rf "$root/run" && : >"$root/run"
+start 0 "$tls/cert.pem" "$tls/key.pem" 2>/dev/null
+eq "no plugin directory: mounts that can be written" "$(cat "$root/mounts-rw")" "/var/run/luci-rs-broker"
+grep -q "daemon.warn cannot prepare $plugins" "$log" || bad "nothing is said about a missing plugin directory"
+rm "$root/run"
 
 # --- init script: creating and replacing the pair (R3-B8) ---
 regen() { # want cert key

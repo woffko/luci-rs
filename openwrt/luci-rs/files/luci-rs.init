@@ -236,6 +236,16 @@ add_tls_jail_mount() {
 	esac
 }
 
+# The sockets of plugins. A plugin may start after the gateway, at every boot
+# for one, and what is not there now does not get into the jail later.
+prepare_plugin_dir() {
+	mkdir -p /var/run/luci-rs-plugins &&
+		chown root:luci-rs /var/run/luci-rs-plugins &&
+		chmod 0750 /var/run/luci-rs-plugins && return 0
+	logger -t luci-rs -p daemon.warn "cannot prepare /var/run/luci-rs-plugins: plugins with a socket will not work"
+	return 1
+}
+
 start_service() {
 	local enabled coexist https_port http_port redirect_https tls_cert tls_key ttyd_upstream listen_addr
 	local name
@@ -318,7 +328,10 @@ start_service() {
 	add_tls_jail_mount "$tls_cert"
 	add_tls_jail_mount "$tls_key"
 	procd_add_jail_mount_rw /var/run/luci-rs-broker
-	[ -d /var/run/luci-rs-plugins ] && procd_add_jail_mount_rw /var/run/luci-rs-plugins
+	# Never the keys that the broker shares with plugins
+	# (/var/run/luci-rs-broker-keys): a gateway that knew one could sign its
+	# own tickets.
+	prepare_plugin_dir && procd_add_jail_mount_rw /var/run/luci-rs-plugins
 
 	# No retry limit: with a fixed listen_addr the address may appear after
 	# the service starts (DHCP, PPPoE, VPN), and the web interface must not
