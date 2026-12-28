@@ -273,11 +273,11 @@ class MockGateway {
 
   /** Waits until `count` requests fit `match`; returns them. */
   async waitForCalls(match, count = 1, timeout = 5000) {
-    const until = Date.now() + timeout;
+    const until = performance.now() + timeout;
     for (;;) {
       const hits = this.calls(match);
       if (hits.length >= count) return hits;
-      const left = until - Date.now();
+      const left = until - performance.now();
       if (left <= 0) throw new Error(`${hits.length} of ${count} requests ${match} within ${timeout} ms`);
       await new Promise((resolve) => {
         const done = () => {

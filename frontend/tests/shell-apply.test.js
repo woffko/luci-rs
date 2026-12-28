@@ -31,7 +31,7 @@ const status = (sh) => sh.$("pending-status").textContent;
 const confirms = (sh) => sh.posts("/api/uci/confirm").length;
 /** Waits for the reply to a message of the page; the holdoff is 200 ms here. */
 async function answer(sent, ms = 3000) {
-  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
+  for (const end = performance.now() + ms; performance.now() < end; await new Promise((r) => setTimeout(r, 20))) {
     if (sent.reply()) return sent.reply();
   }
   throw new Error(`no reply within ${ms} ms`);
@@ -117,7 +117,7 @@ test("a confirmation whose answer was lost counts, and is no rollback", async ()
     const sh = await start({ apply: applied, confirm: () => (asked++ ? ok({ confirmed: false }) : first()) });
     sh.$("pending-drawer").classList.add("hidden");
     sh.send({ type: "uci.apply", rollback: true });
-    for (const end = Date.now() + 5000; Date.now() < end && !/applied\./.test(status(sh)); ) await new Promise((r) => setTimeout(r, 20));
+    for (const end = performance.now() + 5000; performance.now() < end && !/applied\./.test(status(sh)); ) await new Promise((r) => setTimeout(r, 20));
     assert.equal(status(sh), "Configuration changes applied.");
     assert.equal(asked, 2);
     assert.equal(sh.hidden("pending-drawer"), true);
@@ -144,7 +144,7 @@ test("a rollback is told by the time and by the changes that are staged again", 
       staged: () => staged,
     });
     sh.send({ type: "uci.apply", rollback: true });
-    for (const end = Date.now() + 5000; Date.now() < end && !says.test(status(sh)); ) await new Promise((r) => setTimeout(r, 20));
+    for (const end = performance.now() + 5000; performance.now() < end && !says.test(status(sh)); ) await new Promise((r) => setTimeout(r, 20));
     assert.match(status(sh), says, `${secs} s`);
   }
 });

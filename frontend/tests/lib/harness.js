@@ -25,9 +25,11 @@ const DEFAULT_TIMEOUT = 5000;
 // The browser reports every answer above 399 this way; the tests script many.
 const EXPECTED_NOISE = [/^Failed to load resource: the server responded with a status of/, /^Failed to load resource: net::ERR_EMPTY_RESPONSE/];
 
+// Time is measured with performance.now(): the wall clock of a virtual machine
+// may jump.
 /** Repeats `probe` until it gives a true value and returns that value. */
 async function until(probe, what, timeout = DEFAULT_TIMEOUT) {
-  const end = Date.now() + timeout;
+  const end = performance.now() + timeout;
   let last;
   for (;;) {
     try {
@@ -37,7 +39,7 @@ async function until(probe, what, timeout = DEFAULT_TIMEOUT) {
     } catch (err) {
       last = err;
     }
-    if (Date.now() > end) throw new Error(`not within ${timeout} ms: ${what}${last ? ` (${last.message})` : ""}`);
+    if (performance.now() > end) throw new Error(`not within ${timeout} ms: ${what}${last ? ` (${last.message})` : ""}`);
     await sleep(25);
   }
 }
