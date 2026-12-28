@@ -9,7 +9,7 @@ use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::UbusError;
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type AccessFn = fn(&str, &str, &str) -> bool;
 type Calls = Arc<Mutex<Vec<(String, String, Map<String, Value>)>>>;
@@ -2316,4 +2316,40 @@ async fn round4_an_object_name_is_no_pattern() {
         assert_eq!(r.status, 400, "{object}: {r:?}");
     }
     assert_eq!(t.calls.lock().unwrap().len(), before);
+}
+
+/// A reload that is asked for while the broker starts, as by the script of a
+/// package that was just installed, does not end it.
+#[test]
+fn a_reload_during_the_start_does_not_end_the_broker() {
+    let dir = std::env::temp_dir().join(format!("luci-rs-hup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut broker = std::process::Command::new(env!("CARGO_BIN_EXE_luci-rs-broker"))
+        .arg("--socket")
+        .arg(dir.join("broker.sock"))
+        .args(["--ubus", "/nonexistent", "--menu-dir", "/nonexistent"])
+        .args(["--acl-dir", "/nonexistent", "--plugins-dir", "/nonexistent"])
+        .arg("--staging-dir")
+        .arg(dir.join("staging"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = format!("/proc/{}/status", broker.id());
+    let started = Instant::now();
+    // Whatever it catches first has to include SIGHUP (bit 0).
+    let caught = loop {
+        let status = std::fs::read_to_string(&status).unwrap_or_default();
+        let mask = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
+        let mask = mask.and_then(|m| u64::from_str_radix(m.trim(), 16).ok());
+        // SIGSEGV and SIGBUS are caught by the runtime of Rust itself.
+        let mask = mask.unwrap_or(0) & !((1 << 10) | (1 << 6));
+        if mask != 0 || started.elapsed() > Duration::from_secs(10) {
+            break mask;
+        }
+    };
+    broker.kill().unwrap();
+    broker.wait().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(caught & 1, 1, "{caught:x}");
 }

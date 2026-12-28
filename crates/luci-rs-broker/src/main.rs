@@ -144,6 +144,10 @@ async fn main() {
         .without_time()
         .init();
 
+    // Before anything else: without a handler the signal ends the process, and
+    // a package that was just installed may send one while this one starts.
+    let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
     let cfg = match parse_args() {
         Ok(c) => c,
         Err(msg) => {
@@ -225,9 +229,7 @@ async fn main() {
         let acl_dir = cfg.acl_dir.clone();
         let mut mode = cfg.policy_mode;
         tokio::spawn(async move {
-            let Ok(mut sighup) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-            else {
+            let Some(mut sighup) = sighup else {
                 return;
             };
             while sighup.recv().await.is_some() {
