@@ -2623,7 +2623,8 @@
           const bare = (h) => {
             const t = String(h).trim().toLowerCase();
             if (t.startsWith("[")) return t.slice(1).replace(/\](?::\d+)?$/, "");
-            return t.split(":").length === 2 ? t.replace(/:\d+$/, "") : t;
+            // `router.lan.` is the full form of `router.lan`.
+            return (t.split(":").length === 2 ? t.replace(/:\d+$/, "") : t).replace(/\.$/, "");
           };
           const here = bare(window.location.hostname);
           const loopback = (h) => h === "localhost" || h === "::1" || /^127\./.test(h);

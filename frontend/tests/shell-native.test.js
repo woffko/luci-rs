@@ -97,6 +97,26 @@ test("a click whose answer comes late does not bring its page back", async () =>
   }
 });
 
+test("the allowed hosts are compared with the address bar as the gateway does it", async () => {
+  const REFUSAL = /must include the name this page is open under/;
+  for (const [name, refusal] of [
+    ["router.lan", false],
+    ["router.lan.", false],
+    ["ROUTER.lan:8443", false],
+    ["other.lan", true],
+  ]) {
+    let sent = 0;
+    const api = device((p) => (p === "/api/server/config" ? (sent++, ok()) : undefined));
+    const sh = startShell({ href: `https://${name}/#/${SETTINGS}`, api });
+    await flush();
+    find(sh, "TEXTAREA").value = "router.lan";
+    click(sh, "Save");
+    await flush();
+    assert.equal(REFUSAL.test(host(sh)), refusal, name);
+    assert.equal(sent, refusal ? 0 : 1, name);
+  }
+});
+
 const isWrite = (p, b) => p.endsWith("/revoke") || p.endsWith("/upload") || (p.endsWith("/rpc") && !["get", "status"].includes(b.method));
 const WRITES = [
   [VPN, "Disable", "Disable home"],
