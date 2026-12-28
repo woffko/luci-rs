@@ -3100,11 +3100,11 @@
     }
   });
 
-  // The broker runs eight commands at a time and refuses the next one. A page
-  // may ask for more at once (the graphs of luci-app-statistics) and does not
-  // expect a refusal, so its further commands wait here for their turn. Each
-  // page has places of its own: the commands of the page before it may still
-  // run.
+  // Keep the absence of an error on success, including the plain OK of uci.revert.
+  const bridgeError = (json, fallback) => json ? (json.error && _(json.error)) : fallback;
+
+  // Limit each page to six of the broker's eight concurrent command slots.
+  // Its other requests wait here while the previous page's commands can finish.
   const COMMANDS_PER_PAGE = 6;
   const commandPlaces = new WeakMap();
   /** Waits for a place; the result gives it back. */
@@ -3171,7 +3171,7 @@
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
           result: res.json ? res.json.result : null,
-          error: res.json?.error ? _(res.json.error) : _("RPC error"),
+          error: bridgeError(res.json, _("RPC error")),
         });
         return;
       }
@@ -3323,7 +3323,7 @@
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
           result: res.json ? res.json.result : null,
-          error: res.json?.error ? _(res.json.error) : _("exec failed"),
+          error: bridgeError(res.json, _("exec failed")),
         });
         return;
       }
@@ -3400,7 +3400,7 @@
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
           result: res.json ? res.json.result : null,
-          error: res.json?.error ? _(res.json.error) : _("upload failed"),
+          error: bridgeError(res.json, _("upload failed")),
         });
         return;
       }
@@ -3596,7 +3596,7 @@
           status: res.status,
           applied: Boolean(result && result.applied),
           rollback: Boolean(result && result.rollback),
-          error: res.json?.error ? _(res.json.error) : _("apply failed"),
+          error: bridgeError(res.json, _("apply failed")),
         });
         return;
       }
@@ -3607,7 +3607,7 @@
       if (msg.type === "uci.revert") {
         const res = await uciRevert(appId);
         if (res.status === 401) return;
-        reply({ ok: res.ok, status: res.status, error: res.json?.error ? _(res.json.error) : _("revert failed") });
+        reply({ ok: res.ok, status: res.status, error: bridgeError(res.json, _("revert failed")) });
         return;
       }
     } catch (err) {

@@ -49,3 +49,25 @@ for (const setting of ["de", "ru"]) {
     assert.deepEqual(sh.opened, setting === lang ? [] : [["reload"]]);
   });
 }
+
+test("successful bridge replies never acquire a translated fallback error", async () => {
+  const sh = startShell({
+    href: "https://router.lan/#/admin/services/demo",
+    api(p) {
+      if (p === "/api/bootstrap") return bootstrap();
+      if (p === "/api/uci/apply") return ok({ applied: false });
+    },
+  });
+  await flush();
+  for (const msg of [
+    { type: "rpc.call", object: "uci", method: "get", params: {} },
+    { type: "cgi.exec", command: "true" },
+    { type: "uci.apply", rollback: true },
+    { type: "uci.revert" },
+  ]) {
+    const sent = sh.send(msg);
+    await flush();
+    assert.equal(sent.reply().ok, true, msg.type);
+    assert.equal(sent.reply().error, undefined, msg.type);
+  }
+});
