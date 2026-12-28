@@ -143,13 +143,18 @@ impl PeerConn {
     /// A place for one log-in request, or `None` when this connection has too
     /// many in progress. Other connections play no role.
     pub fn login_slot(&self) -> Option<LoginSlot> {
-        self.0
-            .login_bodies
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < MAX_LOGIN_BODIES_PER_CONN).then_some(n + 1)
-            })
-            .ok()?;
-        Some(LoginSlot(self.clone()))
+        // Not `fetch_update`: newer compilers call it deprecated, and its new
+        // name is missing in the oldest one supported.
+        let bodies = &self.0.login_bodies;
+        let mut held = bodies.load(Ordering::Relaxed);
+        while held < MAX_LOGIN_BODIES_PER_CONN {
+            match bodies.compare_exchange_weak(held, held + 1, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Some(LoginSlot(self.clone())),
+                Err(now) => held = now,
+            }
+        }
+        None
     }
 }
 
