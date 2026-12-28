@@ -122,6 +122,16 @@ ifeq ($(CONFIG_PKG_DT_RELR),y)
   CARGO_RUSTFLAGS+=-Clink-arg=-Wl,-z,pack-relative-relocs
 endif
 
+# For ARMv7 the Rust target emits 32-bit ARM code. Thumb-2 makes the executable a
+# fifth smaller and the package 8 %, but takes 6 % more room in a firmware image,
+# where the filter that OpenWrt gives to SquashFS fits ARM code only. rustc warns
+# that the feature is unstable: a later version may name it differently. ARMv6 and
+# older have the first Thumb only, which is not enough here. The C and assembly
+# code of ring stays as it is, the linker connects the two.
+ifeq ($(CONFIG_arm_v7),y)
+  CARGO_RUSTFLAGS+=-Ctarget-feature=+thumb-mode
+endif
+
 # Build/Compile/Cargo takes the crate directory (relative to PKG_BUILD_DIR)
 # and extra `cargo install` arguments.
 define Build/Compile
