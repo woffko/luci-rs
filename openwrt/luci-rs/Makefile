@@ -26,7 +26,8 @@ PKG_RELEASE:=11
 ifeq ($(strip $(LUCI_RS_REPO)),)
   PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
   PKG_SOURCE_URL:=https://codeload.github.com/woffko/luci-rs/tar.gz/v$(PKG_VERSION)?
-  # Set to the release tarball's SHA-256 digest when tagging v$(PKG_VERSION).
+  # "skip" verifies nothing. A recipe in a feed needs the SHA-256 digest of the
+  # tarball of v$(PKG_VERSION) here, see the release steps in docs/INSTALL.md.
   PKG_HASH:=skip
 endif
 
@@ -76,16 +77,27 @@ define Package/luci-rs/conffiles
 /etc/config/luci-rs
 endef
 
+# The catalogs of the same sources as the binaries and the shell, wherever those
+# come from. The recipe may have no po directory of its own.
+LUCI_RS_PO:=$(PKG_BUILD_DIR)/openwrt/luci-rs/po
+
 ifneq ($(strip $(LUCI_RS_REPO)),)
 # Local checkout build: copy workspace sources + LICENSE into PKG_BUILD_DIR.
 # Cargo.lock is tracked, so rust-package.mk's default --locked pins every crate.
 define Build/Prepare
 	[ -f "$(LUCI_RS_REPO)/Cargo.lock" ] || { \
 		echo "luci-rs: no Cargo.lock in LUCI_RS_REPO=$(LUCI_RS_REPO)" >&2; exit 1; }
-	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	$(INSTALL_DIR) $(PKG_BUILD_DIR) $(LUCI_RS_PO)
 	$(CP) $(LUCI_RS_REPO)/Cargo.toml $(LUCI_RS_REPO)/Cargo.lock $(LUCI_RS_REPO)/LICENSE \
 		$(LUCI_RS_REPO)/crates $(LUCI_RS_REPO)/frontend $(LUCI_RS_REPO)/examples \
 		$(PKG_BUILD_DIR)/
+	$(CP) $(LUCI_RS_REPO)/openwrt/luci-rs/po/. $(LUCI_RS_PO)/
+endef
+else
+# download.pl says nothing about a tarball that it did not verify.
+define Build/Prepare
+	$(if $(filter skip,$(PKG_HASH)),$(call ERROR_MESSAGE,WARNING: PKG_HASH of luci-rs is skip: $(PKG_SOURCE) was not verified))
+	$(call Build/Prepare/Default)
 endef
 endif
 
@@ -96,21 +108,28 @@ define Build/Compile
 	$(call Build/Compile/Cargo,crates/luci-rs-gateway,--bin luci-rs $(LUCI_RS_GW_CARGO_FLAGS))
 endef
 
+# The shell looks for the catalogs: a tarball is not unpacked yet when make
+# reads this. po2lmo writes no file for a catalog without translations and calls
+# that a success, so the result is tested. BuildPackage expands the text twice.
+#
 # Use the same directory-to-file aliases as luci.mk. Keep the catalogs
 # separate from LuCI's directory, which determines the installed languages.
-LUCI_RS_ALIAS.bn_BD:=bn
-LUCI_RS_ALIAS.nb_NO:=no
-LUCI_RS_ALIAS.pt_BR:=pt-br
-LUCI_RS_ALIAS.zh_Hans:=zh-cn
-LUCI_RS_ALIAS.zh_Hant:=zh-tw
-LUCI_RS_PO:=$(LUCI_RS_REPO)/openwrt/luci-rs/po
-LUCI_RS_LANGS:=$(notdir $(patsubst %/,%,$(dir $(wildcard $(LUCI_RS_PO)/*/luci-rs.po))))
-
 define Install/Catalogs
 	$(INSTALL_DIR) $(1)/usr/share/luci-rs/i18n
-	set -e; $(foreach lang,$(LUCI_RS_LANGS), \
-		po2lmo $(LUCI_RS_PO)/$(lang)/luci-rs.po \
-			$(1)/usr/share/luci-rs/i18n/luci-rs.$(firstword $(LUCI_RS_ALIAS.$(lang)) $(lang)).lmo;)
+	set -e; for po in $(LUCI_RS_PO)/*/luci-rs.po; do \
+		[ -f "$$$$po" ] || { echo "luci-rs: no translation catalogs in $(LUCI_RS_PO)" >&2; exit 1; }; \
+		lang="$$$$(basename "$$$$(dirname "$$$$po")")"; \
+		case "$$$$lang" in \
+			bn_BD) lang=bn;; \
+			nb_NO) lang=no;; \
+			pt_BR) lang=pt-br;; \
+			zh_Hans) lang=zh-cn;; \
+			zh_Hant) lang=zh-tw;; \
+		esac; \
+		lmo="$(1)/usr/share/luci-rs/i18n/luci-rs.$$$$lang.lmo"; \
+		po2lmo "$$$$po" "$$$$lmo"; \
+		[ -s "$$$$lmo" ] || { echo "luci-rs: no translations in $$$$po" >&2; exit 1; }; \
+	done
 endef
 
 define Package/luci-rs/install

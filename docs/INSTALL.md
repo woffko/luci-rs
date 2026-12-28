@@ -41,11 +41,24 @@ make -C /path/to/openwrt-sdk \
 
 - **From a tagged GitHub release tarball** (standard standalone OpenWrt feed mode, or force with `LUCI_RS_FROM_TARBALL=1`):
   When `openwrt/luci-rs/` is copied standalone into an OpenWrt package feed (no enclosing `Cargo.lock`), the Makefile automatically switches to `PKG_SOURCE`, `PKG_SOURCE_URL`, and `PKG_HASH` for release tag `v$(PKG_VERSION)`. For strictly offline buildbots, vendor crates with `cargo vendor` or pre-populate `DL_DIR/cargo`.
+  The translations come from the tarball as well: `Makefile` and `files/` are all that the feed needs. While `PKG_HASH` is `skip`, the build accepts any tarball and prints a warning.
 
 The resulting package is written to:
 ```text
 <sdk>/bin/packages/<arch>/base/luci-rs-0.1.0-r*.apk
 ```
+
+### Release Checklist
+
+1. Tag the release commit `v<PKG_VERSION>` and push the tag.
+2. Take the digest of exactly the file that the recipe downloads:
+   ```sh
+   curl -fL -o luci-rs-0.1.0.tar.gz https://codeload.github.com/woffko/luci-rs/tar.gz/v0.1.0
+   sha256sum luci-rs-0.1.0.tar.gz
+   ```
+3. Put it into `PKG_HASH` in `openwrt/luci-rs/Makefile` in a commit **after** the tag. The tarball contains this Makefile, so it cannot carry its own digest.
+4. Build once from the download, with that file removed from the SDK's `dl/` directory and `LUCI_RS_FROM_TARBALL=1`. The warning about `PKG_HASH` must be gone.
+5. Publish the recipe in a feed only with this digest, never with `skip`. Do not move a tag that is published: use a new version, and set `PKG_HASH` back to `skip` until that one is tagged.
 
 ### Architecture TLS Provider Selection
 
