@@ -177,6 +177,25 @@ html, body {
   color: var(--sidebar-secondary);
   white-space: nowrap;
 }
+/* Name and version lead to the project. The padding is for fingers, the margin
+ * takes its height back. */
+.brand-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin: -5px 0;
+  padding: 5px 0;
+  border-radius: 4px;
+  text-decoration: none;
+}
+.brand-link svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--sidebar-secondary);
+}
+.brand-link:hover :is(.brand-sub, .brand-version, svg) { color: #f8fafc; }
+.brand-link:hover .brand-version { text-decoration: underline; }
 
 .sidebar-search-wrap {
   position: relative;

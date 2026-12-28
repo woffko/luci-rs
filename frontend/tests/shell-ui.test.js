@@ -52,6 +52,22 @@ browserTest("a host name of common length has one line over the menu, and a very
   }
 });
 
+browserTest("the version leads to the project on GitHub, in a tab of its own", {}, async (h) => {
+  for (const menu of ["sidebar", "classic"]) {
+    h.gw.state.theme = fixtures.theme({ menu });
+    await h.start();
+    const link = await h.page.evaluate(() => {
+      const a = document.getElementById("brand-link");
+      const box = a.getBoundingClientRect();
+      const hit = document.elementFromPoint((box.left + box.right) / 2, box.bottom - 2);
+      return { href: a.href, target: a.target, rel: a.rel, text: a.textContent.replace(/\s+/g, " ").trim(), height: box.height, hit: a.contains(hit) };
+    });
+    assert.deepEqual([link.href, link.target, link.rel, link.hit], ["https://github.com/woffko/luci-rs", "_blank", "noopener noreferrer", true], menu);
+    assert.match(link.text, /^luci-rs \d+\.\d+\.\d+/);
+    assert.ok(link.height >= 20, `${menu}: ${link.height} px high`);
+  }
+});
+
 browserTest("a host name of common length has one line on the log-in form, and a long one stays inside", {}, async (h) => {
   for (const [name, lines] of [["siteXXXNETWORKsecondary", 1], ["gateway-in-the-server-room-on-the-second-floor-of-the-main-house", 3]]) {
     h.gw.state.hostname = name;

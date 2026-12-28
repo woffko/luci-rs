@@ -6,7 +6,7 @@ msgstr ""
 "Language: fr\n"
 "Plural-Forms: nplurals=2; plural=n > 1;\n"
 
-#: frontend/shell/index.html:168
+#: frontend/shell/index.html:171
 msgctxt "button"
 msgid "Apply"
 msgstr "Appliquer"
@@ -63,62 +63,62 @@ msgctxt "table heading"
 msgid "Action"
 msgstr "Action"
 
-#: frontend/shell/index.html:163
+#: frontend/shell/index.html:166
 msgctxt "theme color"
 msgid "Accent"
 msgstr "Accent"
 
-#: frontend/shell/index.html:124
+#: frontend/shell/index.html:127
 msgctxt "theme mode"
 msgid "Auto"
 msgstr "Auto"
 
-#: frontend/shell/index.html:126
+#: frontend/shell/index.html:129
 msgctxt "theme mode"
 msgid "Dark"
 msgstr "Sombre"
 
-#: frontend/shell/index.html:125
+#: frontend/shell/index.html:128
 msgctxt "theme mode"
 msgid "Light"
 msgstr "Clair"
 
-#: frontend/shell/index.html:122
+#: frontend/shell/index.html:125
 msgctxt "theme mode"
 msgid "Mode"
 msgstr "Mode"
 
-#: frontend/shell/index.html:154
+#: frontend/shell/index.html:157
 msgctxt "theme palette"
 msgid "Always dark"
 msgstr "Toujours sombre"
 
-#: frontend/shell/index.html:151
+#: frontend/shell/index.html:154
 msgctxt "theme palette"
 msgid "Always light"
 msgstr "Toujours clair"
 
-#: frontend/shell/index.html:141
+#: frontend/shell/index.html:144
 msgctxt "theme palette"
 msgid "Graphite"
 msgstr "Graphite"
 
-#: frontend/shell/index.html:149
+#: frontend/shell/index.html:152
 msgctxt "theme palette"
 msgid "High Contrast"
 msgstr "Contraste élevé"
 
-#: frontend/shell/index.html:139
+#: frontend/shell/index.html:142
 msgctxt "theme palette"
 msgid "Light and dark"
 msgstr "Clair et sombre"
 
-#: frontend/shell/index.html:158
+#: frontend/shell/index.html:161
 msgctxt "theme palette"
 msgid "Midnight Black"
 msgstr "Noir de minuit"
 
-#: frontend/shell/index.html:137
+#: frontend/shell/index.html:140
 msgctxt "theme palette"
 msgid "Surface"
 msgstr "Palette"
@@ -235,7 +235,7 @@ msgid "App '%s' mounted (%s)."
 msgstr "Application « %s » chargée (%s)."
 
 #: frontend/shell/shell.js:4179
-#: frontend/shell/index.html:119
+#: frontend/shell/index.html:122
 #: crates/luci-rs-gateway/src/search.rs:497
 msgid "Appearance & Color Accent"
 msgstr "Apparence et couleur d’accent"
@@ -272,7 +272,7 @@ msgstr "Application des changements de configuration en cours... %ds"
 msgid "Arguments..."
 msgstr "Arguments…"
 
-#: frontend/shell/index.html:148
+#: frontend/shell/index.html:151
 msgid "Atom One"
 msgstr "Atom One"
 
@@ -280,7 +280,7 @@ msgstr "Atom One"
 msgid "Authentication failed"
 msgstr "Échec de l’authentification"
 
-#: frontend/shell/index.html:212
+#: frontend/shell/index.html:215
 msgid "Cancel"
 msgstr "Annuler"
 
@@ -303,11 +303,11 @@ msgstr "Le contrôle des droits a bloqué %s : %s"
 msgid "Capability Firewall policy mode"
 msgstr "Mode de contrôle des droits"
 
-#: frontend/shell/index.html:152
+#: frontend/shell/index.html:155
 msgid "Catppuccin Latte"
 msgstr "Catppuccin Latte"
 
-#: frontend/shell/index.html:156
+#: frontend/shell/index.html:159
 msgid "Catppuccin Mocha"
 msgstr "Catppuccin Mocha"
 
@@ -319,7 +319,7 @@ msgstr "Fichier du certificat"
 msgid "Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal."
 msgstr "Les certificats OpenWrt ACME sont installés de façon atomique dans /etc/luci-rs (0640 root:luci-rs) et synchronisés automatiquement au renouvellement."
 
-#: frontend/shell/index.html:91
+#: frontend/shell/index.html:94
 msgid "Changes"
 msgstr "Changements"
 
@@ -327,7 +327,7 @@ msgstr "Changements"
 msgid "Circular dependency: %s"
 msgstr "Dépendance circulaire : %s"
 
-#: frontend/shell/index.html:133
+#: frontend/shell/index.html:136
 msgid "Classic"
 msgstr "Classique"
 
@@ -381,13 +381,13 @@ msgstr[1] "Confirmer les actions de %s (%d)"
 msgid "Confirm %s action"
 msgstr "Confirmer l’action de %s"
 
-#: frontend/shell/index.html:213
+#: frontend/shell/index.html:216
 msgid "Confirm Action"
 msgstr "Confirmer l’action"
 
 #: frontend/shell/shell.js:1597
 #: frontend/shell/shell.js:1887
-#: frontend/shell/index.html:204
+#: frontend/shell/index.html:207
 msgid "Confirm Privileged Action"
 msgstr "Confirmer l’action privilégiée"
 
@@ -424,7 +424,7 @@ msgstr "Commandes personnalisées"
 msgid "Custom PEM"
 msgstr "PEM personnalisé"
 
-#: frontend/shell/index.html:166
+#: frontend/shell/index.html:169
 msgid "Custom accent color"
 msgstr "Couleur d’accent personnalisée"
 
@@ -469,7 +469,7 @@ msgstr "Désactive la synchronisation ACME de luci-rs, génère un nouveau certi
 msgid "Discovered ACME Certificates"
 msgstr "Certificats ACME détectés"
 
-#: frontend/shell/index.html:157
+#: frontend/shell/index.html:160
 msgid "Dracula"
 msgstr "Dracula"
 
@@ -489,7 +489,7 @@ msgstr "Saisissez à nouveau votre mot de passe"
 msgid "Error"
 msgstr "Erreur"
 
-#: frontend/shell/index.html:146
+#: frontend/shell/index.html:149
 msgid "Everforest"
 msgstr "Everforest"
 
@@ -534,11 +534,11 @@ msgstr "Fichier trop volumineux pour la page"
 msgid "Firmware Version"
 msgstr "Version du micrologiciel"
 
-#: frontend/shell/index.html:195
+#: frontend/shell/index.html:198
 msgid "Full-text settings search"
 msgstr "Recherche plein texte dans les paramètres"
 
-#: frontend/shell/index.html:144
+#: frontend/shell/index.html:147
 msgid "Gruvbox"
 msgstr "Gruvbox"
 
@@ -642,7 +642,7 @@ msgstr "Recharge les fichiers du certificat de luci-rs."
 msgid "Local ttyd endpoint behind /ws/app/luci-app-ttyd."
 msgstr "Adresse ttyd locale pour /ws/app/luci-app-ttyd."
 
-#: frontend/shell/index.html:79
+#: frontend/shell/index.html:82
 msgid "Log out"
 msgstr "Déconnexion"
 
@@ -654,16 +654,16 @@ msgstr "Navigation principale"
 msgid "Memory Usage"
 msgstr "Utilisation de la mémoire"
 
-#: frontend/shell/index.html:132
+#: frontend/shell/index.html:135
 msgid "Menu at the side"
 msgstr "Menu latéral"
 
-#: frontend/shell/index.html:133
+#: frontend/shell/index.html:136
 msgid "Menu bar across the top with drop-down lists, as in LuCI"
 msgstr "Barre de menus déroulants en haut, comme dans LuCI"
 
-#: frontend/shell/index.html:86
-#: frontend/shell/index.html:130
+#: frontend/shell/index.html:89
+#: frontend/shell/index.html:133
 msgid "Menu"
 msgstr "Menu"
 
@@ -683,7 +683,7 @@ msgstr "Remet luci-rs sur HTTPS :8443 et réactive uHTTPd sur :80/:443 si instal
 msgid "Network Interfaces"
 msgstr "Interfaces réseau"
 
-#: frontend/shell/index.html:140
+#: frontend/shell/index.html:143
 msgid "Neutral Slate"
 msgstr "Gris ardoise"
 
@@ -711,7 +711,7 @@ msgstr "Aucune modification en attente."
 msgid "No settings found for \"%s\""
 msgstr "Aucun paramètre trouvé pour « %s »"
 
-#: frontend/shell/index.html:143
+#: frontend/shell/index.html:146
 msgid "Nord"
 msgstr "Nord"
 
@@ -752,7 +752,7 @@ msgstr "Ouvrir Système › Logiciels"
 msgid "Open Web Server (luci-rs) Settings"
 msgstr "Ouvrir les paramètres du serveur web (luci-rs)"
 
-#: frontend/shell/index.html:66
+#: frontend/shell/index.html:69
 msgid "Open full-text search (Ctrl+K)"
 msgstr "Ouvrir la recherche en texte intégral (Ctrl+K)"
 
@@ -760,7 +760,7 @@ msgstr "Ouvrir la recherche en texte intégral (Ctrl+K)"
 msgid "Open legacy uHTTPd settings anyway"
 msgstr "Ouvrir quand même les anciens paramètres uHTTPd"
 
-#: frontend/shell/index.html:224
+#: frontend/shell/index.html:227
 msgid "Open new address now"
 msgstr "Ouvrir la nouvelle adresse maintenant"
 
@@ -789,7 +789,7 @@ msgid "OpenWrt ACME package"
 msgstr "Paquet OpenWrt ACME"
 
 #: frontend/shell/shell.js:898
-#: frontend/shell/index.html:87
+#: frontend/shell/index.html:90
 msgid "Overview"
 msgstr "Vue d'ensemble"
 
@@ -797,7 +797,7 @@ msgstr "Vue d'ensemble"
 msgid "Overwriting this file requires confirmation."
 msgstr "Confirmez le remplacement de ce fichier."
 
-#: frontend/shell/index.html:102
+#: frontend/shell/index.html:105
 msgid "Page sections"
 msgstr "Sections de la page"
 
@@ -806,12 +806,12 @@ msgid "Parse error"
 msgstr "Erreur d’analyse"
 
 #: frontend/shell/index.html:33
-#: frontend/shell/index.html:208
+#: frontend/shell/index.html:211
 msgid "Password"
 msgstr "Mot de passe"
 
-#: frontend/shell/index.html:180
-#: frontend/shell/index.html:182
+#: frontend/shell/index.html:183
+#: frontend/shell/index.html:185
 #: crates/luci-rs-gateway/src/search.rs:517
 msgid "Pending UCI Changes"
 msgstr "Modifications UCI en attente"
@@ -904,7 +904,7 @@ msgstr "Retour à la coexistence sur le port 8443…"
 msgid "Restricts accepted Host/:authority values and adds them to generated TLS SANs."
 msgstr "Limite les valeurs Host/:authority acceptées et les ajoute aux SAN des certificats TLS générés."
 
-#: frontend/shell/index.html:188
+#: frontend/shell/index.html:191
 msgid "Revert All"
 msgstr "Annuler les modifications"
 
@@ -938,7 +938,7 @@ msgstr "Vérifier les modifications UCI non validées"
 msgid "Revoke session"
 msgstr "Révoquer la session"
 
-#: frontend/shell/index.html:147
+#: frontend/shell/index.html:150
 msgid "Rosé Pine"
 msgstr "Rosé Pine"
 
@@ -963,11 +963,11 @@ msgid "SHA-256 fingerprint"
 msgstr "Empreinte SHA-256"
 
 #: frontend/shell/shell.js:802
-#: frontend/shell/index.html:106
+#: frontend/shell/index.html:109
 msgid "Sandboxed LuCI Application"
 msgstr "Application LuCI isolée"
 
-#: frontend/shell/index.html:189
+#: frontend/shell/index.html:192
 msgid "Save & Apply"
 msgstr "Enregistrer et Appliquer"
 
@@ -979,20 +979,20 @@ msgstr "Enregistrer les paramètres du serveur"
 msgid "Save luci-rs Server Settings?"
 msgstr "Enregistrer les paramètres du serveur luci-rs ?"
 
-#: frontend/shell/index.html:196
+#: frontend/shell/index.html:199
 msgid "Search any setting, option, or page (e.g. SYN-flood, NTP, port 443, timezone)..."
 msgstr "Rechercher un paramètre, une option ou une page (SYN-flood, NTP, port 443, fuseau horaire)..."
 
-#: frontend/shell/index.html:67
+#: frontend/shell/index.html:70
 msgid "Search results"
 msgstr "Résultats de recherche"
 
-#: frontend/shell/index.html:65
-#: frontend/shell/index.html:72
+#: frontend/shell/index.html:68
+#: frontend/shell/index.html:75
 msgid "Search settings"
 msgstr "Rechercher des paramètres"
 
-#: frontend/shell/index.html:65
+#: frontend/shell/index.html:68
 msgid "Search settings…"
 msgstr "Rechercher des paramètres…"
 
@@ -1020,7 +1020,7 @@ msgstr "Paramètres enregistrés et appliqués."
 msgid "Settings saved. Gateway is restarting to apply listener changes…"
 msgstr "Paramètres enregistrés. La passerelle redémarre pour appliquer les changements d’écoute…"
 
-#: frontend/shell/index.html:132
+#: frontend/shell/index.html:135
 msgid "Sidebar"
 msgstr "Barre latérale"
 
@@ -1028,7 +1028,7 @@ msgstr "Barre latérale"
 msgid "Sign in"
 msgstr "Connexion"
 
-#: frontend/shell/index.html:79
+#: frontend/shell/index.html:82
 msgid "Sign out"
 msgstr "Déconnexion"
 
@@ -1038,7 +1038,7 @@ msgid_plural "Signed in as %s · %d installed LuCI routes."
 msgstr[0] "Connexion en tant que %s · %d route LuCI installée."
 msgstr[1] "Connexion en tant que %s · %d routes LuCI installées."
 
-#: frontend/shell/index.html:145
+#: frontend/shell/index.html:148
 msgid "Solarized"
 msgstr "Solarized"
 
@@ -1078,7 +1078,7 @@ msgstr "Stockage"
 msgid "Switch of the server port"
 msgstr "Changement du port du serveur"
 
-#: frontend/shell/index.html:221
+#: frontend/shell/index.html:224
 msgid "Switching WebUI Port…"
 msgstr "Changement du port de l’interface web…"
 
@@ -1193,15 +1193,15 @@ msgstr "Le changement n’a pas pris effet. luci-rs répond toujours à cette ad
 msgid "The web server could not be told to load the certificate. It uses the one from before until it is restarted."
 msgstr "Impossible de demander au serveur web de charger le certificat. Il utilisera le précédent jusqu’à son redémarrage."
 
-#: frontend/shell/index.html:94
+#: frontend/shell/index.html:97
 msgid "Theme & Accent Colors"
 msgstr "Thème et couleurs d’accent"
 
-#: frontend/shell/index.html:118
+#: frontend/shell/index.html:121
 msgid "Theme and Accent"
 msgstr "Thème et accent"
 
-#: frontend/shell/index.html:96
+#: frontend/shell/index.html:99
 msgid "Theme"
 msgstr "Thème"
 
@@ -1237,13 +1237,13 @@ msgstr "Cette page se rechargeait en boucle et a été arrêtée. Rouvrez-la dep
 msgid "This privileged action requires confirmation."
 msgstr "Cette action privilégiée nécessite une confirmation."
 
-#: frontend/shell/index.html:174
+#: frontend/shell/index.html:177
 #: crates/luci-rs-gateway/src/search.rs:504
 msgid "Tint header by HA cluster role"
 msgstr "Colorer l’en-tête selon le rôle dans le cluster HA"
 
 #: frontend/shell/shell.js:4181
-#: frontend/shell/index.html:155
+#: frontend/shell/index.html:158
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
 
@@ -1296,7 +1296,7 @@ msgstr "Nom d'utilisateur"
 msgid "Waiting for luci-rs on %s and redirecting automatically (your session stays signed in)…"
 msgstr "En attente de luci-rs sur %s avant redirection automatique sans déconnexion…"
 
-#: frontend/shell/index.html:142
+#: frontend/shell/index.html:145
 msgid "Warm Sand"
 msgstr "Sable chaud"
 
