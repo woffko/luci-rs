@@ -27,7 +27,7 @@ serde_json = "1.0"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal", "process"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
 

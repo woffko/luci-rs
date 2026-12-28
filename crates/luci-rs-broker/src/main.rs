@@ -136,13 +136,8 @@ fn parse_args() -> Result<Config, String> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .without_time()
-        .init();
+    // procd puts the time in front of the lines.
+    luci_rs_broker::logging::init(false);
 
     // Before anything else: without a handler the signal ends the process, and
     // a package that was just installed may send one while this one starts.
