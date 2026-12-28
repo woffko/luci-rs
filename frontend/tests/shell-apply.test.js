@@ -184,3 +184,41 @@ for (const [name, leave] of [
     assert.equal(sh.frame().src, before);
   });
 }
+
+test("a new host name shows after both kinds of apply, although the device takes it up later", async () => {
+  for (const [rollback, configs] of [[true, ["system"]], [false, ["luci", "system"]], [false, undefined]]) {
+    let appliedAt = Infinity;
+    const sh = startShell({
+      href: "https://router.lan/#/admin/services/demo",
+      api: (p) => {
+        if (p === "/api/uci/apply") {
+          appliedAt = performance.now();
+          return ok({ applied: true, rollback, rollback_secs: rollback ? 90 : 0, configs });
+        }
+        if (p === "/api/uci/confirm") return ok({ confirmed: true });
+        // The device has it a moment after the answer (the pauses are 1/20).
+        const hostname = performance.now() - appliedAt > 75 ? "new-name" : "gw-test";
+        if (p === "/api/ui/language") return { status: 200, json: { ok: true, lang: "en", setting: "auto", hostname } };
+      },
+    });
+    await flush();
+    assert.equal(sh.$("brand-name").textContent, "gw-test");
+    await answer(sh.send({ type: "uci.apply", rollback }));
+    for (const end = performance.now() + 3000; sh.$("brand-name").textContent !== "new-name" && performance.now() < end; ) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(sh.$("brand-name").textContent, "new-name", `rollback ${rollback}`);
+    assert.equal(sh.title(), "new-name — luci-rs");
+  }
+});
+
+test("an apply of other settings does not ask for the host name", async () => {
+  const sh = startShell({
+    href: "https://router.lan/#/admin/services/demo",
+    api: (p) => (p === "/api/uci/apply" ? ok({ applied: true, rollback: false, configs: ["network"] }) : undefined),
+  });
+  await flush();
+  await answer(sh.send({ type: "uci.apply", rollback: false }));
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(sh.requests.filter((r) => r.path === "/api/ui/language").length, 0);
+});

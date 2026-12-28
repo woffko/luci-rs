@@ -2,7 +2,8 @@
 /* Menus, panels and dialogs of the shell: what is open at the same time, what
  * lies on top, and what a click, a tap or a key does to it. */
 const { DESKTOP, PHONE, TABLET, assert, browserTest, reply } = require("./lib/harness");
-const { buildMenu, entry, first, view } = require("./lib/fixtures");
+const fixtures = require("./lib/fixtures");
+const { buildMenu, entry, first, view } = fixtures;
 
 const classic = { theme: { menu: "classic" } };
 const section = (route) => `.nav-section[data-section="admin/${route}"]`;
@@ -14,6 +15,56 @@ const focused = (h) => h.page.evaluate(() => document.activeElement.id || docume
 /** Search hits that need no backend index. */
 const HIT = { kind: "route", target: "admin/network/dhcp", app_id: "luci-mod-network-dhcp", title: "DHCP and DNS", trail: "Network / DHCP and DNS", snippets: [] };
 const THEME_HIT = { kind: "action", target: "open:theme", app_id: "luci-rs", title: "Appearance & Color Accent", trail: "luci-rs", snippets: [] };
+
+// ---- the name of the device --------------------------------------------------
+
+browserTest("a long host name is cut off and pushes nothing aside", { gateway: { menu: buildMenu([entry("network", "Network", first, [entry("dhcp", "DHCP and DNS", view("network/dhcp", "luci-mod-network-dhcp"))])]) } }, async (h) => {
+  const name = "gateway-in-the-server-room-on-the-second-floor-of-the-main-house";
+  for (const menu of ["sidebar", "classic"]) {
+    Object.assign(h.gw.state, { hostname: name, theme: { ...fixtures.theme({ menu }), ha_role: "maintenance" } });
+    for (const viewport of [DESKTOP, PHONE]) {
+      await h.page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await h.start();
+      if (menu === "sidebar" && viewport === PHONE) await h.page.click("#mobile-menu-btn");
+      const where = `${menu}, ${viewport.width}`;
+      assert.equal(await h.page.textContent("#brand-name"), name);
+      const [bar, text, badge] = [await h.box("#sidebar"), await h.box("#brand-name"), await h.box("#ha-badge")];
+      assert.ok(text.right - text.left > 60, `${where}: the start can be read`);
+      assert.ok(text.right <= badge.left, `${where}: the name ends at ${text.right}, the role starts at ${badge.left}`);
+      assert.ok(badge.right <= bar.right, `${where}: the role ends at ${badge.right}, the menu at ${bar.right}`);
+      assert.ok(text.bottom - text.top < 24, `${where}: one line`);
+      assert.equal(await h.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, where);
+    }
+  }
+});
+
+browserTest("a long host name stays inside the log-in form", {}, async (h) => {
+  const name = "gateway-in-the-server-room-on-the-second-floor-of-the-main-house";
+  h.gw.state.hostname = name;
+  for (const viewport of [DESKTOP, PHONE]) {
+    await h.page.setViewportSize({ width: viewport.width, height: viewport.height });
+    await h.page.goto(h.gw.url);
+    await h.until(async () => (await h.page.textContent("#login-name")) === name, "the name is on the form");
+    const [form, text] = [await h.box("#login-form"), await h.box("#login-name")];
+    assert.ok(text.right <= form.right && text.left >= form.left, `${viewport.width}: ${text.left} to ${text.right}`);
+    assert.equal(await h.page.evaluate(() => document.querySelector("#login-name").scrollWidth <= document.querySelector("#login-form").clientWidth), true);
+    assert.equal(await h.page.title(), `${name} — luci-rs`);
+  }
+});
+
+browserTest("without a host name the program is named, on the form and over the menu", {}, async (h) => {
+  const heading = () => h.page.evaluate(() => [...["login-name", "brand-name", "brand-sub"].map((id) => document.getElementById(id).textContent), document.title]);
+  for (const hostname of [null, ""]) {
+    h.gw.state.hostname = hostname;
+    await h.context.clearCookies();
+    await h.page.goto(h.gw.url);
+    await h.until(() => h.gw.calls("GET /api/i18n/:lang").length || h.gw.calls("GET /api/i18n/en").length, "the form has its language");
+    assert.equal(await h.visible("#login-form"), true);
+    assert.deepEqual(await heading(), ["luci-rs", "luci-rs", "OpenWrt", "luci-rs — OpenWrt"]);
+    await h.start();
+    assert.deepEqual(await heading(), ["luci-rs", "luci-rs", "OpenWrt", "luci-rs — OpenWrt"]);
+  }
+});
 
 // ---- the classic bar and the side menu -------------------------------------
 

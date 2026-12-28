@@ -1,4 +1,5 @@
-//! The language that is set in LuCI (`luci.main.lang`).
+//! What the log-in page shows of the device: the language that is set in LuCI
+//! (`luci.main.lang`) and the host name.
 //!
 //! Anybody may ask for it, because the log-in page needs it. One request to
 //! the broker therefore answers all who ask at the same time, and it goes on
@@ -14,32 +15,38 @@ use tokio::sync::watch;
 /// How long an answer, or the lack of one, serves those who ask next.
 const FRESH: Duration = Duration::from_secs(1);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    pub setting: String,
+    pub hostname: Option<String>,
+}
+
 #[derive(Debug, Default)]
 struct Reading {
     running: bool,
     at: Option<Instant>,
-    setting: Option<String>,
-    known: Option<String>,
+    now: Option<Stored>,
+    known: Option<Stored>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Answer {
-    /// The setting; `None` when it could not be read in time.
-    pub setting: Option<String>,
-    /// The setting, or else the one from the last time it could be read.
-    pub known: Option<String>,
+    /// What was read; `None` when that was not possible in time.
+    pub now: Option<Stored>,
+    /// The same, or else what could be read the last time.
+    pub known: Option<Stored>,
 }
 
 #[derive(Debug, Default)]
 pub struct StoredLanguage(Arc<watch::Sender<Reading>>);
 
 impl StoredLanguage {
-    /// Waits at most `wait` for the setting. `read` is called only when no
+    /// Waits at most `wait` for the answer. `read` is called only when no
     /// other reading runs or has just ended.
     pub async fn get<F, R>(&self, wait: Duration, read: F) -> Answer
     where
         F: FnOnce() -> R,
-        R: Future<Output = Option<String>> + Send + 'static,
+        R: Future<Output = Option<Stored>> + Send + 'static,
     {
         let mut start = false;
         self.0.send_if_modified(|r| {
@@ -54,24 +61,24 @@ impl StoredLanguage {
             // In a task of its own, so that its end is seen even if it panics.
             let read = tokio::spawn(read());
             tokio::spawn(async move {
-                let setting = read.await.ok().flatten();
+                let now = read.await.ok().flatten();
                 to.send_modify(|r| {
                     r.running = false;
                     r.at = Some(Instant::now());
-                    if setting.is_some() {
-                        r.known.clone_from(&setting);
+                    if now.is_some() {
+                        r.known.clone_from(&now);
                     }
-                    r.setting = setting;
+                    r.now = now;
                 });
             });
         }
         let mut reading = self.0.subscribe();
-        let setting = tokio::time::timeout(wait, reading.wait_for(|r| !r.running))
+        let now = tokio::time::timeout(wait, reading.wait_for(|r| !r.running))
             .await
             .ok()
-            .and_then(|r| r.ok()?.setting.clone());
-        let known = setting.clone().or_else(|| self.0.borrow().known.clone());
-        Answer { setting, known }
+            .and_then(|r| r.ok()?.now.clone());
+        let known = now.clone().or_else(|| self.0.borrow().known.clone());
+        Answer { now, known }
     }
 }
 
@@ -83,10 +90,17 @@ mod tests {
     const SHORT: Duration = Duration::from_millis(20);
     const LONG: Duration = Duration::from_secs(5);
 
-    fn answer(setting: Option<&str>, known: Option<&str>) -> Answer {
+    fn entry(setting: &str) -> Stored {
+        Stored {
+            setting: setting.to_owned(),
+            hostname: Some(format!("gw-{setting}")),
+        }
+    }
+
+    fn answer(now: Option<&str>, known: Option<&str>) -> Answer {
         Answer {
-            setting: setting.map(str::to_owned),
-            known: known.map(str::to_owned),
+            now: now.map(entry),
+            known: known.map(entry),
         }
     }
 
@@ -101,7 +115,7 @@ mod tests {
                     .get(wait, || async move {
                         calls.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(200)).await;
-                        Some("ru".to_owned())
+                        Some(entry("ru"))
                     })
                     .await
             }
@@ -123,7 +137,7 @@ mod tests {
     async fn a_failure_is_told_and_the_last_setting_stays_known() {
         let stored = StoredLanguage::default();
         let get = |setting: Option<&'static str>| {
-            stored.get(LONG, move || async move { setting.map(str::to_owned) })
+            stored.get(LONG, move || async move { setting.map(entry) })
         };
         let age = || {
             stored.0.send_modify(|r| r.at = None);
@@ -147,7 +161,7 @@ mod tests {
             .await;
         assert_eq!(died, answer(None, None));
         stored.0.send_modify(|r| r.at = None);
-        let next = stored.get(LONG, || async { Some("de".to_owned()) }).await;
+        let next = stored.get(LONG, || async { Some(entry("de")) }).await;
         assert_eq!(next, answer(Some("de"), Some("de")));
     }
 }

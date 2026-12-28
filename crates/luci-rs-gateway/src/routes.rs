@@ -28,7 +28,7 @@ use crate::security::{
 use crate::shared_answer::SharedAnswer;
 use crate::shared_buf::{FileStamp, SharedBuffers};
 use crate::slots::ClientSlots;
-use crate::stored_language::StoredLanguage;
+use crate::stored_language::{Stored, StoredLanguage};
 use crate::tls::CertMeta;
 use crate::ws_proxy::{ws_app_handler, WS_SESSIONS};
 use axum::body::Body;
@@ -1129,6 +1129,8 @@ struct UiLanguage {
     lang: String,
     /// What is set in LuCI; `None` when it could not be read now.
     setting: Option<String>,
+    /// The name of the device, if it is known.
+    hostname: Option<String>,
     installed: Vec<String>,
 }
 
@@ -1142,7 +1144,11 @@ async fn ui_language<B: BrokerClient>(
         async move {
             let reply = state.broker.send(BrokerRequest::GetUiLanguage).await.ok()?;
             let result = reply.result.filter(|_| reply.ok)?;
-            Some(language_setting(result.get("setting")?.as_str()?).to_owned())
+            let text = |name| result.get(name).and_then(Value::as_str);
+            Some(Stored {
+                setting: language_setting(text("setting")?).to_owned(),
+                hostname: text("hostname").map(str::to_owned),
+            })
         }
     };
     let stored = state.stored_language.get(wait, read).await;
@@ -1158,11 +1164,12 @@ async fn ui_language<B: BrokerClient>(
         .unwrap_or("en");
     UiLanguage {
         lang: choose_language(
-            stored.known.as_deref().unwrap_or("auto"),
+            stored.known.as_ref().map_or("auto", |k| &k.setting),
             header,
             &installed,
         ),
-        setting: stored.setting,
+        setting: stored.now.map(|now| now.setting),
+        hostname: stored.known.and_then(|known| known.hostname),
         installed,
     }
 }
@@ -1174,7 +1181,12 @@ async fn api_ui_language<B: BrokerClient>(
     let ui = ui_language(&state, &headers, LOGIN_LANGUAGE_WAIT).await;
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"ok": true, "lang": ui.lang, "setting": ui.setting})),
+        Json(json!({
+            "ok": true,
+            "lang": ui.lang,
+            "setting": ui.setting,
+            "hostname": ui.hostname,
+        })),
     )
         .into_response()
 }
@@ -1254,6 +1266,7 @@ async fn api_bootstrap<B: BrokerClient>(
                 "lang": ui.lang,
                 "available_languages": ui.installed,
                 "language_setting": ui.setting,
+                "hostname": ui.hostname,
                 "i18n": i18n,
                 "theme": theme_resp.result,
                 "server": {

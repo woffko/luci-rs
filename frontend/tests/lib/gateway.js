@@ -100,6 +100,7 @@ class MockGateway {
       menu: options.menu || fixtures.defaultMenu(),
       statusCards: options.statusCards || ["10_system.js", "20_memory.js"],
       lang: "en",
+      hostname: "gw-test",
       i18n: {},
       theme: fixtures.theme(options.theme),
       serverMode: { ...fixtures.serverMode(), ...options.serverMode },
@@ -602,7 +603,7 @@ const ROUTES = Object.entries({
     const { live_coexist: coexist, live_https_port: https_port, live_http_port: http_port } = s.serverMode;
     return new Reply(200, {
       ok: true,
-      result: { menu: s.menu, status_cards: s.statusCards, lang: s.lang, language_setting: s.setting || "auto", available_languages: [], i18n: s.i18n, theme: s.themeless ? null : s.theme, server: { coexist, https_port, http_port } },
+      result: { menu: s.menu, status_cards: s.statusCards, hostname: s.hostname, lang: s.lang, language_setting: s.setting || "auto", available_languages: [], i18n: s.i18n, theme: s.themeless ? null : s.theme, server: { coexist, https_port, http_port } },
     });
   },
   "GET /api/search"(r) {
@@ -611,7 +612,7 @@ const ROUTES = Object.entries({
     return new Reply(200, { ok: true, result: { query: r.query.q, total_docs: 10, hits } });
   },
   "GET /api/ui/language"() {
-    return new Reply(200, { ok: true, lang: this.state.lang, setting: this.state.setting || "auto" });
+    return new Reply(200, { ok: true, lang: this.state.lang, setting: this.state.setting || "auto", hostname: this.state.hostname });
   },
   "GET /api/i18n/:lang"(r) {
     return new Reply(200, { ok: true, lang: r.params.lang, entries: this.state.i18n });

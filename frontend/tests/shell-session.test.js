@@ -19,6 +19,27 @@ async function start(options = {}) {
   return sh;
 }
 
+// ---- the name of the device --------------------------------------------------
+
+const heading = (sh) => [...["login-name", "brand-name", "brand-sub"].map((id) => sh.$(id).textContent), sh.title()];
+const NAMED = ["gw-test", "gw-test", "luci-rs", "gw-test — luci-rs"];
+
+test("the host name is on the log-in form, over the menu and in the title of the tab", async () => {
+  // Nobody is signed in: the form has it from the public answer.
+  const form = await start({ api: (p) => (p === "/api/auth/session" ? unauth : undefined) });
+  assert.equal(form.hidden("login-view"), false);
+  assert.deepEqual(heading(form), NAMED);
+
+  const sh = await start({ api: (p) => (p === "/api/ui/language" ? lost() : undefined) });
+  assert.equal(sh.hidden("app-shell"), false);
+  assert.deepEqual(heading(sh), NAMED);
+  assert.equal(sh.$("brand-name").title, "gw-test", "a long one is cut off");
+  await sh.$("logout-btn").click();
+  await flush();
+  assert.equal(sh.hidden("login-view"), false);
+  assert.deepEqual(heading(sh), NAMED);
+});
+
 // ---- a request without an answer --------------------------------------------
 
 test("R3-S11 a lost connection costs a batch only the chunks that were not answered", async () => {

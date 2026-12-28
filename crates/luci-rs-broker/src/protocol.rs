@@ -177,7 +177,8 @@ pub enum BrokerRequest {
         cookie: String,
         upload_id: String,
     },
-    /// Session-independent, limited to luci.main.lang for the login screen.
+    /// Session-independent, limited to luci.main.lang and the host name for the
+    /// login screen, which shows both in stock LuCI too.
     GetUiLanguage,
     /// Session-independent: what the ACME client has put down for the
     /// certificate authority (HTTP-01), and nothing else.

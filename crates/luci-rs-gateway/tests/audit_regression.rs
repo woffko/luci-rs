@@ -3096,7 +3096,8 @@ impl BrokerClient for LanguageBroker {
                 self.asked.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(self.delay).await;
                 let setting = self.setting.ok_or(BrokerClientError::Timeout)?;
-                return Ok(BrokerResponse::ok(json!({"setting": setting})));
+                let answer = json!({"setting": setting, "hostname": "gw-test"});
+                return Ok(BrokerResponse::ok(answer));
             }
             self.inner.broker.send(req).await
         })
@@ -3146,7 +3147,7 @@ async fn login_language_and_bootstrap_share_the_setting_and_luci_takes_priority(
     assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         body_json(resp).await,
-        json!({"ok":true, "lang":"en", "setting":"ru"})
+        json!({"ok":true, "lang":"en", "setting":"ru", "hostname":"gw-test"})
     );
     // Install a LuCI pack after startup without sending SIGHUP.
     let dir = &config.lmo_dir;
@@ -3168,6 +3169,7 @@ async fn login_language_and_bootstrap_share_the_setting_and_luci_takes_priority(
         .unwrap();
     let boot = body_json(app.clone().oneshot(req).await.unwrap()).await;
     assert_eq!(boot["result"]["lang"], "ru");
+    assert_eq!(boot["result"]["hostname"], "gw-test");
     assert_eq!(boot["result"]["available_languages"], json!(["ru"]));
     assert_eq!(
         boot["result"]["i18n"],
@@ -3175,17 +3177,17 @@ async fn login_language_and_bootstrap_share_the_setting_and_luci_takes_priority(
     );
     assert_eq!(
         body_json(app.oneshot(lang()).await.unwrap()).await,
-        json!({"ok":true,"lang":"ru","setting":"ru"})
+        json!({"ok":true,"lang":"ru","setting":"ru","hostname":"gw-test"})
     );
-    for (setting, told) in [
-        (None, json!(null)),
-        (Some("../../private"), json!("auto")),
-        (Some("<script>"), json!("auto")),
+    for (setting, told, name) in [
+        (None, json!(null), json!(null)),
+        (Some("../../private"), json!("auto"), json!("gw-test")),
+        (Some("<script>"), json!("auto"), json!("gw-test")),
     ] {
         let resp = router(setting).oneshot(lang()).await.unwrap();
         assert_eq!(
             body_json(resp).await,
-            json!({"ok":true,"lang":"ru","setting":told})
+            json!({"ok":true,"lang":"ru","setting":told,"hostname":name})
         );
     }
 
@@ -3306,7 +3308,7 @@ async fn a_slow_answer_does_not_change_the_language_and_is_asked_for_once() {
         // Not read in time, and never read before: the browser decides.
         assert_eq!(
             answer.await.unwrap(),
-            json!({"ok":true,"lang":"en","setting":null})
+            json!({"ok":true,"lang":"en","setting":null,"hostname":null})
         );
     }
     let boot = boot.await.unwrap();
@@ -3314,11 +3316,11 @@ async fn a_slow_answer_does_not_change_the_language_and_is_asked_for_once() {
     assert_eq!(boot["result"]["language_setting"], "ru");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 
-    // Later the log-in page has the language although the answer is slow.
+    // Later the log-in page has both although the answer is slow.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(
         get("/api/ui/language").await.unwrap(),
-        json!({"ok":true,"lang":"ru","setting":null})
+        json!({"ok":true,"lang":"ru","setting":null,"hostname":"gw-test"})
     );
 }
 

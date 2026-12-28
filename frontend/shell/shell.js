@@ -31,6 +31,16 @@
     }
   }
 
+  /** The name of the device: on the log-in form, over the menu and in the title
+   * of the browser tab. Until it is known, the name of the program is there. */
+  function showHostname(name) {
+    if (typeof name !== "string" || !name) return;
+    for (const id of ["login-name", "brand-name"]) $(id).textContent = name;
+    $("brand-name").title = name;
+    $("brand-sub").textContent = "luci-rs";
+    document.title = [name, "luci-rs"].join(" — ");
+  }
+
   // The form is already usable. Never let a late response change the language
   // of a newly opened session or move focus away from the inputs.
   async function localizeLogin(start) {
@@ -40,8 +50,10 @@
       const opts = { signal: ctrl.signal, cache: "no-store" };
       const choice = await fetch("/api/ui/language", opts);
       if (!choice.ok) return;
-      const { ok, lang } = await choice.json();
-      if (!ok || !/^[a-z0-9-]{2,16}$/.test(lang)) return;
+      const { ok, lang, hostname } = await choice.json();
+      if (!ok) return;
+      showHostname(hostname);
+      if (!/^[a-z0-9-]{2,16}$/.test(lang)) return;
       const response = await fetch("/api/i18n/" + lang + "?part=shell", opts);
       if (!response.ok) return;
       const map = await response.json();
@@ -3089,6 +3101,17 @@
     }
   }
 
+  // The device takes up a new host name some time after the apply.
+  async function refreshHostname(session, result) {
+    if (result?.configs && !result.configs.includes("system")) return;
+    for (const pause of [0, APPLY_HOLDOFF_MS]) {
+      await sleep(pause);
+      if (session !== state.csrf) return;
+      const { ok, json } = await apiFetch("/api/ui/language", { cache: "no-store" });
+      if (ok) showHostname(json?.hostname);
+    }
+  }
+
   // `sentAt`: when the apply was sent. `unknown`: the text for an apply whose
   // answer was lost, when no confirmation goes through either.
   function startConfirmLoop(rollbackSecs, sentAt, alive, unknown, result) {
@@ -3132,6 +3155,7 @@
         setPendingStatus("ok", _("Configuration changes applied."));
         checkAppliedLanguage(session, alive, result);
         refreshTheme();
+        refreshHostname(session, result);
       } else if (unknown) {
         applyState.phase = "idle";
         setPendingStatus("err", unknown);
@@ -3207,6 +3231,7 @@
       setPendingStatus("ok", _("Configuration changes applied (without rollback)."));
       checkAppliedLanguage(session, alive, result);
       refreshTheme();
+      refreshHostname(session, result);
     }
     refreshPending();
     return res;
@@ -4364,6 +4389,7 @@
     state.i18n = data.i18n || {};
     state.languageSetting = data.language_setting;
     localize(state.lang, state.i18n);
+    showHostname(data.hostname);
     state.navTree = data.menu || [];
     state.flatRoutes = [];
     state.hiddenPages = new Map();

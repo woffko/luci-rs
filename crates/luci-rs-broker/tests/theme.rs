@@ -302,7 +302,9 @@ async fn a_configuration_without_the_section_gets_one() {
 }
 
 #[tokio::test]
-async fn language_before_login_exposes_only_a_valid_committed_option() {
+async fn language_before_login_exposes_only_a_valid_committed_option_and_the_host_name() {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let name = name.trim();
     let rpcd = FakeRpcd::default();
     let fw = CapabilityFirewall::new(
         AclSet::default(),
@@ -325,7 +327,7 @@ async fn language_before_login_exposes_only_a_valid_committed_option() {
             .await
             .result
             .unwrap();
-        assert_eq!(result, json!({"setting": expected}));
+        assert_eq!(result, json!({"setting": expected, "hostname": name}));
     }
     rpcd.state().fail.insert("get:luci".into(), NOT_FOUND);
     assert_eq!(
@@ -334,7 +336,7 @@ async fn language_before_login_exposes_only_a_valid_committed_option() {
             .await
             .result
             .unwrap(),
-        json!({"setting": "auto"})
+        json!({"setting": "auto", "hostname": name})
     );
     // An unread setting is not "auto": the interface keeps the one it knows.
     rpcd.state()

@@ -93,6 +93,14 @@ const LUCI_RS_MAIN: (&str, &str) = ("luci-rs", "main");
 /// The section with the theme of luci-rs.
 const LUCI_RS_UI: (&str, &str) = ("luci-rs", "ui");
 
+/// The name of the device as the kernel has it: what is in force, not what is
+/// staged or was written by hand.
+fn device_name() -> Option<String> {
+    let name = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    let name = name.trim();
+    (!name.is_empty() && name != "(none)").then(|| name.to_owned())
+}
+
 fn theme_response(cfg: &ThemeConfig, ha_role: Option<HaRole>) -> BrokerResponse {
     let effective = cfg.effective_accent(ha_role);
     BrokerResponse::ok(json!({
@@ -3960,7 +3968,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Err(e) => return ubus_failure("reading the language", e),
         };
         let setting = luci_rs_lmo::negotiate::language_setting(value);
-        BrokerResponse::ok(json!({"setting": setting}))
+        BrokerResponse::ok(json!({"setting": setting, "hostname": device_name()}))
     }
 
     async fn handle_get_theme(&self, cookie: &str) -> BrokerResponse {

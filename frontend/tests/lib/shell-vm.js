@@ -390,6 +390,8 @@ function startShell(options = {}) {
     /** The app of the page in the frame, null when there is none. */
     frameApp,
     hidden: (id) => $(id).classList.contains("hidden"),
+    /** The title of the browser tab. */
+    title: () => document.title,
     posts: (suffix) => requests.filter((r) => r.path.endsWith(suffix) && r.init.method === "POST"),
     /** Opens a route as the address bar does. */
     go(route) {
@@ -507,7 +509,10 @@ function defaultApi(p, options = {}) {
         i18n: { deadbeef: "x" },
         status_cards: ["10_system.js"],
         server: { coexist: mode.live_coexist, https_port: mode.live_https_port, http_port: mode.live_http_port },
+        hostname: "gw-test",
       });
+    case "/api/ui/language":
+      return { status: 200, json: { ok: true, lang: "en", setting: "auto", hostname: "gw-test" } };
     case "/api/server/mode":
       return ok(mode);
     case "/api/uci/pending":
