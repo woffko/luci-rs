@@ -335,7 +335,9 @@ textarea {
 input:focus,
 select:focus,
 textarea:focus {
-  outline: none;
+  /* The border shows the focus. With forced colours it cannot, and this line is
+   * seen. */
+  outline: 2px solid transparent;
   border-color: var(--accent-text);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
@@ -559,7 +561,7 @@ input[type="radio"] {
 }
 .cbi-dropdown:focus,
 .cbi-dropdown[open] {
-  outline: none;
+  outline: 2px solid transparent;
   border-color: var(--accent-text);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
@@ -1867,6 +1869,32 @@ svg { max-width: 100%; }
 .luci-rs-search-hit {
   border-radius: var(--radius-sm);
   animation: luciRsPulse 2.4s ease-out 1;
+}
+
+/* ------------------------------------- less motion and forced colours */
+
+@media (prefers-reduced-motion: reduce) {
+  /* It still says that something goes on. */
+  .spinning::before { animation: luciRsFadeIn 1.2s ease-in-out infinite alternate; }
+}
+
+/* A mode of high contrast of the system takes the backgrounds and the shadows
+ * away. What nothing else tells gets the colours of the system. */
+@media (forced-colors: active) {
+  .cbi-value-field > .cbi-checkbox > input[type="checkbox"] {
+    -webkit-appearance: auto;
+    appearance: auto;
+    width: 18px;
+  }
+  .cbi-value-field > .cbi-checkbox > input[type="checkbox"]::after { content: none; }
+  .cbi-dropdown[open] > ul.dropdown > li[selected],
+  .cbi-tabmenu > li.cbi-tab > a,
+  .cbi-progressbar > div {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+  .cbi-dropdown[open] > ul.dropdown > li.focus { outline: 2px solid; outline-offset: -2px; }
 }
 
 /* ------------------------------------------------------------ responsive */

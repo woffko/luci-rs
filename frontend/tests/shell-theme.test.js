@@ -289,9 +289,10 @@ browserTest("the focus shows on what has no border of its own", {}, async (h) =>
   h.gw.state.theme = styled({ mode: "dark", accent: "black" }, { high: "#18181b", medium: "#09090b", low: "#000000", on_primary: "#ffffff" });
   const frame = await h.start("admin/network/dhcp");
   await h.setView(frame, `<button class="btn cbi-button">Save</button><input type="radio">
-    <div class="cbi-value"><div class="cbi-value-field"><div class="cbi-checkbox"><input type="checkbox"></div></div></div>`);
+    <div class="cbi-value"><div class="cbi-value-field"><div class="cbi-checkbox"><input type="checkbox"></div></div></div>
+    <input type="text">`);
   await frame.focus("#view button");
-  for (const [part, property] of [["button", "outlineColor"], ["[type=radio]", "outlineColor"], ["[type=checkbox]", "outlineColor"]]) {
+  for (const [part, property] of [["button", "outlineColor"], ["[type=radio]", "outlineColor"], ["[type=checkbox]", "outlineColor"], ["[type=text]", "borderTopColor"]]) {
     // As with the keyboard: a click does not show the focus of a button.
     if (part !== "button") await h.page.keyboard.press("Tab");
     const seen = await frame.$eval(`#view ${part}`, (node, name) => {
@@ -349,3 +350,34 @@ for (const lang of ["de", "ru"]) {
     for (const row of seen) assert.deepEqual(row, { broken: [], out: false });
   });
 }
+
+browserTest("a mode of high contrast of the system still shows what is on and what is chosen", { context: { forcedColors: "active" } }, async (h) => {
+  const frame = await h.start("admin/network/dhcp");
+  await h.setView(frame, `<div class="cbi-value"><div class="cbi-value-field"><div class="cbi-checkbox"><input type="checkbox" checked></div></div></div>
+    <ul class="cbi-tabmenu"><li class="cbi-tab"><a href="#">One</a></li><li class="cbi-tab-disabled"><a href="#">Two</a></li></ul>
+    <div class="cbi-progressbar" title="50%"><div style="width:50%"></div></div>`);
+  const back = (where, selector) => where.$eval(selector, (node) => getComputedStyle(node).backgroundColor);
+  // The browser draws the box again: the switch was a background only.
+  assert.equal(await frame.$eval("#view input", (node) => getComputedStyle(node).appearance), "auto");
+  assert.notEqual(await back(frame, "#view .cbi-tab > a"), await back(frame, "#view .cbi-tab-disabled > a"));
+  assert.notEqual(await back(frame, "#view .cbi-progressbar > div"), await back(frame, "#view .cbi-progressbar"));
+  assert.notEqual(await back(h.page, ".nav-item.active"), await back(h.page, ".nav-item:not(.active)"));
+  await h.page.click("#theme-btn");
+  assert.notEqual(await back(h.page, ".seg-group button.active"), await back(h.page, ".seg-group button:not(.active)"));
+  const swatches = await h.page.$$eval(".swatch", (nodes) => nodes.map((node) => getComputedStyle(node).backgroundColor));
+  assert.equal(new Set(swatches).size, swatches.length);
+});
+
+browserTest("who asks for less motion gets none, and LuCI still hears of its end", { context: { reducedMotion: "reduce" } }, async (h) => {
+  const frame = await h.start("admin/network/dhcp");
+  await h.setView(frame, '<div class="alert-message">Gone</div><p class="spinning">Loading</p>');
+  assert.equal(await frame.$eval("#view .spinning", (node) => getComputedStyle(node, "::before").animationName), "luciRsFadeIn");
+  const ended = await frame.$eval("#view .alert-message", (node) => new Promise((resolve) => {
+    node.addEventListener("transitionend", () => resolve(true));
+    setTimeout(() => resolve(false), 2000);
+    node.classList.add("fade-out");
+  }));
+  assert.equal(ended, true);
+  const slow = await h.page.$$eval("body *", (nodes) => nodes.filter((node) => parseFloat(getComputedStyle(node).transitionDuration) > 0.001).length);
+  assert.equal(slow, 0);
+});

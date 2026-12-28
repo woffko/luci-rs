@@ -197,7 +197,9 @@ for (const [name, text] of Object.entries(SHEETS)) {
   test(`Round 4 (S4): every rule of the ${name} style sheet that sets both colours can be read`, () => {
     const pairs = [];
     const icons = [];
-    for (const { selectors, set } of styleSheet(text).rules) {
+    for (const { conditions, selectors, set } of styleSheet(text).rules) {
+      // There the colours are those of the system.
+      if (conditions.includes("@media (forced-colors: active)")) continue;
       const own = Object.fromEntries(set);
       const background = own["background-color"] ?? own.background;
       if (!own.color || !background || own.color === "inherit" || selectors.some((s) => OWN_COLOURS.test(s))) continue;

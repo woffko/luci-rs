@@ -92,7 +92,9 @@ html, body {
 }
 .field input:focus,
 .input-select:focus {
-  outline: none;
+  /* The border shows the focus. With forced colours it cannot, and this line is
+   * seen. */
+  outline: 2px solid transparent;
   border-color: var(--accent-text);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
@@ -1073,7 +1075,7 @@ a.btn-primary { text-decoration: none; }
 .lrs-field input:focus,
 .lrs-field select:focus,
 .lrs-field textarea:focus {
-  outline: none;
+  outline: 2px solid transparent;
   border-color: var(--accent-text);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
@@ -1516,4 +1518,20 @@ html[data-menu="classic"] #mobile-menu-btn { display: none; }
 @media (max-width: 340px) {
   /* The smallest phones: without the arrows four entries share a line. */
   html[data-menu="classic"] .nav-group-btn .nav-chevron { display: none; }
+}
+
+/* A mode of high contrast of the system takes the backgrounds and the shadows
+ * away. What nothing else tells gets the colours of the system. */
+@media (forced-colors: active) {
+  .swatch,
+  .swatch-dot { forced-color-adjust: none; }
+  .swatch.active { border-color: Highlight; }
+  .nav-item.active,
+  .route-tab.active,
+  .search-hit.selected,
+  .seg-group button.active {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
 }

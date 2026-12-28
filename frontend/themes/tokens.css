@@ -529,3 +529,9 @@
   --primary-color-low: #1e293b;
   --on-primary-color: #ffffff;
 }
+
+/* Who asks for less motion gets none that moves something. The time is not zero:
+ * ui.js of LuCI removes a message when its transition has ended. */
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after { transition-duration: 0.01ms !important; }
+}
