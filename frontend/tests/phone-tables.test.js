@@ -251,3 +251,39 @@ browserTest("R3-S13 the filter row of a table shows on a phone only while a filt
   assert.deepEqual(await rows(), ["allow-dhcp", "allow-ping"]);
   assert.equal(await h.visible(FIELD, frame), false);
 });
+
+// The body of the dialog before flashing, as LuCI's flash.js builds it.
+const FLASH_DIALOG = `'use strict';
+'require view';
+'require ui';
+return view.extend({
+  render: function () {
+    var box = function (cls, text) { return E('p', {}, E('label', { 'class': cls }, [ E('input', { 'type': 'checkbox' }), ' ', text ].concat(cls === 'btn' ? [] : [ E('br'), E('br'), 'Select this to flash the image even if the image format check fails. Use only if you are sure that the firmware is correct and meant for your device!' ]))); };
+    ui.showModal('Flash image?', [
+      box('btn', 'Keep settings and retain the current configuration'),
+      box('btn', 'Include in backup a list of current installed packages at /etc/backup/installed_packages.txt'),
+      box('btn alert-message danger', 'Force upgrade')
+    ]);
+    return E('p', {}, 'here');
+  }
+});
+`;
+
+for (const viewport of [DESKTOP, PHONE]) {
+  browserTest(`the check boxes of a dialog stay inside it at ${viewport.width} px`, { luci: true, viewport }, async (h) => {
+    h.gw.view("system/flash", FLASH_DIALOG);
+    h.gw.rpc("uci", "get", { values: {} });
+    const frame = await h.start("admin/system/flash");
+    const { inside, labels } = await frame.$eval("#modal_overlay .modal", (modal) => {
+      const { left, right } = modal.getBoundingClientRect();
+      const labels = Array.from(modal.querySelectorAll("label.btn"), (l) => {
+        const range = document.createRange();
+        range.selectNodeContents(l);
+        return [l.getBoundingClientRect(), range.getBoundingClientRect()].flatMap((r) => [r.left, r.right]);
+      });
+      return { inside: [left, right], labels };
+    });
+    assert.equal(labels.length, 3);
+    for (const edges of labels) for (const x of edges) assert.ok(x >= inside[0] && x <= inside[1], `${x} is outside ${inside}`);
+  });
+}

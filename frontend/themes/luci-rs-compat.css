@@ -1274,6 +1274,17 @@ button:focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
+/* A check box with its text looks like a button too. The text may be a whole
+ * warning, as in the dialog before flashing. */
+label.btn {
+  display: inline-block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-md);
+  line-height: 1.5;
+  text-align: start;
+  white-space: normal;
+}
 .btn[disabled],
 .cbi-button[disabled],
 button[disabled] {
