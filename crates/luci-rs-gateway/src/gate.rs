@@ -51,7 +51,7 @@ pub const PROOF_TTL: Duration = Duration::from_secs(60);
 const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Room for every session of the broker and as many that ended lately.
-const MAX_PROOFS: usize = 2 * MAX_SESSIONS;
+pub(crate) const MAX_PROOFS: usize = 2 * MAX_SESSIONS;
 
 /// SHA-256 of a session cookie.
 pub type SessionKey = [u8; 32];

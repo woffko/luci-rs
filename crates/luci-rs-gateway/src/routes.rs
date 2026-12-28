@@ -9,7 +9,7 @@ use crate::assets::{
     discover_status_cards, render_nav_stub, render_sandbox_html, render_unknown_page,
     serve_embedded_asset, serve_file_below, serve_luci_static, StaticCache, SHELL_DOCUMENT,
 };
-use crate::broker_client::BrokerClient;
+use crate::broker_client::{on_behalf_of, BrokerClient};
 use crate::budget::{BodyBudget, BodyBudgetConfig};
 use crate::config::GatewayConfig;
 use crate::gate::{
@@ -25,6 +25,7 @@ use crate::security::{
     validate_host_header, validate_same_origin, DownloadTicketStore, RequestScheme,
     PLUGIN_PAGE_CSP,
 };
+use crate::shared_answer::SharedAnswer;
 use crate::shared_buf::{FileStamp, SharedBuffers};
 use crate::slots::ClientSlots;
 use crate::stored_language::StoredLanguage;
@@ -76,6 +77,7 @@ pub struct AppState<B: BrokerClient> {
     pub languages: RwLock<Vec<String>>,
     language_stamp: RwLock<Option<SystemTime>>,
     stored_language: StoredLanguage,
+    broker_alive: SharedAnswer<bool>,
     pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
     /// The `/api/i18n/<lang>` answers, serialised once and shared by all
     /// requests.
@@ -112,6 +114,7 @@ impl<B: BrokerClient> AppState<B> {
             languages: RwLock::new(languages),
             language_stamp: RwLock::new(stamp),
             stored_language: StoredLanguage::default(),
+            broker_alive: SharedAnswer::default(),
             catalogs: RwLock::new(HashMap::new()),
             i18n_json: SharedBuffers::new(MAX_CACHED_CATALOGS, MAX_CACHED_I18N_BYTES),
             js_wrapper,
@@ -426,7 +429,8 @@ async fn host_validation_middleware<B: BrokerClient>(
             .into_response();
     }
     note_session(&state.proofs, &req);
-    let mut resp = next.run(req).await;
+    let client = peer_ip_from_ext(req.extensions());
+    let mut resp = on_behalf_of(client, next.run(req)).await;
     let h = resp.headers_mut();
     h.entry(header::X_CONTENT_TYPE_OPTIONS)
         .or_insert_with(|| HeaderValue::from_static("nosniff"));
@@ -724,12 +728,24 @@ async fn api_health<B: BrokerClient>(
     resp
 }
 
-async fn api_health_body<B: BrokerClient>(state: &AppState<B>) -> Response {
-    let broker_ok = state
-        .broker
-        .send(BrokerRequest::Ping)
-        .await
-        .is_ok_and(|r| r.ok);
+/// How long somebody waits to hear that the broker is there.
+const HEALTH_WAIT: Duration = Duration::from_secs(5);
+
+async fn api_health_body<B: BrokerClient>(state: &Arc<AppState<B>>) -> Response {
+    // Anybody may ask, so one question to the broker answers all who do. Its
+    // answer is good for a second, also a bad one. After a change of the port
+    // it is a new one, because the gateway is a new process then.
+    let ping = || {
+        let state = Arc::clone(state);
+        async move {
+            state
+                .broker
+                .send(BrokerRequest::Ping)
+                .await
+                .is_ok_and(|r| r.ok)
+        }
+    };
+    let broker_ok = state.broker_alive.get(HEALTH_WAIT, ping).await == Some(true);
     let cert = state
         .cert_meta
         .read()

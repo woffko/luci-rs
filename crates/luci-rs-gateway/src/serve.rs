@@ -22,7 +22,8 @@
 //!   the body is read and thrown away for a bounded time, so that the answer
 //!   reaches the peer.
 
-use crate::security::{client_addr, client_key, RequestScheme};
+use crate::security::{client_addr, RequestScheme};
+use crate::slots::makes_room;
 use crate::tls::TlsManager;
 use axum::body::Body;
 use axum::extract::connect_info::ConnectInfo;
@@ -34,8 +35,7 @@ use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use hyper_util::service::TowerToHyperService;
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::ErrorKind;
@@ -174,11 +174,8 @@ impl Drop for LoginSlot {
 /// A place is never waited for: a peer that has to wait would hold up all
 /// peers behind it in the accept queue. When every place is taken, a newcomer
 /// gets the place of a connection that has not carried a session, or none.
-/// Only such connections count here. The one to go belongs to the network
-/// ([`client_key`]) that holds most of them, if that is more than the
-/// newcomer's own network holds; else to the newcomer's network, if an address
-/// there holds more than the newcomer. Within the network it is the oldest
-/// connection of the address that holds most. So:
+/// Only such connections count here; [`makes_room`] tells which of them has to
+/// go. So:
 ///
 /// - a peer without any connection gets one as long as there is a connection
 ///   without a session;
@@ -239,7 +236,8 @@ impl ConnTable {
             return None;
         }
         if taken.len() >= limits.max_connections.max(1) {
-            let id = Self::victim(taken, addr)?;
+            let without_session = taken.iter().filter(|(_, p)| !p.conn.is_proven());
+            let id = makes_room(without_session.map(|(id, p)| (*id, p.addr)), addr)?;
             if let Some(victim) = taken.remove(&id) {
                 debug!(addr = %victim.addr, "listener is full; closing a connection without a session");
                 victim.evicted.notify_one();
@@ -263,38 +261,6 @@ impl ConnTable {
             conn,
             evicted,
         })
-    }
-
-    /// The connection that makes room for one from `newcomer`.
-    fn victim(places: &BTreeMap<u64, Place>, newcomer: IpAddr) -> Option<u64> {
-        // Number and oldest connection of each holder. Of two holders with
-        // the same number, the one with the older connection goes first.
-        type Holding = (usize, Reverse<u64>);
-        let mut by_net: HashMap<IpAddr, Holding> = HashMap::new();
-        let mut by_addr: HashMap<IpAddr, Holding> = HashMap::new();
-        for (id, place) in places.iter().filter(|(_, p)| !p.conn.is_proven()) {
-            let first = (0, Reverse(*id));
-            by_net.entry(client_key(place.addr)).or_insert(first).0 += 1;
-            by_addr.entry(place.addr).or_insert(first).0 += 1;
-        }
-        let own_net = client_key(newcomer);
-        let count = |holding: Option<&Holding>| holding.map_or(0, |h| h.0);
-        let in_own_net = count(by_net.get(&own_net));
-        let net = by_net
-            .iter()
-            .filter(|(_, holding)| holding.0 > in_own_net)
-            .max_by_key(|(_, holding)| **holding)
-            .map_or(own_net, |(net, _)| *net);
-        let floor = if net == own_net {
-            count(by_addr.get(&newcomer))
-        } else {
-            0
-        };
-        by_addr
-            .iter()
-            .filter(|(addr, holding)| client_key(**addr) == net && holding.0 > floor)
-            .max_by_key(|(_, holding)| **holding)
-            .map(|(_, (_, Reverse(oldest)))| *oldest)
     }
 }
 

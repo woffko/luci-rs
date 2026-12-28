@@ -186,6 +186,12 @@ Each listener (`serve.rs`) has 128 places, at most 32 for one address:
 - An HTTP/2 ping goes out every 20 s and may take 90 s: during a download it waits behind the data on its way, which takes long on a slow line.
 - Not covered: a flood of connections from ever new addresses.
 
+The broker takes 32 requests at a time. The gateway (`broker_client.rs`) sends at most 24 and lets the others wait:
+
+- **18 places are for sessions**: requests with a cookie that the broker has confirmed since the gateway started and not refused since. This decides who waits for whom and nothing about rights.
+- **6 places are for everybody else**, two each for unknown cookies, for log-ins, and for what is asked without a cookie (`/api/health` and the language of the log-in page, one question at a time for all who ask). Nobody holds one place while waiting for another, so neither made-up cookies nor log-ins hold up a session or each other.
+- Of unknown cookies and of log-ins, 256 each may wait, for 10 s. When the queue is full, whoever has most requests in it gives one up, by the rule for connections above, and gets a 503.
+
 ### 3.8. Responses in Flight
 
 Static files, wrapped modules and catalogs need no session, and a peer may ask for them many times without reading an answer. What that can cost is bounded by what is installed, not by the number of requests:

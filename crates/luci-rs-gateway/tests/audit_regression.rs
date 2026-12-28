@@ -3254,3 +3254,236 @@ async fn a_slow_answer_does_not_change_the_language_and_is_asked_for_once() {
         json!({"ok":true,"lang":"ru","setting":null})
     );
 }
+
+/// Requests that a broker on a Unix socket has begun and not answered.
+#[derive(Debug, Default)]
+struct BrokerLoad {
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+/// A broker on a Unix socket with one session. It answers its operator at
+/// once, and strangers for whom `held` is true only after `held` has changed.
+fn slow_broker(
+    socket: &std::path::Path,
+    session: &(String, String),
+    held: tokio::sync::watch::Receiver<fn(&str) -> bool>,
+) -> Arc<BrokerLoad> {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    let load = Arc::<BrokerLoad>::default();
+    let (session, strangers) = (session.clone(), Arc::clone(&load));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let ((cookie, csrf), mut held) = (session.clone(), held.clone());
+            let load = Arc::clone(&strangers);
+            tokio::spawn(async move {
+                let mut line = String::new();
+                let mut reader = tokio::io::BufReader::new(&mut stream);
+                tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line)
+                    .await
+                    .unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let op = req["op"].as_str().unwrap().to_owned();
+                let granted = json!({ "cookie": cookie, "csrf": csrf });
+                let answer = if req["cookie"] == json!(cookie) || req["password"] == json!("pw") {
+                    BrokerResponse::ok(granted)
+                } else {
+                    let now = load.now.fetch_add(1, Ordering::SeqCst) + 1;
+                    load.most.fetch_max(now, Ordering::SeqCst);
+                    held.wait_for(|held| !held(&op)).await.unwrap();
+                    load.now.fetch_sub(1, Ordering::SeqCst);
+                    match op.as_str() {
+                        "ping" => BrokerResponse::ok(json!({ "pong": true })),
+                        _ => BrokerResponse::err(401, "session expired or invalid"),
+                    }
+                };
+                let mut answer = serde_json::to_vec(&answer).unwrap();
+                answer.push(b'\n');
+                let _ = stream.write_all(&answer).await;
+            });
+        }
+    });
+    load
+}
+
+/// Round 4 (G2): requests of nobody the broker knows took all places on the
+/// way to it, and the operator waited behind them.
+#[tokio::test]
+async fn round4_strangers_hold_up_neither_a_session_nor_each_other() {
+    let env = setup("r4-lanes");
+    let session = ("ab".repeat(32), "cd".repeat(32));
+    let nobody = ("00".repeat(32), "00".repeat(32));
+    let socket = env.dir.join("s/b.sock");
+    let (hold, held) = tokio::sync::watch::channel::<fn(&str) -> bool>(|_| false);
+    let load = slow_broker(&socket, &session, held);
+    let app = build_router(Arc::new(AppState::new(
+        env.state.config.clone(),
+        UnixBrokerClient::new(&socket),
+        None,
+    )));
+    let from = |ip: &str, mut req: Request<Body>| {
+        let peer = SocketAddr::new(ip.parse().unwrap(), 40000);
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let app = app.clone();
+        tokio::spawn(async move { app.oneshot(req).await.unwrap().status().as_u16() })
+    };
+    let (flooder, operator) = ("198.51.100.66", "192.0.2.20");
+    let get = |uri: &str, cookie: &str| {
+        let mut req = post(uri, cookie, "", json!({}));
+        *req.method_mut() = axum::http::Method::GET;
+        req
+    };
+    let login = |password: &str| {
+        let form = json!({ "username": "root", "password": password });
+        post("/api/auth/login", "", "", form)
+    };
+    let soon = |task: tokio::task::JoinHandle<u16>| async {
+        let answer = tokio::time::timeout(Duration::from_secs(5), task).await;
+        answer.map_or(0, Result::unwrap)
+    };
+    let (cookie, csrf) = &session;
+    assert_eq!(
+        soon(from(operator, get("/api/auth/session", cookie))).await,
+        200
+    );
+
+    // Everything that takes a cookie, with one that somebody made up.
+    hold.send_replace(|op| op != "login" && op != "ping");
+    let mut flood = Vec::new();
+    for _ in 0..100 {
+        let (cookie, csrf) = &nobody;
+        for uri in ["/api/auth/session", "/api/uci/pending"] {
+            flood.push(from(flooder, get(uri, cookie)));
+        }
+        for uri in ["/api/auth/logout", "/api/theme"] {
+            flood.push(from(flooder, post(uri, cookie, csrf, json!({}))));
+        }
+        flood.push(from(flooder, get("/api/health", "")));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..30 {
+        let theme = post("/api/theme", cookie, csrf, json!({}));
+        assert_ne!(soon(from(operator, theme)).await, 0);
+        let pending = get("/api/uci/pending", cookie);
+        assert_eq!(soon(from(operator, pending)).await, 200);
+    }
+    // Neither the log-in form nor the question whether anybody is there.
+    assert_eq!(soon(from(operator, login("pw"))).await, 200);
+    assert_eq!(
+        soon(from(operator, get("/api/health", "nothing"))).await,
+        200
+    );
+    // One more stranger, for instance after the gateway has restarted, still
+    // finds room, and the flood does not get more than there is.
+    let late = from(operator, get("/api/auth/session", &"11".repeat(32)));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!late.is_finished());
+    hold.send_replace(|op| op == "login");
+    assert_eq!(soon(late).await, 401);
+    let mut answers = Vec::new();
+    for task in flood {
+        answers.push(soon(task).await);
+    }
+    for expected in [200, 401, 503] {
+        assert!(answers.contains(&expected), "{expected}: {answers:?}");
+    }
+    assert!(!answers.contains(&0), "{answers:?}");
+
+    // Log-ins that take their time.
+    let flood: Vec<_> = (0..100).map(|_| from(flooder, login("no"))).collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pending = get("/api/uci/pending", cookie);
+    assert_eq!(soon(from(operator, pending)).await, 200);
+    let unknown = get("/api/auth/session", &nobody.0);
+    assert_eq!(soon(from(operator, unknown)).await, 401);
+    assert!(flood.iter().all(|task| !task.is_finished()));
+    hold.send_replace(|_| false);
+    for task in flood {
+        assert_eq!(soon(task).await, 401);
+    }
+    assert!(load.most.load(Ordering::SeqCst) <= 6, "{load:?}");
+}
+
+/// A broker client that counts how often it is asked whether it is there.
+#[derive(Debug)]
+struct PingBroker {
+    asked: Arc<AtomicUsize>,
+    /// How long an answer takes; `None`: there is no broker.
+    takes: Arc<Mutex<Option<Duration>>>,
+}
+
+impl BrokerClient for PingBroker {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> luci_rs_gateway::broker_client::BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>
+    {
+        assert!(matches!(req, BrokerRequest::Ping));
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let takes = *self.takes.lock().unwrap();
+        Box::pin(async move {
+            tokio::time::sleep(takes.ok_or(BrokerClientError::Timeout)?).await;
+            Ok(BrokerResponse::ok(json!({ "pong": true })))
+        })
+    }
+}
+
+/// Round 4 (G2): anybody may ask for the health of the device. However many
+/// do, the broker gets one question; its answer is told as it is and not
+/// remembered for long.
+#[tokio::test(start_paused = true)]
+async fn round4_all_who_ask_for_the_health_share_one_question() {
+    let env = setup("r4-health");
+    let (asked, takes) = (Arc::<AtomicUsize>::default(), Arc::<Mutex<_>>::default());
+    let broker = PingBroker {
+        asked: Arc::clone(&asked),
+        takes: Arc::clone(&takes),
+    };
+    let app = build_router(Arc::new(AppState::new(
+        env.state.config.clone(),
+        broker,
+        None,
+    )));
+    let health = || {
+        let req = Request::builder()
+            .uri("/api/health")
+            .header(header::HOST, "router.lan")
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            assert_eq!(body_json(resp).await["ok"], json!(status == 200));
+            status
+        })
+    };
+    let second = || tokio::time::advance(Duration::from_secs(1));
+
+    let set = |takes_ms: Option<u64>| *takes.lock().unwrap() = takes_ms.map(Duration::from_millis);
+    set(Some(300));
+    let many: Vec<_> = (0..100).map(|_| health()).collect();
+    for answer in many {
+        assert_eq!(answer.await.unwrap(), 200);
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // The broker is away, and then back.
+    for (takes, status, questions) in [(None, 503, 2), (Some(0), 200, 3)] {
+        set(takes);
+        second().await;
+        for _ in 0..3 {
+            assert_eq!(health().await.unwrap(), status);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), questions);
+    }
+    // It hangs: nobody waits for ever, and nobody asks a second time.
+    set(Some(60_000));
+    second().await;
+    let started = tokio::time::Instant::now();
+    let many: Vec<_> = (0..10).map(|_| health()).collect();
+    for answer in many {
+        assert_eq!(answer.await.unwrap(), 503);
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
+}
