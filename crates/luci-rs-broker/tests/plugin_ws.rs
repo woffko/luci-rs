@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixSocket};
+use tokio::net::{UnixListener, UnixSocket, UnixStream};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 
@@ -42,6 +42,8 @@ struct FakeRpcd {
     slow: Arc<Mutex<Option<[Arc<Notify>; 2]>>>,
     /// The same for the end of a session.
     slow_destroy: Arc<Mutex<Option<[Arc<Notify>; 2]>>>,
+    /// The same for the check of a password.
+    slow_login: Arc<Mutex<Option<[Arc<Notify>; 2]>>>,
     /// An apply waits for its confirmation: a log-in gets this session, which
     /// has this time limit.
     applying: Arc<Mutex<Option<(&'static str, u64)>>>,
@@ -89,6 +91,9 @@ impl UbusTransport for FakeRpcd {
         let call = format!("{object}.{method}");
         let slow = match method {
             "destroy" => self.slow_destroy.lock().unwrap().clone(),
+            "login" if !text("password").starts_with("luci-rs-probe-") => {
+                self.slow_login.lock().unwrap().clone()
+            }
             _ if text("scope") == "access-group" => self.slow.lock().unwrap().clone(),
             _ => None,
         };
@@ -989,4 +994,131 @@ async fn a_daemon_with_a_short_queue_hears_of_every_session() {
     served.await.unwrap();
     let all = tokio::time::timeout(Duration::from_millis(100), daemon).await;
     all.expect("all of them").unwrap();
+}
+
+/// The broker behind its socket, as the gateway reaches it.
+struct Served {
+    socket: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Served {
+    async fn new(f: &Fixture) -> Self {
+        let socket = f.dir.join("broker.sock");
+        let uid = fs::metadata(&f.dir).unwrap().uid();
+        let (path, eng) = (socket.clone(), Arc::clone(&f.eng));
+        let task = tokio::spawn(async move {
+            let never = std::future::pending();
+            serve_until(&path, vec![uid], None, eng, never)
+                .await
+                .unwrap();
+        });
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Self { socket, task }
+    }
+
+    async fn send(&self, request: &BrokerRequest) -> UnixStream {
+        let mut stream = UnixStream::connect(&self.socket).await.unwrap();
+        let line = serde_json::to_string(request).unwrap() + "\n";
+        stream.write_all(line.as_bytes()).await.unwrap();
+        stream
+    }
+}
+
+async fn answer(mut stream: UnixStream) -> BrokerResponse {
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    serde_json::from_slice(&answer).unwrap()
+}
+
+/// Round 4 (S3): the operator enters the password, closes the dialog and goes
+/// away while rpcd still thinks about it. It counted as entered all the same.
+#[tokio::test]
+async fn a_password_does_not_count_for_somebody_who_has_left() {
+    let f = Fixture::new("left").await;
+    let me = f.login().await;
+    f.rpcd.groups.lock().unwrap().insert("console-lab");
+    let broker = Served::new(&f).await;
+    let [asked, go_on] = [(); 2].map(|()| Arc::new(Notify::new()));
+    *f.rpcd.slow_login.lock().unwrap() = Some([asked.clone(), go_on.clone()]);
+    let enter = |password: &str| BrokerRequest::VerifyPassword {
+        cookie: me.cookie.clone(),
+        csrf: me.csrf.clone(),
+        password: password.into(),
+        client_ip: "192.0.2.10".into(),
+    };
+    let soon = Duration::from_millis(50);
+
+    let dialog = broker.send(&enter("pw")).await;
+    asked.notified().await;
+    drop(dialog);
+    tokio::time::sleep(soon).await;
+    go_on.notify_one();
+    tokio::time::sleep(soon).await;
+    // The check itself came to its end and left nothing in rpcd.
+    assert_eq!(*f.rpcd.destroyed.lock().unwrap(), ["rpcd-1"]);
+    assert!(wants_password(&f.ask(&me, Some("lab"), None).await));
+
+    // Whoever waits for the answer has entered it.
+    let dialog = broker.send(&enter("pw")).await;
+    asked.notified().await;
+    tokio::time::sleep(soon).await;
+    go_on.notify_one();
+    assert!(answer(dialog).await.ok);
+    assert!(f.ask(&me, Some("lab"), None).await.ok);
+
+    // Leaving is no way to guess without being counted.
+    for _ in 0..5 {
+        let dialog = broker.send(&enter("no")).await;
+        asked.notified().await;
+        drop(dialog);
+        tokio::time::sleep(soon).await;
+        go_on.notify_one();
+        tokio::time::sleep(soon).await;
+    }
+    let locked = answer(broker.send(&enter("pw")).await).await;
+    assert_eq!(locked.status, 429, "{locked:?}");
+}
+
+/// Nobody has the cookie of such a session, but it was in the list of the
+/// sessions for half an hour.
+#[tokio::test]
+async fn a_log_in_of_somebody_who_has_left_makes_no_session() {
+    let f = Fixture::new("left-login").await;
+    let me = f.login().await;
+    let broker = Served::new(&f).await;
+    let [asked, go_on] = [(); 2].map(|()| Arc::new(Notify::new()));
+    *f.rpcd.slow_login.lock().unwrap() = Some([asked.clone(), go_on.clone()]);
+    let login = BrokerRequest::Login {
+        username: "root".into(),
+        password: "pw".into(),
+        client_ip: "192.0.2.10".into(),
+        user_agent: "test".into(),
+    };
+    let sessions = || async {
+        let cookie = me.cookie.clone();
+        let list = f.eng.handle(BrokerRequest::ListSessions { cookie }).await;
+        list.result.unwrap()["sessions"].as_array().unwrap().len()
+    };
+    for (stays, count) in [(false, 1), (true, 2)] {
+        let form = broker.send(&login).await;
+        asked.notified().await;
+        let form = stays.then_some(form);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        go_on.notify_one();
+        if let Some(form) = form {
+            assert!(answer(form).await.ok);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(sessions().await, count);
+        assert_eq!(*f.rpcd.destroyed.lock().unwrap(), ["rpcd-1"]);
+    }
 }

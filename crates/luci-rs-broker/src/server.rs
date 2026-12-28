@@ -857,13 +857,19 @@ impl<T: UbusTransport> BrokerEngine<T> {
     }
 
     pub async fn handle(&self, req: BrokerRequest) -> BrokerResponse {
-        let resp = self.dispatch(req).await;
+        self.handle_while(req, &AtomicBool::new(true)).await
+    }
+
+    /// [`Self::handle`] for a caller who may leave: `waiting` is false from
+    /// then on.
+    async fn handle_while(&self, req: BrokerRequest, waiting: &AtomicBool) -> BrokerResponse {
+        let resp = self.dispatch(req, waiting).await;
         // Whatever the request was: it may have found a session expired.
         self.announce_ended_sessions().await;
         resp
     }
 
-    async fn dispatch(&self, req: BrokerRequest) -> BrokerResponse {
+    async fn dispatch(&self, req: BrokerRequest, waiting: &AtomicBool) -> BrokerResponse {
         match req {
             BrokerRequest::Ping => BrokerResponse::ok(json!({"pong": true})),
             BrokerRequest::Login {
@@ -872,7 +878,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 client_ip,
                 user_agent,
             } => {
-                self.handle_login(&username, &password, &client_ip, &user_agent)
+                self.handle_login(&username, &password, &client_ip, &user_agent, waiting)
                     .await
             }
             BrokerRequest::Logout { cookie, csrf } => self.handle_logout(&cookie, &csrf).await,
@@ -891,7 +897,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 password,
                 client_ip,
             } => {
-                self.handle_verify_password(&cookie, &csrf, &password, &client_ip)
+                self.handle_verify_password(&cookie, &csrf, &password, &client_ip, waiting)
                     .await
             }
             BrokerRequest::AppRpc {
@@ -2201,6 +2207,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         password: &str,
         client_ip: &str,
         user_agent: &str,
+        waiting: &AtomicBool,
     ) -> BrokerResponse {
         let Some(guard) = RateLimitGuard::acquire(&self.limiter, client_ip, Instant::now()) else {
             return BrokerResponse::err(429, "too many login attempts");
@@ -2218,6 +2225,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 return BrokerResponse::err(503, "authentication backend unavailable");
             }
         };
+        if !waiting.load(Ordering::Relaxed) {
+            // Nobody would ever get to know the cookie.
+            self.destroy_rpcd([rpcd]).await;
+            return BrokerResponse::err(400, "the client has left");
+        }
 
         let created = {
             let mut store = self.sessions.lock().await;
@@ -2397,6 +2409,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         csrf: &str,
         password: &str,
         client_ip: &str,
+        waiting: &AtomicBool,
     ) -> BrokerResponse {
         let sess = match self.lookup_authed_csrf(cookie, csrf).await {
             Ok(s) => s,
@@ -2411,7 +2424,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(probe) => {
                 self.destroy_rpcd([probe]).await;
                 self.remember_client(client_ip).await;
-                self.note_password_entered(cookie).await;
+                // An operator who closed the dialog in the meantime has taken
+                // the password back.
+                if waiting.load(Ordering::Relaxed) {
+                    self.note_password_entered(cookie).await;
+                }
                 BrokerResponse::ok(json!({"verified": true}))
             }
             Err(LoginError::InvalidCredentials) => BrokerResponse::err(401, "invalid password"),
@@ -4329,6 +4346,23 @@ async fn handle_connection<T: UbusTransport>(
                             debug!("client left; its command was stopped");
                             return Ok(());
                         }
+                    }
+                }
+                // The check of a password runs to its end as well, a wrong one
+                // has to be counted. A right one is of use only to somebody
+                // who still waits for the answer.
+                Ok(req @ (BrokerRequest::VerifyPassword { .. } | BrokerRequest::Login { .. })) => {
+                    let waiting = AtomicBool::new(true);
+                    let answer = engine.handle_while(req, &waiting);
+                    tokio::pin!(answer);
+                    tokio::select! {
+                        // In this order: if both are ready, the client has left.
+                        biased;
+                        () = peer_gone(limited.get_mut().get_mut()) => {
+                            waiting.store(false, Ordering::Relaxed);
+                            answer.await
+                        }
+                        resp = &mut answer => resp,
                     }
                 }
                 Ok(req) => engine.handle(req).await,
