@@ -1109,6 +1109,33 @@ a.btn-primary { text-decoration: none; }
   margin: 18px auto 0;
 }
 
+/* The intrinsic width of translated form options and table headings
+ * must not widen the settings page beyond the available grid track. */
+html:not(:lang(en)) .lrs-page {
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+html:not(:lang(en)) .lrs-grid-2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+}
+html:not(:lang(en)) .lrs-form {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+html:not(:lang(en)) .lrs-field,
+html:not(:lang(en)) .lrs-card { min-width: 0; }
+html:not(:lang(en)) .lrs-page :is(select, input, button) { max-width: 100%; }
+html:not(:lang(en)) .lrs-kv-row > :last-child {
+  flex-shrink: 0;
+  max-width: 62%;
+}
+html:not(:lang(en)) .confirm-actions { flex-wrap: wrap; }
+html:not(:lang(en)) :is(.sidebar-search-input, .lrs-field select) { text-overflow: ellipsis; }
+@media (max-width: 520px) {
+  html:not(:lang(en)) .lrs-card-head { flex-wrap: wrap; }
+  html:not(:lang(en)) .lrs-table :is(th, td) { padding: 6px 3px; }
+}
+
 /* Modals (Ctrl+K and Shell Confirm) */
 .modal-backdrop {
   position: fixed;
@@ -1369,6 +1396,10 @@ html[data-menu="classic"] .nav-children .nav-item {
   display: block;
   flex: 0 0 auto;
 }
+html[data-menu="classic"]:not(:lang(en)) .nav-children .nav-item {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 html[data-menu="classic"] .sidebar-search-wrap {
   flex: 0 1 220px;
   width: auto;
@@ -1389,6 +1420,12 @@ html[data-menu="classic"] .sidebar-footer {
 html[data-menu="classic"] .topbar { height: 46px; }
 html[data-menu="classic"] #mobile-menu-btn { display: none; }
 
+@media (min-width: 861px) {
+  html[data-menu="classic"]:not(:lang(en)) .sidebar-footer { margin-left: auto; }
+  html[data-menu="classic"]:not(:lang(en)) :is(.nav-item-top, .nav-group-btn) {
+    padding-inline: 6px;
+  }
+}
 @media (max-width: 1180px) {
   /* The search field gives way to its button; the full search stays one
    * tap (or Ctrl+K) away. */

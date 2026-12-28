@@ -44,4 +44,4 @@ function testCatalog(file, { pseudo = false, titles = [] } = {}) {
   return result;
 }
 
-module.exports = { testCatalog };
+module.exports = { hash, testCatalog };

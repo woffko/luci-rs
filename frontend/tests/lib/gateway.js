@@ -648,10 +648,11 @@ const ROUTES = Object.entries({
     if (bad) return bad;
     const configs = Object.keys(this.state.pending);
     if (!configs.length) return reply.ok({ applied: false, configs: [] });
+    const language_staged = (this.state.pending.luci || []).some(row => row[1] === "main" && row[2] === "lang");
     const rollback = r.json.rollback !== false;
     this.state.pending = {};
     this.state.stagedByApp = {};
-    return reply.ok({ applied: true, rollback, rollback_secs: rollback ? 90 : 0, configs });
+    return reply.ok({ applied: true, rollback, rollback_secs: rollback ? 90 : 0, configs, language_staged });
   },
   "POST /api/uci/confirm"(r) {
     return this.guard(r, true) || reply.ok({ confirmed: this.state.confirmed });

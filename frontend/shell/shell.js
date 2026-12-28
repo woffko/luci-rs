@@ -898,7 +898,7 @@
       // Without a token the session is over, which the log-in form says.
       if (!alive() && state.csrf) showPolicyBanner(format(_("%s: not carried out, because the page was left first."), what));
     } else if (error) {
-      if (!endsSession(res.status, error, null)) showPolicyBanner(format(_("%s: %s"), what, error));
+      if (!endsSession(res.status, res.json?.error, null)) showPolicyBanner(format(_("%s: %s"), what, error));
     } else if (alive()) {
       showPolicyBanner(null);
     }
