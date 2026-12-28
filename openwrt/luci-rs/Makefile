@@ -21,7 +21,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-rs
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=15
+PKG_RELEASE:=16
 
 ifeq ($(strip $(LUCI_RS_REPO)),)
   PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
@@ -136,7 +136,8 @@ LUCI_RS_LANGUAGES:=de:de es:es fr:fr it:it pl:pl pt_BR:pt-br ru:ru uk:uk zh_Hans
 # They follow the languages that are chosen for LuCI. The catalogs stay apart
 # from LuCI's directory, which determines the installed languages. po2lmo writes
 # no file for a catalog without translations and calls that a success, so the
-# result is tested.
+# result is tested. Up to r15 luci-rs itself had these files, and an upgrade from
+# there would take away the one of a language package that came first.
 define LuciRsTranslation
   define Package/luci-i18n-luci-rs-$(2)
     SECTION:=luci
@@ -146,6 +147,7 @@ define LuciRsTranslation
     HIDDEN:=1
     DEFAULT:=LUCI_LANG_$(1)||(ALL&&m)
     DEPENDS:=luci-rs
+    EXTRA_DEPENDS:=luci-rs (>=0.1.0-r16)
     PKGARCH:=all
   endef
 

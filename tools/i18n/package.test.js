@@ -32,7 +32,7 @@ const stubs = {
     "define Build/Prepare/Default", "\ttar -C $(PKG_BUILD_DIR)/.. -xzf $(TOPDIR)/dl/$(PKG_SOURCE)", "endef",
     "Build/Prepare=$(call Build/Prepare/Default,)",
     "define BuildPackage", "$(eval $(Package/$(1)))",
-    "$(file >$(TOPDIR)/$(1).info,$(DEPENDS)|$(PKGARCH)|$(DEFAULT))", "$(file >$(TOPDIR)/$(1).prerm,$(Package/$(1)/prerm))",
+    "$(file >$(TOPDIR)/$(1).info,$(DEPENDS)|$(EXTRA_DEPENDS)|$(PKGARCH)|$(DEFAULT))", "$(file >$(TOPDIR)/$(1).prerm,$(Package/$(1)/prerm))",
     "package: pack-$(1)", "pack-$(1): prepare", "\t$(call Package/$(1)/install,$$(TOPDIR)/root/$(1))", "endef",
     "prepare:", "\tmkdir -p $(PKG_BUILD_DIR)", "\t$(Build/Prepare)",
   ],
@@ -97,7 +97,7 @@ test("every PO directory has a package, with the names that LuCI uses", t => {
     // The same file for every architecture. A plus sign in front of luci-rs would
     // install it wherever somebody chooses the language for LuCI.
     const info = fs.readFileSync(path.join(result.dir, "luci-i18n-luci-rs-" + lang + ".info"), "utf8").trim();
-    assert.equal(info, "luci-rs|all|LUCI_LANG_" + code + "||(ALL&&m)");
+    assert.equal(info, "luci-rs|luci-rs (>=0.1.0-r16)|all|LUCI_LANG_" + code + "||(ALL&&m)");
   }
   if (!process.env.PO2LMO) return;
   for (const code of codes) {
