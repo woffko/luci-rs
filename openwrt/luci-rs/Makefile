@@ -105,6 +105,23 @@ endif
 # The page shows the version with the release, which Cargo does not know.
 CARGO_PKG_VARS+=LUCI_RS_PKG_RELEASE=$(PKG_RELEASE)
 
+# The release profile of Cargo.toml, whatever the packages feed sets for all Rust
+# packages: the last of several assignments counts. Overflow checks stay as the
+# feed has them, switched on.
+CARGO_PKG_VARS+= \
+	CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+	CARGO_PROFILE_RELEASE_LTO=true \
+	CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+	CARGO_PROFILE_RELEASE_PANIC=unwind \
+	CARGO_PROFILE_RELEASE_STRIP=symbols
+
+# OpenWrt links its packages with packed relative relocations where linker and C
+# library can do that. It tells the C compiler only; in a Rust program of this
+# size they take some 200 KiB otherwise.
+ifeq ($(CONFIG_PKG_DT_RELR),y)
+  CARGO_RUSTFLAGS+=-Clink-arg=-Wl,-z,pack-relative-relocs
+endif
+
 # Build/Compile/Cargo takes the crate directory (relative to PKG_BUILD_DIR)
 # and extra `cargo install` arguments.
 define Build/Compile
