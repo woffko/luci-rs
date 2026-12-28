@@ -95,7 +95,11 @@ ps w | grep luci-rs | grep -v grep
 logread -e luci-rs | tail -n 20
 ```
 
-An upgrade takes the same command, or the **Software** page. Both services change to the new version a few seconds after `apk` has finished, and the page asks for your password again. On devices with 0.1.0-r11 or older, *remove* the package over SSH only: there the broker still ends `apk` together with itself, half-way through.
+An upgrade takes the same command. Both services change to the new version a few seconds after `apk` has finished, and luci-rs asks for your password again. The **Software** page can upgrade the package too, but only one that came from a package feed: `apk` ties a package that was installed from a file to that file, and then answers "OK" without a change.
+
+The **Software** page can also remove luci-rs. It ends with an error message, because the interface that shows the page is gone by then; the removal itself is complete.
+
+On devices with 0.1.0-r11 or older, upgrade and remove the package over SSH only: there the broker still ends `apk` together with itself, half-way through. If an upgrade broke off like that, run it again.
 
 `apk del luci-rs` leaves `/etc/config/luci-rs` and `/etc/luci-rs` behind. If luci-rs was in the place of `uHTTPd`, the removal starts `uHTTPd` again and sets `coexist` and `https_port` back to coexistence on port `8443`, so that a later installation does not ask for the same ports.
 

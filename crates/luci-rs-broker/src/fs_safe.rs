@@ -12,11 +12,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tar::{Archive, EntryType};
 use thiserror::Error;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
 pub const SAFE_PATH_ENV: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 pub const DEFAULT_MAX_BACKUP_UNCOMPRESSED: u64 = 128 * 1024 * 1024; // 128 MiB
@@ -302,6 +304,10 @@ pub struct ExecOutput {
     pub stderr: Vec<u8>,
 }
 
+/// The processes outside of every service. procd (since November 2026) kills
+/// what is left in the cgroup of a service when the service ends.
+const ROOT_CGROUP: &str = "/sys/fs/cgroup/cgroup.procs";
+
 /// The helper of the Software page. What it installs or removes can be luci-rs
 /// itself, whose scripts stop the gateway and the broker: apk has to get to its
 /// end nevertheless, or neither luci-rs nor uhttpd is started again. An apk
@@ -315,27 +321,52 @@ fn outlives_the_broker(program: &str, args: &[String]) -> bool {
 /// Runs an executable directly (no shell!) with `env_clear()`, fixed `PATH`,
 /// its own process group (`process_group(0)`), wall-clock deadline, and capped
 /// stdout/stderr. Kills the entire process group on timeout or output overflow,
-/// and when the caller gives up; only the package manager may go on.
+/// and when the caller gives up.
 pub async fn run_bounded_command(
     program: &str,
     args: &[String],
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<ExecOutput, SafeFsError> {
-    let goes_on = outlives_the_broker(program, args);
-    run_command(program, args, timeout, max_stdout, goes_on).await
+    run_command(program, args, timeout, max_stdout, None, None).await
+}
+
+/// The same for a command that a session asked for, of which only so many run
+/// at a time. Only here the package manager may go on.
+pub async fn run_session_command(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    place: OwnedSemaphorePermit,
+) -> Result<ExecOutput, SafeFsError> {
+    let goes_on = outlives_the_broker(program, args).then_some(Path::new(ROOT_CGROUP));
+    let max_stdout = DEFAULT_MAX_EXEC_OUTPUT;
+    run_command(program, args, timeout, max_stdout, goes_on, Some(place)).await
 }
 
 /// With `goes_on` neither the end of the wait nor that of the caller stops the
-/// command.
+/// command, nor the end of the broker: it moves to the cgroup of that file.
+/// `place` is given back when the command has ended.
 async fn run_command(
     program: &str,
     args: &[String],
     timeout: Duration,
     max_stdout: usize,
-    goes_on: bool,
+    goes_on: Option<&Path>,
+    place: Option<OwnedSemaphorePermit>,
 ) -> Result<ExecOutput, SafeFsError> {
-    let mut cmd = Command::new(program);
+    let mut cmd = match goes_on {
+        None => Command::new(program),
+        // It has to move before it starts anything. The text of the script is
+        // fixed; the command comes as arguments, which the shell does not read.
+        Some(cgroup) => {
+            let mut sh = Command::new("/bin/sh");
+            let script = r#"[ -w "$0" ] && echo "$$" 2>/dev/null >"$0"; exec "$@""#;
+            sh.args(["-c", script]).arg(cgroup).arg(program);
+            sh
+        }
+    };
+    let goes_on = goes_on.is_some();
     cmd.args(args)
         .env_clear()
         .env("PATH", SAFE_PATH_ENV)
@@ -358,6 +389,17 @@ async fn run_command(
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
+
+    // Kept by whoever is done last: the caller, who may give up before, or the
+    // command, whose children may hold the pipes when it has ended itself.
+    let place = Arc::new(place);
+    let until_the_end = Arc::clone(&place);
+    let (ended, status) = oneshot::channel();
+    tokio::spawn(async move {
+        let status = child.wait().await;
+        drop(until_the_end);
+        let _ = ended.send(status);
+    });
 
     let run_future = async {
         let out_fut = async {
@@ -388,13 +430,13 @@ async fn run_command(
             Ok::<Vec<u8>, io::Error>(buf)
         };
 
-        let (out_res, err_res, status_res) = tokio::join!(out_fut, err_fut, child.wait());
+        let (out_res, err_res, status_res) = tokio::join!(out_fut, err_fut, status);
         let stdout = out_res?;
         let stderr = err_res?;
         if stdout.len() > max_stdout {
             return Err(SafeFsError::OutputTooLarge(max_stdout));
         }
-        let status = status_res?;
+        let status = status_res.map_err(io::Error::other)??;
         Ok(ExecOutput {
             code: status.code(),
             stdout,
@@ -407,7 +449,6 @@ async fn run_command(
         Err(_) if goes_on => Err(SafeFsError::Timeout),
         Err(_) => {
             kill_process_group(pgid);
-            let _ = child.wait().await;
             Err(SafeFsError::Timeout)
         }
     };
@@ -416,6 +457,7 @@ async fn run_command(
     // the group when the caller gives up. The id cannot be reused as long as
     // a member of the group lives; from here on it may belong to another one.
     on_drop.0 = 0;
+    drop(place);
     result
 }
 
@@ -784,19 +826,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("luci-rs-goes-on-{}", std::process::id()));
         fs::create_dir_all(&dir).expect("dir");
         let short = Duration::from_millis(100);
+        let places = Arc::new(tokio::sync::Semaphore::new(2));
+        let cgroup = dir.join("cgroup.procs");
+        fs::write(&cgroup, "").expect("stand-in for the root cgroup");
         let run = |mark: &Path, timeout: Duration| {
             let mark = mark.to_str().expect("utf-8").to_owned();
+            let (cgroup, places) = (dir.join("cgroup.procs"), Arc::clone(&places));
             async move {
-                let script = "sleep 0.5; echo done > \"$1\"";
+                let script = "sleep 0.5; echo $$ > \"$1\"";
                 let args = ["-c".into(), script.into(), "sh".into(), mark];
-                run_command("/bin/sh", &args, timeout, 1024, true).await
+                let place = places.try_acquire_owned().expect("a free place");
+                run_command("/bin/sh", &args, timeout, 1024, Some(&cgroup), Some(place)).await
             }
         };
         let (left, late) = (dir.join("left"), dir.join("late"));
         let given_up = tokio::time::timeout(short, run(&left, Duration::from_secs(60)));
         assert!(given_up.await.is_err());
         assert!(matches!(run(&late, short).await, Err(SafeFsError::Timeout)));
-        for mark in [left, late] {
+        // Whoever asks again and again does not get more commands than places.
+        assert_eq!(places.available_permits(), 0);
+        for mark in [&left, &late] {
             let mut waited = 0;
             while !mark.exists() && waited < 100 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -804,6 +853,11 @@ mod tests {
             }
             assert!(mark.exists(), "{} was not written", mark.display());
         }
+        let both = tokio::time::timeout(Duration::from_secs(5), places.acquire_many(2));
+        assert!(both.await.is_ok(), "the places are given back");
+        // It has left the cgroup of the broker before it started anything.
+        let moved = fs::read_to_string(&cgroup).expect("cgroup");
+        assert_eq!(moved, fs::read_to_string(&late).expect("pid"));
         let _ = fs::remove_dir_all(&dir);
 
         let helper = "/usr/libexec/package-manager-call";

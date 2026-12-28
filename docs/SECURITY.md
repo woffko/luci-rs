@@ -72,7 +72,7 @@ The code was reviewed in several rounds in December 2026, before the first relea
 | A page that hides what it asks for | The confirmation is drawn by the Shell and names the real file behind a link and the command line; characters that hide or turn text are written out. It holds once, for exactly that request | 3.2 |
 | A document of a package that is opened by itself | HTML and SVG below `/luci-static/` get an opaque origin and a policy of their own | 3.2 |
 | Writes and commands that go through a symbolic link | The place the link leads to needs the right as well, and a refusal does not tell what exists | 3.3 |
-| A command that outlives its request | Fixed environment, limits for time and output; the whole process group is ended with the request | 3.4 |
+| A command that outlives its request | Fixed environment, limits for time and output; the whole process group is ended with the request, except the package manager, which may be replacing luci-rs itself | 3.4 |
 | Guessing of passwords | Limits per address, per IPv6 `/64` and in total; an address that signed in within 7 days is not kept out by the guesses of others | 3.1 |
 | Exhaustion without a session | No request body is read before the session is proven, except the log-in form; places for connections, stalled streams and large files are limited | 3.6 to 3.8 |
 | A change of ports, certificate or theme that goes wrong | Checked first, taken back when a step fails, refused while other changes are staged; a key that does not match the certificate is not installed | 3.5 |

@@ -15,8 +15,8 @@ use crate::cutover::{
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, is_replaceable,
     open_regular_nofollow, read_regular_chunk_locked, resolve_parent_realpath,
-    resolve_write_target, run_bounded_command, sha256_hex, SafeFsError, WriteTarget,
-    DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED, DEFAULT_MAX_EXEC_OUTPUT,
+    resolve_write_target, run_session_command, sha256_hex, SafeFsError, WriteTarget,
+    DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED,
 };
 use crate::peercred::{lchown_path, peer_credentials};
 use crate::protocol::{BrokerRequest, BrokerResponse, PluginWsSession, MAX_IPC_REQUEST_BYTES};
@@ -684,7 +684,7 @@ pub struct BrokerEngine<T: UbusTransport> {
     cutover_host: Arc<dyn CutoverHost>,
     cutover_timings: CutoverTimings,
     gateway_gid: Option<u32>,
-    command_slots: Semaphore,
+    command_slots: Arc<Semaphore>,
 }
 
 impl<T: UbusTransport> BrokerEngine<T> {
@@ -710,7 +710,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             cutover_host: Arc::new(InertHost),
             cutover_timings: CutoverTimings::default(),
             gateway_gid: None,
-            command_slots: Semaphore::new(MAX_RUNNING_COMMANDS),
+            command_slots: Arc::new(Semaphore::new(MAX_RUNNING_COMMANDS)),
         }
     }
 
@@ -3323,10 +3323,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
         let timeout =
             Duration::from_secs(timeout_secs.unwrap_or(30).clamp(1, MAX_EXEC_TIMEOUT_SECS));
-        let Ok(_slot) = self.command_slots.try_acquire() else {
+        let Ok(place) = Arc::clone(&self.command_slots).try_acquire_owned() else {
             return BrokerResponse::err(503, TOO_MANY_COMMANDS);
         };
-        match run_bounded_command(&exec.resolved, args, timeout, DEFAULT_MAX_EXEC_OUTPUT).await {
+        match run_session_command(&exec.resolved, args, timeout, place).await {
             Ok(out) => {
                 // Bytes that are not text, and text that JSON would blow up
                 // (a control character takes six bytes), go as base64. That
@@ -4257,17 +4257,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
 
         let program = argv.remove(0);
-        let Ok(_slot) = self.command_slots.try_acquire() else {
+        let Ok(place) = Arc::clone(&self.command_slots).try_acquire_owned() else {
             return BrokerResponse::err(503, TOO_MANY_COMMANDS);
         };
-        match run_bounded_command(
-            &program,
-            &argv,
-            Duration::from_secs(30),
-            DEFAULT_MAX_EXEC_OUTPUT,
-        )
-        .await
-        {
+        match run_session_command(&program, &argv, Duration::from_secs(30), place).await {
             Ok(out) => {
                 let (stdout, stdout_cut) = bounded_json_text(&out.stdout, MAX_JSON_STDOUT);
                 let (stderr, stderr_cut) = bounded_json_text(&out.stderr, MAX_JSON_STDERR);

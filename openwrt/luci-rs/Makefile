@@ -180,9 +180,11 @@ if [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd running >/dev/null 2>&1; then
 fi
 # Started from the Software page of luci-rs, apk runs below the broker, which
 # ended its commands with itself up to 0.1.0-r11: apk was killed in the middle.
-# The restart leaves this process group and waits until apk is through and the
-# page has its answer.
+# The restart leaves this process group, and the cgroup of the broker, which
+# procd clears when the broker stops. It waits until apk is through and the page
+# has its answer.
 start-stop-daemon -S -b -m -p "/var/run/luci-rs-restart.$$$$.pid" -x /bin/sh -- -c '
+[ ! -w /sys/fs/cgroup/cgroup.procs ] || echo $$$$ >/sys/fs/cgroup/cgroup.procs
 for i in $$(seq 60); do pidof apk >/dev/null || break; sleep 1; done
 sleep 2
 for svc in luci-rs-broker luci-rs; do
