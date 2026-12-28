@@ -1133,7 +1133,7 @@ html:not(:lang(en)) .lrs-kv-row > :last-child {
   max-width: 62%;
 }
 html:not(:lang(en)) .confirm-actions { flex-wrap: wrap; }
-html:not(:lang(en)) :is(.sidebar-search-input, .lrs-field select) { text-overflow: ellipsis; }
+:is(.sidebar-search-input, .lrs-field select) { text-overflow: ellipsis; }
 @media (max-width: 520px) {
   .lrs-page {
     width: 100%;
@@ -1144,10 +1144,15 @@ html:not(:lang(en)) :is(.sidebar-search-input, .lrs-field select) { text-overflo
   .lrs-card { min-width: 0; }
   .lrs-page :is(select, input, button) { max-width: 100%; }
   .lrs-card-head { flex-wrap: wrap; }
-  /* A session is a wrapping row: the columns are too narrow for whole words. */
-  html:not(:lang(en)) .lrs-table { overflow-wrap: normal; }
-  html:not(:lang(en)) .lrs-table thead { display: none; }
-  html:not(:lang(en)) .lrs-table tr {
+  /* The label wraps first, but only between words. Then the value, often a path
+   * or a fingerprint, gives way. */
+  .lrs-kv-row > * { overflow-wrap: break-word; }
+  .lrs-kv-row > :first-child { flex-shrink: 1000; }
+  html:not(:lang(en)) .lrs-kv-row > :last-child { flex-shrink: 1; min-width: 0; }
+  /* A session is a wrapping row: the columns are too narrow for whole words.
+   * Only what is wider than the screen, a long IPv6 address, is broken. */
+  .lrs-table thead { display: none; }
+  .lrs-table tr {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -1155,9 +1160,9 @@ html:not(:lang(en)) :is(.sidebar-search-input, .lrs-field select) { text-overflo
     padding: 8px 0;
     border-bottom: 1px solid var(--border-subtle);
   }
-  html:not(:lang(en)) .lrs-table tr:last-child { border-bottom: none; }
-  html:not(:lang(en)) .lrs-table td { padding: 0; border: 0; white-space: nowrap; }
-  html:not(:lang(en)) .lrs-table td:last-child { margin-left: auto; }
+  .lrs-table tr:last-child { border-bottom: none; }
+  .lrs-table td { padding: 0; border: 0; }
+  .lrs-table td:last-child { margin-left: auto; }
 }
 
 /* Modals (Ctrl+K and Shell Confirm) */
@@ -1301,7 +1306,7 @@ html:not(:lang(en)) :is(.sidebar-search-input, .lrs-field select) { text-overflo
   .topbar-chip { padding: 9px 10px; }
   .btn-pill { padding: 6px 10px; }
   /* Next to the button of the changes only the title of the page has room. */
-  html:not(:lang(en)) .topbar:has(#pending-btn:not(.hidden)) :is(.crumb-muted, .crumb-sep) { display: none; }
+  .topbar:has(#pending-btn:not(.hidden)) :is(.crumb-muted, .crumb-sep) { display: none; }
 }
 
 /* ------------------------------------------------------------------------

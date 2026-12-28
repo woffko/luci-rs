@@ -8,6 +8,7 @@ const { PHONE, assert, browserTest } = require("./lib/harness");
 const fixtures = require("./lib/fixtures");
 const { shown, styleSheet } = require("./lib/css-colors");
 const { ROOT } = require("./lib/source");
+const { testCatalog } = require("../../tools/i18n/test-catalog");
 
 const PAGE = "admin/system/system";
 const EMERALD = { high: "#10b981", medium: "#059669", low: "#047857", on_primary: "#ffffff" };
@@ -306,3 +307,45 @@ browserTest("the focus shows on what has no border of its own", {}, async (h) =>
     assert.ok(got >= 3, `${part}: ${got.toFixed(2)}`);
   }
 });
+
+// Round 4 (S5): some rules for narrow screens left out the English pages.
+for (const width of [390, 360]) {
+  browserTest(`the sessions and the title fit a phone of ${width} pixels in English`, { viewport: { width, height: 780 } }, async (h) => {
+    h.gw.state.pending = { system: [["set", "cfg01e48a", "hostname", "router"]] };
+    h.gw.state.otherSessions = [{ mgmt_id: "b".repeat(32), username: "root", client_ip: "2001:db8:1234:5678:9abc:def0:1234:5678", remaining_secs: 3000, current: false }];
+    await h.start("admin/services/luci-rs");
+    await h.page.waitForSelector(".lrs-table button");
+    assert.equal(await h.page.getAttribute("html", "lang"), "en");
+    const seen = await h.page.evaluate(() => {
+      const edge = document.querySelector(".lrs-table").closest(".lrs-card").getBoundingClientRect().right;
+      return {
+        head: getComputedStyle(document.querySelector(".lrs-table thead")).display,
+        out: [...document.querySelectorAll(".lrs-table, .lrs-table :is(tr, td, button)")].filter((n) => n.getBoundingClientRect().right > edge).map((n) => n.textContent),
+        scrolls: document.querySelector(".lrs-table").parentElement.scrollWidth > document.querySelector(".lrs-table").parentElement.clientWidth,
+      };
+    });
+    assert.deepEqual(seen, { head: "none", out: [], scrolls: false });
+    await h.page.waitForSelector("#pending-btn:not(.hidden)");
+    assert.equal(await h.page.$$eval(".breadcrumb :is(.crumb-muted, .crumb-sep)", (nodes) => nodes.filter((n) => n.getClientRects().length).length), 0);
+  });
+}
+
+for (const lang of ["de", "ru"]) {
+  browserTest(`no word of a label is broken on a phone of 360 pixels: ${lang}`, { viewport: { width: 360, height: 780 } }, async (h) => {
+    Object.assign(h.gw.state, { lang, setting: lang, i18n: testCatalog(path.join(ROOT, `openwrt/luci-rs/po/${lang}/luci-rs.po`)) });
+    await h.start("admin/services/luci-rs");
+    await h.page.waitForSelector(".lrs-table");
+    const seen = await h.page.$$eval(".lrs-kv-row", (rows) => rows.map((row) => {
+      const text = row.firstElementChild.firstChild;
+      const broken = [...text.data.matchAll(/[\p{L}\d]+/gu)].filter(({ 0: word, index }) => {
+        const range = document.createRange();
+        range.setStart(text, index);
+        range.setEnd(text, index + word.length);
+        return range.getClientRects().length > 1;
+      });
+      return { broken: broken.map(String), out: row.lastElementChild.getBoundingClientRect().right > row.getBoundingClientRect().right + 1 };
+    }));
+    assert.ok(seen.length > 4);
+    for (const row of seen) assert.deepEqual(row, { broken: [], out: false });
+  });
+}
