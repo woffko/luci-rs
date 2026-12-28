@@ -15,6 +15,9 @@ There are two ways to test, side by side. A file `<name>.test.js` uses one of th
 | `lib/harness.js` | the real shell and page frame in Chromium, against the mock gateway of `lib/gateway.js` | anything with a page, a style, a click, a browser rule |
 | `lib/shell-vm.js` | `shell.js` in a stand-in for a window | the logic of the shell; fast, and runs in CI |
 
+`assets.test.js` is neither: it compiles the `build.rs` of the gateway with
+`rustc` and compares the scripts that go into the package with the sources.
+
 The head of each file describes its use. What the gateway serves (documents,
 policies, which addresses it refuses) is read from the Rust sources by
 `lib/source.js`; when such a text moves, the run stops and names it.

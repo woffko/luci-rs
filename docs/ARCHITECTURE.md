@@ -284,4 +284,6 @@ luci-rs/
 
 ### Size of the Binaries
 
+The scripts and style sheets of `frontend/` are part of the executable. `crates/luci-rs-gateway/build.rs` leaves out their comments, indentation and empty lines, about a quarter of them, so lines and columns that a browser reports are not those of the sources. `frontend/tests/assets.test.js` compares the syntax trees of both. They are not compressed: SquashFS and `apk` do that better for the whole file than `gzip` for each part.
+
 The [README](../README.md#architecture-overview) has the sizes for `x86_64`. The package links the binaries dynamically against the musl of the device; the container lab builds static ones, which are a little larger.

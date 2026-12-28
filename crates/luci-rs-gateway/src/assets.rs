@@ -14,14 +14,21 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
+/// One of the files that `build.rs` has prepared.
+macro_rules! prepared {
+    ($file:literal) => {
+        include_str!(concat!(env!("OUT_DIR"), "/", $file))
+    };
+}
+
 pub const SHELL_HTML: &str = include_str!("../../../frontend/shell/index.html");
-pub const SHELL_CSS: &str = include_str!("../../../frontend/shell/shell.css");
-pub const I18N_JS: &str = include_str!("../../../frontend/common/i18n.js");
-pub const SHELL_JS: &str = include_str!("../../../frontend/shell/shell.js");
-pub const SANDBOX_SHIM_JS: &str = include_str!("../../../frontend/sandbox/shim.js");
-pub const SANDBOX_NAV_JS: &str = include_str!("../../../frontend/sandbox/nav.js");
-pub const TOKENS_CSS: &str = include_str!("../../../frontend/themes/tokens.css");
-pub const COMPAT_CSS: &str = include_str!("../../../frontend/themes/luci-rs-compat.css");
+pub const SHELL_CSS: &str = prepared!("shell/shell.css");
+pub const I18N_JS: &str = prepared!("common/i18n.js");
+pub const SHELL_JS: &str = prepared!("shell/shell.js");
+pub const SANDBOX_SHIM_JS: &str = prepared!("sandbox/shim.js");
+pub const SANDBOX_NAV_JS: &str = prepared!("sandbox/nav.js");
+pub const TOKENS_CSS: &str = prepared!("themes/tokens.css");
+pub const COMPAT_CSS: &str = prepared!("themes/luci-rs-compat.css");
 
 /// The shell and the bootstrap of the page documents speak one protocol. Their
 /// addresses carry a tag of their content, so that after an upgrade a browser
