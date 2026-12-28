@@ -259,7 +259,10 @@ class Harness {
    * over everything else and takes the clicks. */
   async mouseAway() {
     const { width, height } = this.page.viewportSize();
-    await this.page.mouse.move(Math.floor(width / 2), height - 20);
+    const list = await this.box("#nav-tree .nav-section.open .nav-children");
+    let x = Math.floor(width / 2);
+    if (list && x > list.left - 10 && x < list.right + 10) x = list.right + 30 < width ? list.right + 30 : list.left - 30;
+    await this.page.mouse.move(x, height - 20);
     await until(() => this.page.evaluate(() => !document.querySelector("#nav-tree .nav-section.open")), "the lists are closed");
   }
 
