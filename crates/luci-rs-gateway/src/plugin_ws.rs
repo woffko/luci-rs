@@ -16,20 +16,26 @@ use axum::body::Bytes;
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
+use bytes::{Buf, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use luci_rs_broker::protocol::BrokerRequest;
 use serde_json::{Map, Value};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
-use tokio::time::{sleep, timeout, timeout_at, Instant};
+use tokio::time::{sleep, sleep_until, timeout, Instant, MissedTickBehavior};
 use tracing::warn;
 
 /// A tag and 64 KiB of payload.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 + 1;
+/// Longer messages are read to their end, so that the browser gets to know the
+/// reason; beyond this the connection just ends.
+const MAX_READ_BYTES: usize = 1024 * 1024;
+/// Input that waits for the daemon before the browser is no longer read.
+const MAX_WAITING_BYTES: usize = 1024 * 1024;
 
 const TAG_DATA: u8 = 0x00;
 const TAG_RESIZE: u8 = 0x01;
@@ -42,6 +48,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Typing tells the broker at most this often that somebody is there.
 const TOUCH_INTERVAL: Duration = Duration::from_secs(30);
+/// Time the daemon has to end a session itself after `kill_session`.
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A browser that reads nothing does not get to know why it is over.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -85,8 +93,8 @@ pub(crate) async fn open<B: BrokerClient>(
             return api_error(StatusCode::BAD_GATEWAY, "the plugin is not running");
         }
     };
-    ws.max_message_size(MAX_FRAME_BYTES)
-        .max_frame_size(MAX_FRAME_BYTES)
+    ws.max_message_size(MAX_READ_BYTES)
+        .max_frame_size(MAX_READ_BYTES)
         .on_upgrade(move |browser| async move {
             // Held until the session has ended.
             let _slot = slot;
@@ -126,30 +134,59 @@ async fn bridge<B: BrokerClient>(
     cookie: &str,
 ) -> End {
     let (mut to_browser, mut from_browser) = browser.split();
-    let (from_plugin, mut to_plugin) = plugin.into_split();
-    let mut from_plugin = BufReader::new(from_plugin);
+    let (mut from_plugin, mut to_plugin) = plugin.into_split();
+    let ping_interval = state.config.ws_ping_interval.max(Duration::from_millis(10));
     let typed = Notify::new();
     let alive = |touch| async move {
         let answer = state.broker.send(session_info(cookie, touch)).await;
         answer.is_ok_and(|info| info.ok)
     };
 
+    // The browser is read while the daemon takes nothing: else nobody would
+    // notice that it has left or wants the session ended.
     let up = async {
-        let deadline = Instant::now() + OPEN_TIMEOUT;
-        let mut open = false;
+        let started = Instant::now();
+        let (mut open, mut killed) = (false, None);
+        let (mut heard, mut taken_at) = (started, started);
         // The daemon still takes frames. After that its last words are still
         // on their way to the browser, so this is not the end yet.
         let mut taken = true;
-        let mut out = Vec::new();
+        let mut waiting = BytesMut::new();
         loop {
-            let next = if open {
-                from_browser.next().await
-            } else {
-                match timeout_at(deadline, from_browser.next()).await {
-                    Ok(next) => next,
-                    Err(_) => return end(close_code::POLICY, "no session was opened in time"),
+            let full = waiting.len() >= MAX_WAITING_BYTES;
+            let (deadline, late) = match killed {
+                _ if !open => {
+                    let late = end(close_code::POLICY, "no session was opened in time");
+                    (started + OPEN_TIMEOUT, late)
                 }
+                Some(at) => {
+                    let limit = KILL_TIMEOUT.min(ping_interval);
+                    (at + limit, end(close_code::NORMAL, ""))
+                }
+                None if full => {
+                    let late = end(close_code::ERROR, "the plugin takes no input");
+                    (taken_at + ping_interval, late)
+                }
+                None => (heard + 3 * ping_interval, LEFT),
             };
+            let next = tokio::select! {
+                next = from_browser.next(), if !full => next,
+                sent = to_plugin.write(&waiting), if !waiting.is_empty() => {
+                    match sent {
+                        Ok(n) if n > 0 => {
+                            waiting.advance(n);
+                            taken_at = Instant::now();
+                        }
+                        _ => {
+                            waiting.clear();
+                            taken = false;
+                        }
+                    }
+                    continue;
+                }
+                () = sleep_until(deadline) => return late,
+            };
+            heard = Instant::now();
             let frame = match next {
                 Some(Ok(Message::Binary(frame))) => frame,
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -170,36 +207,45 @@ async fn bridge<B: BrokerClient>(
                 open = true;
             } else if frame[0] == TAG_DATA {
                 typed.notify_one();
+            } else if frame[0] == TAG_CONTROL {
+                killed.get_or_insert(heard);
             }
             if taken {
-                out.clear();
-                out.extend_from_slice(&(frame.len() as u32).to_be_bytes());
-                out.extend_from_slice(&frame);
-                taken = to_plugin.write_all(&out).await.is_ok();
+                if waiting.is_empty() {
+                    taken_at = heard;
+                }
+                waiting.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+                waiting.extend_from_slice(&frame);
             }
         }
     };
 
     let down = async {
+        let mut ping = tokio::time::interval(ping_interval);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ping.tick().await;
+        let mut read = BytesMut::new();
         loop {
-            let Ok(length) = from_plugin.read_u32().await else {
-                return end(close_code::NORMAL, "");
+            let message = match take_plugin_frame(&mut read) {
+                Err(reason) => return end(close_code::ERROR, reason),
+                Ok(Some(frame)) if matches!(frame[0], TAG_DATA | TAG_STATUS | TAG_CONTROL) => {
+                    Message::Binary(frame)
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => tokio::select! {
+                    // Keeps what it has read when the other one is first.
+                    n = from_plugin.read_buf(&mut read) => match n {
+                        Ok(n) if n > 0 => continue,
+                        _ if read.is_empty() => return end(close_code::NORMAL, ""),
+                        _ => return end(close_code::ERROR, "the plugin sent half a frame"),
+                    },
+                    _ = ping.tick() => Message::Ping(Bytes::new()),
+                },
             };
-            let length = length as usize;
-            if length == 0 || length > MAX_FRAME_BYTES {
-                return end(close_code::ERROR, "the plugin sent a malformed frame");
-            }
-            let mut frame = vec![0; length];
-            if from_plugin.read_exact(&mut frame).await.is_err() {
-                return end(close_code::ERROR, "the plugin sent half a frame");
-            }
-            if matches!(frame[0], TAG_DATA | TAG_STATUS | TAG_CONTROL)
-                && to_browser
-                    .send(Message::Binary(frame.into()))
-                    .await
-                    .is_err()
-            {
-                return LEFT;
+            // A browser that takes nothing for so long is as good as gone.
+            match timeout(3 * ping_interval, to_browser.send(message)).await {
+                Ok(Ok(())) => {}
+                _ => return LEFT,
             }
         }
     };
@@ -230,20 +276,45 @@ async fn bridge<B: BrokerClient>(
         end = watch => end,
         end = keep_alive => end,
     };
-    if end.code != LEFT.code {
-        let close = Message::Close(Some(CloseFrame {
-            code: end.code,
-            reason: end.reason.into(),
-        }));
-        let _ = timeout(CLOSE_TIMEOUT, to_browser.send(close)).await;
-    }
+    let farewell = async {
+        if end.code != LEFT.code {
+            let close = Message::Close(Some(CloseFrame {
+                code: end.code,
+                reason: end.reason.into(),
+            }));
+            let _ = to_browser.send(close).await;
+        }
+        // Also sends the answer to a browser that has closed properly.
+        let _ = to_browser.close().await;
+    };
+    let _ = timeout(CLOSE_TIMEOUT, farewell).await;
     end
+}
+
+/// Takes the next frame out of what the daemon has sent, if it is complete.
+fn take_plugin_frame(read: &mut BytesMut) -> Result<Option<Bytes>, &'static str> {
+    let Some(length) = read.first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let length = u32::from_be_bytes(*length) as usize;
+    if length == 0 || length > MAX_FRAME_BYTES {
+        return Err("the plugin sent a malformed frame");
+    }
+    if read.len() < 4 + length {
+        read.reserve(4 + length - read.len());
+        return Ok(None);
+    }
+    read.advance(4);
+    Ok(Some(read.split_to(length).freeze()))
 }
 
 /// Lets through what a browser may send to a plugin. A control message is
 /// written anew, so that the daemon cannot read another one out of the same
 /// bytes, for instance out of a key that is there twice.
 fn check_browser_frame(frame: Bytes, open: bool) -> Result<Bytes, &'static str> {
+    if frame.len() > MAX_FRAME_BYTES {
+        return Err("message too long");
+    }
     match frame.first() {
         Some(&(TAG_DATA | TAG_RESIZE | TAG_FLOW_CONTROL)) if open => Ok(frame),
         Some(&(TAG_DATA | TAG_RESIZE | TAG_FLOW_CONTROL)) => Err("the session is not open"),

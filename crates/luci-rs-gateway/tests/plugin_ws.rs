@@ -92,6 +92,10 @@ type Browser = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStr
 
 impl Fixture {
     async fn new(name: &str) -> Self {
+        Self::with(name, Duration::from_secs(30)).await
+    }
+
+    async fn with(name: &str, ws_ping_interval: Duration) -> Self {
         let dir = std::env::temp_dir().join(format!("lrs-gpw-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let www = dir.join("apps/native-console/www");
@@ -129,6 +133,7 @@ impl Fixture {
             plugin_socket_root: dir.join("sockets"),
             secure_cookies: false,
             ws_session_check_interval: Duration::from_millis(100),
+            ws_ping_interval,
             ..GatewayConfig::default()
         };
         let broker = OneSession::default();
@@ -194,6 +199,16 @@ impl Fixture {
         let browser = self.connect("native-console", COOKIE, &origin).await;
         let (daemon, _) = timeout(WAIT, self.daemon.accept()).await.unwrap().unwrap();
         (browser.unwrap(), daemon)
+    }
+
+    /// Every place has been given back.
+    async fn all_ended(&self) {
+        let free = async {
+            while self.state.ws_slots.in_use() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(WAIT, free).await.expect("a session goes on");
     }
 
     /// The same with a session that is open.
@@ -434,11 +449,14 @@ async fn what_a_browser_must_not_send_ends_the_session() {
     browser.send(Message::Text("ls".into())).await.unwrap();
     assert_eq!(told(&mut browser).await.0, 1003);
     left(&mut daemon).await;
-    // One byte too long.
-    let (mut browser, mut daemon) = f.session().await;
-    let long = Message::Binary(vec![0; 64 * 1024 + 2].into());
-    let _ = browser.send(long).await;
-    left(&mut daemon).await;
+    // One byte too long, and a large paste in one message.
+    for length in [64 * 1024 + 2, 512 * 1024] {
+        let (mut browser, mut daemon) = f.session().await;
+        say(&mut browser, &vec![0; length]).await;
+        let reason = "message too long".to_owned();
+        assert_eq!(told(&mut browser).await, (1008, reason), "{length}");
+        left(&mut daemon).await;
+    }
     // A daemon that breaks the rules.
     for length in [0u32, 64 * 1024 + 2] {
         let (mut browser, mut daemon) = f.session().await;
@@ -475,6 +493,112 @@ async fn a_session_ends_with_the_web_session() {
     left(&mut daemon).await;
 }
 
+/// More than the buffers of a Unix socket hold, less than the gateway keeps.
+async fn paste(browser: &mut Browser, blocks: usize) {
+    for _ in 0..blocks {
+        say(browser, &[0; 64 * 1024]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_that_takes_no_input_does_not_hold_the_session() {
+    let f = Fixture::with("full", Duration::from_secs(30)).await;
+    // The browser leaves.
+    let (mut browser, _daemon) = f.session().await;
+    paste(&mut browser, 12).await;
+    drop(browser);
+    f.all_ended().await;
+    // The web session ends.
+    let (mut browser, _daemon) = f.session().await;
+    paste(&mut browser, 12).await;
+    f.broker.ended.store(true, Ordering::SeqCst);
+    assert_eq!(told(&mut browser).await.0, 1008);
+    f.all_ended().await;
+
+    let f = Fixture::with("full-end", Duration::from_millis(300)).await;
+    // The operator ends the session.
+    let (mut browser, _daemon) = f.session().await;
+    paste(&mut browser, 12).await;
+    say(&mut browser, b"\x04{\"op\":\"kill_session\"}").await;
+    let told = async {
+        loop {
+            match browser.next().await {
+                Some(Ok(Message::Close(Some(close)))) => return u16::from(close.code),
+                Some(Ok(Message::Ping(_))) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(timeout(WAIT, told).await.unwrap(), 1000);
+    f.all_ended().await;
+    // More than the gateway keeps.
+    let (mut browser, _daemon) = f.session().await;
+    let flood = async {
+        loop {
+            let frame = Message::Binary(vec![0; 64 * 1024].into());
+            if browser.send(frame).await.is_err() {
+                return;
+            }
+        }
+    };
+    timeout(WAIT, flood).await.expect("the flood goes on");
+    f.all_ended().await;
+}
+
+#[tokio::test]
+async fn a_browser_that_is_gone_or_reads_nothing_is_noticed() {
+    let f = Fixture::with("quiet", Duration::from_millis(100)).await;
+    // One that is there answers the pings and keeps its quiet session. A frame
+    // of the daemon that comes in two parts, a ping between them, is whole.
+    let (mut browser, mut daemon) = f.session().await;
+    let slow = async {
+        daemon.write_all(&[0, 0, 0, 4, 0, b'a']).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        daemon.write_all(b"bc").await.unwrap();
+    };
+    let pings = async {
+        let mut pings = 0;
+        loop {
+            match browser.next().await {
+                Some(Ok(Message::Ping(_))) => pings += 1,
+                Some(Ok(Message::Binary(frame))) => return (pings, frame),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let ((), (pings, frame)) = timeout(WAIT, async { tokio::join!(slow, pings) })
+        .await
+        .unwrap();
+    assert_eq!(frame.as_ref(), b"\x00abc");
+    assert!(pings >= 3, "{pings}");
+    drop(browser);
+    f.all_ended().await;
+    // One that says nothing any more, its connection still open.
+    let (_browser, mut daemon) = f.session().await;
+    left(&mut daemon).await;
+    f.all_ended().await;
+    // One that takes nothing while a program prints.
+    let (_browser, mut daemon) = f.session().await;
+    let mut block = vec![0; 4 + 64 * 1024];
+    block[..4].copy_from_slice(&(64 * 1024u32).to_be_bytes());
+    let print = async { while daemon.write_all(&block).await.is_ok() {} };
+    timeout(WAIT, print).await.expect("the output goes on");
+    f.all_ended().await;
+}
+
+#[tokio::test]
+async fn a_browser_that_closes_properly_gets_an_answer() {
+    let f = Fixture::new("close").await;
+    let (mut browser, mut daemon) = f.session().await;
+    browser.close(None).await.unwrap();
+    let answer = timeout(WAIT, browser.next()).await.unwrap();
+    assert!(
+        matches!(answer, Some(Ok(Message::Close(_))) | None),
+        "{answer:?}"
+    );
+    left(&mut daemon).await;
+}
+
 #[tokio::test]
 async fn a_refusal_comes_before_the_upgrade() {
     let f = Fixture::new("before").await;
@@ -491,12 +615,7 @@ async fn a_refusal_comes_before_the_upgrade() {
     assert_eq!(f.state.ws_slots.in_use(), 1);
     drop(browser);
     left(&mut daemon).await;
-    let free = async {
-        while f.state.ws_slots.in_use() != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    timeout(WAIT, free).await.unwrap();
+    f.all_ended().await;
     // Four for one address, like the other terminals.
     let mut open = Vec::new();
     for _ in 0..4 {
@@ -505,13 +624,7 @@ async fn a_refusal_comes_before_the_upgrade() {
     let fifth = f.connect("native-console", COOKIE, &own).await;
     assert_eq!(status(fifth), Some(503));
     drop(open);
-    timeout(WAIT, async {
-        while f.state.ws_slots.in_use() != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.all_ended().await;
     // The daemon is not running.
     fs::remove_file(f.dir.join("sockets/console.sock")).unwrap();
     let nobody = f.connect("native-console", COOKIE, &own).await;

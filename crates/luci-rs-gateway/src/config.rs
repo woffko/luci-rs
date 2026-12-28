@@ -51,6 +51,10 @@ pub struct GatewayConfig {
     /// How often a proxied WebSocket session checks its idle time and whether
     /// its login session still exists. Not a command-line option.
     pub ws_session_check_interval: Duration,
+    /// How often a browser with a plugin session is asked whether it is still
+    /// there. Without a sign of life for three times as long, or a third of
+    /// that without taking anything, the session ends.
+    pub ws_ping_interval: Duration,
 }
 
 impl Default for GatewayConfig {
@@ -77,6 +81,7 @@ impl Default for GatewayConfig {
             cert_names: Vec::new(),
             ws_idle_timeout: Duration::from_secs(30 * 60),
             ws_session_check_interval: Duration::from_secs(30),
+            ws_ping_interval: Duration::from_secs(30),
         }
     }
 }
