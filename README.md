@@ -137,7 +137,9 @@ make -C /path/to/openwrt-sdk package/luci-rs/compile LUCI_RS_REPO=/path/to/luci-
 ```sh
 apk add --allow-untrusted /tmp/luci-rs-0.1.0-r*.apk
 
-# Optional: another language than English, for example Russian
+# Optional: another language than English, for example Russian. LuCI's own
+# language package makes the language available, the other one translates luci-rs.
+apk add luci-i18n-base-ru
 apk add --allow-untrusted /tmp/luci-i18n-luci-rs-ru-0.1.0-r*.apk
 
 # Optional: the web terminal, built from its own repository

@@ -10,7 +10,7 @@ Runtime dependencies declared by `openwrt/luci-rs/Makefile`:
 - `luci-base` (provides unmodified `luci.js`, `form.js`, `ui.js`, `rpc.js`, `uci.js`, `fs.js`, `network.js`, and icons)
 - `rpcd`, `rpcd-mod-file`, `rpcd-mod-ucode`, `rpcd-mod-luci`
 - `procd-ujail` (mount and capability jail for the unprivileged gateway)
-- `px5g-mbedtls` (makes the self-signed TLS certificate; the init script takes `openssl` if there is no `px5g`)
+- `px5g-mbedtls` (makes the self-signed TLS certificate; the init script takes `openssl` if there is no `px5g`). It cannot be installed next to `px5g-wolfssl` or `px5g-standalone`: remove those first.
 
 `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, `lua`, and `luci-compat` are **not** required by `luci-rs`.
 
@@ -49,7 +49,7 @@ The resulting packages are written to:
 <sdk>/bin/packages/<arch>/base/luci-i18n-luci-rs-<lang>-0.1.0-r*.apk
 ```
 
-The language packages (`de`, `es`, `fr`, `it`, `pl`, `pt-br`, `ru`, `uk`, `zh-cn`) are the same for every architecture. An SDK builds them all. In a full build tree they follow the languages chosen for LuCI (`LuCI → 2. Modules → Translations` in `make menuconfig`) once `luci-rs` is selected.
+The language packages (`de`, `es`, `fr`, `it`, `pl`, `pt-br`, `ru`, `uk`, `zh-cn`) are the same for every architecture. An SDK with its original configuration builds them all. In a full build tree, or an SDK in which `CONFIG_ALL` is switched off, they follow the languages chosen for LuCI (`LuCI → 2. Modules → Translations` in `make menuconfig`) once `luci-rs` is selected.
 
 ### Release Checklist
 
@@ -85,13 +85,13 @@ scp -O luci-rs-*.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 'apk add --allow-untrusted /tmp/luci-rs-*.apk && rm -f /tmp/luci-rs-*.apk'
 ```
 
-The interface is in English then. For another language add its package, `luci-i18n-luci-rs-<lang>`, in the same way; the pages and the menu have their texts from `luci-i18n-base-<lang>` and the other language packages of LuCI (see [TRANSLATING.md](TRANSLATING.md)). A reload of the page is enough to see it. Up to 0.1.0-r15 all languages were in `luci-rs` itself: when you upgrade from there, install the language package in the same command.
+The interface is in English then. For another language install `luci-i18n-base-<lang>` of LuCI, which makes the language available and has the texts of the pages and the menu, and `luci-i18n-luci-rs-<lang>` with the texts of `luci-rs` itself, in the same way as above (see [TRANSLATING.md](TRANSLATING.md)). A reload of the page is enough to see it. Up to 0.1.0-r15 all languages were in `luci-rs` itself: when you upgrade from there, install the language package in the same command.
 
 What happens on install:
 1. Creates the unprivileged `luci-rs:luci-rs` system user and group.
 2. Uses an existing `luci.main.accent` color choice (if `luci-color-patch` was used). No setting of LuCI is changed.
 3. Reloads `rpcd` to pick up `/usr/share/rpcd/acl.d/luci-rs.json`.
-4. Generates a persistent self-signed ECDSA P-256 TLS certificate in `/etc/luci-rs/cert.pem` (`0644`) and `/etc/luci-rs/key.pem` (`0640 root:luci-rs`) covering the router hostname, `allowed_host` entries, and global IPs. It is made with `px5g` and valid for 824 days; Apple platforms refuse a longer time.
+4. Generates a persistent self-signed ECDSA P-256 TLS certificate in `/etc/luci-rs/cert.pem` (`0644`) and `/etc/luci-rs/key.pem` (`0640 root:luci-rs`) covering the router hostname, `allowed_host` entries, and global IPs. It is made with `px5g` and valid for 824 days; Apple platforms refuse a longer time. The `px5g-mbedtls` of OpenWrt 25.12.0 to 25.12.6 writes the names correctly but not the addresses: to trust the certificate for an address, upgrade it to release 12 or later and run `/etc/init.d/luci-rs regen_cert`.
 5. Starts `luci-rs-broker` (`root:root`) and `luci-rs` (jailed `luci-rs:luci-rs`), two processes of the one executable `/usr/libexec/luci-rs-bin`, on **`https://<router-ip>:8443/`**. In Safari and on iOS, use an IPv4 address or a name without an underscore: the browser cannot load LuCI pages from an IPv6 address.
 6. Leaves your existing `uHTTPd` on ports `80` / `443` untouched.
 
@@ -108,7 +108,7 @@ The **Software** page can also remove luci-rs. It ends with an error message, be
 
 On devices with 0.1.0-r11 or older, upgrade and remove the package over SSH only: there the broker still ends `apk` together with itself, half-way through. If an upgrade broke off like that, run it again.
 
-`apk del luci-rs` leaves `/etc/config/luci-rs` and `/etc/luci-rs` behind. If luci-rs was in the place of `uHTTPd`, the removal starts `uHTTPd` again and sets `coexist` and `https_port` back to coexistence on port `8443`, so that a later installation does not ask for the same ports.
+`apk del -r luci-rs` removes the package together with its language packages, as the **Software** page does. Without `-r`, `apk` keeps `luci-rs` as long as one of them is installed, and only says so. `luci-rs-terminal` does not depend on luci-rs and stays: remove it by name. `/etc/config/luci-rs` and `/etc/luci-rs` stay behind. If luci-rs was in the place of `uHTTPd`, the removal starts `uHTTPd` again and sets `coexist` and `https_port` back to coexistence on port `8443`, so that a later installation does not ask for the same ports.
 
 ---
 
