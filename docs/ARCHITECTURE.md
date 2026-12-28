@@ -220,9 +220,9 @@ A socket plugin can bring its own pages and hold sessions over a WebSocket. [PLU
 
 The visual layer is organized along two orthogonal axes plus optional cluster context:
 
-1. **Mode & Surface:** `auto` / `light` / `dark` combined with `neutral`, `sand`, `tokyo-night`, or `catppuccin-mocha`.
+1. **Mode & Surface:** `auto` / `light` / `dark` combined with one of 15 palettes (`Surface` in the policy crate, blocks in `themes/tokens.css`). Ten follow the mode (`neutral`, `graphite`, `sand`, `nord`, `gruvbox`, `solarized`, `everforest`, `rose-pine`, `atom-one`, `contrast`), `catppuccin-latte` is always light, and `tokyo-night`, `catppuccin-mocha`, `dracula` and `midnight` are always dark.
 2. **Color Accent (`luci.main.accent`):**
-   - One colour for stock LuCI and `luci-rs`: the 48 names of the "Interface Color" field that `luci-color-patch` adds to System > System. The theme panel offers ten of them and any `#RRGGBB` value.
+   - One colour for stock LuCI and `luci-rs`: the 48 names of the "Interface Color" field that `luci-color-patch` adds to System > System. The theme panel offers all of them and any `#RRGGBB` value.
    - Stock LuCI knows names only. For a value, `luci-rs` stores the nearest name in `luci.main.accent` and the value in `luci-rs.ui.accent`. The value counts as long as that name stands; another name was chosen later, on the System page, and counts instead. The shell reads the theme again after every apply.
    - A change of the theme is stored in both configs or in neither. It is refused while the session has other staged changes of them, which the commit would store unseen, and while an apply waits for its confirmation.
    - An accent with a contrast below 2 to the surfaces of the light or the dark mode is mixed with the text colour where it is the colour of text (`--accent-text`, `data-accent-tone`).

@@ -71,7 +71,7 @@
 
 ### Modern UX, Theming & Operations
 - **Dual navigation layouts:** Switch live between the **OPNsense-inspired Sidebar Rail** (with persisted collapsed section state) and a **Classic Top Menu Bar**.
-- **Orthogonal theming (`luci-color-patch` compatible):** `Auto` / `Light` / `Dark` modes × 4 surfaces (`Neutral`, `Sand`, `Tokyo Night`, `Catppuccin Mocha`) × one accent color shared with stock LuCI (`luci.main.accent`: the 48 names of `luci-color-patch`) + validated custom `#RRGGBB` hex colors with WCAG contrast + optional HA cluster role tinting.
+- **Orthogonal theming (`luci-color-patch` compatible):** `Auto` / `Light` / `Dark` modes × 15 surfaces (`Neutral`, `Graphite`, `Sand`, `Nord`, `Gruvbox`, `Solarized`, `Everforest`, `Rosé Pine`, `Atom One`, `High Contrast`, `Catppuccin Latte`, `Tokyo Night`, `Catppuccin Mocha`, `Dracula`, `Midnight Black`) × one accent color shared with stock LuCI (`luci.main.accent`: the 48 names of `luci-color-patch`) + validated custom `#RRGGBB` hex colors with WCAG contrast + optional HA cluster role tinting.
 - **Full-text settings search (`Ctrl+K`):** Indexes menu titles, descriptions, and view option labels across installed packages, filtered per session ACL, with direct jump & highlight inside tabs.
 - **Safe coexistence & one-click Port 443 takeover:** Installs cleanly on **`:8443`** alongside existing `uHTTPd` (`:443`) by default. Switch to primary mode (`:443` + HTTP `:80` redirect) from **`Services › Web Server (luci-rs)`** with pre-flight port checks and automatic rollback if `:443` cannot be bound.
 - **OpenWrt ACME TLS integration:** Discovers certificates issued by OpenWrt `acme` (`/etc/ssl/acme/`, `/etc/acme/<domain>{,_ecc}/`), installs them atomically into `/etc/luci-rs/{cert,key}.pem`, and hot-reloads TLS on `SIGHUP` automatically via `/etc/hotplug.d/acme/99-luci-rs` without dropping active connections.
@@ -148,7 +148,7 @@ See [docs/INSTALL.md](docs/INSTALL.md) for the complete UCI configuration refere
 | `main.tls_cert` / `tls_key` | `/etc/luci-rs/{cert,key}.pem` | TLS certificate and private key paths (`0644` / `0640 root:luci-rs`) |
 | `main.acme_domain` | *(unset)* | OpenWrt ACME domain automatically synced on `issued`/`renewed` hotplug events |
 | `ui.mode` | `auto` | Theme mode: `auto`, `light`, or `dark` |
-| `ui.surface` | `neutral` | Surface palette: `neutral`, `sand`, `tokyo-night`, or `catppuccin-mocha` |
+| `ui.surface` | `neutral` | Surface palette. Follow the mode: `neutral`, `graphite`, `sand`, `nord`, `gruvbox`, `solarized`, `everforest`, `rose-pine`, `atom-one`, `contrast`. Always light: `catppuccin-latte`. Always dark: `tokyo-night`, `catppuccin-mocha`, `dracula`, `midnight` |
 | `ui.accent` | `blue` | Used only while `luci.main.accent` is not set; the accent color is shared with stock LuCI |
 | `ui.menu` | `sidebar` | Navigation layout: `sidebar` or `classic` |
 | `ui.ha_role_accent` | `0` | Tint accent automatically by `ha-cluster` node role (`1` to enable) |

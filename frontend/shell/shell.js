@@ -14,7 +14,7 @@
   // Save the English source once. Login and bootstrap can select different
   // catalogs, and overwriting a label must never overwrite its lookup key.
   const labels = [];
-  for (const attr of ["", "placeholder", "title", "aria-label"]) {
+  for (const attr of ["", "placeholder", "title", "aria-label", "label"]) {
     const selector = attr ? "[data-i18n-" + attr + "]" : "[data-i18n]";
     for (const node of document.querySelectorAll(selector)) {
       const text = attr ? node.getAttribute(attr) : node.textContent;
@@ -54,17 +54,56 @@
     }
   }
 
+  // The names and the main shades of `AccentPreset` in the policy crate.
   const PRESET_SWATCHES = [
-    ["blue", "#0069d6"],
-    ["sky", "#23a8e0"],
-    ["green", "#2f9f5a"],
+    ["maroon", "#7f1d1d"],
+    ["crimson", "#dc143c"],
     ["red", "#d84b4b"],
-    ["yellow", "#b08a00"],
-    ["orange", "#d96b16"],
-    ["purple", "#7c4dff"],
-    ["teal", "#0d9488"],
+    ["scarlet", "#ef4444"],
     ["rose", "#e11d48"],
+    ["pink", "#ec4899"],
+    ["coral", "#f97316"],
+    ["orange", "#cf7a12"],
+    ["tangerine", "#fb923c"],
+    ["amber", "#f59e0b"],
+    ["gold", "#facc15"],
+    ["yellow", "#b08a00"],
+    ["lime", "#84cc16"],
+    ["olive", "#6b8e23"],
+    ["green", "#2f9f5a"],
+    ["forest", "#15803d"],
+    ["emerald", "#10b981"],
+    ["mint", "#34d399"],
+    ["teal", "#0d9488"],
+    ["petrol", "#0f766e"],
+    ["cyan", "#06b6d4"],
+    ["ocean", "#0891b2"],
+    ["sky", "#23a8e0"],
+    ["azure", "#0ea5e9"],
+    ["cobalt", "#3b82f6"],
+    ["navy", "#2563eb"],
+    ["blue", "#0069d6"],
+    ["indigo", "#6366f1"],
+    ["periwinkle", "#818cf8"],
+    ["violet", "#8b5cf6"],
+    ["purple", "#7c4dff"],
+    ["mauve", "#c084fc"],
+    ["lavender", "#ddd6fe"],
+    ["orchid", "#e879f9"],
+    ["fuchsia", "#d946ef"],
+    ["plum", "#a21caf"],
+    ["brown", "#8b5e34"],
+    ["tan", "#d2b48c"],
+    ["cream", "#fff7ed"],
+    ["sand", "#e7e5e4"],
+    ["stone", "#78716c"],
+    ["zinc", "#71717a"],
+    ["white", "#f8fafc"],
+    ["silver", "#cbd5e1"],
+    ["gray", "#6b7280"],
     ["slate", "#475569"],
+    ["charcoal", "#374151"],
+    ["black", "#18181b"],
   ];
 
   const SVG_NS = "http://www.w3.org/2000/svg";
@@ -1376,8 +1415,39 @@
   }
 
   function syncThemeToPlugin() {
-    if (pluginPage) tellPlugin({ type: "luci-rs:theme", mode: state.theme.mode, surface: state.theme.surface });
+    if (!pluginPage) return;
+    const { mode, surface } = state.theme;
+    tellPlugin({ type: "luci-rs:theme", mode, surface, ...colorsInForce() });
   }
+
+  // The colours that the theme gives now, so that no page needs the palettes.
+  const PLUGIN_COLORS = {
+    canvas: "--bg-canvas",
+    surface: "--bg-surface",
+    elevated: "--bg-elevated",
+    subtle: "--bg-subtle",
+    input: "--bg-input",
+    border: "--border-subtle",
+    border_strong: "--border-strong",
+    text: "--text-primary",
+    text_secondary: "--text-secondary",
+    text_muted: "--text-muted",
+    accent: "--primary-color-high",
+    on_accent: "--on-primary-color",
+  };
+  function colorsInForce() {
+    const probe = document.body.appendChild(el("i"));
+    const style = getComputedStyle(probe);
+    const colors = {};
+    for (const [name, token] of Object.entries(PLUGIN_COLORS)) {
+      probe.style.color = `var(${token})`;
+      colors[name] = style.color;
+    }
+    probe.remove();
+    return { dark: getComputedStyle(document.documentElement).colorScheme === "dark", colors };
+  }
+  // In the mode "auto" the colours change with the system.
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncThemeToPlugin);
 
   // A question of the page. It gets one answer in every case, and there is one
   // question at a time.
@@ -3177,14 +3247,7 @@
 
     const swatchBox = $("accent-swatches");
     swatchBox.textContent = "";
-    const swatches = [...PRESET_SWATCHES];
-    const { accent, effectiveAccent, palette } = state.theme;
-    if (accent && !accent.startsWith("#") && !swatches.some(([name]) => name === accent)) {
-      // One of the further colours of the System page. While the role of the
-      // device tints the interface, its shade is not known here.
-      swatches.push([accent, effectiveAccent === accent && palette ? palette.high : "transparent"]);
-    }
-    for (const [name, hex] of swatches) {
+    for (const [name, hex] of PRESET_SWATCHES) {
       const b = el("button", {
         type: "button",
         class: "swatch" + (state.theme.accent === name ? " active" : ""),

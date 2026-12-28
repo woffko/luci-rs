@@ -147,7 +147,7 @@ function javascript(source, add, warn) {
   }
 }
 
-const exceptions = new Set(["luci-rs", "LuCI", "OpenWrt", "uHTTPd", "luci-rs — OpenWrt", "Ctrl+K", "root", "R", "new_instance", "luci.main.accent", "%s / %s (%d%%)"]);
+const exceptions = new Set(["luci-rs", "LuCI", "OpenWrt", "uHTTPd", "luci-rs — OpenWrt", "Ctrl+K", "root", "R", "new_instance", "luci.main.accent", "%s / %s (%d%%)", "(prefers-color-scheme: dark)"]);
 
 function visible(value, display) {
   if (exceptions.has(value) || !/[a-z]/i.test(value)) return false;
@@ -189,7 +189,7 @@ function html(source, add, warn) {
     }
     context = attrs.get("data-i18n-context");
     textMarked = attrs.has("data-i18n");
-    for (const name of ["placeholder", "aria-label", "title"]) {
+    for (const name of ["placeholder", "aria-label", "title", "label"]) {
       const value = attrs.get(name);
       if (attrs.has("data-i18n-" + name)) add(line, value, undefined, context);
       else if (warn && value && visible(value, true)) warn(line, value);

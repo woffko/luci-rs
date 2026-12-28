@@ -1,6 +1,9 @@
 "use strict";
 /* The colour of the interface and the "Language and Style" tab of LuCI's
  * System page, which sets the same colour. */
+const fs = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
 const { PHONE, assert, browserTest } = require("./lib/harness");
 const fixtures = require("./lib/fixtures");
 
@@ -102,11 +105,76 @@ browserTest("a colour applied on the System page shows at once", {}, async (h) =
   await h.bridge(frame, { type: "uci.apply", rollback: true }, { timeout: 15000 });
   await h.until(async () => (await primary(h.page)) === EMERALD.high, `${before} gives way`, 5000);
   await h.until(async () => (await primary(await h.current())) === EMERALD.high, "also in the page");
-  // The panel offers ten colours; this one joins them while it is chosen.
   await h.page.click("#theme-btn");
-  assert.equal(await h.page.$eval("#accent-swatches .swatch.active", (b) => b.title), "emerald");
-  await h.page.click('#accent-swatches .swatch[title="blue"]');
-  await h.until(async () => !(await h.page.$('#accent-swatches .swatch[title="emerald"]')), "it leaves them again");
+  assert.deepEqual(await h.page.$$eval("#accent-swatches .swatch.active", (all) => all.map((b) => b.title)), ["emerald"]);
+});
+
+const source = (file) => fs.readFileSync(path.join(__dirname, "../..", file), "utf8");
+
+test("the panel offers every colour and every surface of the policy crate", () => {
+  const rust = source("crates/luci-rs-policy/src/accent.rs");
+  const shell = source("frontend/shell/shell.js");
+  const list = shell.slice(shell.indexOf("const PRESET_SWATCHES"));
+  const pairs = (text, re) => [...text.matchAll(re)].map((m) => m.slice(1).join(" ")).sort();
+  const colours = pairs(rust, /^ {4}\w+\("(\w+)", "(#\w{6})"/gm);
+  assert.equal(colours.length, 48);
+  assert.deepEqual(pairs(list.slice(0, list.indexOf("];")), /\["(\w+)", "(#\w{6})"\]/g), colours);
+
+  const surfaces = pairs(rust.slice(rust.indexOf("impl Surface"), rust.indexOf("pub enum MenuLayout")), /^ {12}Self::\w+ => "([\w-]+)"/gm);
+  assert.equal(surfaces.length, 15);
+  const html = source("frontend/shell/index.html");
+  const select = html.slice(html.indexOf('id="surface-select"'));
+  assert.deepEqual(pairs(select.slice(0, select.indexOf("</select>")), /<option value="([\w-]+)"/g), surfaces);
+  const blocks = pairs(source("frontend/themes/tokens.css"), /^:root\[data-surface="([\w-]+)"\] \{/gm);
+  assert.deepEqual([...blocks, "neutral"].sort(), surfaces);
+});
+
+browserTest("every surface can be read in every mode", {}, async (h) => {
+  const frame = await h.start("admin/network/dhcp");
+  const look = (where) => where.evaluate(() => {
+    const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    const probe = document.body.appendChild(document.createElement("i"));
+    const luminance = (token) => {
+      probe.style.color = `var(${token})`;
+      ctx.fillStyle = getComputedStyle(probe).color;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b] = [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).map((v) => (v / 255 <= 0.03928 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const ratio = (a, b) => {
+      const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p);
+      return (x + 0.05) / (y + 0.05);
+    };
+    const pairs = [["--sidebar-text", "--sidebar-bg", 7], ["--sidebar-secondary", "--sidebar-surface", 4.5]];
+    for (const on of ["--bg-canvas", "--bg-surface", "--bg-elevated", "--bg-subtle"]) pairs.push(["--text-primary", on, 7], ["--text-secondary", on, 4.5], ["--text-muted", on, 3.3]);
+    const weak = pairs.map(([a, b, least]) => [a, b, ratio(a, b), least]).filter((p) => p[2] < p[3]).map((p) => `${p[0]} on ${p[1]}: ${p[2].toFixed(2)}`);
+    const out = { weak, dark: luminance("--bg-surface") < 0.2, tones: ["--bg-canvas", "--bg-surface", "--text-muted"].map((t) => luminance(t).toFixed(5)).join(), scheme: getComputedStyle(document.documentElement).colorScheme };
+    probe.remove();
+    return out;
+  });
+  await h.page.click("#theme-btn");
+  const fixed = await h.page.$$eval("#surface-select option", (all) => Object.fromEntries(all.map((o) => [o.value, o.parentNode.label])));
+  const seen = {};
+  for (const mode of ["light", "dark", "auto"]) {
+    await h.page.click(`#mode-group [data-mode="${mode}"]`);
+    for (const [name, group] of Object.entries(fixed)) {
+      await h.page.selectOption("#surface-select", name);
+      for (const system of mode === "auto" ? ["light", "dark"] : ["light"]) {
+        await h.page.emulateMedia({ colorScheme: system });
+        const wanted = [name, mode].join();
+        await h.until(() => frame.evaluate(() => [document.documentElement.dataset.surface, document.documentElement.dataset.theme].join()).then((got) => got === wanted), wanted);
+        const dark = group === "Always dark" || (group !== "Always light" && (mode === "dark" || (mode === "auto" && system === "dark")));
+        const [shell, page] = [await look(h.page), await look(frame)];
+        assert.deepEqual(shell, page, `${wanted}: the page looks like the shell`);
+        assert.deepEqual(shell.weak, [], `${wanted} ${system}`);
+        assert.equal(shell.dark, dark, `${wanted} ${system}`);
+        assert.equal(shell.scheme, dark ? "dark" : "light", `${wanted} ${system}`);
+        (seen[`${dark}`] ||= new Map()).set(name, shell.tones);
+      }
+    }
+  }
+  // No two of them are the same palette.
+  for (const all of Object.values(seen)) assert.equal(new Set(all.values()).size, all.size);
 });
 
 for (const viewport of [undefined, PHONE]) {

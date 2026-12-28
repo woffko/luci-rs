@@ -121,7 +121,7 @@ All messages are objects sent with `postMessage` to the own origin. Both sides c
 
 | From | Message | When |
 |---|---|---|
-| Shell | `{type: "luci-rs:theme", mode, surface}` | After the frame has loaded and on every change. `mode`: `auto`, `light`, `dark`. `surface`: `neutral`, `sand`, `tokyo-night`, `catppuccin-mocha`. |
+| Shell | `{type: "luci-rs:theme", mode, surface, dark, colors}` | After the frame has loaded and on every change. `mode`: `auto`, `light`, `dark`. `surface`: the name of the palette; there may be new ones. `dark`: whether the colours are dark ones now. `colors`: the colours in force, as CSS values: `canvas`, `surface`, `elevated`, `subtle`, `input`, `border`, `border_strong`, `text`, `text_secondary`, `text_muted`, `accent`, `on_accent`. A page that uses these needs no palettes of its own. |
 | Shell | `{type: "luci-rs:csrf", csrf}` | After the frame has loaded. |
 | Page | `{type: "luci-rs:plugin:step-up-required", profile}` | The ticket request was answered with `step_up_required`. |
 | Page | `{type: "luci-rs:plugin:confirm-required", profile, confirm_id}` | The ticket request was answered with `requires_confirm`. |

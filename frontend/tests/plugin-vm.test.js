@@ -55,10 +55,11 @@ test("a plugin with pages fills the view and learns the theme and the token", as
   assert.ok(sh.hidden("overview-host") && sh.hidden("sandbox-frame"));
   assert.deepEqual(heard(), [], "nothing is said to a page that is not there yet");
   await frame.dispatch("load");
-  assert.deepEqual(heard(), [
-    { type: "luci-rs:theme", mode: "auto", surface: "neutral" },
-    { type: "luci-rs:csrf", csrf: "c".repeat(64) },
-  ]);
+  const [{ colors, ...theme }, ...rest] = heard();
+  assert.deepEqual({ ...theme }, { type: "luci-rs:theme", mode: "auto", surface: "neutral", dark: false });
+  const names = ["canvas", "surface", "elevated", "subtle", "input", "border", "border_strong", "text", "text_secondary", "text_muted", "accent", "on_accent"];
+  assert.deepEqual(Object.keys(colors), names, "as docs/PLUGINS.md lists them");
+  assert.deepEqual(rest, [{ type: "luci-rs:csrf", csrf: "c".repeat(64) }]);
   assert.deepEqual([...new Set(win.origins)], [ORIGIN]);
   await sh.go("admin/services/demo");
   assert.equal(frame.parentNode, null, "the page ends with its view");

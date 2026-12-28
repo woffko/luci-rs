@@ -85,6 +85,22 @@ browserTest("the page of a plugin fills the view and follows the theme", async (
   await h.page.click("#theme-btn");
   await h.page.click('#mode-group [data-mode="dark"]');
   await h.until(() => frame.evaluate(() => heard.some((m) => m.type === "luci-rs:theme" && m.mode === "dark")), "the page learns the theme");
+  // It gets the colours themselves, also when the system changes them.
+  const theme = () => frame.evaluate(() => heard.filter((m) => m.type === "luci-rs:theme").pop());
+  await h.page.selectOption("#surface-select", "solarized");
+  await h.until(async () => (await theme()).surface === "solarized", "the surface");
+  let { dark, colors } = await theme();
+  assert.deepEqual([dark, colors.surface, colors.text, colors.accent], [true, "rgb(0, 43, 54)", "rgb(238, 232, 213)", "rgb(0, 105, 214)"]);
+  await h.page.click('#mode-group [data-mode="auto"]');
+  await h.until(async () => (await theme()).mode === "auto", "the mode");
+  await h.page.emulateMedia({ colorScheme: "dark" });
+  await h.page.emulateMedia({ colorScheme: "light" });
+  await h.until(async () => (await theme()).dark === false, "the system is light");
+  ({ colors } = await theme());
+  assert.equal(colors.surface, "rgb(253, 246, 227)");
+  for (const [name, value] of Object.entries(colors)) assert.match(value, /^rgba?\(/, name);
+  await h.page.click('#mode-group [data-mode="dark"]');
+  await h.until(async () => (await theme()).dark, "dark again");
   // Loaded again, it learns both again.
   await frame.evaluate(() => setTimeout(() => location.reload(), 0));
   await h.until(async () => {

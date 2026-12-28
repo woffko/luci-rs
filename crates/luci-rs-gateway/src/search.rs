@@ -433,7 +433,11 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
                 "Custom hex accent (luci.main.accent)", // i18n
                 "Tint header by HA cluster role", // i18n
             ],
-            &["theme", "dark", "light", "accent", "color", "tokyo", "catppuccin", "sand", "orange", "green"],
+            &[
+                "theme", "dark", "light", "accent", "color", "contrast", "tokyo", "catppuccin",
+                "sand", "graphite", "nord", "gruvbox", "solarized", "everforest", "rose pine",
+                "atom one", "dracula", "midnight", "black", "orange", "green",
+            ],
         ),
         make(
             "action",

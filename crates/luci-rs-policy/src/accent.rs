@@ -30,23 +30,57 @@ impl ThemeMode {
     }
 }
 
+/// The palette of the surfaces. Each has a block in `themes/tokens.css`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Surface {
     #[default]
     Neutral,
     Sand,
+    Graphite,
+    Nord,
+    Gruvbox,
+    Solarized,
+    Everforest,
+    RosePine,
+    AtomOne,
+    Contrast,
+    CatppuccinLatte,
     TokyoNight,
     CatppuccinMocha,
+    Dracula,
+    Midnight,
 }
 
 impl Surface {
+    pub const ALL: &'static [Self] = &[
+        Self::Neutral,
+        Self::Sand,
+        Self::Graphite,
+        Self::Nord,
+        Self::Gruvbox,
+        Self::Solarized,
+        Self::Everforest,
+        Self::RosePine,
+        Self::AtomOne,
+        Self::Contrast,
+        Self::CatppuccinLatte,
+        Self::TokyoNight,
+        Self::CatppuccinMocha,
+        Self::Dracula,
+        Self::Midnight,
+    ];
+
     pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "sand" => Self::Sand,
-            "tokyo-night" | "tokyo-night-storm" => Self::TokyoNight,
-            "catppuccin" | "catppuccin-mocha" => Self::CatppuccinMocha,
-            _ => Self::Neutral,
+        let name = raw.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "tokyo-night-storm" => Self::TokyoNight,
+            "catppuccin" => Self::CatppuccinMocha,
+            name => Self::ALL
+                .iter()
+                .copied()
+                .find(|s| s.as_str() == name)
+                .unwrap_or_default(),
         }
     }
 
@@ -54,8 +88,19 @@ impl Surface {
         match self {
             Self::Neutral => "neutral",
             Self::Sand => "sand",
+            Self::Graphite => "graphite",
+            Self::Nord => "nord",
+            Self::Gruvbox => "gruvbox",
+            Self::Solarized => "solarized",
+            Self::Everforest => "everforest",
+            Self::RosePine => "rose-pine",
+            Self::AtomOne => "atom-one",
+            Self::Contrast => "contrast",
+            Self::CatppuccinLatte => "catppuccin-latte",
             Self::TokyoNight => "tokyo-night",
             Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::Dracula => "dracula",
+            Self::Midnight => "midnight",
         }
     }
 }
@@ -125,7 +170,7 @@ macro_rules! accent_presets {
 }
 
 accent_presets! {
-    // Offered in the theme panel of luci-rs, with its own shades.
+    // With the shades of luci-rs.
     #[default]
     Blue("blue", "#0069d6", "#0059b8", "#004a99", "#ffffff"),
     Sky("sky", "#23a8e0", "#168ec1", "#0f739e", "#ffffff"),
@@ -359,6 +404,18 @@ fn derive_hex_palette(hex: &str) -> AccentPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_surface_is_known_by_its_name_and_others_are_neutral() {
+        for s in Surface::ALL {
+            assert_eq!(Surface::parse(s.as_str()), *s);
+            assert_eq!(serde_json::to_value(s).expect("name"), s.as_str());
+        }
+        assert_eq!(Surface::parse(" Rose-Pine "), Surface::RosePine);
+        for other in ["", "red", "neutral;}", "tokyo night"] {
+            assert_eq!(Surface::parse(other), Surface::Neutral);
+        }
+    }
 
     #[test]
     fn parses_all_luci_color_patch_presets_and_rejects_css_injection() {

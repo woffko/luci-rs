@@ -310,6 +310,7 @@ function startShell(options = {}) {
   };
   const context = {
     window,
+    getComputedStyle: (node) => ({ color: node.style.color, colorScheme: "light" }),
     document,
     location,
     Node,
