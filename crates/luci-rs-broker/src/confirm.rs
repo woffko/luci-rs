@@ -121,11 +121,22 @@ impl ConfirmStore {
         Ok(ConfirmOutcome::Required(id))
     }
 
-    /// Marks a pending confirmation of this session as approved.
-    pub fn approve(&mut self, cookie: &str, id: &str, now: Instant) -> bool {
+    /// Marks a pending confirmation of this session as approved. With
+    /// `shown`, the digest of the request that the operator was shown, it has
+    /// to be the confirmation of that request.
+    pub fn approve(
+        &mut self,
+        cookie: &str,
+        id: &str,
+        shown: Option<&[u8; 32]>,
+        now: Instant,
+    ) -> bool {
         self.prune(now);
         match self.entries.get_mut(id) {
-            Some(p) if ct_eq(p.cookie.as_bytes(), cookie.as_bytes()) => {
+            Some(p)
+                if ct_eq(p.cookie.as_bytes(), cookie.as_bytes())
+                    && shown.is_none_or(|digest| ct_eq(&p.digest, digest)) =>
+            {
                 p.approved = true;
                 true
             }
@@ -238,11 +249,11 @@ mod tests {
             panic!("unapproved id must not confirm");
         };
         assert_ne!(id, id2);
-        assert!(!store.approve("c1", &id, now), "a used id is gone");
+        assert!(!store.approve("c1", &id, None, now), "a used id is gone");
 
         // Another session cannot approve or use it.
-        assert!(!store.approve("c2", &id2, now));
-        assert!(store.approve("c1", &id2, now));
+        assert!(!store.approve("c2", &id2, None, now));
+        assert!(store.approve("c1", &id2, None, now));
         assert!(matches!(
             store.check("c2", d, Some(&id2), now, &mut next).unwrap(),
             ConfirmOutcome::Required(_)
@@ -271,7 +282,7 @@ mod tests {
         else {
             panic!();
         };
-        assert!(store.approve("c1", &id, now));
+        assert!(store.approve("c1", &id, None, now));
         assert_eq!(
             store.check("c1", d2, Some(&id), now, &mut next).unwrap(),
             ConfirmOutcome::Mismatch
@@ -286,7 +297,7 @@ mod tests {
         else {
             panic!();
         };
-        assert!(store.approve("c1", &id, now));
+        assert!(store.approve("c1", &id, None, now));
         let later = now + CONFIRM_TTL + Duration::from_secs(1);
         assert!(matches!(
             store.check("c1", d1, Some(&id), later, &mut next).unwrap(),

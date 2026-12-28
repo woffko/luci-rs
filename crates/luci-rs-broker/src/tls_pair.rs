@@ -6,18 +6,22 @@
 //! with every TLS provider of the gateway. The one for MIPS cannot tell the
 //! public key of a private one.
 
-/// Outcome of [`check_pair`].
+use rustls_pki_types::PrivateKeyDer;
+
+/// Outcome of [`check_pair`] and [`check_der_pair`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairCheck {
     Match,
     Mismatch,
-    /// The files do not tell: a key type this module does not read (Ed25519),
-    /// an EC key without its public part, or a compressed point. All of these
-    /// are valid and must not be refused.
+    /// The files do not tell: both of a key type this module does not read
+    /// (Ed25519), or an EC key without its public part. Both are valid and
+    /// must not be refused.
     Unknown,
 }
 
 const OID_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+/// An RSA key that is for RSA-PSS only. The key file may still say just RSA.
+const OID_RSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
 const OID_EC: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 
 const SEQUENCE: u8 = 0x30;
@@ -32,9 +36,43 @@ const CONTEXT_1: u8 = 0xa1;
 enum PublicKey<'a> {
     /// Modulus and exponent without leading zero bytes.
     Rsa(&'a [u8], &'a [u8]),
-    /// The encoded point, if there is one.
+    /// The encoded point, never empty, if there is one.
     Ec(Option<&'a [u8]>),
-    Other,
+    /// The object identifier of another algorithm.
+    Other(&'a [u8]),
+}
+
+impl PublicKey<'_> {
+    fn check(&self, of_key: &Self) -> PairCheck {
+        let same = match (self, of_key) {
+            (Self::Rsa(n, e), Self::Rsa(m, f)) => n == m && e == f,
+            (Self::Ec(Some(a)), Self::Ec(Some(b))) => same_point(a, b),
+            (Self::Ec(_), Self::Ec(_)) => return PairCheck::Unknown,
+            (Self::Other(a), Self::Other(b)) if a == b => return PairCheck::Unknown,
+            (Self::Rsa(..), Self::Other(OID_RSA_PSS))
+            | (Self::Other(OID_RSA_PSS), Self::Rsa(..)) => return PairCheck::Unknown,
+            // Keys of two algorithms never belong together.
+            _ => false,
+        };
+        if same {
+            PairCheck::Match
+        } else {
+            PairCheck::Mismatch
+        }
+    }
+}
+
+/// Compares two encoded points (SEC 1). `4 X Y` and the compressed `2 X` or
+/// `3 X` may be the same: the first byte of the latter says whether Y is odd.
+fn same_point(a: &[u8], b: &[u8]) -> bool {
+    match (a.split_first(), b.split_first()) {
+        (Some((4, _)), Some((4, _))) | (Some((2 | 3, _)), Some((2 | 3, _))) => a == b,
+        (Some((4, whole)), Some((short, x))) | (Some((short, x)), Some((4, whole))) => {
+            let odd = whole.last().is_some_and(|y| y & 1 == 1);
+            *short == 2 + u8::from(odd) && whole.len() == 2 * x.len() && whole.starts_with(x)
+        }
+        _ => false,
+    }
 }
 
 /// Compares the first (leaf) certificate of `cert_pem` with the first private
@@ -47,41 +85,28 @@ pub fn check_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<PairCheck, String> 
     })
     .ok_or_else(unreadable)?;
     // Other blocks may come before the key, such as EC PARAMETERS.
-    let key = first_item(key_pem, |item| {
-        matches!(
-            item,
-            rustls_pemfile::Item::Pkcs1Key(_)
-                | rustls_pemfile::Item::Sec1Key(_)
-                | rustls_pemfile::Item::Pkcs8Key(_)
-        )
-        .then_some(item)
+    let key = first_item(key_pem, |item| match item {
+        rustls_pemfile::Item::Pkcs1Key(der) => Some(PrivateKeyDer::from(der)),
+        rustls_pemfile::Item::Sec1Key(der) => Some(der.into()),
+        rustls_pemfile::Item::Pkcs8Key(der) => Some(der.into()),
+        _ => None,
     })
     .ok_or_else(unreadable)?;
 
-    let of_cert = certificate_key(&cert).ok_or_else(unreadable)?;
-    let of_key = match &key {
-        rustls_pemfile::Item::Pkcs1Key(der) => rsa_private_key(der.secret_pkcs1_der()),
-        rustls_pemfile::Item::Sec1Key(der) => ec_private_key(der.secret_sec1_der()),
-        rustls_pemfile::Item::Pkcs8Key(der) => pkcs8_private_key(der.secret_pkcs8_der()),
+    check_der_pair(&cert, &key)
+}
+
+/// [`check_pair`] for a certificate and a key that are no longer PEM.
+pub fn check_der_pair(cert_der: &[u8], key: &PrivateKeyDer<'_>) -> Result<PairCheck, String> {
+    let of_cert = certificate_key(cert_der).ok_or("the certificate cannot be read")?;
+    let of_key = match key {
+        PrivateKeyDer::Pkcs1(der) => rsa_private_key(der.secret_pkcs1_der()),
+        PrivateKeyDer::Sec1(der) => ec_private_key(der.secret_sec1_der()),
+        PrivateKeyDer::Pkcs8(der) => pkcs8_private_key(der.secret_pkcs8_der()),
         _ => None,
     }
-    .ok_or_else(unreadable)?;
-
-    Ok(match (of_cert, of_key) {
-        (PublicKey::Other, _) | (_, PublicKey::Other) => PairCheck::Unknown,
-        (PublicKey::Ec(None), PublicKey::Ec(_)) | (PublicKey::Ec(_), PublicKey::Ec(None)) => {
-            PairCheck::Unknown
-        }
-        (a, b) if a == b => PairCheck::Match,
-        // One point in the compressed form (its first byte is not 4) may be
-        // the same as the other one.
-        (PublicKey::Ec(Some(a)), PublicKey::Ec(Some(b)))
-            if a.first() != Some(&4) || b.first() != Some(&4) =>
-        {
-            PairCheck::Unknown
-        }
-        _ => PairCheck::Mismatch,
-    })
+    .ok_or("the private key cannot be read")?;
+    Ok(of_cert.check(&of_key))
 }
 
 /// The first PEM block that `pick` accepts; `None` also when a block before
@@ -141,6 +166,11 @@ fn whole_bytes(bits: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// An encoded point: whole bytes, and not none.
+fn encoded_point(bits: &[u8]) -> Option<&[u8]> {
+    whole_bytes(bits).filter(|point| !point.is_empty())
+}
+
 /// `subjectPublicKeyInfo` of an X.509 certificate.
 fn certificate_key(der: &[u8]) -> Option<PublicKey<'_>> {
     let mut certificate = Der(Der(der).expect(SEQUENCE)?);
@@ -153,14 +183,14 @@ fn certificate_key(der: &[u8]) -> Option<PublicKey<'_>> {
     }
     let mut info = Der(fields.expect(SEQUENCE)?);
     let algorithm = Der(info.expect(SEQUENCE)?).expect(OID)?;
-    let key = whole_bytes(info.expect(BIT_STRING)?)?;
+    let key = info.expect(BIT_STRING)?;
     match algorithm {
         OID_RSA => {
-            let mut key = Der(Der(key).expect(SEQUENCE)?);
+            let mut key = Der(Der(whole_bytes(key)?).expect(SEQUENCE)?);
             Some(PublicKey::Rsa(key.unsigned()?, key.unsigned()?))
         }
-        OID_EC => Some(PublicKey::Ec(Some(key))),
-        _ => Some(PublicKey::Other),
+        OID_EC => Some(PublicKey::Ec(Some(encoded_point(key)?))),
+        other => whole_bytes(key).map(|_| PublicKey::Other(other)),
     }
 }
 
@@ -179,9 +209,8 @@ fn ec_private_key(der: &[u8]) -> Option<PublicKey<'_>> {
     key.expect(OCTET_STRING)?;
     while !key.0.is_empty() {
         if let (CONTEXT_1, value) = key.next()? {
-            return Some(PublicKey::Ec(Some(whole_bytes(
-                Der(value).expect(BIT_STRING)?,
-            )?)));
+            let point = encoded_point(Der(value).expect(BIT_STRING)?)?;
+            return Some(PublicKey::Ec(Some(point)));
         }
     }
     Some(PublicKey::Ec(None))
@@ -196,7 +225,7 @@ fn pkcs8_private_key(der: &[u8]) -> Option<PublicKey<'_>> {
     match algorithm {
         OID_RSA => rsa_private_key(key),
         OID_EC => ec_private_key(key),
-        _ => Some(PublicKey::Other),
+        other => Some(PublicKey::Other(other)),
     }
 }
 
@@ -261,7 +290,7 @@ pub(crate) mod samples {
     }
 
     /// A 2048-bit modulus; the leading zero byte keeps the number positive.
-    fn modulus(seed: u8) -> Vec<u8> {
+    pub fn modulus(seed: u8) -> Vec<u8> {
         let mut n = vec![0u8, 0xc0];
         n.extend((1..=255u8).map(|i| i.wrapping_mul(seed) | 1));
         n
@@ -377,17 +406,72 @@ mod tests {
     }
 
     #[test]
-    fn an_ec_key_without_its_public_part_is_unknown() {
-        let compressed = [&[2u8], &point(1)[1..33]].concat();
-        for key in [
-            pem("EC PRIVATE KEY", &ec_key(None)),
-            pkcs8(OID_EC, &ec_key(Some(&compressed))),
-            pkcs8(OID_ED25519, &der(OCTET_STRING, &[&[5; 32]])),
-        ] {
-            assert_eq!(check_pair(&ec_certificate(1), &key), Ok(PairCheck::Unknown));
-        }
+    fn what_the_files_do_not_tell_is_unknown() {
         let ed25519 = certificate(OID_ED25519, &[5; 32], true);
-        assert_eq!(check_pair(&ed25519, &ec_key_pem(1)), Ok(PairCheck::Unknown));
+        let pss_key = der(
+            SEQUENCE,
+            &[&der(INTEGER, &[&modulus(3)]), &der(INTEGER, &[&[1, 0, 1]])],
+        );
+        for (cert, key) in [
+            (ec_certificate(1), pem("EC PRIVATE KEY", &ec_key(None))),
+            (ed25519, pkcs8(OID_ED25519, &der(OCTET_STRING, &[&[5; 32]]))),
+            // One RSA key, named after what it may be used for or not.
+            (
+                certificate(OID_RSA_PSS, &pss_key, true),
+                pkcs8(OID_RSA, &rsa_key(3)),
+            ),
+            (rsa_certificate(3), pkcs8(OID_RSA_PSS, &rsa_key(3))),
+        ] {
+            assert_eq!(check_pair(&cert, &key), Ok(PairCheck::Unknown));
+        }
+    }
+
+    #[test]
+    fn keys_of_two_algorithms_never_match() {
+        let ed25519_key = pkcs8(OID_ED25519, &der(OCTET_STRING, &[&[5; 32]]));
+        let ed448 = &[0x2b, 0x65, 0x71];
+        for (cert, key) in [
+            (ec_certificate(1), ed25519_key.clone()),
+            (rsa_certificate(3), ed25519_key.clone()),
+            (certificate(ed448, &[5; 57], true), ed25519_key),
+            (certificate(OID_ED25519, &[5; 32], true), ec_key_pem(1)),
+            (
+                certificate(OID_ED25519, &[5; 32], true),
+                pkcs8(OID_RSA, &rsa_key(3)),
+            ),
+        ] {
+            assert_eq!(check_pair(&cert, &key), Ok(PairCheck::Mismatch));
+        }
+    }
+
+    #[test]
+    fn a_compressed_point_is_compared_with_the_whole_one() {
+        // Y ends with 64 for the seed 1, and with 65 for the seed 2.
+        let x = |seed: u8| point(seed)[1..33].to_vec();
+        let short = |first: u8, x: Vec<u8>| [vec![first], x].concat();
+        let check = |of_cert: &[u8], of_key: &[u8]| {
+            let cert = certificate(OID_EC, of_cert, true);
+            check_pair(&cert, &pkcs8(OID_EC, &ec_key(Some(of_key))))
+        };
+        for (a, b, expected) in [
+            (point(1), short(2, x(1)), PairCheck::Match),
+            (short(2, x(1)), point(1), PairCheck::Match),
+            (point(2), short(3, x(2)), PairCheck::Match),
+            (short(3, x(2)), short(3, x(2)), PairCheck::Match),
+            // The other one of the two points with this X.
+            (point(1), short(3, x(1)), PairCheck::Mismatch),
+            (short(2, x(1)), short(3, x(1)), PairCheck::Mismatch),
+            (point(1), short(2, x(2)), PairCheck::Mismatch),
+            (point(1), short(2, x(1)[..31].to_vec()), PairCheck::Mismatch),
+            (point(1), vec![2], PairCheck::Mismatch),
+            // No encoding begins like this.
+            (point(1), short(9, x(1)), PairCheck::Mismatch),
+            (short(9, x(1)), short(9, x(1)), PairCheck::Mismatch),
+        ] {
+            assert_eq!(check(&a, &b), Ok(expected), "{a:x?} {b:x?}");
+        }
+        assert!(check(&[], &point(1)).is_err());
+        assert!(check(&point(1), &[]).is_err());
     }
 
     #[test]

@@ -19,7 +19,8 @@ use luci_rs_policy::menu::{MenuAction, MenuDepends, MenuEntry};
 use luci_rs_policy::MenuIndex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
@@ -119,6 +120,27 @@ impl PluginKind {
             Self::Socket { static_dir, .. } => static_dir.as_deref(),
             Self::Declarative => None,
         }
+    }
+
+    /// What this plugin has directly below the socket root: the directories of
+    /// its sockets, as a rule one.
+    fn socket_dirs(&self, root: &Path) -> BTreeSet<OsString> {
+        let Self::Socket {
+            socket_path,
+            ws_socket,
+            ..
+        } = self
+        else {
+            return BTreeSet::new();
+        };
+        [Some(socket_path), ws_socket.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|path| {
+                let rel = Path::new(path).strip_prefix(root).ok()?;
+                Some(rel.components().next()?.as_os_str().to_owned())
+            })
+            .collect()
     }
 }
 
@@ -319,14 +341,36 @@ impl PluginRegistry {
         paths.sort();
 
         for path in paths {
-            match Self::parse_file_with_roots(&path, roots) {
-                Ok(manifest) => {
-                    reg.insert(manifest);
-                }
+            let read = Self::parse_file_with_roots(&path, roots);
+            match read.and_then(|m| reg.refuse_shared_socket_dir(m, roots)) {
+                Ok(manifest) => reg.insert(manifest),
                 Err(e) => errors.push(e),
             }
         }
         (reg, errors)
+    }
+
+    /// A directory below the socket root belongs to one plugin: what is meant
+    /// for one daemon must not reach another. The manifest that is read first
+    /// keeps the directory.
+    fn refuse_shared_socket_dir(
+        &self,
+        manifest: PluginManifest,
+        roots: &PluginRoots,
+    ) -> Result<PluginManifest, PluginError> {
+        let own = manifest.kind.socket_dirs(&roots.sockets);
+        let other = self
+            .plugins
+            .values()
+            .filter(|p| p.id != manifest.id)
+            .find(|p| !p.kind.socket_dirs(&roots.sockets).is_disjoint(&own));
+        match other {
+            Some(p) => Err(PluginError::Invalid {
+                reason: format!("its socket directory belongs to the plugin '{}'", p.id),
+                id: manifest.id,
+            }),
+            None => Ok(manifest),
+        }
     }
 
     pub fn parse_file(path: &Path) -> Result<PluginManifest, PluginError> {
@@ -634,23 +678,25 @@ pub fn resolve_static_dir(apps: &Path, static_dir: &str) -> Result<PathBuf, Plug
 
 /// Resolves a manifest's `socket_path` for connecting.
 ///
-/// Besides the lexical check, symbolic links are resolved and the result must
-/// still be below the (resolved) socket root and must be a Unix socket. The
-/// returned path is the resolved one; connect to it, not to the manifest text.
+/// It has to be a Unix socket, and no part of the path below the socket root
+/// may be a link: a daemon that owns its directory could lead the connection
+/// to the socket of another plugin. The returned path is the resolved one;
+/// connect to it, not to the manifest text.
+///
+/// Reads the file system; an async caller has to do this off its thread.
 pub fn resolve_socket_path(root: &Path, socket_path: &str) -> Result<PathBuf, PluginError> {
+    let outside = || PluginError::SocketPath(format!("path is not below {}", root.display()));
     if !socket_path_is_under(root, socket_path) {
-        return Err(PluginError::SocketPath(format!(
-            "path is not below {}",
-            root.display()
-        )));
+        return Err(outside());
     }
+    let rel = Path::new(socket_path)
+        .strip_prefix(root)
+        .map_err(|_| outside())?;
     let io_err = |what: &str, e: std::io::Error| PluginError::SocketPath(format!("{what}: {e}"));
     let real_root = fs::canonicalize(root).map_err(|e| io_err("socket root unavailable", e))?;
     let real = fs::canonicalize(socket_path).map_err(|e| io_err("socket unavailable", e))?;
-    if real == real_root || !real.starts_with(&real_root) {
-        return Err(PluginError::SocketPath(
-            "path resolves outside the plugin socket root".into(),
-        ));
+    if real != real_root.join(rel) || real == real_root {
+        return Err(PluginError::SocketPath("path leads through a link".into()));
     }
     let meta = fs::symlink_metadata(&real).map_err(|e| io_err("socket unavailable", e))?;
     if !meta.file_type().is_socket() {
@@ -904,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn socket_path_resolution_follows_links_and_requires_a_socket() {
+    fn socket_path_resolution_takes_no_links_and_requires_a_socket() {
         use std::os::unix::net::UnixListener;
 
         let base = std::env::temp_dir().join(format!("luci-rs-sdk-sock-{}", std::process::id()));
@@ -933,6 +979,22 @@ mod tests {
         let via_dir = dir_link.join("other.sock");
         assert!(resolve_socket_path(&root, via_dir.to_str().expect("utf8")).is_err());
 
+        // Links that stay below the root lead to another plugin.
+        fs::create_dir(root.join("mine")).expect("mkdir");
+        let own = root.join("mine/plugin.sock");
+        std::os::unix::fs::symlink(&good, &own).expect("symlink");
+        assert!(resolve_socket_path(&root, own.to_str().expect("utf8")).is_err());
+        let own_dir = root.join("mine2");
+        std::os::unix::fs::symlink(root.join("demo"), &own_dir).expect("symlink");
+        let via_dir = own_dir.join("plugin.sock");
+        assert!(resolve_socket_path(&root, via_dir.to_str().expect("utf8")).is_err());
+        // The root itself may be reached through one: /var is a link to /tmp.
+        let linked_root = base.join("linked");
+        std::os::unix::fs::symlink(&root, &linked_root).expect("symlink");
+        let good_there = linked_root.join("demo/plugin.sock");
+        let there = resolve_socket_path(&linked_root, good_there.to_str().expect("utf8"));
+        assert_eq!(there.expect("resolve"), resolved);
+
         // Not a socket, missing, and outside the root.
         let plain = root.join("plain.sock");
         fs::write(&plain, b"x").expect("write");
@@ -941,6 +1003,52 @@ mod tests {
         assert!(resolve_socket_path(&root, missing.to_str().expect("utf8")).is_err());
         assert!(resolve_socket_path(&root, foreign.to_str().expect("utf8")).is_err());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_socket_directory_belongs_to_one_plugin() {
+        let base = std::env::temp_dir().join(format!("luci-rs-sdk-own-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        let install = |file: &str, id: &str, socket: &str, ws: Option<&str>| {
+            let mut kind = serde_json::json!({
+                "type": "socket",
+                "socket_path": format!("{PLUGIN_SOCKET_ROOT}/{socket}"),
+            });
+            if let Some(ws) = ws {
+                kind["ws_socket"] = format!("{PLUGIN_SOCKET_ROOT}/{ws}").into();
+                kind["ticket_key_path"] = format!("{PLUGIN_KEY_ROOT}/{id}.key").into();
+                kind["ws_acl_groups"] = serde_json::json!(["g"]);
+            }
+            let manifest = serde_json::json!({
+                "id": id, "title": id, "app_id": id,
+                "route": format!("admin/services/{id}"), "kind": kind,
+            });
+            fs::write(base.join(file), manifest.to_string()).expect("write");
+        };
+        // The name of the directory is free: it need not be the id.
+        install(
+            "a.json",
+            "console",
+            "terminal/plugin.sock",
+            Some("terminal/ws.sock"),
+        );
+        install("b.json", "borrows-all", "terminal/plugin.sock", None);
+        install(
+            "c.json",
+            "borrows-one",
+            "own/plugin.sock",
+            Some("terminal/x.sock"),
+        );
+        install("d.json", "own", "own/plugin.sock", None);
+        install("e.json", "flat", "flat.sock", None);
+        let (reg, errors) = PluginRegistry::load_dir(&base);
+        let ids: Vec<_> = reg.summaries().into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["console", "flat", "own"]);
+        let refused: Vec<_> = errors.iter().map(ToString::to_string).collect();
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!(refused[0].contains("borrows-all") && refused[0].contains("'console'"));
         let _ = fs::remove_dir_all(&base);
     }
 

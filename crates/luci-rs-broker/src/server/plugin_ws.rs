@@ -10,7 +10,7 @@ use luci_rs_plugin_sdk::{
     resolve_socket_path, PluginKind, PluginRegistry, PluginRoots, WsProfileSpec,
 };
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -58,6 +58,32 @@ fn new_token_id() -> std::io::Result<String> {
         id.truncate(32);
         id
     })
+}
+
+/// What a confirmation for a session of a plugin is bound to.
+pub(super) fn description(plugin_id: &str, profile: &str) -> Value {
+    json!(["plugin-ws", plugin_id, profile])
+}
+
+/// The sessions that a plugin offers, by name. One without profiles offers one
+/// for each of its groups.
+fn offered(
+    ws_profiles: BTreeMap<String, WsProfileSpec>,
+    ws_acl_groups: Vec<String>,
+    require_step_up: bool,
+) -> BTreeMap<String, WsProfileSpec> {
+    if !ws_profiles.is_empty() {
+        return ws_profiles;
+    }
+    let of_group = |acl: String| {
+        let spec = WsProfileSpec {
+            acl: acl.clone(),
+            step_up: require_step_up,
+            confirm: false,
+        };
+        (acl, spec)
+    };
+    ws_acl_groups.into_iter().map(of_group).collect()
 }
 
 fn unix_now() -> u64 {
@@ -117,23 +143,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         else {
             return BrokerResponse::err(400, "the plugin has no WebSocket");
         };
-        // A plugin without profiles offers one for each of its groups.
-        let profiles: BTreeMap<String, WsProfileSpec> = if ws_profiles.is_empty() {
-            ws_acl_groups
-                .into_iter()
-                .map(|acl| {
-                    let spec = WsProfileSpec {
-                        acl: acl.clone(),
-                        step_up: require_step_up,
-                        confirm: false,
-                    };
-                    (acl, spec)
-                })
-                .collect()
-        } else {
-            ws_profiles
-        };
-
+        let profiles = offered(ws_profiles, ws_acl_groups, require_step_up);
         let mut allowed: Vec<&str> = Vec::with_capacity(profiles.len());
         for (name, spec) in &profiles {
             match rpcd_access(
@@ -184,7 +194,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 .confirmation_gate(
                     cookie,
                     confirm_id,
-                    &json!(["plugin-ws", plugin_id, profile]),
+                    &description(plugin_id, profile),
                     "opening this session of a plugin requires confirmation in the main shell",
                 )
                 .await
@@ -230,6 +240,45 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 BrokerResponse::err(500, "the ticket could not be created")
             }
         }
+    }
+
+    /// Whether the operator may have any session of this plugin. The ticket is
+    /// what opens one; this only keeps those out who cannot get a ticket.
+    pub(super) async fn handle_authorize_plugin_ws(
+        &self,
+        cookie: &str,
+        plugin_id: &str,
+    ) -> BrokerResponse {
+        let sess = match self.lookup_session(cookie, false).await {
+            Ok(s) => s,
+            Err(resp) => return *resp,
+        };
+        let found = self.plugins.read().await.registry.get(plugin_id).cloned();
+        let Some(plugin) = found else {
+            return BrokerResponse::err(404, "plugin not found");
+        };
+        let PluginKind::Socket {
+            ws_socket: Some(_),
+            require_step_up,
+            ws_acl_groups,
+            ws_profiles,
+            ..
+        } = plugin.kind
+        else {
+            return BrokerResponse::err(400, "the plugin has no WebSocket");
+        };
+        let groups: BTreeSet<String> = offered(ws_profiles, ws_acl_groups, require_step_up)
+            .into_values()
+            .map(|spec| spec.acl)
+            .collect();
+        for acl in &groups {
+            match rpcd_access(&self.ubus, &sess.rpcd_sid, "access-group", acl, "read").await {
+                Ok(true) => return BrokerResponse::ok(json!({"authorized": true})),
+                Ok(false) => {}
+                Err(_) => return BrokerResponse::err(503, "rpcd authorization check failed"),
+            }
+        }
+        BrokerResponse::err(403, "your account does not have access to this plugin")
     }
 
     /// Notes that the operator of this session has just entered the password.

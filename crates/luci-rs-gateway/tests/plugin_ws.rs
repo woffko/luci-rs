@@ -32,6 +32,8 @@ const COOKIE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 #[derive(Debug, Clone, Default)]
 struct OneSession {
     ended: Arc<AtomicBool>,
+    /// The operator has none of the groups of any plugin.
+    no_groups: Arc<AtomicBool>,
     asked: Arc<Mutex<Vec<BrokerRequest>>>,
 }
 
@@ -42,12 +44,22 @@ impl BrokerClient for OneSession {
     ) -> BoxFuture<'a, Result<BrokerResponse, BrokerClientError>> {
         self.asked.lock().unwrap().push(req.clone());
         let live = !self.ended.load(Ordering::SeqCst);
+        let no_groups = self.no_groups.load(Ordering::SeqCst);
         Box::pin(async move {
             Ok(match req {
                 BrokerRequest::SessionInfo { cookie, .. } if live && cookie == COOKIE => {
                     BrokerResponse::ok(json!({"username": "root", "csrf": "token"}))
                 }
                 BrokerRequest::SessionInfo { .. } => BrokerResponse::err(401, "session expired"),
+                BrokerRequest::AuthorizePluginWs { cookie, .. } => {
+                    if !live || cookie != COOKIE {
+                        BrokerResponse::err(401, "session expired")
+                    } else if no_groups {
+                        BrokerResponse::err(403, "no access to this plugin")
+                    } else {
+                        BrokerResponse::ok(json!({"authorized": true}))
+                    }
+                }
                 BrokerRequest::IssuePluginWsTicket { confirm_id, .. } => match confirm_id {
                     Some(_) => BrokerResponse::ok(json!({"ticket": "a.b"})),
                     None => {
@@ -102,7 +114,7 @@ impl Fixture {
         fs::create_dir_all(www.join("lib")).unwrap();
         fs::create_dir_all(dir.join("sockets")).unwrap();
         let socket = dir.join("sockets/console.sock");
-        let kind = |id: &str| {
+        let kind = |id: &str, socket: &PathBuf| {
             json!({
                 "type": "socket", "socket_path": socket, "ws_socket": socket,
                 "static_dir": dir.join("apps").join(id).join("www"),
@@ -110,10 +122,13 @@ impl Fixture {
                 "ws_profiles": { "view": { "acl": "console-view" } }
             })
         };
-        let bare = json!({"type": "socket", "socket_path": socket});
+        let bare = json!({"type": "socket", "socket_path": dir.join("sockets/bare.sock")});
         for (id, kind) in [
-            ("native-console", kind("native-console")),
-            ("native-gone", kind("native-gone")),
+            ("native-console", kind("native-console", &socket)),
+            (
+                "native-gone",
+                kind("native-gone", &dir.join("sockets/gone.sock")),
+            ),
             ("native-bare", bare),
         ] {
             let manifest = json!({
@@ -769,6 +784,17 @@ async fn a_refusal_comes_before_the_upgrade() {
     assert_eq!(status(foreign), Some(403));
     let stranger = f.connect("native-console", "nobody", &own).await;
     assert_eq!(status(stranger), Some(401));
+    // Nobody without a right to the plugin takes a place or a connection of
+    // the daemon.
+    f.broker.no_groups.store(true, Ordering::SeqCst);
+    for _ in 0..10 {
+        let refused = f.connect("native-console", COOKIE, &own).await;
+        assert_eq!(status(refused), Some(403));
+        assert_eq!(f.state.ws_slots.in_use(), 0);
+    }
+    let reached = timeout(Duration::from_millis(100), f.daemon.accept()).await;
+    assert!(reached.is_err(), "the daemon was reached");
+    f.broker.no_groups.store(false, Ordering::SeqCst);
     // The place is given back when the browser goes away.
     let (browser, mut daemon) = f.session().await;
     assert_eq!(f.state.ws_slots.in_use(), 1);

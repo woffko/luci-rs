@@ -18,6 +18,7 @@ luci-rs-plugin-sdk = { path = "../luci-rs-plugin-sdk" }
 luci-rs-policy = { path = "../luci-rs-policy" }
 luci-rs-ubus = { path = "../luci-rs-ubus" }
 rustls-pemfile = "2"
+rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"

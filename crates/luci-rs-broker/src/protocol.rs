@@ -59,6 +59,10 @@ pub enum BrokerRequest {
         cookie: String,
         csrf: String,
         confirm_id: String,
+        /// Set when the page of a plugin has asked for the approval: what the
+        /// operator was shown. An id that stands for anything else is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plugin_ws: Option<PluginWsSession>,
     },
     /// Authorizes a socket-plugin action for the caller's session: every
     /// listed ACL group must be held (rpcd `access-group` scope). Answers with
@@ -125,6 +129,13 @@ pub enum BrokerRequest {
     AuthorizeWs {
         cookie: String,
         app_id: String,
+    },
+    /// Asks whether this session may open any WebSocket session of a plugin.
+    /// The gateway asks before it takes a place or connects to the daemon; the
+    /// ticket says later which session it is.
+    AuthorizePluginWs {
+        cookie: String,
+        plugin_id: String,
     },
     AuthorizeDownload {
         cookie: String,
@@ -249,6 +260,13 @@ pub enum BrokerRequest {
         #[serde(default)]
         confirm_id: Option<String>,
     },
+}
+
+/// One kind of WebSocket session that a plugin offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginWsSession {
+    pub plugin_id: String,
+    pub profile: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

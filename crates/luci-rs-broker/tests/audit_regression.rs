@@ -157,6 +157,7 @@ async fn approve(eng: &BrokerEngine<FakeUbus>, cookie: &str, csrf: &str, id: &st
         cookie: cookie.to_owned(),
         csrf: csrf.to_owned(),
         confirm_id: id.to_owned(),
+        plugin_ws: None,
     })
     .await
     .ok

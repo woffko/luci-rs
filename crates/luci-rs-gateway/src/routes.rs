@@ -40,7 +40,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::stream;
-use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse, PluginWsSession};
 use luci_rs_lmo::negotiate::{choose_language, language_setting};
 use luci_rs_lmo::{discover_languages, Catalog};
 use luci_rs_plugin_sdk::{PluginKind, PluginRegistry, SocketPluginRequest, SocketPluginResponse};
@@ -1732,6 +1732,10 @@ async fn api_app_rpc<B: BrokerClient>(
 #[derive(Debug, Deserialize)]
 struct ConfirmBody {
     confirm_id: String,
+    /// What the page of a plugin has asked the approval for, as the operator
+    /// was shown it. The broker compares.
+    #[serde(default)]
+    plugin_ws: Option<PluginWsSession>,
 }
 
 /// Approves a pending broker-held confirmation of the caller's session.
@@ -1765,6 +1769,7 @@ async fn api_confirm<B: BrokerClient>(
             cookie,
             csrf,
             confirm_id: id.to_owned(),
+            plugin_ws: body.plugin_ws,
         })
         .await
     {

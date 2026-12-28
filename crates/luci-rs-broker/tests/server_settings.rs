@@ -279,6 +279,7 @@ impl Fixture {
                 cookie: self.cookie.clone(),
                 csrf: self.csrf.clone(),
                 confirm_id: id.clone(),
+                plugin_ws: None,
             })
             .await;
         assert!(approved.ok, "{approved:?}");

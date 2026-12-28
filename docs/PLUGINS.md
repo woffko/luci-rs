@@ -84,6 +84,8 @@ Gateway and broker read the manifests at their start and on `SIGHUP`, rpcd reads
 
 Without the first line, accounts that are signed in do not have the new groups. The menu of an open browser tab changes when the tab is loaded again.
 
+A directory below `/var/run/luci-rs-plugins` belongs to one plugin. Take one of your own, named after your `id` or your daemon. A manifest with a socket in a directory that another plugin has already is refused, and so is a connection if the socket, or a directory on the way to it, is a symbolic link.
+
 `/var/run/luci-rs-plugins` is mounted into the jail of the gateway when the gateway starts. The init script of `luci-rs` creates it first, so a plugin that is installed later works without a restart. Do not delete or replace that directory; create a directory of your own in it.
 
 ### Who May Reach the Socket
@@ -172,7 +174,7 @@ The payload is JSON:
 
 ## 6. The WebSocket
 
-`GET /ws/app/<id>` needs the session cookie and the own `Origin`. Every message is binary and one frame: one byte tag and the payload, at most 65537 bytes. On the Unix socket each frame has its length in front, as 32 bits, big endian.
+`GET /ws/app/<id>` needs the session cookie, the own `Origin` and the right to at least one profile of the plugin. Without that right the answer is 403, and the daemon hears nothing of it. Every message is binary and one frame: one byte tag and the payload, at most 65537 bytes. On the Unix socket each frame has its length in front, as 32 bits, big endian.
 
 | Tag | Content | Browser to daemon | Daemon to browser |
 |---|---|---|---|

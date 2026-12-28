@@ -19,7 +19,7 @@ use crate::fs_safe::{
     DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED, DEFAULT_MAX_EXEC_OUTPUT,
 };
 use crate::peercred::{lchown_path, peer_credentials};
-use crate::protocol::{BrokerRequest, BrokerResponse, MAX_IPC_REQUEST_BYTES};
+use crate::protocol::{BrokerRequest, BrokerResponse, PluginWsSession, MAX_IPC_REQUEST_BYTES};
 use crate::session::{ct_eq, random_hex_256, AttemptOutcome, RateLimiter, SessionStore};
 use crate::ubus_bridge::{
     extract_rpc_checks, rpcd_access, rpcd_access_triple, rpcd_destroy, rpcd_destroy_probe,
@@ -891,8 +891,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 cookie,
                 csrf,
                 confirm_id,
+                plugin_ws,
             } => {
-                self.handle_approve_confirm(&cookie, &csrf, &confirm_id)
+                self.handle_approve_confirm(&cookie, &csrf, &confirm_id, plugin_ws.as_ref())
                     .await
             }
             BrokerRequest::IssuePluginWsTicket {
@@ -953,6 +954,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
             BrokerRequest::AuthorizeWs { cookie, app_id } => {
                 self.handle_authorize_ws(&cookie, &app_id).await
+            }
+            BrokerRequest::AuthorizePluginWs { cookie, plugin_id } => {
+                self.handle_authorize_plugin_ws(&cookie, &plugin_id).await
             }
             BrokerRequest::AuthorizeDownload {
                 cookie,
@@ -1160,19 +1164,23 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
     /// Approves a pending confirmation of the caller's own session. The
     /// gateway exposes this only to the Trusted Shell; the sandbox bridge has
-    /// no message that reaches it.
+    /// no message that reaches it. The page of a plugin hands the shell an id
+    /// and says what it is for: `plugin_ws` is that, and it must be true.
     async fn handle_approve_confirm(
         &self,
         cookie: &str,
         csrf: &str,
         confirm_id: &str,
+        plugin_ws: Option<&PluginWsSession>,
     ) -> BrokerResponse {
         if let Err(resp) = self.lookup_authed_csrf(cookie, csrf).await {
             return *resp;
         }
+        let shown =
+            plugin_ws.map(|s| request_digest(&plugin_ws::description(&s.plugin_id, &s.profile)));
         let approved = {
             let mut store = self.confirms.lock().await;
-            store.approve(cookie, confirm_id, Instant::now())
+            store.approve(cookie, confirm_id, shown.as_ref(), Instant::now())
         };
         if approved {
             BrokerResponse::ok(json!({"approved": true}))
@@ -4585,6 +4593,7 @@ mod tests {
                 cookie: cookie.to_owned(),
                 csrf: csrf.to_owned(),
                 confirm_id: id.clone(),
+                plugin_ws: None,
             })
             .await;
         assert!(approve.ok, "{approve:?}");

@@ -74,7 +74,13 @@ pub(crate) async fn open<B: BrokerClient>(
     client: IpAddr,
     ws: WebSocketUpgrade,
 ) -> Response {
-    match state.broker.send(session_info(&cookie, false)).await {
+    // Before anything is taken: whoever has no right to any session of the
+    // plugin must not use up places, nor connections of the daemon.
+    let question = BrokerRequest::AuthorizePluginWs {
+        cookie: cookie.clone(),
+        plugin_id: plugin_id.clone(),
+    };
+    match state.broker.send(question).await {
         Ok(info) if info.ok => {}
         Ok(info) => return broker_json_response(info),
         Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),

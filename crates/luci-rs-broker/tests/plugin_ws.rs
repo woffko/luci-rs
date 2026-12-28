@@ -5,7 +5,7 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse, PluginWsSession};
 use luci_rs_broker::server::{serve_until, BrokerEngine};
 use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
 use luci_rs_plugin_sdk::{PluginRegistry, PluginRoots};
@@ -406,9 +406,37 @@ async fn password_and_confirmation_are_asked_for_as_the_profile_says() {
         cookie: by.cookie.clone(),
         csrf: by.csrf.clone(),
         confirm_id: id.into(),
+        plugin_ws: None,
     };
     assert_eq!(f.eng.handle(approve(&other, &id)).await.status, 404);
-    assert!(f.eng.handle(approve(&me, &id)).await.ok);
+    // The operator was shown something else than what the id is for.
+    let shown = |plugin: &str, profile: &str| {
+        let mut request = approve(&me, &id);
+        if let BrokerRequest::ApproveConfirm { plugin_ws, .. } = &mut request {
+            *plugin_ws = Some(PluginWsSession {
+                plugin_id: plugin.into(),
+                profile: profile.into(),
+            });
+        }
+        request
+    };
+    for (plugin, profile) in [("native-console", "view"), ("native-other", "admin")] {
+        let answer = f.eng.handle(shown(plugin, profile)).await;
+        assert_eq!(answer.status, 404, "{plugin} {profile}");
+    }
+    let still = f.ask(&me, Some("admin"), Some(&id)).await;
+    assert!(still.requires_confirm, "nothing was approved: {still:?}");
+    let id = still.confirm_id.expect("confirm_id");
+    let approval = BrokerRequest::ApproveConfirm {
+        cookie: me.cookie.clone(),
+        csrf: me.csrf.clone(),
+        confirm_id: id.clone(),
+        plugin_ws: Some(PluginWsSession {
+            plugin_id: "native-console".into(),
+            profile: "admin".into(),
+        }),
+    };
+    assert!(f.eng.handle(approval).await.ok);
     let claims = ticket(&f.ask(&me, Some("admin"), Some(&id)).await);
     assert_eq!(claims["requested_profile"], "admin");
     // Once.
@@ -421,6 +449,43 @@ async fn password_and_confirmation_are_asked_for_as_the_profile_says() {
     assert!(f.eng.handle(approve(&me, &id)).await.ok);
     let other = f.ask(&me, Some("admin"), Some(&id)).await;
     assert_eq!((other.status, other.result), (403, None));
+}
+
+#[tokio::test]
+async fn a_session_with_any_group_of_the_plugin_may_connect() {
+    let f = Fixture::new("may-connect").await;
+    let me = f.login().await;
+    let ask = |cookie: &str, plugin: &str| {
+        let request = BrokerRequest::AuthorizePluginWs {
+            cookie: cookie.into(),
+            plugin_id: plugin.into(),
+        };
+        let eng = Arc::clone(&f.eng);
+        async move { eng.handle(request).await.status }
+    };
+    for group in ["console-view", "console-guest"] {
+        *f.rpcd.groups.lock().unwrap() = HashSet::from([group]);
+        assert_eq!(ask(&me.cookie, "native-console").await, 200, "{group}");
+    }
+    // A group of another plugin, then none at all.
+    *f.rpcd.groups.lock().unwrap() = HashSet::from(["other-view"]);
+    assert_eq!(ask(&me.cookie, "native-console").await, 403);
+    f.rpcd.groups.lock().unwrap().clear();
+    assert_eq!(ask(&me.cookie, "native-console").await, 403);
+    // Where the plugin has profiles, its list of groups counts for nothing.
+    f.rpcd.groups.lock().unwrap().insert("console-extra");
+    f.install(json!({ "ws_acl_groups": ["console-extra"],
+        "ws_profiles": { "view": { "acl": "console-view" } } }))
+        .await;
+    assert_eq!(ask(&me.cookie, "native-console").await, 403);
+    f.install(json!({ "ws_acl_groups": ["console-extra"] }))
+        .await;
+    assert_eq!(ask(&me.cookie, "native-console").await, 200);
+
+    *f.rpcd.broken.lock().unwrap() = Some(7);
+    assert_eq!(ask(&me.cookie, "native-console").await, 503);
+    assert_eq!(ask(&me.cookie, "native-other").await, 404);
+    assert_eq!(ask(&"0".repeat(64), "native-console").await, 401);
 }
 
 /// While an apply waits, rpcd answers a log-in with the session that applied.
