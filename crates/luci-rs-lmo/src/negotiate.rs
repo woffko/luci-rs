@@ -106,10 +106,7 @@ pub fn negotiate(header: &str, available: &[String]) -> Option<String> {
                 best_q = q;
                 best_exact = true;
             }
-        } else if let Some(matched) = installed
-            .iter()
-            .find(|c| c.split('-').next().unwrap_or("") == base)
-        {
+        } else if let Some(matched) = related(&installed, &tag, base) {
             if q > best_q {
                 best_lang = Some(matched.clone());
                 best_q = q;
@@ -123,6 +120,25 @@ pub fn negotiate(header: &str, available: &[String]) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The installed code for another region of the language `base`, if possible
+/// one that is written in the same way.
+fn related<'a>(installed: &'a [String], tag: &str, base: &str) -> Option<&'a String> {
+    let mut codes = installed
+        .iter()
+        .filter(|code| code.split('-').next() == Some(base));
+    let first = codes.clone().next();
+    codes
+        .find(|code| is_traditional(code) == is_traditional(tag))
+        .or(first)
+}
+
+/// Chinese has two scripts. A tag names the script, or a region that stands
+/// for it.
+fn is_traditional(tag: &str) -> bool {
+    let has = |names: &[&str]| tag.split('-').any(|part| names.contains(&part));
+    has(&["hant"]) || (has(&["tw", "hk", "mo"]) && !has(&["hans"]))
 }
 
 fn parse_range(part: &str) -> Option<(String, f64)> {
@@ -213,6 +229,27 @@ mod tests {
     fn exact_region_tag_beats_base_tag() {
         let avail = vec!["zh-cn".into(), "zh-tw".into()];
         assert_eq!(negotiate("zh-TW,zh;q=0.8", &avail), Some("zh-tw".into()));
+    }
+
+    #[test]
+    fn another_region_is_chosen_by_its_script() {
+        let both = vec!["zh-cn".into(), "zh-tw".into()];
+        for (header, expected) in [
+            ("zh-HK,zh;q=0.9,en;q=0.8", "zh-tw"),
+            ("zh-Hant-HK,en;q=0.9", "zh-tw"),
+            ("zh-Hant", "zh-tw"),
+            ("zh-Hans-HK", "zh-cn"),
+            ("zh-SG,zh;q=0.9", "zh-cn"),
+            ("zh", "zh-cn"),
+        ] {
+            assert_eq!(negotiate(header, &both), Some(expected.into()), "{header}");
+            // The other script is better than another language.
+            let one = &both[..1];
+            assert_eq!(negotiate(header, one), Some("zh-cn".into()), "{header}");
+        }
+        let avail = vec!["pt".into(), "pt-br".into()];
+        assert_eq!(negotiate("pt-PT,en;q=0.9", &avail), Some("pt".into()));
+        assert_eq!(negotiate("pt-PT", &avail[1..]), Some("pt-br".into()));
     }
 
     /// Round 4 (G6): the work does not grow with the header, and its first
