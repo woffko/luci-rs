@@ -51,7 +51,7 @@ function withConsole(h) {
     if (!verified) return reply.fail(428, "enter your password again to continue", { result: { step_up_required: true } });
     const id = r.json.confirm_id;
     if (id && gw.confirms.get(id)?.approved) return reply.ok({ ticket: "a.b" });
-    gw.confirms.set("c1", { approved: false });
+    gw.confirms.set("c1", { approved: false, plugin_ws: { plugin_id: "native-console", profile: r.json.requested_profile } });
     return reply.fail(428, "opening this session of a plugin requires confirmation in the main shell", {
       requires_confirm: true, confirm_id: "c1", result: { plugin: "Console", profile: "admin" },
     });

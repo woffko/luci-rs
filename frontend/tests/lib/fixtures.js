@@ -122,6 +122,7 @@ const serverMode = () => ({
   cutover_in_progress: false,
   live_coexist: true,
   live_https_port: 8443,
+  live_http_port: 80,
 });
 
 const tlsStatus = () => ({

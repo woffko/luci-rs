@@ -53,9 +53,12 @@ function deferred() {
   return d;
 }
 
+/** An answer that does not come before the shell gives up its request. */
+const stalled = (init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+
 /** The DOM of one shell. Elements come into being when the shell first asks
  * for their id; index.html is not read. */
-function makeDocument() {
+function makeDocument(base) {
   const byId = new Map();
   class Node {
     constructor() {
@@ -107,7 +110,7 @@ function makeDocument() {
         },
       };
       if (this.tagName === "IFRAME") {
-        this.contentWindow = makeFrameWindow();
+        this.contentWindow = makeFrameWindow(() => new URL(this.src || "about:blank", base));
         this.contentDocument = {};
       }
     }
@@ -207,15 +210,27 @@ function makeDocument() {
 
 /** The window of the page frame. `received` holds what the shell sent to the
  * page, at the window or over the page's port; `origins` the origins that the
- * messages at the window were meant for. */
-function makeFrameWindow() {
+ * messages at the window were meant for. The document in it is the one of
+ * `address()`; a test that sends it elsewhere sets `at`, to null for a document
+ * whose address the shell may not read. */
+function makeFrameWindow(address) {
   const received = [];
   const origins = [];
   const postMessage = (m, origin) => {
     received.push(structuredClone(m));
     origins.push(origin);
   };
-  return { received, origins, port: null, postMessage };
+  return {
+    received,
+    origins,
+    port: null,
+    postMessage,
+    at: undefined,
+    get location() {
+      if (this.at === null) throw new DOMException("Blocked a frame from accessing a cross-origin frame.", "SecurityError");
+      return this.at === undefined ? address() : new URL(this.at, address());
+    },
+  };
 }
 
 /** The shell's end of the channel a page makes (`new MessageChannel()` in
@@ -238,13 +253,14 @@ function makePort(received) {
  *  - `href`: the address in the address bar
  *  - `api(path, body, init)`: answers a request with { status, json } or
  *    { status, headers, body, stream }, or a promise of it; undefined leaves
- *    it to `defaultApi()`, an exception is a broken connection
- *  - `mode`: result of `/api/server/mode`
+ *    it to `defaultApi()`, an exception is a broken connection. An answer that
+ *    is on its way has to look at `init.signal` itself, see `stalled()`
+ *  - `mode`: result of `/api/server/mode`; the start names the same mode
  *  - `sessionStorage`: another store, null, or a getter that throws;
  *    `quota`: characters the usual store takes */
 function startShell(options = {}) {
-  const { document, Node, Element } = makeDocument();
   const url = new URL(options.href || "https://router.lan/");
+  const { document, Node, Element } = makeDocument(url);
   const windowListeners = {};
   const dispatch = (type, ev) => (windowListeners[type] || []).forEach((fn) => fn(ev));
   const opened = [];
@@ -381,6 +397,11 @@ function startShell(options = {}) {
       return flush();
     },
 
+    /** A key at the window of the shell, as { key, shiftKey, ... }. */
+    key(init) {
+      dispatch("keydown", { preventDefault() {}, ...(typeof init === "string" ? { key: init } : init) });
+    },
+
     /** The "Back" button of the browser. */
     back() {
       visited.pop();
@@ -472,15 +493,23 @@ const MENU = [
 ];
 
 /** The answers of a device where nothing special happens. */
+const PRIMARY = { coexist: false, live_coexist: false, live_https_port: 443, live_http_port: 80, http_port: 80 };
 function defaultApi(p, options = {}) {
   const ok = (result) => ({ status: 200, json: { ok: true, status: 200, result } });
+  const mode = options.mode || PRIMARY;
   switch (p) {
     case "/api/auth/session":
       return ok({ csrf: "c".repeat(64), username: "root" });
     case "/api/bootstrap":
-      return ok({ menu: MENU, lang: "en", i18n: { deadbeef: "x" }, status_cards: ["10_system.js"] });
+      return ok({
+        menu: MENU,
+        lang: "en",
+        i18n: { deadbeef: "x" },
+        status_cards: ["10_system.js"],
+        server: { coexist: mode.live_coexist, https_port: mode.live_https_port, http_port: mode.live_http_port },
+      });
     case "/api/server/mode":
-      return ok(options.mode || { coexist: false, live_coexist: false, live_https_port: 443, http_port: 80 });
+      return ok(mode);
     case "/api/uci/pending":
       return ok({ changes: { changes: {} }, staged_by_app: {} });
     case "/api/server/tls":
@@ -502,4 +531,4 @@ function need(id, error = "this privileged action requires confirmation", result
   };
 }
 
-module.exports = { MENU, defaultApi, deferred, flush, need, startShell };
+module.exports = { MENU, defaultApi, deferred, flush, need, stalled, startShell };

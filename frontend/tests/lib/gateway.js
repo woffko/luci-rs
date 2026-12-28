@@ -598,9 +598,10 @@ const ROUTES = Object.entries({
   "GET /api/bootstrap"(r) {
     if (!this.session(r)) return reply.fail(401, "not authenticated");
     const s = this.state;
+    const { live_coexist: coexist, live_https_port: https_port, live_http_port: http_port } = s.serverMode;
     return new Reply(200, {
       ok: true,
-      result: { menu: s.menu, status_cards: s.statusCards, lang: s.lang, language_setting: s.setting || "auto", available_languages: [], i18n: s.i18n, theme: s.themeless ? null : s.theme },
+      result: { menu: s.menu, status_cards: s.statusCards, lang: s.lang, language_setting: s.setting || "auto", available_languages: [], i18n: s.i18n, theme: s.themeless ? null : s.theme, server: { coexist, https_port, http_port } },
     });
   },
   "GET /api/search"(r) {
@@ -674,8 +675,10 @@ const ROUTES = Object.entries({
   "POST /api/confirm"(r) {
     const bad = this.guard(r, true);
     if (bad) return bad;
-    const c = this.confirms.get((r.json || {}).confirm_id);
-    if (!c) return reply.fail(404, "confirmation not found or expired");
+    const { confirm_id: id, plugin_ws: shown } = r.json || {};
+    const c = this.confirms.get(id);
+    // What the operator was shown has to be what the confirmation is for.
+    if (!c || (shown && json(shown) !== json(c.plugin_ws))) return reply.fail(404, "confirmation not found or expired");
     c.approved = true;
     return new Reply(200, { ok: true });
   },
