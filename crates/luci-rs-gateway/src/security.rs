@@ -397,6 +397,8 @@ pub fn shell_csp_for_host(host: Option<&str>) -> String {
 
 /// `'self'` and the origin of the request by name, for the policy of a document
 /// that has an opaque origin. `host` is a value [`parse_host_port`] returned.
+/// Browsers ignore the name if it is an IPv6 address or has an underscore; then
+/// `'self'` alone counts, which is not enough for WebKit.
 pub fn own_sources(host: &str, port: Option<u16>, scheme: RequestScheme) -> String {
     let scheme = scheme.name();
     match port {

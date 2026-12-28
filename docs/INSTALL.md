@@ -85,7 +85,7 @@ What happens on install:
 2. Uses an existing `luci.main.accent` color choice (if `luci-color-patch` was used). No setting of LuCI is changed.
 3. Reloads `rpcd` to pick up `/usr/share/rpcd/acl.d/luci-rs.json`.
 4. Generates a persistent self-signed ECDSA P-256 TLS certificate in `/etc/luci-rs/cert.pem` (`0644`) and `/etc/luci-rs/key.pem` (`0640 root:luci-rs`) covering the router hostname, `allowed_host` entries, and global IPs.
-5. Starts `luci-rs-broker` (`root:root`) and `luci-rs` (jailed `luci-rs:luci-rs`) on **`https://<router-ip>:8443/`**.
+5. Starts `luci-rs-broker` (`root:root`) and `luci-rs` (jailed `luci-rs:luci-rs`) on **`https://<router-ip>:8443/`**. In Safari and on iOS, use an IPv4 address or a name without an underscore: the browser cannot load LuCI pages from an IPv6 address.
 6. Leaves your existing `uHTTPd` on ports `80` / `443` untouched.
 
 Verify both daemons and listener state:

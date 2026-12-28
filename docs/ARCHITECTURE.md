@@ -111,7 +111,7 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
   - **Per-App CSP Profiles (`CspProfile`):**
     - Default (most apps): `connect-src 'none'; frame-src 'none'`.
     - External metadata (`luci-app-attendedsysupgrade`, `luci-app-tailscale-community`): narrow HTTPS allowlist in `connect-src` (safe because `null` origin carries no router cookies).
-    - *`'self'` by name:* the document has an opaque origin, and WebKit (Safari, every browser on iOS) compares `'self'` with that. The policy therefore names the origin of the request next to each `'self'`.
+    - *`'self'` by name:* the document has an opaque origin, and WebKit (Safari, every browser on iOS) compares `'self'` with that. The policy therefore names the origin of the request next to each `'self'`. A policy cannot name an IPv6 address or a host with an underscore, so under such an address WebKit shows no LuCI page.
     - Local subframe (`luci-app-adblock`, `luci-app-banip`): `frame-src 'self'` for local `map.html`.
     - Terminal (`luci-app-ttyd`): `frame-src 'self'` + authenticated `/ws/app/luci-app-ttyd`.
   - **Documents a Package Ships** (`/luci-static/**.html`, `.svg`): an app page can send its own frame to one, with data in the address, so such a document gets an opaque origin and no more ways out than the app page. SVG: no script. HTML: scripts and styles inline or from the device, no `connect-src`, no forms, no pop-ups. The `map.html` of adblock and banIP may also load from `unpkg.com` (Leaflet) and `*.basemaps.cartocdn.com` (map tiles).
