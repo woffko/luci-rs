@@ -448,3 +448,14 @@ for (const [width, height] of [
     await dialog.cancel();
   });
 }
+
+for (const width of [320, 390]) {
+  browserTest(`the page of the web server fits a phone, ${width} px`, { viewport: { ...PHONE, width } }, async (h) => {
+    await h.start("admin/services/luci-rs");
+    await h.until(() => h.page.$("#stage .lrs-table, #stage .lrs-form"), "the page is drawn");
+    const wide = await h.page.$$eval("#stage *", (all) =>
+      all.filter((e) => e.offsetWidth && !e.closest("table") && e.getBoundingClientRect().right > innerWidth + 1).map((e) => `${e.tagName}.${e.className}`)
+    );
+    assert.deepEqual(wide, []);
+  });
+}

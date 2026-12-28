@@ -628,7 +628,7 @@ html, body {
   max-width: 1360px;
   margin: 0 auto;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   gap: 18px;
 }
 .card {
@@ -812,20 +812,22 @@ a.btn-primary { text-decoration: none; }
 }
 .swatches {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 8px;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 6px;
   margin-bottom: 10px;
 }
 .swatch {
-  height: 30px;
-  border-radius: 9px;
-  border: 2px solid transparent;
+  height: 26px;
+  padding: 0;
+  border-radius: 8px;
+  /* Some are as light or as dark as the panel. */
+  border: 1px solid var(--border-strong);
   cursor: pointer;
   transition: transform 0.1s ease;
 }
 .swatch:hover { transform: scale(1.06); }
 .swatch.active {
-  border-color: var(--text-primary);
+  border: 2px solid var(--text-primary);
   box-shadow: 0 0 0 2px var(--bg-elevated) inset;
 }
 .custom-hex-row {
@@ -970,7 +972,7 @@ a.btn-primary { text-decoration: none; }
 }
 .lrs-grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
   gap: 18px;
 }
 .lrs-card {
@@ -1039,7 +1041,7 @@ a.btn-primary { text-decoration: none; }
 }
 .lrs-form {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
   gap: 14px 18px;
 }
 .lrs-field {
@@ -1117,12 +1119,6 @@ html:not(:lang(en)) .lrs-page {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-html:not(:lang(en)) .lrs-grid-2 {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
-}
-html:not(:lang(en)) .lrs-form {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-}
 html:not(:lang(en)) .lrs-field,
 html:not(:lang(en)) .lrs-card { min-width: 0; }
 html:not(:lang(en)) .lrs-page :is(select, input, button) { max-width: 100%; }
@@ -1133,7 +1129,15 @@ html:not(:lang(en)) .lrs-kv-row > :last-child {
 html:not(:lang(en)) .confirm-actions { flex-wrap: wrap; }
 html:not(:lang(en)) :is(.sidebar-search-input, .lrs-field select) { text-overflow: ellipsis; }
 @media (max-width: 520px) {
-  html:not(:lang(en)) .lrs-card-head { flex-wrap: wrap; }
+  .lrs-page {
+    width: 100%;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .lrs-field,
+  .lrs-card { min-width: 0; }
+  .lrs-page :is(select, input, button) { max-width: 100%; }
+  .lrs-card-head { flex-wrap: wrap; }
   /* A session is a wrapping row: the columns are too narrow for whole words. */
   html:not(:lang(en)) .lrs-table { overflow-wrap: normal; }
   html:not(:lang(en)) .lrs-table thead { display: none; }
