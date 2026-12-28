@@ -329,6 +329,9 @@ function startShell(options = {}) {
   };
   const context = {
     window,
+    ResizeObserver: class {
+      observe() {}
+    },
     getComputedStyle: (node) => ({ color: node.style.color, colorScheme: "light" }),
     document,
     location,

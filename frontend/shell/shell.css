@@ -65,6 +65,7 @@ html, body {
   margin-bottom: 6px;
 }
 /* A host name may have 63 characters. */
+.login-brand > :last-child { flex: 1 1 auto; min-width: 0; }
 .login-brand h1 { margin: 0; font-size: 21px; letter-spacing: -0.02em; overflow-wrap: anywhere; }
 .login-brand p { margin: 2px 0 0; font-size: 12.5px; }
 
@@ -129,6 +130,7 @@ html, body {
 }
 .brand {
   display: flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: 11px;
   min-width: 0;
@@ -139,8 +141,9 @@ html, body {
   line-height: 1.15;
   min-width: 0;
 }
-/* Two lines before anything is cut off: the names of the devices of a pair
- * often differ at their end only. */
+/* fitHostname() makes the type smaller until the name fits on one line. A name
+ * that is too long even so has two lines before anything is cut off: those of
+ * the devices of a pair often differ at their end only. */
 .brand-name {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -1361,7 +1364,7 @@ html[data-menu="classic"] .sidebar-header {
 }
 html[data-menu="classic"] .brand { gap: 8px; }
 html[data-menu="classic"] .brand-copy { flex-direction: row; align-items: center; }
-html[data-menu="classic"] .brand-name { max-width: min(26ch, 38vw); }
+html[data-menu="classic"] .brand-name { max-width: min(230px, 48vw); }
 html[data-menu="classic"] .brand-line { margin-top: 0; }
 html[data-menu="classic"] .brand-sub { display: none; }
 html[data-menu="classic"] .nav-tree {

@@ -39,6 +39,23 @@
     $("brand-name").title = name;
     $("brand-sub").textContent = "luci-rs";
     document.title = [name, "luci-rs"].join(" — ");
+    fitHostname();
+  }
+
+  /** Shows the name on one line, in a smaller type if it has to be. How wide it
+   * is depends on the fonts and the scale of the screen, so it is measured where
+   * it stands. */
+  function fitHostname() {
+    for (const [id, largest, smallest] of [["login-name", 21, 14], ["brand-name", 15.5, 11]]) {
+      const el = $(id);
+      el.style.whiteSpace = "nowrap";
+      let size = largest;
+      for (; size >= smallest; size -= 0.5) {
+        el.style.fontSize = size + "px";
+        if (el.scrollWidth <= el.clientWidth) break;
+      }
+      if (size < smallest) el.style.whiteSpace = "";
+    }
   }
 
   // The form is already usable. Never let a late response change the language
@@ -4404,6 +4421,7 @@
         const badge = $("ha-badge");
         badge.textContent = state.theme.haRole;
         badge.classList.remove("hidden");
+        fitHostname();
       }
     }
 
@@ -4494,6 +4512,9 @@
     closeNavDropdowns();
     openCmdk();
   });
+  // The menu is hidden before the log-in, and its layout and width can change.
+  const headings = new ResizeObserver(fitHostname);
+  for (const id of ["login-form", "sidebar"]) headings.observe($(id));
   window.addEventListener("resize", () => {
     closeNavDropdowns();
     // A wide window has no drawer. In a narrow one the drawer stays: there the

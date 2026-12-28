@@ -18,8 +18,8 @@ const THEME_HIT = { kind: "action", target: "open:theme", app_id: "luci-rs", tit
 
 // ---- the name of the device --------------------------------------------------
 
-browserTest("host names that differ at the end can be told apart over the menu, and a very long one pushes nothing aside", {}, async (h) => {
-  const names = ["siteABCDEFGHIJsecondary", "gateway-in-the-server-room-on-the-second-floor-of-the-main-house"];
+browserTest("a host name of common length has one line over the menu, and a very long one pushes nothing aside", {}, async (h) => {
+  const names = ["OpenWrt", "siteXXXNETWORKsecondary", "gateway-in-the-server-room-on-the-second-floor-of-the-main-house"];
   for (const menu of ["sidebar", "classic"]) {
     for (const viewport of [DESKTOP, PHONE]) {
       for (const [i, name] of names.entries()) {
@@ -30,12 +30,18 @@ browserTest("host names that differ at the end can be told apart over the menu, 
         const where = `${menu}, ${viewport.width}, ${name.length} characters`;
         assert.equal(await h.page.textContent("#brand-name"), name);
         // In one go: the drawer of the phone may still be moving.
-        const { bar, text, badge, cut, wide } = await h.page.evaluate(() => {
+        const { lines, size, bar, text, badge, cut, wide } = await h.page.evaluate(() => {
           const [bar, text, badge] = ["sidebar", "brand-name", "ha-badge"].map((id) => document.getElementById(id));
           const box = (el) => el.getBoundingClientRect().toJSON();
-          return { bar: box(bar), text: box(text), badge: box(badge), cut: text.scrollHeight > text.clientHeight + 1 || text.scrollWidth > text.clientWidth + 1, wide: document.documentElement.scrollWidth > innerWidth };
+          const rows = (el) => {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            return range.getClientRects();
+          };
+          return { lines: new Set([...rows(text)].map((r) => Math.round(r.top))).size, size: parseFloat(getComputedStyle(text).fontSize), bar: box(bar), text: box(text), badge: box(badge), cut: text.scrollHeight > text.clientHeight + 1 || text.scrollWidth > text.clientWidth + 1, wide: document.documentElement.scrollWidth > innerWidth };
         });
-        if (i === 0) assert.equal(cut, false, `${where}: the whole name is shown`);
+        if (i < 2) assert.deepEqual([lines, cut], [1, false], `${where}: the whole name is on one line`);
+        assert.ok(i === 0 ? size === 15.5 : size >= 11, `${where}: ${size} px`);
         assert.ok(text.bottom - text.top < 42, `${where}: two lines at most`);
         assert.ok(text.right <= badge.left || text.bottom <= badge.top, `${where}: the role lies beside or below the name`);
         assert.ok(text.right <= bar.right && badge.right <= bar.right, `${where}: both are inside the menu`);
@@ -45,18 +51,30 @@ browserTest("host names that differ at the end can be told apart over the menu, 
   }
 });
 
-browserTest("a long host name stays inside the log-in form", {}, async (h) => {
-  const name = "gateway-in-the-server-room-on-the-second-floor-of-the-main-house";
-  h.gw.state.hostname = name;
-  for (const viewport of [DESKTOP, PHONE]) {
-    await h.page.setViewportSize({ width: viewport.width, height: viewport.height });
-    await h.page.goto(h.gw.url);
-    await h.until(async () => (await h.page.textContent("#login-name")) === name, "the name is on the form");
-    const [form, text] = [await h.box("#login-form"), await h.box("#login-name")];
-    assert.ok(text.right <= form.right && text.left >= form.left, `${viewport.width}: ${text.left} to ${text.right}`);
-    assert.equal(await h.page.evaluate(() => document.querySelector("#login-name").scrollWidth <= document.querySelector("#login-form").clientWidth), true);
-    assert.equal(await h.page.title(), `${name} — luci-rs`);
+browserTest("a host name of common length has one line on the log-in form, and a long one stays inside", {}, async (h) => {
+  for (const [name, lines] of [["siteXXXNETWORKsecondary", 1], ["gateway-in-the-server-room-on-the-second-floor-of-the-main-house", 3]]) {
+    h.gw.state.hostname = name;
+    for (const viewport of [DESKTOP, PHONE]) {
+      await h.page.setViewportSize({ width: viewport.width, height: viewport.height });
+      await h.page.goto(h.gw.url);
+      await h.until(async () => (await h.page.textContent("#login-name")) === name, "the name is on the form");
+      const [form, text] = [await h.box("#login-form"), await h.box("#login-name")];
+      assert.ok(text.right <= form.right && text.left >= form.left, `${viewport.width}: ${text.left} to ${text.right}`);
+      assert.ok(text.bottom - text.top < lines * 30, `${viewport.width}: ${text.bottom - text.top} px high`);
+      assert.equal(await h.page.evaluate(() => document.querySelector("#login-name").scrollWidth <= document.querySelector("#login-form").clientWidth), true);
+      assert.equal(await h.page.title(), `${name} — luci-rs`);
+    }
   }
+});
+
+browserTest("the host name takes the space that a wider window gives it", {}, async (h) => {
+  const size = () => h.page.evaluate(() => parseFloat(getComputedStyle(document.getElementById("brand-name")).fontSize));
+  Object.assign(h.gw.state, { hostname: "siteXXXNETWORKsecondary", theme: { ...fixtures.theme({ menu: "classic" }), ha_role: "backup" } });
+  await h.page.setViewportSize({ width: PHONE.width, height: PHONE.height });
+  await h.start();
+  const small = await size();
+  await h.page.setViewportSize({ width: DESKTOP.width, height: DESKTOP.height });
+  await h.until(async () => (await size()) > small, "the type grows with the window");
 });
 
 browserTest("without a host name the program is named, on the form and over the menu", {}, async (h) => {
