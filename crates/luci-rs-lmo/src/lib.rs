@@ -287,6 +287,20 @@ impl Catalog {
         Ok(catalog)
     }
 
+    /// Only fill missing keys. Installed LuCI terms and plural rules win.
+    pub fn add_fallback(&mut self, path: &Path) {
+        if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_LMO_BYTES as u64) {
+            return;
+        }
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(archive) = LmoArchive::parse(&bytes) {
+                for (id, value) in archive.entries {
+                    self.entries.entry(id).or_insert(value);
+                }
+            }
+        }
+    }
+
     pub fn merge(&mut self, archive: LmoArchive) {
         self.entries.extend(archive.entries);
     }

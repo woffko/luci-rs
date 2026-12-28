@@ -973,6 +973,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             BrokerRequest::UploadAbort { cookie, upload_id } => {
                 self.handle_upload_abort(&cookie, &upload_id).await
             }
+            BrokerRequest::GetUiLanguage => self.handle_ui_language().await,
             BrokerRequest::GetTheme { cookie } => self.handle_get_theme(&cookie).await,
             BrokerRequest::SetTheme {
                 cookie,
@@ -3706,6 +3707,27 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
         self.discard_upload(upload_id).await;
         BrokerResponse::ok(json!({"aborted": true}))
+    }
+
+    async fn handle_ui_language(&self) -> BrokerResponse {
+        // No rpcd session: read only the committed option, never staged changes.
+        let args = Map::from_iter([
+            ("config".into(), json!("luci")),
+            ("section".into(), json!("main")),
+            ("option".into(), json!("lang")),
+        ]);
+        let answer = self
+            .ubus
+            .call("uci", "get", args, Duration::from_millis(200))
+            .await;
+        let value = answer
+            .as_ref()
+            .ok()
+            .and_then(|m| m.get("value"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let setting = luci_rs_lmo::negotiate::language_setting(value);
+        BrokerResponse::ok(json!({"setting": setting}))
     }
 
     async fn handle_get_theme(&self, cookie: &str) -> BrokerResponse {

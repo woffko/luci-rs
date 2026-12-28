@@ -63,6 +63,13 @@ impl UbusTransport for FakeRpcd {
             }
             ("session", "login") => Err(PERMISSION_DENIED),
             ("session", "access") => Ok(json!({ "access": !s.denied.contains(&text("object")) })),
+            ("uci", "get") if text("option") == "lang" => {
+                assert_eq!(args.len(), 3);
+                assert_eq!((config.as_str(), text("section")), ("luci", "main"));
+                Ok(
+                    json!({"value": s.stored.get("luci").and_then(|m| m.get("lang")), "unrelated": "private"}),
+                )
+            }
             ("uci", "get") => Ok(json!({ "values": s.stored.get(&config) })),
             ("uci", "changes") => {
                 let changed: Map<_, _> = s
@@ -292,4 +299,41 @@ async fn a_configuration_without_the_section_gets_one() {
     assert!(r.ok, "{r:?}");
     assert_eq!(t.rpcd.option("luci-rs", "accent").unwrap(), "orange");
     assert_eq!(t.rpcd.option("luci", "accent").unwrap(), "orange");
+}
+
+#[tokio::test]
+async fn language_before_login_exposes_only_a_valid_committed_option() {
+    let rpcd = FakeRpcd::default();
+    let fw = CapabilityFirewall::new(
+        AclSet::default(),
+        &MenuIndex::default(),
+        PolicyMode::Enforcing,
+    );
+    let engine = BrokerEngine::new(rpcd.clone(), fw, "/nonexistent/staging", None);
+    for (value, expected) in [
+        ("pt_br", "pt_br"),
+        ("ru", "ru"),
+        ("../ru", "auto"),
+        ("ru\\n", "auto"),
+    ] {
+        rpcd.state().stored.insert(
+            "luci".into(),
+            Options::from([("lang".into(), value.into())]),
+        );
+        let result = engine
+            .handle(BrokerRequest::GetUiLanguage)
+            .await
+            .result
+            .unwrap();
+        assert_eq!(result, json!({"setting": expected}));
+    }
+    rpcd.state().fail.insert("get:luci".into(), NOT_FOUND);
+    assert_eq!(
+        engine
+            .handle(BrokerRequest::GetUiLanguage)
+            .await
+            .result
+            .unwrap(),
+        json!({"setting": "auto"})
+    );
 }

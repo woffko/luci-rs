@@ -25,6 +25,7 @@ pub struct GatewayConfig {
     pub menu_dir: PathBuf,
     pub acl_dir: PathBuf,
     pub lmo_dir: PathBuf,
+    pub shell_lmo_dir: PathBuf,
     pub plugins_dir: PathBuf,
     /// Directory that the sockets of external plugins must live in.
     pub plugin_socket_root: PathBuf,
@@ -62,6 +63,7 @@ impl Default for GatewayConfig {
             menu_dir: PathBuf::from(DEFAULT_MENU_DIR),
             acl_dir: PathBuf::from(DEFAULT_ACL_DIR),
             lmo_dir: PathBuf::from(DEFAULT_LMO_DIR),
+            shell_lmo_dir: PathBuf::from("/usr/share/luci-rs/i18n"),
             plugins_dir: PathBuf::from(DEFAULT_PLUGINS_DIR),
             plugin_socket_root: PathBuf::from(luci_rs_plugin_sdk::PLUGIN_SOCKET_ROOT),
             tls_cert: PathBuf::from(DEFAULT_TLS_CERT),

@@ -2988,3 +2988,106 @@ async fn round3_batch_confirmation_names_the_real_target() {
     assert!(item["confirm_id"].is_string());
     assert_eq!(item["result"]["path"], json!("/etc/crontabs/round3"));
 }
+
+#[derive(Debug)]
+struct LanguageBroker {
+    inner: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
+    setting: Option<&'static str>,
+}
+
+impl BrokerClient for LanguageBroker {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> luci_rs_gateway::broker_client::BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>
+    {
+        Box::pin(async move {
+            if matches!(req, BrokerRequest::GetUiLanguage) {
+                let setting = self.setting.ok_or(BrokerClientError::Timeout)?;
+                return Ok(BrokerResponse::ok(json!({"setting": setting})));
+            }
+            self.inner.broker.send(req).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn login_language_and_bootstrap_share_the_setting_and_luci_takes_priority() {
+    use luci_rs_lmo::LmoArchive;
+    let env = setup("language");
+    let (cookie, _) = login(&env).await;
+    let mut config = env.state.config.clone();
+    config.shell_lmo_dir = env.dir.join("shell-i18n");
+    fs::create_dir(&config.shell_lmo_dir).unwrap();
+    let pack = LmoArchive::encode(
+        &[
+            (0, "ours".into()),
+            (1, "shell".into()),
+            (2, "fallback".into()),
+        ]
+        .into(),
+    );
+    fs::write(config.shell_lmo_dir.join("luci-rs.ru.lmo"), &pack).unwrap();
+    fs::write(config.shell_lmo_dir.join("luci-rs.de.lmo"), &pack).unwrap();
+    let router = |setting| {
+        build_router(Arc::new(AppState::new(
+            config.clone(),
+            LanguageBroker {
+                inner: env.state.clone(),
+                setting,
+            },
+            None,
+        )))
+    };
+    let lang = || {
+        Request::builder()
+            .uri("/api/ui/language")
+            .header(header::HOST, "router.lan")
+            .header(header::ACCEPT_LANGUAGE, "ru")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let app = router(Some("ru"));
+    let resp = app.clone().oneshot(lang()).await.unwrap();
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        body_json(resp).await,
+        json!({"ok":true, "lang":"en", "setting":"ru"})
+    );
+    // Install a LuCI pack after startup without sending SIGHUP.
+    let dir = &config.lmo_dir;
+    fs::write(
+        dir.join("base.ru.lmo"),
+        LmoArchive::encode(&[(0, "rule".into()), (2, "stock".into())].into()),
+    )
+    .unwrap();
+    fs::File::open(dir)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let req = Request::builder()
+        .uri("/api/bootstrap")
+        .header(header::HOST, "router.lan")
+        .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+        .header(header::ACCEPT_LANGUAGE, "en")
+        .body(Body::empty())
+        .unwrap();
+    let boot = body_json(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(boot["result"]["lang"], "ru");
+    assert_eq!(boot["result"]["available_languages"], json!(["ru"]));
+    assert_eq!(
+        boot["result"]["i18n"],
+        json!({"00000000":"rule", "00000001":"shell", "00000002":"stock"})
+    );
+    assert_eq!(
+        body_json(app.oneshot(lang()).await.unwrap()).await,
+        json!({"ok":true,"lang":"ru","setting":"ru"})
+    );
+    for setting in [None, Some("../../private"), Some("<script>")] {
+        let resp = router(setting).oneshot(lang()).await.unwrap();
+        assert_eq!(
+            body_json(resp).await,
+            json!({"ok":true,"lang":"ru","setting":"auto"})
+        );
+    }
+}

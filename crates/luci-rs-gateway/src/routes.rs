@@ -39,7 +39,7 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::stream;
 use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
-use luci_rs_lmo::negotiate::negotiate as negotiate_language;
+use luci_rs_lmo::negotiate::{choose_language, language_setting};
 use luci_rs_lmo::{discover_languages, Catalog};
 use luci_rs_plugin_sdk::{PluginKind, PluginRegistry, SocketPluginRequest, SocketPluginResponse};
 use luci_rs_policy::firewall::DASHBOARD_APP_ID;
@@ -49,7 +49,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex;
 
 const DOWNLOAD_CHUNK_BYTES: usize = 128 * 1024;
@@ -71,6 +71,7 @@ pub struct AppState<B: BrokerClient> {
     pub excluded_routes: RwLock<HashSet<String>>,
     pub plugins: RwLock<PluginRegistry>,
     pub languages: RwLock<Vec<String>>,
+    language_stamp: RwLock<Option<SystemTime>>,
     pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
     /// The `/api/i18n/<lang>` answers, serialised once and shared by all
     /// requests.
@@ -96,6 +97,7 @@ impl<B: BrokerClient> AppState<B> {
             &config.plugin_socket_root,
         );
         plugins.apply_to_menu(&mut menu);
+        let stamp = language_stamp(&config);
         let languages = discover_languages(&config.lmo_dir);
         let search = SearchIndex::build(&menu, &config.www_root);
         let js_wrapper = ModuleWrapper::new(&config.www_root);
@@ -107,6 +109,7 @@ impl<B: BrokerClient> AppState<B> {
             excluded_routes: RwLock::new(HashSet::new()),
             plugins: RwLock::new(plugins),
             languages: RwLock::new(languages),
+            language_stamp: RwLock::new(stamp),
             catalogs: RwLock::new(HashMap::new()),
             i18n_json: SharedBuffers::new(MAX_CACHED_CATALOGS, MAX_CACHED_I18N_BYTES),
             js_wrapper,
@@ -128,30 +131,44 @@ impl<B: BrokerClient> AppState<B> {
             &self.config.plugin_socket_root,
         );
         plugins.apply_to_menu(&mut menu);
-        let langs = discover_languages(&self.config.lmo_dir);
         let search = SearchIndex::build(&menu, &self.config.www_root);
         *self.menu.write().unwrap_or_else(|e| e.into_inner()) = menu;
         *self.search.write().unwrap_or_else(|e| e.into_inner()) = search;
         *self.plugins.write().unwrap_or_else(|e| e.into_inner()) = plugins;
-        *self.languages.write().unwrap_or_else(|e| e.into_inner()) = langs;
-        self.catalogs
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.i18n_json.clear();
+        self.refresh_languages(true);
         if let Some(meta) = next_cert_meta {
             *self.cert_meta.write().unwrap_or_else(|e| e.into_inner()) = Some(meta);
         }
     }
 
+    fn refresh_languages(&self, force: bool) {
+        let mut stamp = self
+            .language_stamp
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = language_stamp(&self.config);
+        if !force && current == *stamp {
+            return;
+        }
+        *stamp = current;
+        *self.languages.write().unwrap_or_else(|e| e.into_inner()) =
+            discover_languages(&self.config.lmo_dir);
+        self.catalogs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.i18n_json.clear();
+    }
+
     /// `true` for a language whose catalog files exist in the catalog
     /// directory (as found at start-up or at the last reload).
     pub fn is_installed_language(&self, lang: &str) -> bool {
+        let canonical = lang.replace('_', "-");
         self.languages
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|l| l == lang)
+            .any(|l| l == &canonical)
     }
 
     /// Returns the catalog of an installed language, from the cache when
@@ -170,9 +187,15 @@ impl<B: BrokerClient> AppState<B> {
         {
             return hit;
         }
-        let cat = Arc::new(
-            Catalog::load_dir(&self.config.lmo_dir, lang).unwrap_or_else(|_| Catalog::new(lang)),
+        let mut catalog =
+            Catalog::load_dir(&self.config.lmo_dir, lang).unwrap_or_else(|_| Catalog::new(lang));
+        catalog.add_fallback(
+            &self
+                .config
+                .shell_lmo_dir
+                .join(format!("luci-rs.{}.lmo", lang.replace('_', "-"))),
         );
+        let cat = Arc::new(catalog);
         let mut cache = self.catalogs.write().unwrap_or_else(|e| e.into_inner());
         while cache.len() >= MAX_CACHED_CATALOGS {
             let Some(victim) = cache.keys().next().cloned() else {
@@ -234,6 +257,7 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route("/cgi-bin/luci/{*path}", get(nav_stub))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
         .route("/api/health", get(api_health::<B>))
+        .route("/api/ui/language", get(api_ui_language::<B>))
         .route("/api/i18n/{lang}", get(api_i18n::<B>))
         // Works without a session, and looks at the headers only.
         .route("/api/auth/logout", post(api_logout::<B>));
@@ -755,6 +779,7 @@ async fn api_login<B: BrokerClient>(
     if let Some(csrf) = csrf_of(Some(&res)) {
         state.proofs.learn(cookie_token, csrf);
     }
+    state.refresh_languages(false);
     let cookie_hdr = build_session_cookie(cookie_token, state.config.secure_cookies);
 
     // Strip raw cookie token from JSON body; browser stores it strictly in HttpOnly cookie.
@@ -949,6 +974,61 @@ async fn api_verify_password<B: BrokerClient>(
     }
 }
 
+fn language_stamp(config: &GatewayConfig) -> Option<SystemTime> {
+    std::fs::metadata(&config.lmo_dir)
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+async fn ui_language<B: BrokerClient>(
+    state: &AppState<B>,
+    headers: &HeaderMap,
+) -> (String, String, Vec<String>) {
+    // Limit this optional request even when the broker has no free slot.
+    let response = tokio::time::timeout(
+        Duration::from_millis(250),
+        state.broker.send(BrokerRequest::GetUiLanguage),
+    )
+    .await;
+    let setting = match &response {
+        Ok(Ok(reply)) if reply.ok => reply
+            .result
+            .as_ref()
+            .and_then(|m| m.get("setting"))
+            .and_then(Value::as_str)
+            .map(language_setting)
+            .unwrap_or("auto"),
+        _ => "auto",
+    };
+    state.refresh_languages(false);
+    let installed = state
+        .languages
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let header = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("en");
+    (
+        choose_language(setting, header, &installed),
+        setting.into(),
+        installed,
+    )
+}
+
+async fn api_ui_language<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let (lang, setting, _) = ui_language(&state, &headers).await;
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"ok": true, "lang": lang, "setting": setting})),
+    )
+        .into_response()
+}
+
 async fn api_bootstrap<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
@@ -1021,16 +1101,7 @@ async fn api_bootstrap<B: BrokerClient>(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .build_tree_excluding("admin", &hidden_routes);
-    let available_langs = state
-        .languages
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let accept_lang = headers
-        .get(header::ACCEPT_LANGUAGE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("en");
-    let lang = negotiate_language(accept_lang, &available_langs).unwrap_or_else(|| "en".to_owned());
+    let (lang, setting, available_langs) = ui_language(&state, &headers).await;
     let i18n = state.load_catalog(&lang).to_client_map();
     let status_cards = discover_status_cards(&state.config.www_root);
 
@@ -1043,6 +1114,7 @@ async fn api_bootstrap<B: BrokerClient>(
                 "status_cards": status_cards,
                 "lang": lang,
                 "available_languages": available_langs,
+                "language_setting": setting,
                 "i18n": i18n,
                 "theme": theme_resp.result,
             }

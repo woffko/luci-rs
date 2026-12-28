@@ -150,6 +150,8 @@ pub enum BrokerRequest {
         cookie: String,
         upload_id: String,
     },
+    /// Session-independent, limited to luci.main.lang for the login screen.
+    GetUiLanguage,
     GetTheme {
         cookie: String,
     },
