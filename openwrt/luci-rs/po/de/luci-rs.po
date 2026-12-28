@@ -1,0 +1,1775 @@
+# Machine-assisted translation. Needs review by a native speaker.
+msgid ""
+msgstr ""
+"Project-Id-Version: luci-rs\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: de\n"
+"Plural-Forms: nplurals=2; plural=n != 1;\n"
+
+#: frontend/shell/index.html:146
+msgctxt "button"
+msgid "Apply"
+msgstr "Anwenden"
+
+#: frontend/shell/shell.js:993
+msgctxt "command button"
+msgid "Run"
+msgstr "Ausführen"
+
+#: frontend/shell/shell.js:1062
+msgctxt "service button"
+msgid "Disable"
+msgstr "Deaktivieren"
+
+#: frontend/shell/shell.js:1062
+msgctxt "service button"
+msgid "Enable"
+msgstr "Aktivieren"
+
+#: frontend/shell/shell.js:2436
+msgctxt "session button"
+msgid "Revoke"
+msgstr "Beenden"
+
+#: frontend/shell/shell.js:2455
+msgctxt "session time"
+msgid "Remaining"
+msgstr "Restzeit"
+
+#: frontend/shell/shell.js:2411
+msgctxt "session"
+msgid "Current"
+msgstr "Aktuell"
+
+#: frontend/shell/shell.js:2445
+msgctxt "sessions"
+msgid "%d active"
+msgid_plural "%d active"
+msgstr[0] "%d aktiv"
+msgstr[1] "%d aktiv"
+
+#: frontend/shell/shell.js:2456
+msgctxt "table heading"
+msgid "Action"
+msgstr "Aktion"
+
+#: frontend/shell/index.html:141
+msgctxt "theme color"
+msgid "Accent"
+msgstr "Akzent"
+
+#: frontend/shell/index.html:119
+msgctxt "theme mode"
+msgid "Auto"
+msgstr "Auto"
+
+#: frontend/shell/index.html:121
+msgctxt "theme mode"
+msgid "Dark"
+msgstr "Dunkel"
+
+#: frontend/shell/index.html:120
+msgctxt "theme mode"
+msgid "Light"
+msgstr "Hell"
+
+#: frontend/shell/index.html:132
+msgctxt "theme palette"
+msgid "Surface"
+msgstr "Farbpalette"
+
+#: frontend/shell/shell.js:2415
+msgid "%d min left"
+msgid_plural "%d min left"
+msgstr[0] "Noch %d Min."
+msgstr[1] "Noch %d Min."
+
+#: frontend/shell/shell.js:3851
+msgid "%s Trying again…"
+msgstr "%s Neuer Versuch…"
+
+#: frontend/shell/shell.js:3426
+msgid "%s could not be downloaded: %s"
+msgstr "Download von %s fehlgeschlagen: %s"
+
+#: frontend/shell/shell.js:1126
+msgid "%s is uploaded, but its instance was not created"
+msgstr "%s hochgeladen, aber Instanz nicht erstellt"
+
+#: frontend/shell/shell.js:901
+msgid "%s: %s"
+msgstr "%s: %s"
+
+#: frontend/shell/shell.js:899
+msgid "%s: not carried out, because the page was left first."
+msgstr "%s: nicht ausgeführt, da die Seite vorher verlassen wurde."
+
+#: frontend/shell/shell.js:2368
+msgid "0.0.0.0 (all IPv4), :: (IPv4+IPv6), or a specific LAN IP to keep the WebUI off WAN."
+msgstr "0.0.0.0 (alle IPv4), :: (IPv4 und IPv6) oder eine bestimmte LAN-IP, um den WAN-Zugriff zu verhindern."
+
+#: frontend/shell/shell.js:2304
+msgid "A loopback listen address would make the interface unreachable from this browser."
+msgstr "Bei einer Loopback-Adresse wäre die Oberfläche von diesem Browser aus unerreichbar."
+
+#: frontend/shell/shell.js:1564
+msgid "A sandboxed app requested a high-risk router operation."
+msgstr "Eine isolierte App fordert einen riskanten Eingriff am Router an."
+
+#: tools/i18n/messages.json:42
+msgid "ACL verification unavailable"
+msgstr "ACL-Prüfung nicht verfügbar"
+
+#: crates/luci-rs-gateway/src/search.rs:433
+msgid "ACME TLS Certificate"
+msgstr "ACME-TLS-Zertifikat"
+
+#: frontend/shell/shell.js:2075
+msgid "ACME certificate for %s installed and reloaded. Future renewals sync automatically."
+msgstr "ACME-Zertifikat für %s installiert und neu geladen. Verlängerungen werden automatisch übernommen."
+
+#: frontend/shell/shell.js:2087
+msgid "ACME: %s"
+msgstr "ACME: %s"
+
+#: frontend/sandbox/shim.js:249
+msgid "Access denied"
+msgstr "Zugriff verweigert"
+
+#: frontend/shell/shell.js:2453
+msgid "Account"
+msgstr "Konto"
+
+#: crates/luci-rs-gateway/src/search.rs:356
+msgid "Active DHCP Leases"
+msgstr "Aktive DHCP-Leases"
+
+#: frontend/shell/shell.js:1988
+msgid "Active HTTPS port"
+msgstr "Aktiver HTTPS-Port"
+
+#: crates/luci-rs-gateway/src/search.rs:442
+msgid "Active Sessions"
+msgstr "Aktive Sitzungen"
+
+#: frontend/shell/shell.js:2444
+msgid "Active WebUI Sessions"
+msgstr "Aktive Websitzungen"
+
+#: crates/luci-rs-gateway/src/search.rs:375
+msgid "Active WebUI sessions"
+msgstr "Aktive Websitzungen"
+
+#: frontend/shell/shell.js:2123
+msgid "Active"
+msgstr "Aktiv"
+
+#: frontend/shell/shell.js:2263
+msgid "Admin Unrestricted — operator rpcd ACL only"
+msgstr "Unbeschränkter Admin — nur rpcd-ACL des Benutzers"
+
+#: frontend/shell/shell.js:2382
+msgid "Allowed Host headers (optional)"
+msgstr "Erlaubte Host-Header (optional)"
+
+#: frontend/shell/shell.js:3147
+msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
+msgstr "Eine Aktion von %s erforderte eine Bestätigung. Die Seite wurde vorher geschlossen oder neu geladen. Die Aktion wurde nicht ausgeführt."
+
+#: frontend/sandbox/shim.js:1266
+msgid "App '%s' mounted (%s)."
+msgstr "App „%s“ eingebunden (%s)."
+
+#: frontend/shell/shell.js:3705
+#: frontend/shell/index.html:114
+#: crates/luci-rs-gateway/src/search.rs:387
+msgid "Appearance & Color Accent"
+msgstr "Darstellung und Akzentfarbe"
+
+#: frontend/shell/shell.js:2398
+msgid "Appearance & Color Accent…"
+msgstr "Darstellung und Akzentfarbe…"
+
+#: frontend/shell/shell.js:3706
+msgid "Appearance & Theme"
+msgstr "Darstellung und Design"
+
+#: frontend/sandbox/shim.js:1171
+msgid "Appearance of luci-rs…"
+msgstr "Darstellung von luci-rs…"
+
+#: frontend/shell/shell.js:2374
+msgid "Applies immediately on broker reload without dropping active sessions."
+msgstr "Gilt sofort beim Neuladen des Brokers. Sitzungen bleiben bestehen."
+
+#: crates/luci-rs-gateway/src/search.rs:407
+msgid "Apply changes with 90s rollback"
+msgstr "Anwenden mit Rücknahme nach 90 s"
+
+#: frontend/shell/shell.js:2775
+msgid "Apply failed: %s"
+msgstr "Anwenden fehlgeschlagen: %s"
+
+#: frontend/shell/shell.js:2678
+msgid "Applying configuration changes… %ds"
+msgstr "Warte auf das Anwenden der Konfiguration… %ds"
+
+#: frontend/shell/shell.js:949
+msgid "Arguments..."
+msgstr "Argumente..."
+
+#: frontend/shell/shell.js:3940
+msgid "Authentication failed"
+msgstr "Anmeldung fehlgeschlagen"
+
+#: frontend/shell/index.html:186
+msgid "Cancel"
+msgstr "Abbrechen"
+
+#: frontend/shell/shell.js:3163
+#: frontend/shell/shell.js:3275
+#: frontend/shell/shell.js:3395
+msgid "Cancelled by operator"
+msgstr "Vom Benutzer abgebrochen"
+
+#: crates/luci-rs-gateway/src/search.rs:435
+msgid "Capability Firewall Policy Mode"
+msgstr "Modus der Rechteprüfung"
+
+#: frontend/shell/shell.js:3138
+msgid "Capability Firewall blocked %s: %s"
+msgstr "Rechteprüfung hat %s blockiert: %s"
+
+#: frontend/shell/shell.js:2372
+#: crates/luci-rs-gateway/src/search.rs:374
+msgid "Capability Firewall policy mode"
+msgstr "Modus der Rechteprüfung"
+
+#: frontend/shell/index.html:137
+msgid "Catppuccin Mocha"
+msgstr "Catppuccin Mocha"
+
+#: frontend/shell/shell.js:2099
+msgid "Certificate file"
+msgstr "Zertifikatsdatei"
+
+#: frontend/shell/shell.js:2160
+msgid "Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal."
+msgstr "OpenWrt-ACME-Zertifikate werden atomar in /etc/luci-rs (0640 root:luci-rs) installiert und bei Verlängerung automatisch synchronisiert."
+
+#: frontend/shell/index.html:86
+msgid "Changes"
+msgstr "Änderungen"
+
+#: frontend/sandbox/shim.js:813
+msgid "Circular dependency: %s"
+msgstr "Zyklische Abhängigkeit: %s"
+
+#: frontend/shell/index.html:128
+msgid "Classic"
+msgstr "Klassisch"
+
+#: frontend/shell/shell.js:2454
+msgid "Client IP"
+msgstr "Client-IP"
+
+#: frontend/shell/shell.js:1983
+msgid "Coexistence (:%d)"
+msgstr "Parallelbetrieb (:%d)"
+
+#: frontend/shell/shell.js:3699
+msgid "Coexistence port 8443"
+msgstr "Parallelbetrieb auf Port 8443"
+
+#: crates/luci-rs-gateway/src/search.rs:392
+msgid "Color accent presets (blue, sky, green, red, yellow, orange, purple, teal, rose, slate)"
+msgstr "Akzentfarben (Blau, Himmelblau, Grün, Rot, Gelb, Orange, Violett, Türkis, Rosa, Schiefergrau)"
+
+#: frontend/shell/shell.js:976
+msgid "Command %s"
+msgstr "Befehl %s"
+
+#: frontend/shell/shell.js:988
+msgid "Command execution failed"
+msgstr "Befehl fehlgeschlagen"
+
+#: frontend/shell/shell.js:1077
+msgid "Config: %s"
+msgstr "Konfiguration: %s"
+
+#: frontend/shell/shell.js:2783
+msgid "Configuration changes applied (without rollback)."
+msgstr "Änderungen ohne Rücknahme angewendet."
+
+#: frontend/shell/shell.js:2709
+msgid "Configuration changes applied."
+msgstr "Die Konfiguration wurde angewendet."
+
+#: frontend/shell/shell.js:2194
+msgid "Configure in Services › ACME"
+msgstr "Unter Dienste › ACME einrichten"
+
+#: frontend/shell/shell.js:3247
+msgid "Confirm %s action (%d)"
+msgid_plural "Confirm %s actions (%d)"
+msgstr[0] "Aktion von %s bestätigen (%d)"
+msgstr[1] "Aktionen von %s bestätigen (%d)"
+
+#: frontend/shell/shell.js:1723
+msgid "Confirm %s action"
+msgstr "Aktion von %s bestätigen"
+
+#: frontend/shell/index.html:187
+msgid "Confirm Action"
+msgstr "Aktion bestätigen"
+
+#: frontend/shell/shell.js:1562
+#: frontend/shell/index.html:182
+msgid "Confirm Privileged Action"
+msgstr "Privilegierte Aktion bestätigen"
+
+#: frontend/shell/shell.js:1118
+msgid "Confirm file upload (luci-app-openvpn)"
+msgstr "Dateiupload bestätigen (luci-app-openvpn)"
+
+#: frontend/shell/shell.js:3389
+msgid "Confirm sensitive file upload (%s)"
+msgstr "Upload einer sensiblen Datei bestätigen (%s)"
+
+#: frontend/shell/shell.js:2140
+msgid "Copy the issued ACME certificate for %s into /etc/luci-rs and hot-reload luci-rs TLS (auto-renewals will sync via /etc/hotplug.d/acme/99-luci-rs)."
+msgstr "Ausgestelltes ACME-Zertifikat für %s nach /etc/luci-rs kopieren und TLS in luci-rs ohne Neustart neu laden. Automatische Verlängerungen werden über /etc/hotplug.d/acme/99-luci-rs synchronisiert."
+
+#: frontend/shell/shell.js:1169
+msgid "Create %s"
+msgstr "%s erstellen"
+
+#: frontend/shell/shell.js:1178
+msgid "Create Instance"
+msgstr "Instanz erstellen"
+
+#: frontend/shell/shell.js:1152
+msgid "Create from Recipe"
+msgstr "Aus Vorlage erstellen"
+
+#: frontend/shell/shell.js:934
+#: crates/luci-rs-gateway/src/search.rs:419
+msgid "Custom Commands"
+msgstr "Eigene Befehle"
+
+#: frontend/shell/shell.js:2089
+msgid "Custom PEM"
+msgstr "Eigenes PEM"
+
+#: frontend/shell/index.html:144
+msgid "Custom accent color"
+msgstr "Eigene Akzentfarbe"
+
+#: crates/luci-rs-gateway/src/search.rs:393
+msgid "Custom hex accent (luci.main.accent)"
+msgstr "Eigene HEX-Farbe (luci.main.accent)"
+
+#: crates/luci-rs-gateway/src/search.rs:390
+msgid "Dark / Light / Auto mode"
+msgstr "Dunkel / Hell / Auto"
+
+#: frontend/shell/shell.js:3707
+msgid "Dark / Light"
+msgstr "Dunkel / Hell"
+
+#: crates/luci-rs-gateway/src/search.rs:344
+msgid "Dashboard Overview"
+msgstr "Übersicht der Startseite"
+
+#: frontend/shell/shell.js:560
+#: frontend/shell/shell.js:832
+msgid "Dashboard"
+msgstr "Startseite"
+
+#: frontend/shell/shell.js:1077
+msgid "Dev: %s · Port: %s"
+msgstr "Gerät: %s · Port: %s"
+
+#: frontend/shell/shell.js:1054
+msgid "Disable %s"
+msgstr "%s deaktivieren"
+
+#: frontend/shell/shell.js:2000
+msgid "Disabled"
+msgstr "Deaktiviert"
+
+#: frontend/shell/shell.js:2234
+msgid "Disconnects ACME sync for luci-rs, generates a new self-signed certificate in /etc/luci-rs, and reloads TLS."
+msgstr "Trennt die ACME-Synchronisierung für luci-rs, erzeugt ein neues selbstsigniertes Zertifikat in /etc/luci-rs und lädt TLS neu."
+
+#: frontend/shell/shell.js:2155
+msgid "Discovered ACME Certificates"
+msgstr "Gefundene ACME-Zertifikate"
+
+#: frontend/shell/shell.js:1054
+msgid "Enable %s"
+msgstr "%s aktivieren"
+
+#: frontend/shell/shell.js:2261
+msgid "Enforcing — strict per-app Capability Firewall (Recommended)"
+msgstr "Strikt — Rechte je App prüfen (empfohlen)"
+
+#: frontend/sandbox/shim.js:668
+msgid "Error"
+msgstr "Fehler"
+
+#: frontend/shell/shell.js:1302
+msgid "Execute %s.%s?"
+msgstr "%s.%s ausführen?"
+
+#: frontend/shell/shell.js:983
+msgid "Exit code: %d (%s) — the output was too long and is cut."
+msgstr "Exitcode: %d (%s) — zu lange Ausgabe gekürzt."
+
+#: frontend/shell/shell.js:983
+msgid "Exit code: %d (%s)"
+msgstr "Exitcode: %d (%s)"
+
+#: frontend/sandbox/shim.js:835
+msgid "Failed to load /sandbox/mod/%s"
+msgstr "/sandbox/mod/%s konnte nicht geladen werden"
+
+#: frontend/shell/shell.js:1199
+msgid "Failed to load native plugin manifest: %s"
+msgstr "Plugin-Manifest konnte nicht geladen werden: %s"
+
+#: frontend/sandbox/shim.js:1280
+msgid "Failed to load view/%s:"
+msgstr "view/%s konnte nicht geladen werden:"
+
+#: frontend/shell/shell.js:2340
+msgid "Failed to save settings"
+msgstr "Einstellungen nicht gespeichert"
+
+#: frontend/shell/shell.js:1829
+msgid "Failed to switch server port"
+msgstr "Serverport konnte nicht geändert werden"
+
+#: frontend/shell/shell.js:3461
+#: frontend/shell/shell.js:3475
+msgid "File too large to read into a page"
+msgstr "Datei zu groß für die Seite"
+
+#: crates/luci-rs-gateway/src/search.rs:349
+msgid "Firmware Version"
+msgstr "Firmware-Version"
+
+#: frontend/shell/index.html:173
+msgid "Full-text settings search"
+msgstr "Volltextsuche in Einstellungen"
+
+#: frontend/shell/shell.js:1992
+msgid "HTTP redirect"
+msgstr "HTTP-Weiterleitung"
+
+#: crates/luci-rs-gateway/src/search.rs:372
+msgid "HTTPS port 443 & HTTP port 80 redirect"
+msgstr "HTTPS-Port 443 und HTTP-Weiterleitung von Port 80"
+
+#: frontend/shell/shell.js:1997
+msgid "Handled by uHTTPd"
+msgstr "Über uHTTPd"
+
+#: crates/luci-rs-gateway/src/search.rs:348
+msgid "Hostname"
+msgstr "Hostname"
+
+#: tools/i18n/messages.json:10
+msgid "IPv6 is not available on this device; use 0.0.0.0"
+msgstr "IPv6 nicht verfügbar. Verwenden Sie 0.0.0.0"
+
+#: frontend/shell/shell.js:2144
+msgid "Install ACME Certificate"
+msgstr "ACME-Zertifikat installieren"
+
+#: crates/luci-rs-gateway/src/search.rs:370
+msgid "Install ACME TLS certificate"
+msgstr "ACME-TLS-Zertifikat installieren"
+
+#: frontend/shell/shell.js:2139
+msgid "Install ACME TLS certificate?"
+msgstr "ACME-TLS-Zertifikat installieren?"
+
+#: frontend/shell/shell.js:2205
+msgid "Install OpenWrt's acme + luci-app-acme packages to manage Let's Encrypt certificates here, or place your own PEM files in /etc/luci-rs/cert.pem and /etc/luci-rs/key.pem."
+msgstr "Für Let's Encrypt die OpenWrt-Pakete acme und luci-app-acme installieren oder eigene PEM-Dateien unter /etc/luci-rs/cert.pem und /etc/luci-rs/key.pem ablegen."
+
+#: frontend/shell/shell.js:2111
+msgid "Installed"
+msgstr "Installiert"
+
+#: frontend/sandbox/shim.js:311
+msgid "Invalid Request"
+msgstr "Ungültige Anfrage"
+
+#: frontend/shell/shell.js:2761
+msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
+msgstr "Ob die Änderungen angewendet wurden, ist unklar: %s. Noch aufgeführte Änderungen sind nicht aktiv. Erneut anwenden oder verwerfen."
+
+#: crates/luci-rs-gateway/src/search.rs:350
+msgid "Kernel Version"
+msgstr "Kernel-Version"
+
+#: frontend/shell/shell.js:2262
+msgid "Learning — allow & log ACL suggestions"
+msgstr "Lernmodus — erlauben und ACL-Vorschläge protokollieren"
+
+#: frontend/shell/shell.js:2004
+msgid "Legacy LuCI (uHTTPd)"
+msgstr "Klassisches LuCI (uHTTPd)"
+
+#: frontend/shell/shell.js:2515
+msgid "Legacy LuCI Web Server (uHTTPd)"
+msgstr "Klassischer LuCI-Webserver (uHTTPd)"
+
+#: crates/luci-rs-gateway/src/search.rs:439
+msgid "Listen Address & Allowed Hosts"
+msgstr "Lauschadresse und erlaubte Hosts"
+
+#: crates/luci-rs-gateway/src/search.rs:373
+msgid "Listen address & allowed hosts"
+msgstr "Lauschadresse und erlaubte Hosts"
+
+#: frontend/shell/shell.js:2363
+msgid "Listen address"
+msgstr "Lauschadresse"
+
+#: frontend/shell/shell.js:2358
+msgid "Listener, Security Policy & Terminal"
+msgstr "Lauschadresse, Sicherheit und Terminal"
+
+#: crates/luci-rs-gateway/src/search.rs:352
+msgid "Load Average"
+msgstr "Durchschnittslast"
+
+#: frontend/sandbox/shim.js:1246
+msgid "Loading %s…"
+msgstr "%s wird geladen…"
+
+#: frontend/shell/shell.js:1931
+msgid "Loading luci-rs Web Server settings…"
+msgstr "Webserver-Einstellungen von luci-rs werden geladen…"
+
+#: frontend/shell/shell.js:2217
+msgid "Loads the certificate files of luci-rs again."
+msgstr "Lädt die Zertifikatsdateien von luci-rs erneut."
+
+#: frontend/shell/shell.js:2379
+msgid "Local ttyd endpoint used by Services › Terminal and /ws/app/luci-app-ttyd."
+msgstr "Lokaler ttyd-Endpunkt für Dienste › Terminal und /ws/app/luci-app-ttyd."
+
+#: frontend/shell/index.html:74
+msgid "Log out"
+msgstr "Abmelden"
+
+#: frontend/shell/index.html:43
+msgid "Main navigation"
+msgstr "Hauptnavigation"
+
+#: crates/luci-rs-gateway/src/search.rs:353
+msgid "Memory Usage"
+msgstr "Speicherbelegung"
+
+#: frontend/shell/index.html:127
+msgid "Menu at the side"
+msgstr "Menü an der Seite"
+
+#: frontend/shell/index.html:128
+msgid "Menu bar across the top with drop-down lists, as in LuCI"
+msgstr "Menüleiste oben mit Dropdowns wie in LuCI"
+
+#: frontend/shell/index.html:81
+#: frontend/shell/index.html:125
+msgid "Menu"
+msgstr "Menü"
+
+#: frontend/shell/index.html:117
+msgid "Mode"
+msgstr "Modus"
+
+#: frontend/sandbox/shim.js:832
+msgid "Module '%s' did not call __luci_rs_define"
+msgstr "Modul „%s“ hat __luci_rs_define nicht aufgerufen"
+
+#: frontend/sandbox/shim.js:783
+msgid "Module '%s' not defined"
+msgstr "Modul „%s“ nicht definiert"
+
+#: frontend/shell/shell.js:2017
+msgid "Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed)."
+msgstr "Verschiebt luci-rs zurück auf HTTPS :8443 und aktiviert uHTTPd auf :80/:443 erneut, falls installiert."
+
+#: crates/luci-rs-gateway/src/search.rs:355
+msgid "Network Interfaces"
+msgstr "Netzwerkschnittstellen"
+
+#: frontend/shell/index.html:134
+msgid "Neutral Slate"
+msgstr "Schiefergrau"
+
+#: frontend/shell/shell.js:1042
+msgid "No OpenVPN instances configured yet."
+msgstr "Keine OpenVPN-Instanzen eingerichtet."
+
+#: frontend/shell/shell.js:2461
+msgid "No active sessions reported."
+msgstr "Keine aktiven Sitzungen gemeldet."
+
+#: frontend/shell/shell.js:2678
+msgid "No answer yet, checking whether the changes were applied… %ds"
+msgstr "Noch keine Antwort. Prüfe, ob Änderungen aktiv sind… %d s"
+
+#: frontend/shell/shell.js:940
+msgid "No custom commands configured in UCI (`luci.@command[*]`)."
+msgstr "Keine eigenen Befehle in UCI eingerichtet (`luci.@command[*]`)."
+
+#: frontend/shell/shell.js:2578
+msgid "No pending changes."
+msgstr "Keine ausstehenden Änderungen."
+
+#: frontend/shell/shell.js:3656
+msgid "No settings found for \"%s\""
+msgstr "Keine Einstellungen für „%s“ gefunden"
+
+#: frontend/shell/shell.js:2008
+#: frontend/shell/shell.js:2111
+msgid "Not installed"
+msgstr "Nicht installiert"
+
+#: frontend/shell/shell.js:2123
+msgid "Not issued yet"
+msgstr "Noch nicht ausgestellt"
+
+#: frontend/shell/shell.js:2273
+msgid "One hostname or IP per line (leave empty to allow any valid Host header)"
+msgstr "Ein Hostname oder IP pro Zeile. Leer lassen für jeden gültigen Host-Header."
+
+#: frontend/sandbox/shim.js:1175
+msgid "Only for the classic LuCI interface."
+msgstr "Nur für die klassische LuCI-Oberfläche."
+
+#: frontend/shell/shell.js:1845
+msgid "Open %s now"
+msgstr "%s jetzt öffnen"
+
+#: frontend/shell/shell.js:2173
+msgid "Open Services › ACME"
+msgstr "Dienste › ACME öffnen"
+
+#: frontend/shell/shell.js:2487
+msgid "Open Web Server (luci-rs) Settings"
+msgstr "Webserver-Einstellungen (luci-rs) öffnen"
+
+#: frontend/shell/index.html:62
+msgid "Open full-text search (Ctrl+K)"
+msgstr "Volltextsuche öffnen (Ctrl+K)"
+
+#: frontend/shell/shell.js:2506
+msgid "Open legacy uHTTPd settings anyway"
+msgstr "Bisherige uHTTPd-Einstellungen trotzdem öffnen"
+
+#: frontend/shell/index.html:198
+msgid "Open new address now"
+msgstr "Neue Adresse jetzt öffnen"
+
+#: frontend/shell/shell.js:1031
+msgid "OpenVPN Instances (Native luci-rs — zero Lua)"
+msgstr "OpenVPN-Instanzen (Direkt in luci-rs, ohne Lua)"
+
+#: crates/luci-rs-gateway/src/search.rs:458
+msgid "OpenVPN Instances"
+msgstr "OpenVPN-Instanzen"
+
+#: frontend/shell/index.html:24
+msgid "OpenWrt 25.12 Appliance Console"
+msgstr "OpenWrt 25.12 Gerätekonsole"
+
+#: frontend/shell/shell.js:2183
+msgid "OpenWrt ACME is installed, but no issued certificates were found yet. Configure and issue a domain certificate in Services › ACME, then install it here with one click."
+msgstr "OpenWrt ACME ist installiert, aber es wurden noch keine ausgestellten Zertifikate gefunden. Unter Dienste › ACME ein Domainzertifikat einrichten und ausstellen lassen, dann hier mit einem Klick installieren."
+
+#: frontend/shell/shell.js:2107
+msgid "OpenWrt ACME package"
+msgstr "OpenWrt-ACME-Paket"
+
+#: frontend/shell/shell.js:832
+#: frontend/shell/index.html:82
+msgid "Overview"
+msgstr "Übersicht"
+
+#: frontend/shell/shell.js:3390
+msgid "Overwriting this file requires confirmation."
+msgstr "Überschreiben dieser Datei erfordert eine Bestätigung."
+
+#: frontend/shell/index.html:97
+msgid "Page sections"
+msgstr "Seitenabschnitte"
+
+#: frontend/sandbox/shim.js:269
+msgid "Parse error"
+msgstr "Fehler beim Einlesen"
+
+#: frontend/shell/index.html:33
+msgid "Password"
+msgstr "Passwort"
+
+#: frontend/shell/index.html:158
+#: frontend/shell/index.html:160
+#: crates/luci-rs-gateway/src/search.rs:403
+msgid "Pending UCI Changes"
+msgstr "Ausstehende UCI-Änderungen"
+
+#: frontend/shell/shell.js:2809
+msgid "Pending changes were reverted."
+msgstr "Ausstehende Änderungen verworfen."
+
+#: frontend/shell/shell.js:1999
+msgid "Port %d → HTTPS %d"
+msgstr "Port %d → HTTPS %d"
+
+#: frontend/shell/shell.js:1983
+msgid "Primary (:%d)"
+msgstr "Primär (:%d)"
+
+#: frontend/shell/shell.js:1104
+msgid "Provide a valid instance name and .ovpn file."
+msgstr "Gültigen Instanznamen und eine .ovpn-Datei angeben."
+
+#: frontend/shell/shell.js:3222
+msgid "RPC batch failed"
+msgstr "RPC-Stapel fehlgeschlagen"
+
+#: frontend/shell/shell.js:3174
+#: frontend/sandbox/shim.js:905
+msgid "RPC error"
+msgstr "RPC-Fehler"
+
+#: frontend/sandbox/shim.js:260
+msgid "RPC failed"
+msgstr "RPC-Aufruf fehlgeschlagen"
+
+#: frontend/shell/shell.js:3448
+msgid "Read denied"
+msgstr "Lesen verweigert"
+
+#: frontend/shell/shell.js:3457
+msgid "Read failed"
+msgstr "Lesefehler"
+
+#: frontend/shell/shell.js:2123
+msgid "Ready"
+msgstr "Bereit"
+
+#: frontend/shell/shell.js:2219
+msgid "Reload TLS from Disk"
+msgstr "TLS vom Datenträger neu laden"
+
+#: frontend/shell/shell.js:2217
+msgid "Reload the TLS certificate?"
+msgstr "TLS-Zertifikat neu laden?"
+
+#: frontend/shell/shell.js:1974
+#: frontend/shell/shell.js:3699
+#: crates/luci-rs-gateway/src/search.rs:368
+msgid "Replace LuCI on port 443"
+msgstr "LuCI auf Port 443 ersetzen"
+
+#: frontend/shell/shell.js:1788
+msgid "Replace LuCI on port 443?"
+msgstr "LuCI auf Port 443 ersetzen?"
+
+#: frontend/shell/shell.js:1839
+msgid "Replacing LuCI on port 443…"
+msgstr "LuCI auf Port 443 wird ersetzt…"
+
+#: frontend/shell/shell.js:3239
+msgid "Requires confirmation"
+msgstr "Bestätigung erforderlich"
+
+#: frontend/shell/shell.js:1069
+msgid "Restart OpenVPN"
+msgstr "OpenVPN neu starten"
+
+#: frontend/shell/shell.js:1071
+msgid "Restart Service"
+msgstr "Dienst neu starten"
+
+#: frontend/shell/shell.js:1974
+#: crates/luci-rs-gateway/src/search.rs:369
+msgid "Restore LuCI coexistence (port 8443)"
+msgstr "Parallelbetrieb mit LuCI wiederherstellen (Port 8443)"
+
+#: frontend/shell/shell.js:1788
+msgid "Restore LuCI coexistence on port 8443?"
+msgstr "Parallelbetrieb mit LuCI wiederherstellen (Port 8443)?"
+
+#: frontend/shell/shell.js:1840
+msgid "Restoring coexistence on port 8443…"
+msgstr "Parallelbetrieb auf Port 8443 wird wiederhergestellt…"
+
+#: frontend/shell/shell.js:2384
+msgid "Restricts accepted Host/:authority values and adds them to generated TLS SANs."
+msgstr "Beschränkt zulässige Host/:authority-Werte und übernimmt sie als SANs in erzeugte TLS-Zertifikate."
+
+#: frontend/shell/index.html:166
+msgid "Revert All"
+msgstr "Alle verwerfen"
+
+#: crates/luci-rs-gateway/src/search.rs:408
+msgid "Revert all pending changes"
+msgstr "Alle ausstehenden Änderungen verwerfen"
+
+#: frontend/shell/shell.js:2811
+msgid "Revert failed: %s"
+msgstr "Verwerfen fehlgeschlagen: %s"
+
+#: frontend/shell/shell.js:2237
+msgid "Revert to Self-Signed"
+msgstr "Zurück zu selbstsigniert"
+
+#: frontend/shell/shell.js:2233
+msgid "Revert to self-signed TLS certificate?"
+msgstr "Zum selbstsignierten TLS-Zertifikat zurückkehren?"
+
+#: frontend/shell/shell.js:3248
+msgid "Review the %d privileged action before confirming:"
+msgid_plural "Review all %d privileged actions before confirming:"
+msgstr[0] "Vor der Bestätigung %d privilegierte Aktion prüfen:"
+msgstr[1] "Vor der Bestätigung alle %d privilegierten Aktionen prüfen:"
+
+#: crates/luci-rs-gateway/src/search.rs:406
+msgid "Review uncommitted UCI changes"
+msgstr "Noch nicht übernommene UCI-Änderungen prüfen"
+
+#: frontend/shell/shell.js:2432
+msgid "Revoke session"
+msgstr "Sitzung beenden"
+
+#: frontend/shell/shell.js:968
+msgid "Run Custom Command: %s"
+msgstr "Eigenen Befehl ausführen: %s"
+
+#: crates/luci-rs-gateway/src/search.rs:421
+msgid "Run router shell command"
+msgstr "Shell-Befehl auf dem Router ausführen"
+
+#: frontend/shell/shell.js:2008
+msgid "Running"
+msgstr "Aktiv"
+
+#: frontend/shell/shell.js:2103
+msgid "SHA-256 fingerprint"
+msgstr "SHA-256-Fingerabdruck"
+
+#: frontend/shell/shell.js:740
+#: frontend/shell/index.html:101
+msgid "Sandboxed LuCI Application"
+msgstr "LuCI-Anwendung in Sandbox"
+
+#: frontend/shell/index.html:167
+msgid "Save & Apply"
+msgstr "Speichern & Anwenden"
+
+#: frontend/shell/shell.js:2352
+msgid "Save Server Settings"
+msgstr "Servereinstellungen speichern"
+
+#: frontend/shell/shell.js:2328
+msgid "Save luci-rs Server Settings?"
+msgstr "Servereinstellungen für luci-rs speichern?"
+
+#: frontend/shell/index.html:174
+msgid "Search any setting, option, or page (e.g. SYN-flood, NTP, port 443, timezone)..."
+msgstr "Einstellungen, Optionen oder Seiten suchen (z. B. SYN-Flood, NTP, Port 443, Zeitzone)..."
+
+#: frontend/shell/index.html:63
+msgid "Search results"
+msgstr "Suchergebnisse"
+
+#: frontend/shell/index.html:61
+#: frontend/shell/index.html:67
+msgid "Search settings"
+msgstr "Einstellungen suchen"
+
+#: frontend/shell/index.html:61
+msgid "Search settings…"
+msgstr "Einstellungen suchen…"
+
+#: frontend/shell/shell.js:2077
+msgid "Self-signed certificate regenerated and reloaded."
+msgstr "Selbstsigniertes Zertifikat neu erstellt und geladen."
+
+#: frontend/shell/shell.js:2090
+msgid "Self-signed"
+msgstr "Selbstsigniert"
+
+#: frontend/shell/shell.js:2704
+msgid "Session expired during apply confirmation. Please sign in again."
+msgstr "Sitzung beim Bestätigen der Änderungen abgelaufen. Bitte erneut anmelden."
+
+#: frontend/shell/shell.js:206
+msgid "Session expired. Please sign in again."
+msgstr "Sitzung abgelaufen. Bitte erneut anmelden."
+
+#: frontend/shell/shell.js:2347
+msgid "Settings saved and applied."
+msgstr "Einstellungen gespeichert und angewendet."
+
+#: frontend/shell/shell.js:2346
+msgid "Settings saved. Gateway is restarting to apply listener changes…"
+msgstr "Einstellungen gespeichert. Das Gateway startet mit den geänderten Empfangseinstellungen neu…"
+
+#: frontend/shell/index.html:127
+msgid "Sidebar"
+msgstr "Seitenleiste"
+
+#: frontend/shell/index.html:36
+msgid "Sign in"
+msgstr "Anmelden"
+
+#: frontend/shell/index.html:74
+msgid "Sign out"
+msgstr "Abmelden"
+
+#: frontend/shell/shell.js:863
+msgid "Signed in as %s · %d installed LuCI route."
+msgid_plural "Signed in as %s · %d installed LuCI routes."
+msgstr[0] "Angemeldet als %s · %d LuCI-Route installiert."
+msgstr[1] "Angemeldet als %s · %d LuCI-Routen installiert."
+
+#: frontend/shell/shell.js:1287
+msgid "Stage Changes"
+msgstr "Änderungen vormerken"
+
+#: crates/luci-rs-gateway/src/search.rs:460
+msgid "Start / Stop OpenVPN tunnel"
+msgstr "OpenVPN-Tunnel starten / stoppen"
+
+#: frontend/shell/shell.js:2736
+msgid "Starting configuration apply…"
+msgstr "Starte Anwendung der Konfigurationsänderungen…"
+
+#: crates/luci-rs-gateway/src/search.rs:371
+msgid "Stop and disable uhttpd"
+msgstr "uhttpd stoppen und deaktivieren"
+
+#: frontend/shell/shell.js:2519
+msgid "Stopped (Replaced by luci-rs)"
+msgstr "Gestoppt (durch luci-rs ersetzt)"
+
+#: frontend/shell/shell.js:2008
+msgid "Stopped"
+msgstr "Gestoppt"
+
+#: frontend/shell/shell.js:2016
+msgid "Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound."
+msgstr "Stoppt und deaktiviert uHTTPd, stellt luci-rs auf HTTPS :443 mit Umleitung von HTTP :80 um und leitet den Browser automatisch weiter. Kann Port 443 nicht gebunden werden, kehrt luci-rs zu :8443 zurück."
+
+#: crates/luci-rs-gateway/src/search.rs:354
+msgid "Storage"
+msgstr "Speicher"
+
+#: frontend/shell/shell.js:1824
+msgid "Switch of the server port"
+msgstr "Wechsel des Serverports"
+
+#: frontend/shell/index.html:195
+msgid "Switching WebUI Port…"
+msgstr "Port der Weboberfläche wird gewechselt…"
+
+#: frontend/shell/shell.js:859
+#: crates/luci-rs-gateway/src/search.rs:347
+msgid "System Overview"
+msgstr "Systemübersicht"
+
+#: frontend/shell/shell.js:2094
+#: frontend/shell/shell.js:2248
+msgid "TLS Certificate & ACME"
+msgstr "TLS-Zertifikat & ACME"
+
+#: frontend/shell/shell.js:2078
+msgid "TLS certificate reloaded from disk."
+msgstr "TLS-Zertifikat vom Datenträger neu geladen."
+
+#: frontend/shell/shell.js:2053
+msgid "TLS certificate"
+msgstr "TLS-Zertifikat"
+
+#: frontend/shell/shell.js:2056
+msgid "TLS update failed"
+msgstr "TLS-Aktualisierung fehlgeschlagen"
+
+#: frontend/shell/shell.js:1041
+msgid "The OpenVPN instances could not be read: %s"
+msgstr "OpenVPN-Instanzen konnten nicht gelesen werden: %s"
+
+#: frontend/shell/shell.js:2301
+msgid "The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."
+msgstr "Der Name, unter dem diese Seite geöffnet ist (%s), muss zu den erlaubten Hosts gehören. Sonst lehnt das Gateway die nächste Browseranfrage ab."
+
+#: frontend/shell/shell.js:2916
+msgid "The change was not saved: %s."
+msgstr "Änderung nicht gespeichert: %s."
+
+#: frontend/shell/shell.js:3353
+msgid "The configuration backup could not be created: %s"
+msgstr "Konfigurationssicherung konnte nicht erstellt werden: %s"
+
+#: frontend/shell/shell.js:1656
+msgid "The confirmation expired before it was used. %s"
+msgstr "Bestätigung vor der Verwendung abgelaufen. %s"
+
+#: frontend/shell/shell.js:939
+msgid "The custom commands could not be read: %s"
+msgstr "Eigene Befehle konnten nicht gelesen werden: %s"
+
+#: frontend/shell/shell.js:2721
+msgid "The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert."
+msgstr "Das Gerät war nach dem Anwenden nicht rechtzeitig erreichbar. Die vorige Konfiguration wurde wiederhergestellt. Die Änderungen stehen noch aus. Bearbeiten, erneut anwenden oder verwerfen."
+
+#: frontend/shell/shell.js:228
+msgid "The device did not answer. Check the connection and try again."
+msgstr "Das Gerät hat nicht geantwortet. Verbindung prüfen und erneut versuchen."
+
+#: frontend/shell/shell.js:3849
+msgid "The device did not answer."
+msgstr "Das Gerät hat nicht geantwortet."
+
+#: frontend/shell/shell.js:3848
+msgid "The interface could not start: %s."
+msgstr "Oberfläche konnte nicht gestartet werden: %s."
+
+#: frontend/sandbox/shim.js:66
+msgid "The interface was updated. Reload this browser tab."
+msgstr "Oberfläche aktualisiert. Diesen Browser-Tab neu laden."
+
+#: frontend/shell/shell.js:3955
+msgid "The log-out was not confirmed (%s). The session may still be open: log out again."
+msgstr "Abmeldung nicht bestätigt (%s). Die Sitzung ist eventuell noch aktiv. Erneut abmelden."
+
+#: tools/i18n/messages.json:33
+msgid "The self-signed certificate is in use, but the ACME setting could not be removed. The next renewal of the ACME certificate will replace it."
+msgstr "Das selbstsignierte Zertifikat wird verwendet, aber die ACME-Einstellung konnte nicht entfernt werden. Bei der nächsten Erneuerung ersetzt das ACME-Zertifikat es."
+
+#: frontend/shell/shell.js:224
+msgid "The session of this tab was replaced by another one. Please sign in again."
+msgstr "Die Sitzung dieses Tabs wurde durch eine andere ersetzt. Bitte erneut anmelden."
+
+#: frontend/shell/shell.js:1236
+#: frontend/shell/shell.js:1947
+msgid "The settings could not be read: %s"
+msgstr "Einstellungen konnten nicht gelesen werden: %s"
+
+#: frontend/shell/shell.js:2249
+msgid "The state of the certificate is not available: %s"
+msgstr "Zertifikatstatus nicht verfügbar: %s"
+
+#: frontend/shell/shell.js:1871
+msgid "The switch did not take effect: luci-rs still answers on this address in the previous mode. The system log (luci-rs-broker) names the reason."
+msgstr "Umstellung fehlgeschlagen. luci-rs antwortet hier weiter im bisherigen Modus. Der Grund steht im Systemprotokoll (luci-rs-broker)."
+
+#: frontend/shell/shell.js:2064
+msgid "The web server could not be told to load the certificate. It uses the one from before until it is restarted."
+msgstr "Der Webserver konnte nicht zum Laden des Zertifikats aufgefordert werden. Bis zum Neustart verwendet er das bisherige Zertifikat."
+
+#: frontend/shell/index.html:89
+msgid "Theme & Accent Colors"
+msgstr "Design und Akzentfarben"
+
+#: frontend/shell/index.html:113
+msgid "Theme and Accent"
+msgstr "Design und Akzent"
+
+#: frontend/shell/index.html:91
+msgid "Theme"
+msgstr "Design"
+
+#: frontend/shell/shell.js:2778
+msgid "There are no changes to apply."
+msgstr "Keine Änderungen zum Anwenden."
+
+#: frontend/shell/shell.js:2420
+msgid "This browser"
+msgstr "Dieser Browser"
+
+#: frontend/shell/shell.js:1220
+msgid "This could not be read: %s"
+msgstr "Daten konnten nicht gelesen werden: %s"
+
+#: frontend/shell/shell.js:969
+msgid "This executes the configured command on the router via luci-rs-broker."
+msgstr "Führt den konfigurierten Befehl über luci-rs-broker auf dem Router aus."
+
+#: frontend/shell/shell.js:1378
+msgid "This page is not available on this device."
+msgstr "Diese Seite ist auf diesem Gerät nicht verfügbar."
+
+#: frontend/shell/shell.js:805
+msgid "This page kept reloading itself and was stopped. Open it again from the menu."
+msgstr "Diese Seite wurde wegen wiederholten Neuladens angehalten. Über das Menü erneut öffnen."
+
+#: frontend/shell/shell.js:1724
+msgid "This privileged action requires confirmation."
+msgstr "Diese privilegierte Aktion erfordert eine Bestätigung."
+
+#: frontend/shell/index.html:152
+#: crates/luci-rs-gateway/src/search.rs:394
+msgid "Tint header by HA cluster role"
+msgstr "Kopfzeile nach HA-Clusterrolle färben"
+
+#: frontend/shell/shell.js:3707
+#: frontend/shell/index.html:136
+msgid "Tokyo Night"
+msgstr "Tokyo Night"
+
+#: crates/luci-rs-gateway/src/search.rs:391
+msgid "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate"
+msgstr "Tokyo Night, Catppuccin Mocha, Warmer Sand, Schiefergrau"
+
+#: frontend/shell/shell.js:1949
+msgid "Try again"
+msgstr "Erneut versuchen"
+
+#: frontend/shell/shell.js:3656
+msgid "Type to search settings, options, or pages…"
+msgstr "Einstellungen, Optionen oder Seiten suchen…"
+
+#: tools/i18n/messages.json:75
+msgid "UCI section is not a custom command"
+msgstr "UCI-Abschnitt ist kein eigener Befehl"
+
+#: frontend/shell/shell.js:2330
+msgid "Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway."
+msgstr "Aktualisiert /etc/config/luci-rs. Änderungen an Empfangsadresse, erlaubten Hosts oder ttyd-Upstream starten das luci-rs-Gateway neu."
+
+#: frontend/shell/shell.js:1135
+msgid "Upload & Create Instance"
+msgstr "Hochladen und Instanz erstellen"
+
+#: frontend/shell/shell.js:1091
+msgid "Upload .ovpn Configuration"
+msgstr ".ovpn-Konfiguration hochladen"
+
+#: frontend/shell/shell.js:1125
+msgid "Upload of %s"
+msgstr "Upload von %s"
+
+#: crates/luci-rs-gateway/src/search.rs:351
+msgid "Uptime"
+msgstr "Laufzeit"
+
+#: frontend/shell/index.html:29
+msgid "Username"
+msgstr "Benutzername"
+
+#: frontend/shell/shell.js:1842
+msgid "Waiting for luci-rs on %s and redirecting automatically (your session stays signed in)…"
+msgstr "Warten auf luci-rs unter %s. Automatische Weiterleitung ohne Abmeldung…"
+
+#: frontend/shell/index.html:135
+msgid "Warm Sand"
+msgstr "Warmer Sand"
+
+#: crates/luci-rs-gateway/src/search.rs:430
+msgid "Web Server & Port 443 Takeover"
+msgstr "Webserver und Übernahme von Port 443"
+
+#: frontend/shell/shell.js:3697
+msgid "Web Server & Port 443"
+msgstr "Webserver und Port 443"
+
+#: frontend/shell/shell.js:1979
+msgid "Web Server & Port Mode"
+msgstr "Webserver und Portmodus"
+
+#: frontend/shell/shell.js:3698
+msgid "Web Server (Port 443)"
+msgstr "Webserver (Port 443)"
+
+#: crates/luci-rs-gateway/src/search.rs:365
+msgid "Web Server (luci-rs) — Port 443 & ACME TLS"
+msgstr "Webserver (luci-rs) — Port 443 und ACME TLS"
+
+#: crates/luci-rs-policy/src/menu.rs:413
+msgid "Web Server (luci-rs)"
+msgstr "Webserver (luci-rs)"
+
+#: frontend/shell/shell.js:2337
+msgid "Web Server settings"
+msgstr "Webserver-Einstellungen"
+
+#: frontend/shell/shell.js:1119
+msgid "Writing this file requires confirmation."
+msgstr "Schreiben in diese Datei erfordert eine Bestätigung."
+
+#: frontend/shell/shell.js:2525
+msgid "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
+msgstr "Sie verwalten diesen Router über luci-rs. uHTTPd-Einstellungen gelten nur für den bisherigen LuCI-Webserver und ändern weder Ports noch TLS-Zertifikate oder ACME-Integration von luci-rs."
+
+#: tools/i18n/messages.json:11
+msgid "a link-local IPv6 address cannot be used as listen_addr"
+msgstr "Keine linklokale IPv6-Adresse für listen_addr zulässig"
+
+#: frontend/shell/shell.js:2734
+msgid "an apply is already in progress"
+msgstr "Änderungen werden bereits angewendet"
+
+#: tools/i18n/messages.json:9
+msgid "another change of the server settings is in progress; try again in a few seconds"
+msgstr "Servereinstellungen werden gerade geändert. In wenigen Sekunden erneut versuchen"
+
+#: tools/i18n/messages.json:17
+msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
+msgstr "Angewendete Änderungen warten auf Bestätigung. In ein bis zwei Minuten erneut versuchen"
+
+#: frontend/shell/shell.js:3599
+#: frontend/sandbox/shim.js:417
+msgid "apply failed"
+msgstr "Anwenden fehlgeschlagen"
+
+#: tools/i18n/messages.json:50
+msgid "argument contains NUL"
+msgstr "Argument enthält NUL"
+
+#: tools/i18n/messages.json:21
+msgid "at most 32 allowed_host entries are supported"
+msgstr "Maximal 32 allowed_host-Einträge zulässig"
+
+#: tools/i18n/messages.json:36
+msgid "authentication backend unavailable"
+msgstr "Authentifizierungsdienst nicht verfügbar"
+
+#: tools/i18n/messages.json:51
+msgid "backup path outside broker staging directory"
+msgstr "Sicherungspfad außerhalb des Arbeitsverzeichnisses des Brokers"
+
+#: tools/i18n/messages.json:47
+msgid "blocked by Capability Firewall"
+msgstr "Von der Berechtigungsfirewall blockiert"
+
+#: tools/i18n/messages.json:116
+msgid "blocked by Per-App Capability Firewall (not declared in app's acl.d)"
+msgstr "Von der Anwendungsfirewall blockiert (nicht in acl.d der Anwendung deklariert)"
+
+#: tools/i18n/messages.json:117
+msgid "blue"
+msgstr "Blau"
+
+#: tools/i18n/messages.json:92
+msgid "broker stream interrupted"
+msgstr "Datenstrom des Brokers unterbrochen"
+
+#: tools/i18n/messages.json:16
+msgid "cannot read the current server settings; nothing was changed"
+msgstr "Aktuelle Servereinstellungen nicht lesbar. Nichts geändert"
+
+#: frontend/shell/shell.js:2796
+msgid "cannot revert while an apply is being confirmed"
+msgstr "Verwerfen während der Bestätigung nicht möglich"
+
+#: frontend/shell/shell.js:2590
+msgid "changed by %s"
+msgstr "Geändert von %s"
+
+#: tools/i18n/messages.json:23
+msgid "changing luci-rs listener or security policy settings requires confirmation in the main shell"
+msgstr "Ändern der Empfangseinstellungen oder Sicherheitsrichtlinie von luci-rs erfordert eine Bestätigung in der Hauptoberfläche"
+
+#: tools/i18n/messages.json:24
+msgid "changing the WebUI listening port requires confirmation in the main shell"
+msgstr "Ändern des Ports der Weboberfläche erfordert eine Bestätigung in der Hauptoberfläche"
+
+#: tools/i18n/messages.json:63
+msgid "chunk exceeds maximum size"
+msgstr "Datenblock zu groß"
+
+#: tools/i18n/messages.json:81
+msgid "client left; its command was stopped"
+msgstr "Client getrennt, sein Befehl wurde gestoppt"
+
+#: tools/i18n/messages.json:78
+msgid "command definition contains NUL"
+msgstr "Befehlsdefinition enthält NUL"
+
+#: tools/i18n/messages.json:76
+msgid "command definition is empty"
+msgstr "Leere Befehlsdefinition"
+
+#: tools/i18n/messages.json:7
+msgid "command must be a program name or a clean absolute path"
+msgstr "Programmname oder bereinigter absoluter Pfad erforderlich"
+
+#: tools/i18n/messages.json:6
+msgid "command not found"
+msgstr "Befehl nicht gefunden"
+
+#: tools/i18n/messages.json:49
+msgid "command not permitted"
+msgstr "Befehl nicht zulässig"
+
+#: tools/i18n/messages.json:74
+msgid "command section not found"
+msgstr "Befehlsabschnitt nicht gefunden"
+
+#: tools/i18n/messages.json:12
+msgid "confirmation does not match this request"
+msgstr "Bestätigung passt nicht zur Anfrage"
+
+#: tools/i18n/messages.json:13
+msgid "confirmation not found or expired"
+msgstr "Bestätigung fehlt oder ist abgelaufen"
+
+#: tools/i18n/messages.json:32
+msgid "creating a new self-signed certificate failed; the previous certificate is still in use (see the system log)"
+msgstr "Neues selbstsigniertes Zertifikat konnte nicht erstellt werden. Das bisherige bleibt aktiv (siehe Systemprotokoll)"
+
+#: tools/i18n/messages.json:88
+msgid "cross-origin request blocked"
+msgstr "Ursprungsübergreifende Anfrage blockiert"
+
+#: tools/i18n/messages.json:77
+msgid "custom arguments are disabled for this command"
+msgstr "Eigene Argumente für diesen Befehl deaktiviert"
+
+#: tools/i18n/messages.json:5
+msgid "disallowed environment variable in file.exec"
+msgstr "Unzulässige Umgebungsvariable in file.exec"
+
+#: tools/i18n/messages.json:93
+msgid "download chunk denied"
+msgstr "Blockdownload verweigert"
+
+#: tools/i18n/messages.json:91
+msgid "download ticket expired, invalid, or already consumed"
+msgstr "Download-Ticket abgelaufen, ungültig oder bereits verwendet"
+
+#: tools/i18n/messages.json:98
+msgid "exactly one `filedata` part is allowed"
+msgstr "Genau ein Teil `filedata` zulässig"
+
+#: frontend/shell/shell.js:3326
+msgid "exec failed"
+msgstr "Ausführung fehlgeschlagen"
+
+#: tools/i18n/messages.json:80
+msgid "executing a custom router command requires confirmation in the main shell"
+msgstr "Ausführen eines eigenen Routerbefehls erfordert eine Bestätigung in der Hauptoberfläche"
+
+#: tools/i18n/messages.json:57
+msgid "file changed during download"
+msgstr "Datei während des Downloads geändert"
+
+#: tools/i18n/messages.json:54
+msgid "file not found"
+msgstr "Datei nicht gefunden"
+
+#: tools/i18n/messages.json:4
+msgid "file.exec env must be an object"
+msgstr "env in file.exec muss ein Objekt sein"
+
+#: tools/i18n/messages.json:119
+msgid "green"
+msgstr "Grün"
+
+#: tools/i18n/messages.json:111
+msgid "http_port must be 80 or in the range 1024-65535"
+msgstr "Für http_port ist 80 oder 1024–65535 zulässig"
+
+#: tools/i18n/messages.json:112
+msgid "https_port and http_port must differ"
+msgstr "https_port und http_port müssen verschieden sein"
+
+#: tools/i18n/messages.json:110
+msgid "https_port must be 443 or in the range 1024-65535"
+msgstr "Für https_port ist 443 oder 1024–65535 zulässig"
+
+#: tools/i18n/messages.json:30
+msgid "installing an ACME TLS certificate requires confirmation in the main shell"
+msgstr "Installieren eines ACME-TLS-Zertifikats erfordert eine Bestätigung in der Hauptoberfläche"
+
+#: frontend/shell/shell.js:1087
+msgid "instance_name (a-z, 0-9, _-)"
+msgstr "Instanzname (a-z, 0-9, _-)"
+
+#: tools/i18n/messages.json:39
+msgid "invalid CSRF token"
+msgstr "Ungültiges CSRF-Token"
+
+#: tools/i18n/messages.json:68
+msgid "invalid accent (must be a supported preset or #RRGGBB hex)"
+msgstr "Ungültiger Akzent. Vorgabe oder Hexwert #RRGGBB wählen"
+
+#: tools/i18n/messages.json:62
+msgid "invalid base64 chunk"
+msgstr "Ungültiger base64-Block"
+
+#: tools/i18n/messages.json:72
+msgid "invalid characters in command arguments"
+msgstr "Ungültige Zeichen in Befehlsargumenten"
+
+#: tools/i18n/messages.json:71
+msgid "invalid command section_id"
+msgstr "Ungültige section_id des Befehls"
+
+#: tools/i18n/messages.json:53
+msgid "invalid download path"
+msgstr "Ungültiger Downloadpfad"
+
+#: tools/i18n/messages.json:48
+msgid "invalid file path"
+msgstr "Ungültiger Dateipfad"
+
+#: tools/i18n/messages.json:69
+msgid "invalid menu layout (sidebar or classic)"
+msgstr "Ungültiges Menülayout (sidebar / classic)"
+
+#: tools/i18n/messages.json:44
+msgid "invalid password"
+msgstr "Falsches Passwort"
+
+#: tools/i18n/messages.json:58
+msgid "invalid upload destination path"
+msgstr "Ungültiger Zielpfad für Upload"
+
+#: tools/i18n/messages.json:35
+msgid "invalid username or password"
+msgstr "Benutzername oder Passwort falsch"
+
+#: tools/i18n/messages.json:18
+msgid "listen_addr must be a valid IPv4 or IPv6 address (e.g. 0.0.0.0, ::, 192.168.1.1)"
+msgstr "listen_addr muss eine gültige IPv4- oder IPv6-Adresse sein (0.0.0.0, ::, 192.168.1.1)"
+
+#: frontend/shell/shell.js:2531
+msgid "luci-rs is currently running alongside uHTTPd. To switch luci-rs to port 443, install an ACME certificate, or adjust listener settings, use Services › Web Server (luci-rs)."
+msgstr "luci-rs läuft parallel zu uHTTPd. Für den Wechsel auf Port 443, die Installation eines ACME-Zertifikats oder die Änderung der Empfangseinstellungen öffnen Sie Dienste › Webserver (luci-rs)."
+
+#: frontend/shell/shell.js:1791
+msgid "luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically."
+msgstr "luci-rs kehrt zu HTTPS :8443 zurück, uhttpd wird auf :80/:443 wieder aktiviert und der Browser automatisch weitergeleitet."
+
+#: tools/i18n/messages.json:27
+msgid "managed TLS installation requires tls_cert and tls_key to be plain file names directly inside /etc/luci-rs/"
+msgstr "Für die verwaltete TLS-Installation müssen tls_cert und tls_key einfache Dateinamen direkt in /etc/luci-rs/ sein"
+
+#: tools/i18n/messages.json:85
+msgid "missing CSRF token"
+msgstr "CSRF-Token fehlt"
+
+#: frontend/sandbox/shim.js:516
+msgid "missing filedata"
+msgstr "filedata fehlt"
+
+#: tools/i18n/messages.json:87
+msgid "missing session or CSRF token"
+msgstr "Sitzung oder CSRF-Token fehlt"
+
+#: tools/i18n/messages.json:83
+msgid "module not found"
+msgstr "Modul nicht gefunden"
+
+#: tools/i18n/messages.json:84
+msgid "module too large"
+msgstr "Modul zu groß"
+
+#: tools/i18n/messages.json:99
+msgid "multipart form must provide `filename`/`path` before `filedata`"
+msgstr "Im Multipart-Formular muss `filename`/`path` vor `filedata` stehen"
+
+#: frontend/shell/shell.js:1145
+msgid "new_instance"
+msgstr "Neue Instanz"
+
+#: tools/i18n/messages.json:94
+msgid "no `filedata` field received"
+msgstr "Feld `filedata` nicht empfangen"
+
+#: tools/i18n/messages.json:90
+msgid "no answer in time; it may still take effect"
+msgstr "Keine rechtzeitige Antwort. Die Änderung kann noch wirksam werden"
+
+#: frontend/shell/shell.js:1736
+#: frontend/shell/shell.js:1759
+msgid "no answer"
+msgstr "Keine Antwort"
+
+#: frontend/sandbox/shim.js:666
+msgid "no response"
+msgstr "Keine Antwort"
+
+#: tools/i18n/messages.json:41
+msgid "not allowed to revoke another account's session"
+msgstr "Sitzung eines anderen Kontos darf nicht beendet werden"
+
+#: tools/i18n/messages.json:86
+msgid "not authenticated"
+msgstr "Nicht angemeldet"
+
+#: tools/i18n/messages.json:115
+msgid "not declared in app's acl.d (allowed in learning mode)"
+msgstr "Nicht in acl.d der Anwendung deklariert (im Lernmodus erlaubt)"
+
+#: tools/i18n/messages.json:3
+msgid "not found"
+msgstr "Nicht gefunden"
+
+#: tools/i18n/messages.json:89
+msgid "not sent: the calls before it took too long"
+msgstr "Nicht gesendet. Vorherige Aufrufe dauerten zu lange"
+
+#: tools/i18n/messages.json:122
+msgid "orange"
+msgstr "Orange"
+
+#: tools/i18n/messages.json:60
+msgid "overwriting this sensitive file requires confirmation in the main shell"
+msgstr "Überschreiben dieser sensiblen Datei erfordert eine Bestätigung in der Hauptoberfläche"
+
+#: tools/i18n/messages.json:82
+msgid "page address is too long"
+msgstr "Seitenadresse zu lang"
+
+#: tools/i18n/messages.json:100
+msgid "plugin not found"
+msgstr "Plugin nicht gefunden"
+
+#: tools/i18n/messages.json:101
+msgid "plugin response exceeded 2 MiB limit"
+msgstr "Plugin-Antwort überschreitet 2 MiB"
+
+#: tools/i18n/messages.json:102
+msgid "plugin timed out"
+msgstr "Zeitüberschreitung beim Plugin"
+
+#: tools/i18n/messages.json:19
+msgid "policy_mode must be 'enforcing', 'learning', or 'admin-unrestricted'"
+msgstr "Zulässige Werte für policy_mode: 'enforcing', 'learning', 'admin-unrestricted'"
+
+#: tools/i18n/messages.json:113
+msgid "port 443 is reserved for uhttpd in coexistence mode"
+msgstr "Im Parallelbetrieb ist Port 443 für uhttpd reserviert"
+
+#: tools/i18n/messages.json:123
+msgid "purple"
+msgstr "Violett"
+
+#: tools/i18n/messages.json:120
+msgid "red"
+msgstr "Rot"
+
+#: tools/i18n/messages.json:31
+msgid "regenerating a self-signed TLS certificate requires confirmation in the main shell"
+msgstr "Neuerstellen eines selbstsignierten TLS-Zertifikats erfordert eine Bestätigung in der Hauptoberfläche"
+
+#: tools/i18n/messages.json:105
+msgid "request body could not be read"
+msgstr "Anfrageinhalt nicht lesbar"
+
+#: tools/i18n/messages.json:108
+msgid "request body has too many elements"
+msgstr "Zu viele Elemente im Anfrageinhalt"
+
+#: tools/i18n/messages.json:106
+msgid "request body not received in time"
+msgstr "Anfrageinhalt nicht rechtzeitig empfangen"
+
+#: tools/i18n/messages.json:104
+msgid "request body too large"
+msgstr "Anfrageinhalt zu groß"
+
+#: frontend/shell/shell.js:3610
+msgid "revert failed"
+msgstr "Verwerfen fehlgeschlagen"
+
+#: tools/i18n/messages.json:125
+msgid "rose"
+msgstr "Rosa"
+
+#: tools/i18n/messages.json:14
+msgid "rpcd authorization check failed"
+msgstr "Rechteprüfung durch rpcd fehlgeschlagen"
+
+#: tools/i18n/messages.json:52
+msgid "rpcd denied backup upload inspection"
+msgstr "rpcd verweigert Prüfung der hochgeladenen Sicherung"
+
+#: tools/i18n/messages.json:73
+msgid "rpcd denied custom command execution"
+msgstr "rpcd verweigert Ausführung des eigenen Befehls"
+
+#: tools/i18n/messages.json:55
+msgid "rpcd denied file read"
+msgstr "rpcd verweigert Lesen der Datei"
+
+#: tools/i18n/messages.json:56
+msgid "rpcd denied resolved file read"
+msgstr "rpcd verweigert Lesen der aufgelösten Datei"
+
+#: tools/i18n/messages.json:70
+msgid "rpcd denied theme write"
+msgstr "rpcd verweigert Speichern des Designs"
+
+#: tools/i18n/messages.json:25
+msgid "rpcd denied uci:luci-rs:read"
+msgstr "rpcd verweigert uci:luci-rs:read"
+
+#: tools/i18n/messages.json:15
+msgid "rpcd did not answer with the settings"
+msgstr "rpcd hat keine Einstellungen geliefert"
+
+#: tools/i18n/messages.json:37
+msgid "session allocation failed"
+msgstr "Sitzung konnte nicht angelegt werden"
+
+#: tools/i18n/messages.json:38
+msgid "session expired or invalid"
+msgstr "Sitzung abgelaufen oder ungültig"
+
+#: tools/i18n/messages.json:114
+msgid "session management methods are forbidden from sandboxed apps"
+msgstr "Isolierte Anwendungen dürfen keine Sitzungen verwalten"
+
+#: tools/i18n/messages.json:40
+msgid "session not found"
+msgstr "Sitzung nicht gefunden"
+
+#: tools/i18n/messages.json:118
+msgid "sky"
+msgstr "Himmelblau"
+
+#: tools/i18n/messages.json:126
+msgid "slate"
+msgstr "Schiefergrau"
+
+#: tools/i18n/messages.json:26
+msgid "source must be 'acme', 'self-signed', or 'reload'"
+msgstr "Zulässige Werte für source: 'acme', 'self-signed', 'reload'"
+
+#: frontend/shell/shell.js:3553
+msgid "storage limit"
+msgstr "Speichergrenze"
+
+#: tools/i18n/messages.json:124
+msgid "teal"
+msgstr "Türkis"
+
+#: tools/i18n/messages.json:8
+msgid "the destination is a link or not a regular file"
+msgstr "Ziel ist ein Link oder keine reguläre Datei"
+
+#: frontend/shell/shell.js:231
+msgid "the device did not answer"
+msgstr "Das Gerät hat nicht geantwortet"
+
+#: tools/i18n/messages.json:103
+msgid "the session could not be checked in time"
+msgstr "Sitzung konnte nicht rechtzeitig geprüft werden"
+
+#: tools/i18n/messages.json:45
+msgid "this privileged action requires confirmation in the main shell"
+msgstr "Diese privilegierte Aktion erfordert eine Bestätigung in der Hauptoberfläche"
+
+#: tools/i18n/messages.json:28
+msgid "tls_cert and tls_key must be two different files; nothing was changed"
+msgstr "tls_cert und tls_key müssen verschiedene Dateien sein. Nichts geändert"
+
+#: tools/i18n/messages.json:79
+msgid "too many command arguments"
+msgstr "Zu viele Befehlsargumente"
+
+#: tools/i18n/messages.json:2
+msgid "too many commands are running; try again when one has finished"
+msgstr "Zu viele Befehle aktiv. Nach Abschluss eines Befehls erneut versuchen"
+
+#: tools/i18n/messages.json:61
+msgid "too many concurrent uploads"
+msgstr "Zu viele gleichzeitige Uploads"
+
+#: tools/i18n/messages.json:109
+msgid "too many log-in requests on this connection"
+msgstr "Zu viele Anmeldeanfragen auf dieser Verbindung"
+
+#: tools/i18n/messages.json:34
+msgid "too many login attempts"
+msgstr "Zu viele Anmeldeversuche"
+
+#: tools/i18n/messages.json:107
+msgid "too many requests in progress; try again"
+msgstr "Zu viele laufende Anfragen. Erneut versuchen"
+
+#: tools/i18n/messages.json:43
+msgid "too many verification attempts"
+msgstr "Zu viele Prüfversuche"
+
+#: frontend/shell/shell.js:2377
+msgid "ttyd WebSocket upstream"
+msgstr "WebSocket-Upstream für ttyd"
+
+#: tools/i18n/messages.json:20
+msgid "ttyd_upstream must be a valid ws:// or wss:// URL without whitespace"
+msgstr "ttyd_upstream muss eine gültige ws://- oder wss://-URL ohne Leerraum sein"
+
+#: tools/i18n/messages.json:22
+msgid "ttyd_upstream must be a ws:// URL on 127.0.0.1, [::1] or localhost"
+msgstr "ttyd_upstream erfordert eine ws://-URL auf einem dieser Hosts: 127.0.0.1, [::1], localhost"
+
+#: frontend/shell/shell.js:2532
+msgid "uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs)."
+msgstr "uHTTPd wurde gestoppt und deaktiviert, weil luci-rs die primäre Weboberfläche auf Port 443 ist. Ports, ACME-TLS-Zertifikate und Sicherheitsrichtlinien verwalten Sie unter Dienste › Webserver (luci-rs)."
+
+#: tools/i18n/messages.json:46
+msgid "ubus call timed out"
+msgstr "Zeitüberschreitung beim ubus-Aufruf"
+
+#: frontend/shell/shell.js:1790
+msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
+msgstr "Stoppt und deaktiviert uhttpd, stellt luci-rs auf HTTPS :443 mit Umleitung von HTTP :80 → :443 um und leitet den Browser automatisch weiter. Kann Port 443 nicht gebunden werden, kehrt luci-rs zu :8443 zurück."
+
+#: tools/i18n/messages.json:65
+msgid "upload belongs to another session"
+msgstr "Upload gehört zu einer anderen Sitzung"
+
+#: tools/i18n/messages.json:66
+msgid "upload exceeded maximum allowed size"
+msgstr "Maximale Uploadgröße überschritten"
+
+#: frontend/shell/shell.js:3403
+#: frontend/sandbox/shim.js:526
+msgid "upload failed"
+msgstr "Upload fehlgeschlagen"
+
+#: tools/i18n/messages.json:96
+msgid "upload form field is not UTF-8"
+msgstr "Feld im Uploadformular nicht in UTF-8"
+
+#: tools/i18n/messages.json:95
+msgid "upload form field is too long"
+msgstr "Feld im Uploadformular zu lang"
+
+#: tools/i18n/messages.json:97
+msgid "upload form fields must precede `filedata`"
+msgstr "Uploadformularfelder müssen vor `filedata` stehen"
+
+#: tools/i18n/messages.json:59
+msgid "upload parent directory does not exist"
+msgstr "Übergeordnetes Uploadverzeichnis fehlt"
+
+#: tools/i18n/messages.json:64
+msgid "upload session not found or expired"
+msgstr "Upload-Sitzung fehlt oder ist abgelaufen"
+
+#: tools/i18n/messages.json:67
+msgid "upload session not found"
+msgstr "Upload-Sitzung nicht gefunden"
+
+#: tools/i18n/messages.json:29
+msgid "valid acme_domain is required"
+msgstr "Gültiger Wert für acme_domain erforderlich"
+
+#: tools/i18n/messages.json:121
+msgid "yellow"
+msgstr "Gelb"
