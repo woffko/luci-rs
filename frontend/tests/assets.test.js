@@ -97,8 +97,12 @@ test("text that only looks like a comment stays", { skip }, () => {
      // gone */
   const d = (a) / 2, e = '//' /* stays */
   /* stays */ const f = [b, c, d, e];
+  /*/ gone
+  gone();
+  /*/
+  let g = f++ / 2; g-- / 2; /**/ g;
   f;`;
-  const style = `/* gone */\n.a::before {\n  content: "/* kept */  // kept";\n  /* gone\n     gone */\n  background: url(//host/x.png);\n}\n`;
+  const style = `/* gone */\n/*/ gone\n.b { color: red; }\n/*/\n.a::before {\n  content: "/* kept */  // kept";\n  /* gone\n     gone */\n  background: url(//host/x.png);\n}\n`;
   const built = prepare({ "shell/shell.js": script, "shell/shell.css": style });
   assert.equal(built.status, 0, built.stderr);
   const out = built.read("shell/shell.js");

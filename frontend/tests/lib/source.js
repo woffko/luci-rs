@@ -74,8 +74,9 @@ function embeddedAssets() {
   const rel = `${GATEWAY}/assets.rs`;
   const src = rust(rel);
   const files = new Map();
-  for (const m of src.matchAll(/pub const (\w+): &str = include_str!\("(?:\.\.\/)+(frontend\/[^"]+)"\)/g)) {
-    files.set(m[1], path.join(ROOT, m[2]));
+  // Most are `prepared!`: without comments, see build.rs and assets.test.js.
+  for (const m of src.matchAll(/pub const (\w+): &str = (?:include_str!\("(?:\.\.\/)+frontend\/|prepared!\(")([^"]+)"\)/g)) {
+    files.set(m[1], path.join(ROOT, "frontend", m[2]));
   }
   const out = new Map();
   for (const m of src.matchAll(/"([\w./-]+)" => \("([^"]+)", (\w+)\)/g)) {

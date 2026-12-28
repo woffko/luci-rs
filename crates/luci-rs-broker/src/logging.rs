@@ -1,6 +1,7 @@
 //! What the two daemons write to the log. `RUST_LOG` has the form that
 //! `EnvFilter` reads, without the filters by span and field: those need a
-//! library of regular expressions, for which a router has no room.
+//! library of regular expressions, for which a router has no room. A target
+//! always needs a level.
 
 use std::str::FromStr;
 use tracing::level_filters::LevelFilter;

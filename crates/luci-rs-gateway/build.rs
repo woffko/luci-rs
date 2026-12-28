@@ -59,7 +59,7 @@ fn strip(text: &str, script: bool) -> Result<String, usize> {
                 continue;
             }
             if line.starts_with("/*") {
-                let end = line.find("*/").ok_or(at)? + 2;
+                let end = comment(line).ok_or(at)?;
                 let after = line[end..].split('\n').next().unwrap_or("");
                 if after.trim().is_empty() {
                     at += end + after.len();
@@ -72,7 +72,7 @@ fn strip(text: &str, script: bool) -> Result<String, usize> {
         let Some(first) = rest.chars().next() else {
             break;
         };
-        let mut comment = false;
+        let mut is_comment = false;
         let length = match first {
             '\n' => {
                 new_line = true;
@@ -80,11 +80,11 @@ fn strip(text: &str, script: bool) -> Result<String, usize> {
             }
             '"' | '\'' => string(rest, first).ok_or(at)?,
             '/' if rest.starts_with("/*") => {
-                comment = true;
-                rest.find("*/").ok_or(at)? + 2
+                is_comment = true;
+                comment(rest).ok_or(at)?
             }
             '/' if script && rest.starts_with("//") => {
-                comment = true;
+                is_comment = true;
                 rest.find('\n').unwrap_or(rest.len())
             }
             '/' if script && regex_may_follow(&out[..code]) => regex(rest).ok_or(at)?,
@@ -109,7 +109,7 @@ fn strip(text: &str, script: bool) -> Result<String, usize> {
             other => other.len_utf8(),
         };
         out.push_str(&rest[..length]);
-        if !comment && !first.is_whitespace() {
+        if !is_comment && !first.is_whitespace() {
             code = out.len();
         }
         at += length;
@@ -119,6 +119,11 @@ fn strip(text: &str, script: bool) -> Result<String, usize> {
     } else {
         Err(text.len())
     }
+}
+
+/// The length of a comment. The star of its opening does not close it.
+fn comment(text: &str) -> Option<usize> {
+    text[2..].find("*/").map(|at| at + 4)
 }
 
 /// The length of a string. It may go on in the next line after a backslash.
@@ -177,11 +182,17 @@ fn regex(text: &str) -> Option<usize> {
 
 /// Whether a slash after this code begins a regular expression. Otherwise it
 /// divides, which it does after a value: a name, a number, a string, a bracket.
+/// That is wrong for an expression after `if (…)` or a block. The build stops
+/// there in most cases; the expression can go into a constant.
 fn regex_may_follow(code: &str) -> bool {
     let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let word = &code[code.trim_end_matches(is_name).len()..];
     match word {
-        "" => !code.ends_with([')', ']', '}', '"', '\'', '`']),
+        "" => {
+            !code.ends_with([')', ']', '}', '"', '\'', '`'])
+                && !code.ends_with("++")
+                && !code.ends_with("--")
+        }
         "return" | "typeof" | "case" | "in" | "of" | "delete" | "void" | "throw" | "new"
         | "else" | "do" | "instanceof" | "yield" | "await" => true,
         _ => false,
