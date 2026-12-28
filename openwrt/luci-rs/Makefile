@@ -103,6 +103,9 @@ endif
 
 # Build/Compile/Cargo takes the crate directory (relative to PKG_BUILD_DIR)
 # and extra `cargo install` arguments.
+# The page shows the version with the release, which Cargo does not know.
+CARGO_PKG_VARS+=LUCI_RS_PKG_RELEASE=$(PKG_RELEASE)
+
 define Build/Compile
 	$(call Build/Compile/Cargo,crates/luci-rs-broker,--bin luci-rs-broker)
 	$(call Build/Compile/Cargo,crates/luci-rs-gateway,--bin luci-rs $(LUCI_RS_GW_CARGO_FLAGS))

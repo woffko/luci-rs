@@ -1218,6 +1218,15 @@ async fn hidden_routes<B: BrokerClient>(
     Ok(hidden)
 }
 
+/// The version as `apk` writes it. The recipe of the OpenWrt package gives the
+/// release at build time; another build has none. Only for those who are logged
+/// in: which version runs is nobody else's business.
+fn package_version() -> String {
+    let release = option_env!("LUCI_RS_PKG_RELEASE").filter(|r| !r.is_empty());
+    let suffix = release.map(|r| format!("-r{r}")).unwrap_or_default();
+    format!("{}{suffix}", env!("CARGO_PKG_VERSION"))
+}
+
 async fn api_bootstrap<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
@@ -1267,6 +1276,7 @@ async fn api_bootstrap<B: BrokerClient>(
                 "available_languages": ui.installed,
                 "language_setting": ui.setting,
                 "hostname": ui.hostname,
+                "version": package_version(),
                 "i18n": i18n,
                 "theme": theme_resp.result,
                 "server": {

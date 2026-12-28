@@ -513,6 +513,7 @@ function defaultApi(p, options = {}) {
         status_cards: ["10_system.js"],
         server: { coexist: mode.live_coexist, https_port: mode.live_https_port, http_port: mode.live_http_port },
         hostname: "gw-test",
+        version: "0.1.0-r14",
       });
     case "/api/ui/language":
       return { status: 200, json: { ok: true, lang: "en", setting: "auto", hostname: "gw-test" } };

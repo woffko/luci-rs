@@ -157,18 +157,25 @@ html, body {
   letter-spacing: -0.02em;
   color: #f8fafc;
 }
+/* A long word for the role goes below the version. */
 .brand-line {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  gap: 2px 7px;
   margin-top: 2px;
 }
-.brand-line .pill { margin-left: 8px; }
 .brand-sub {
   font-size: 11px;
   font-weight: 500;
   color: var(--sidebar-secondary);
   text-transform: uppercase;
   letter-spacing: 0.08em;
+}
+.brand-version {
+  font-size: 11px;
+  color: var(--sidebar-secondary);
+  white-space: nowrap;
 }
 
 .sidebar-search-wrap {
@@ -1365,10 +1372,8 @@ html[data-menu="classic"] .sidebar-header {
   flex: 0 0 auto;
 }
 html[data-menu="classic"] .brand { gap: 8px; }
-html[data-menu="classic"] .brand-copy { flex-direction: row; align-items: center; }
 html[data-menu="classic"] .brand-name { max-width: min(230px, 48vw); }
 html[data-menu="classic"] .brand-line { margin-top: 0; }
-html[data-menu="classic"] .brand-sub { display: none; }
 html[data-menu="classic"] .nav-tree {
   flex: 1 1 auto;
   flex-direction: row;

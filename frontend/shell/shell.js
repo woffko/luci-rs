@@ -4407,6 +4407,7 @@
     state.languageSetting = data.language_setting;
     localize(state.lang, state.i18n);
     showHostname(data.hostname);
+    $("brand-version").textContent = data.version || "";
     state.navTree = data.menu || [];
     state.flatRoutes = [];
     state.hiddenPages = new Map();

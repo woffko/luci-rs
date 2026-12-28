@@ -30,21 +30,22 @@ browserTest("a host name of common length has one line over the menu, and a very
         const where = `${menu}, ${viewport.width}, ${name.length} characters`;
         assert.equal(await h.page.textContent("#brand-name"), name);
         // In one go: the drawer of the phone may still be moving.
-        const { lines, size, bar, text, badge, cut, wide } = await h.page.evaluate(() => {
-          const [bar, text, badge] = ["sidebar", "brand-name", "ha-badge"].map((id) => document.getElementById(id));
+        const { lines, size, bar, text, badge, version, cut, wide } = await h.page.evaluate(() => {
+          const [bar, text, badge, version] = ["sidebar", "brand-name", "ha-badge", "brand-version"].map((id) => document.getElementById(id));
           const box = (el) => el.getBoundingClientRect().toJSON();
           const rows = (el) => {
             const range = document.createRange();
             range.selectNodeContents(el);
             return range.getClientRects();
           };
-          return { lines: new Set([...rows(text)].map((r) => Math.round(r.top))).size, size: parseFloat(getComputedStyle(text).fontSize), bar: box(bar), text: box(text), badge: box(badge), cut: text.scrollHeight > text.clientHeight + 1 || text.scrollWidth > text.clientWidth + 1, wide: document.documentElement.scrollWidth > innerWidth };
+          return { lines: new Set([...rows(text)].map((r) => Math.round(r.top))).size, size: parseFloat(getComputedStyle(text).fontSize), bar: box(bar), text: box(text), badge: box(badge), version: box(version), cut: text.scrollHeight > text.clientHeight + 1 || text.scrollWidth > text.clientWidth + 1, wide: document.documentElement.scrollWidth > innerWidth };
         });
         if (i < 2) assert.deepEqual([lines, cut], [1, false], `${where}: the whole name is on one line`);
         assert.ok(i === 0 ? size === 15.5 : size >= 11, `${where}: ${size} px`);
         assert.ok(text.bottom - text.top < 42, `${where}: two lines at most`);
         assert.ok(text.right <= badge.left || text.bottom <= badge.top, `${where}: the role lies beside or below the name`);
         assert.ok(text.right <= bar.right && badge.right <= bar.right, `${where}: both are inside the menu`);
+        assert.ok(version.width > 40 && version.top >= text.bottom && (version.right <= badge.left || version.bottom <= badge.top), `${where}: the version is below the name, and nothing lies on it`);
         assert.equal(wide, false, where);
       }
     }

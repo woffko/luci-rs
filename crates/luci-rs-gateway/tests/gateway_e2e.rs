@@ -462,6 +462,11 @@ async fn end_to_end_gateway_security_rpc_sandbox_download_upload_and_themes() {
     let boot_json = body_json(boot).await;
     assert_eq!(boot_json["result"]["lang"], json!("ru"));
     assert_eq!(boot_json["result"]["status_cards"], json!(["41_kea.js"]));
+    // The tests are not built by the recipe of the package: there is no release.
+    assert_eq!(
+        boot_json["result"]["version"],
+        json!(env!("CARGO_PKG_VERSION"))
+    );
     assert_eq!(boot_json["result"]["theme"]["accent_token"], json!("green"));
     assert_eq!(boot_json["result"]["theme"]["ha_role"], json!("backup"));
     let tr_key = format!("{:08x}", canon_hash("Save & Apply", None, None));

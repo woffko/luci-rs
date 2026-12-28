@@ -29,11 +29,13 @@ test("the host name is on the log-in form, over the menu and in the title of the
   const form = await start({ api: (p) => (p === "/api/auth/session" ? unauth : undefined) });
   assert.equal(form.hidden("login-view"), false);
   assert.deepEqual(heading(form), NAMED);
+  assert.equal(form.$("brand-version").textContent, "", "nobody learns the version without a session");
 
   const sh = await start({ api: (p) => (p === "/api/ui/language" ? lost() : undefined) });
   assert.equal(sh.hidden("app-shell"), false);
   assert.deepEqual(heading(sh), NAMED);
   assert.equal(sh.$("brand-name").title, "gw-test", "a long one is cut off");
+  assert.equal(sh.$("brand-version").textContent, "0.1.0-r14");
   await sh.$("logout-btn").click();
   await flush();
   assert.equal(sh.hidden("login-view"), false);

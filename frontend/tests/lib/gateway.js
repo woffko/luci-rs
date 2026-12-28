@@ -603,7 +603,7 @@ const ROUTES = Object.entries({
     const { live_coexist: coexist, live_https_port: https_port, live_http_port: http_port } = s.serverMode;
     return new Reply(200, {
       ok: true,
-      result: { menu: s.menu, status_cards: s.statusCards, hostname: s.hostname, lang: s.lang, language_setting: s.setting || "auto", available_languages: [], i18n: s.i18n, theme: s.themeless ? null : s.theme, server: { coexist, https_port, http_port } },
+      result: { menu: s.menu, status_cards: s.statusCards, hostname: s.hostname, version: "0.1.0-r14", lang: s.lang, language_setting: s.setting || "auto", available_languages: [], i18n: s.i18n, theme: s.themeless ? null : s.theme, server: { coexist, https_port, http_port } },
     });
   },
   "GET /api/search"(r) {
