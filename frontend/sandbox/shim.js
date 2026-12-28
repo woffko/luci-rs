@@ -281,7 +281,12 @@
   // 3. Bridge adapter for JSON-RPC 2.0 `/ubus`, `/cgi-bin/cgi-{exec,upload,download}`
   function mapBrokerToJsonRpc(id, brokerReply) {
     if (brokerReply && brokerReply.ok) {
-      return { jsonrpc: "2.0", id, result: [0, brokerReply.result ?? {}] };
+      // uhttpd answers a call without data with the status alone, and LuCI
+      // relies on it: `fs.write()` takes a table for a malformed answer, the
+      // Startup page takes it for a failure.
+      const data = brokerReply.result;
+      const none = data == null || (typeof data === "object" && !Array.isArray(data) && !Object.keys(data).length);
+      return { jsonrpc: "2.0", id, result: none ? [0] : [0, data] };
     }
     // A ubus status code (4 = not found, 2 = invalid argument, ...) is the
     // result of the call; LuCI's rpc layer expects it as `[code]`.

@@ -5,6 +5,7 @@
 
 use crate::peercred::kill_process_group;
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -530,6 +531,20 @@ pub fn commit_staged_file(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// SHA-256 of a regular file in hexadecimal digits, as `sha256sum` prints it.
+pub fn sha256_hex(path: &Path) -> Result<String, SafeFsError> {
+    let mut file = open_regular_nofollow(path, None)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf)? {
+            0 => break,
+            n => hash.update(&buf[..n]),
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// Copies `src` into a new temporary file in the directory of `dest_path` and

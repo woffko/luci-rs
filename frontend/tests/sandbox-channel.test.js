@@ -490,3 +490,32 @@ browserTest("R3-S12 only the path decides what the bridge answers", async (h) =>
   }
   assert.equal(h.gw.rpcCalls("system", "board").length, 5);
 });
+
+browserTest("a call without data answers with the status alone, as uhttpd does", async (h) => {
+  const answers = { a: null, b: {}, c: { x: 0 }, d: [], e: "text" };
+  h.gw.rpc("demo", "ask", (call) => reply.ok(answers[call.params.key]));
+  const frame = await h.start(PAGE);
+  const got = await frame.evaluate(async (keys) => {
+    const calls = keys.map((key, id) => ({ jsonrpc: "2.0", id, method: "call", params: ["0".repeat(32), "demo", "ask", { key }] }));
+    const ask = async (body) => (await fetch("/ubus", { method: "POST", body: JSON.stringify(body) })).json();
+    const alone = [];
+    for (const call of calls) alone.push((await ask(call)).result);
+    return { alone, together: (await ask(calls)).map((r) => r.result) };
+  }, Object.keys(answers));
+  const expected = [[0], [0], [0, { x: 0 }], [0, []], [0, "text"]];
+  assert.deepEqual(got, { alone: expected, together: expected });
+});
+
+browserTest("LuCI's own modules take a finished write, removal and service action for finished", { luci: true }, async (h) => {
+  h.gw.rpc("file", "write", {}).rpc("file", "remove", {}).rpc("rc", "init", {});
+  h.gw.rpc("uci", "get", { values: {} });
+  const frame = await h.start(PAGE);
+  const got = await frame.evaluate(async () => {
+    const [fs, rpc] = await Promise.all([window.L.require("fs"), window.L.require("rpc")]);
+    // As the Startup page of LuCI declares it: anything but 0 is a failure.
+    const init = rpc.declare({ object: "rc", method: "init", params: ["name", "action"] });
+    const outcome = (p) => p.then((v) => v, (e) => String(e));
+    return [await outcome(fs.write("/etc/rc.local", "x")), await outcome(fs.remove("/tmp/x")), await outcome(init("cron", "restart"))];
+  });
+  assert.deepEqual(got, [0, 0, 0]);
+});

@@ -15,7 +15,7 @@ use crate::cutover::{
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, is_replaceable,
     open_regular_nofollow, read_regular_chunk_locked, resolve_parent_realpath,
-    resolve_write_target, run_bounded_command, SafeFsError, WriteTarget,
+    resolve_write_target, run_bounded_command, sha256_hex, SafeFsError, WriteTarget,
     DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED, DEFAULT_MAX_EXEC_OUTPUT,
 };
 use crate::peercred::{lchown_path, peer_credentials};
@@ -3668,15 +3668,18 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     return Err(SafeFsError::FileChanged);
                 }
             }
-            commit_staged_file(&staged, &dest, mode)
+            // LuCI asks the operator to compare it before flashing.
+            let sum = sha256_hex(&staged)?;
+            Ok((commit_staged_file(&staged, &dest, mode)?, sum))
         })
         .await;
         let failed = match commit_res {
-            Ok(Ok(size)) => {
+            Ok(Ok((size, sum))) => {
                 entry.committed = true;
                 return BrokerResponse::ok(json!({
                     "path": entry.dest_path.display().to_string(),
                     "size": size,
+                    "sha256sum": sum,
                 }));
             }
             Ok(Err(SafeFsError::NotRegularFile)) => BrokerResponse::err(400, UPLOAD_NOT_REGULAR),
@@ -4710,6 +4713,11 @@ mod tests {
             })
             .await;
         assert!(fin.ok, "{fin:?}");
+        // printf "config uploaded '1'\n" | sha256sum
+        assert_eq!(
+            fin.result.expect("sum")["sha256sum"],
+            "d142ca9eb750b5c98bb01420774437de8006ce6dd689474e4f62a62abdbbc2bf"
+        );
         assert_eq!(
             fs::read(&upload_dest).expect("read"),
             b"config uploaded '1'\n"
