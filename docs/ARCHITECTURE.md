@@ -55,7 +55,8 @@ flowchart TB
 
     Gateway <-->|"NDJSON over Unix socket (SO_PEERCRED, 256 KiB cap)"| Broker
     Gateway <-->|"Authenticated WS Reverse Proxy"| Ttyd
-    Gateway -.->|"Body JSON over Unix socket"| Plugins
+    Gateway -.->|"Body JSON or framed WebSocket sessions over Unix socket"| Plugins
+    Broker -.->|"Signed notice: web session ended"| Plugins
     Broker <-->|"Native binary ubus/blobmsg"| Ubusd
 ```
 
@@ -188,6 +189,17 @@ Static files, wrapped modules and catalogs need no session, and a peer may ask f
 
 - **One buffer for one content** (`shared_buf.rs`). All responses for a file refer to the same buffer, also when the cache has given the file up in the meantime: it remembers every buffer that a response still holds and hands that one out again. The caches keep at most 4 MiB of static files, 4 MiB of modules and 8 MiB of catalogs by themselves.
 - **Files above 1 MiB** are read from disk in pieces of 64 KiB. Each such response holds an open file, so there are 32 places (`slots.rs`), 8 for one address and 16 for one IPv6 /64. Without a place the answer is 503 with `Retry-After`. The place belongs to the response body and comes back when the body ends or the stream is cut.
+
+### 3.9. Pages and WebSocket Sessions of Plugins
+
+A socket plugin can bring its own pages and hold sessions over a WebSocket. [PLUGINS.md](PLUGINS.md) has the whole interface; the division of work is this:
+
+- **The broker decides** (`server/plugin_ws.rs`, `plugin_ticket.rs`). It checks the ACL group of the wanted profile with rpcd, asks for the password when it was not entered within 120 s and for a confirmation when the manifest wants one, and signs a ticket that is valid for 30 s. The key is read from the plugin's file for every ticket.
+- **The gateway carries** (`plugin_ws.rs`). It has neither the key nor a way to it: `/var/run/luci-rs-broker-keys` is not mounted into its jail. It lets only the frames through that a browser may send, writes control messages anew so that no key occurs twice, and ends the connection when the web session is gone.
+- **The daemon checks for itself**, with the signature of the broker.
+- **The shell asks the operator** (`openPluginPage` in `shell.js`). The password goes from the shell to the broker, not through the page of the plugin.
+- **The end of a web session** is told to the daemon by the broker with a signed notice, whatever ended it: sign-out, revocation, a changed password, expiry.
+- `/ws/app/<id>` belongs to a loaded plugin with `ws_socket`; every other id goes the way to `ttyd` as before (3.4).
 
 ---
 

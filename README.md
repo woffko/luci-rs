@@ -75,7 +75,7 @@
 - **Full-text settings search (`Ctrl+K`):** Indexes menu titles, descriptions, and view option labels across installed packages, filtered per session ACL, with direct jump & highlight inside tabs.
 - **Safe coexistence & one-click Port 443 takeover:** Installs cleanly on **`:8443`** alongside existing `uHTTPd` (`:443`) by default. Switch to primary mode (`:443` + HTTP `:80` redirect) from **`Services › Web Server (luci-rs)`** with pre-flight port checks and automatic rollback if `:443` cannot be bound.
 - **OpenWrt ACME TLS integration:** Discovers certificates issued by OpenWrt `acme` (`/etc/ssl/acme/`, `/etc/acme/<domain>{,_ecc}/`), installs them atomically into `/etc/luci-rs/{cert,key}.pem`, and hot-reloads TLS on `SIGHUP` automatically via `/etc/hotplug.d/acme/99-luci-rs` without dropping active connections.
-- **Extensible Plugin SDK:** Declarative JSON manifests (`/usr/share/luci-rs/apps/*.json`) and Unix-socket plugins (`/var/run/luci-rs-plugins/`) with `replaces` route shadowing (`luci-rs-plugin-sdk`).
+- **Extensible Plugin SDK:** Declarative JSON manifests (`/usr/share/luci-rs/apps/*.json`) and Unix-socket plugins (`/var/run/luci-rs-plugins/`) with `replaces` route shadowing (`luci-rs-plugin-sdk`). Socket plugins can bring their own pages and hold WebSocket sessions with tickets signed by the broker ([docs/PLUGINS.md](docs/PLUGINS.md)).
 
 ---
 
@@ -183,6 +183,7 @@ cd docker && docker compose up --build
 - [docs/SECURITY.md](docs/SECURITY.md) — Threat model, security invariants, confirmation policy, hardening checklist, and audit summary.
 - [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — OpenWrt 25.12 `luci-base` JS SDK surface, sandbox tiers, and tested package matrix.
 - [docker/README.md](docker/README.md) — Unprivileged local OpenWrt 25.12 container lab.
+- [docs/PLUGINS.md](docs/PLUGINS.md) — Writing a plugin with its own pages and WebSocket sessions: manifest, key, ticket, frames, messages.
 - [examples/plugins/](examples/plugins/) — Example declarative JSON plugin manifests (`avahi.json`, `wol.json`).
 
 ---

@@ -50,6 +50,13 @@ Out of scope:
 - **Backup archive inspection:** Rejects path traversal, absolute paths, devices, FIFOs, unsafe symlinks/hardlinks, and gzip bombs (enforcing both declared tar size and decompressed byte ceilings + CRC32 trailer drain).
 - **Bounded command execution:** Direct `exec` without invoking a shell (`env_clear()`, fixed `PATH`), `process_group(0)`, output and wall-clock caps, concurrency limits, and process-group `SIGKILL` on timeout or client disconnect.
 
+### 2.5. Plugins with Pages and WebSocket Sessions
+- **The gateway cannot make a ticket.** A session of a plugin needs a ticket signed by the broker with the key of that plugin. The key directory is not mounted into the gateway's jail, and the broker refuses a key file that the group `luci-rs` can read.
+- **A taken-over gateway** still sees the cookies and tickets that pass through it, as it sees every request. It can use a ticket once, within 30 s, for the profile the operator asked for. It cannot get past the password or the confirmation without the operator, but it can lie to them in the page it serves.
+- **Browser frames are filtered.** A browser cannot send the notices of the broker or the state messages of the daemon.
+- **Pages of a plugin have the origin of the shell** (`allow-same-origin`) and are therefore as trusted as the shell. The strict CSP keeps out inline scripts and other hosts, not the plugin itself. Manifests are only read from `/usr/share/luci-rs/apps`, which only root can write.
+- **Read rights are enough for a profile**, as far as `luci-rs` is concerned. A plugin whose profile changes the system has to grant that right through the `write` section of its ACL file ([PLUGINS.md](PLUGINS.md#rights)).
+
 ---
 
 ## 3. Iterative Independent Security Audits
