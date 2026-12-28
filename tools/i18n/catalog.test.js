@@ -103,6 +103,30 @@ test("placeholder identity and number, plural count, formula and context are che
   assert.throws(() => parse(filled + '\nmsgid "%s has %d rule"\nmsgstr "a"'), /duplicate/);
 });
 
+// Round 4 (S5): the first form was compared with the singular in every language.
+test("a form that stands for more than the number one has the placeholders of the plural", () => {
+  const entry = { id: "One rule of %s", plural: "%2$d rules of %1$s", refs: ["file:1"] };
+  const messages = new Map([[JSON.stringify([null, entry.id]), entry]]);
+  const check = (code, forms) => {
+    const lang = language(code);
+    assert.equal(forms.length, lang.count);
+    validate(messages, lang, parse(forms.reduce((text, form, i) =>
+      text.replace("msgstr[" + i + '] ""', () => "msgstr[" + i + '] "' + form + '"'), render(messages, lang))));
+  };
+  const one = "one of %s", all = "%2$d of %1$s";
+  check("de", [one, all]);
+  check("de", [all, all]);
+  check("pl", [one, all, all]);
+  check("ar", [all, one, all, all, all, all]);
+  for (const [code, forms, form] of [
+    ["de", [one, one], 1], ["zh_Hans", [one], 0], ["ru", [one, all, all], 0], ["fr", [one, all], 0],
+    ["ar", [one, all, all, all, all, all], 0],
+  ]) {
+    assert.throws(() => check(code, forms), new RegExp("placeholders in form " + form), code);
+    check(code, forms.map((text, i) => i === form ? all : text));
+  }
+});
+
 test("multiline entries, quotes, backslashes and translator comments survive merge", () => {
   const lang = language("fr");
   const messages = new Map();
@@ -133,6 +157,10 @@ test("what po2lmo reads in another way is refused", t => {
     ['msgid "Apply"\nmsgstr "Anwenden"', 'msgstr "Anwenden"\nmsgid "Apply"', /order/],
     ['msgid "Apply"', 'msgid "Apply"\nmsgctxt "button"', /order/],
     [";\\n\"\n\n", ";\"\n\n", /header/],
+    // Round 4 (S5): po2lmo sees a header, and a field that ends after "a".
+    ['msgid ""', 'msgctxt "button"\nmsgid ""', /header/],
+    ['msgid ""', 'msgid ""\nmsgid_plural "rules"', /header/],
+    ['"Plural-Forms', '"X-Path: a\\\\nPlural-Forms: nplurals=1; plural=0;\\n"\n"Plural-Forms', /escape/],
   ]) {
     assert.ok(good.includes(from), from);
     assert.throws(() => check(good.replace(from, to)), error, to);
@@ -154,6 +182,10 @@ test("regular expressions do not hide the translation calls after them", () => {
   ].join("\n");
   javascript(source, (line, id) => found.push([line, id]));
   assert.deepEqual(found, [[1, "First"], [2, "Second"], [2, "Third"], [3, "Fourth"]]);
+  // Round 4 (S5): an escaped quote of the other kind.
+  found.length = 0;
+  javascript(String.raw`_('Say \"yes\" or "no"'); _("it\'s"); _('it\'s \\ "x"');`, (line, id) => found.push(id));
+  assert.deepEqual(found, ['Say "yes" or "no"', "it's", 'it\'s \\ "x"']);
   // A comment that is not on a line of its own counts as well.
   assert.throws(() => javascript('x(); /* _("Lost") */', () => {}), /0 of 1/);
 });

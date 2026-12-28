@@ -1,7 +1,7 @@
 // The subset of gettext PO consumed by LuCI's po2lmo.
 "use strict";
 
-const { baseFormula } = require("./plurals");
+const { baseFormula, formsOfOne } = require("./plurals");
 const formulas = require("./plurals.json");
 
 function language(code, feed = process.env.LUCI_FEED) {
@@ -9,7 +9,7 @@ function language(code, feed = process.env.LUCI_FEED) {
   const formula = feed ? baseFormula(feed, code) : formulas[code];
   const count = /^nplurals=(10|[1-9]);/.exec(formula);
   if (!count) throw new Error(code + ": no LuCI base.po plural rule. Set LUCI_FEED to the feed root.");
-  return { code, formula, count: Number(count[1]) };
+  return { code, formula, count: Number(count[1]), one: formsOfOne(formula, Number(count[1])) };
 }
 
 function key(entry) {
@@ -19,9 +19,10 @@ function key(entry) {
 const FIELDS = ["msgctxt", "msgid", "msgid_plural", "msgstr"];
 
 // po2lmo knows only the escapes \" and \\ and writes the others as they are.
-// In the header it looks for \n at the end of each field.
+// In the header it looks for \n at the end of each field, but only after it has
+// resolved the others: there \\n ends a field, too.
 function unquote(quoted, header) {
-  const rest = quoted.replace(/\\["\\]/g, "").replace(header ? /\\n/g : /$^/, "");
+  const rest = quoted.replace(header ? /\\["n]/g : /\\["\\]/g, "");
   if (rest.includes("\\")) throw new Error("Unsupported escape in " + quoted);
   return JSON.parse(quoted);
 }
@@ -56,7 +57,10 @@ function parse(text) {
     if (!Object.keys(fields).length) continue;
     if (id == null) throw new Error("Missing msgid");
     if (id === "") {
-      if (header || !fields.msgstr?.endsWith("\n")) throw new Error("Invalid PO header");
+      // po2lmo takes one with a context for the header as well.
+      if (header || context != null || plural != null || !fields.msgstr?.endsWith("\n")) {
+        throw new Error("Invalid PO header");
+      }
       header = { text: fields.msgstr, comments };
       continue;
     }
@@ -140,7 +144,9 @@ function validate(messages, lang, po) {
     if (found.values.length !== (plural ? lang.count : 1)) throw new Error(id + ": wrong plural count");
     for (const [i, value] of found.values.entries()) {
       if (!/[^\p{C}\p{Z}]/u.test(value)) throw new Error(id + ": empty translation");
-      if (placeholders(value) !== placeholders(i === 0 ? id : plural)) {
+      // "One rule" needs no number, a form for 1 and 21 does.
+      const sources = !plural ? [id] : lang.one.includes(i) ? [id, plural] : [plural];
+      if (!sources.map(placeholders).includes(placeholders(value))) {
         throw new Error(id + ": changed placeholders in form " + i);
       }
     }

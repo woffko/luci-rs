@@ -3,14 +3,8 @@
 "use strict";
 
 const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
 const { parse } = require("./po");
-
-const context = vm.createContext({ TextEncoder }, { codeGeneration: { strings: false, wasm: false } });
-const script = path.join(__dirname, "../../frontend/common/i18n.js");
-vm.runInContext(fs.readFileSync(script, "utf8"), context, { filename: script });
-const { hash } = context.LuciI18n;
+const { hash } = require("./plurals");
 
 // Stretch words rather than appending one long suffix, keeping line breaks
 // between words possible and format placeholders intact.

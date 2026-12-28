@@ -33,10 +33,11 @@ function countCalls(source) {
   return code.match(/(?<![\w$.]|function )(?:_\(\s*["'\x60]|N_\()/g)?.length ?? 0;
 }
 
+// JSON has the double quote only: it must be escaped, and no other may be.
 function literal(raw) {
-  if (raw.startsWith('"')) return JSON.parse(raw);
-  if (raw.startsWith("'")) return JSON.parse('"' + raw.slice(1, -1).replace(/\\'/g, "'").replace(/"/g, '\\"') + '"');
-  return null;
+  if (!/^["']/.test(raw)) return null;
+  const text = raw.slice(1, -1).replace(/\\[^]|"/g, s => s === "\\'" ? "'" : s === '"' ? '\\"' : s);
+  return JSON.parse('"' + text + '"');
 }
 
 function argumentsAt(list, i) {
