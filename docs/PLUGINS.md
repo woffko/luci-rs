@@ -203,13 +203,15 @@ A frame may arrive at the daemon in pieces, with pauses between them. Read into 
 
 ## 7. When the Web Session Ends
 
-On sign-out, revocation and expiry, and for the other sessions of an account whose password is changed in the web interface, the broker connects to `ws_socket` and sends one frame for each session. It does the same for all live web sessions when it stops, since they end with it, and for a plugin that a reload takes out or gives another socket or key:
+On sign-out, revocation and expiry, and for the other sessions of an account whose password is changed in the web interface, the broker connects to `ws_socket` and sends one frame for each session. It does the same for all live web sessions when it stops, since they end with it, and for a plugin that a reload takes out or gives another socket or key. A plugin is told only of web sessions that got a ticket for it; for the others it cannot have anything open:
 
 ```
 0x04 {"op": "revoke_session", "signed_revoke": "<payload>.<mac>"}
 ```
 
 It is signed like a ticket, with `luci-rs-plugin-ws-revoke-v1\n` in place of the first line. The payload has `v`, `jti`, `iat`, `exp`, `plugin_id` and `session_id`. The broker waits up to 500 ms for one frame as the answer and logs an `error`.
+
+There are at most 16 of these connections to one daemon at a time; the other notices wait for their turn, and none is left out. Only a broker that stops waits no longer than 2 s for all of them together. While 64 or more are under way or waiting, the plugin gets no new tickets: the browser gets 503, and the system log says why.
 
 The daemon has to end every session with that `session_id`. A ticket that was signed just before stays valid for up to 30 s, so the daemon has to remember the `session_id` for that long and refuse tickets that name it.
 

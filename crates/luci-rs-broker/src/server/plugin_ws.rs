@@ -12,11 +12,12 @@ use luci_rs_plugin_sdk::{
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
@@ -26,8 +27,16 @@ pub(super) const STEP_UP_FRESH: Duration = Duration::from_secs(120);
 const NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Time for all notices together when the broker stops. procd waits for 5 s.
 const LAST_NOTICES_TIMEOUT: Duration = Duration::from_secs(2);
-/// Notices that one daemon gets at the same time.
+/// Notices that one daemon gets at the same time. Each daemon has places of
+/// its own: one that does not answer holds up its own notices only.
 const NOTICES_AT_ONCE: usize = 16;
+/// With so many notices waiting for its daemon a plugin gets no more tickets.
+/// None is ever dropped, since it may be what ends a root shell. But only a
+/// session with a ticket needs one, so there are never more than these and one
+/// for each session there can be.
+const MAX_WAITING_NOTICES: usize = 64;
+/// Pause before the next try when the socket of a daemon takes no connection.
+const CONNECT_PAUSE: Duration = Duration::from_millis(20);
 /// Tag of a control message in the stream to a plugin's daemon.
 const TAG_CONTROL: u8 = 0x04;
 /// Longest answer to a notice that is looked at.
@@ -38,6 +47,37 @@ const MAX_NOTICE_ANSWER: u32 = 4096;
 pub(super) struct Plugins {
     registry: PluginRegistry,
     roots: PluginRoots,
+}
+
+/// Notices to the daemons that wait or are being delivered.
+#[derive(Debug, Default)]
+pub(super) struct Notices {
+    tasks: JoinSet<()>,
+    /// The places at each daemon. Every notice holds its `Arc` to the end, so
+    /// the number of those is the number of notices.
+    places: BTreeMap<String, Arc<Semaphore>>,
+}
+
+impl Notices {
+    fn waiting_for(&self, plugin_id: &str) -> usize {
+        let places = self.places.get(plugin_id);
+        places.map_or(0, |p| Arc::strong_count(p) - 1)
+    }
+
+    fn forget_finished(&mut self) {
+        while self.tasks.try_join_next().is_some() {}
+        self.places.retain(|_, p| Arc::strong_count(p) > 1);
+    }
+}
+
+/// What it takes to send a notice to one plugin.
+struct Recipient {
+    plugin_id: String,
+    key_path: String,
+    key_owner: Option<u32>,
+    gateway_gid: Option<u32>,
+    sockets: PathBuf,
+    socket: String,
 }
 
 /// Where the daemon of a plugin takes notices, and the key that signs them.
@@ -86,6 +126,15 @@ fn offered(
     ws_acl_groups.into_iter().map(of_group).collect()
 }
 
+/// Runs `work`, which looks at files, beside the one thread that serves
+/// everybody.
+async fn beside<R: Send + 'static>(
+    work: impl FnOnce() -> Result<R, String> + Send + 'static,
+) -> Result<R, String> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.unwrap_or_else(|e| Err(e.to_string()))
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -99,11 +148,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
     pub async fn reload_plugins(&self, registry: PluginRegistry, roots: PluginRoots) {
         let mut plugins = self.plugins.write().await;
         let old = std::mem::replace(&mut *plugins, Plugins { registry, roots });
-        let live = self.sessions.lock().await.ids();
+        let sessions = self.sessions.lock().await;
         for plugin in old.registry.iter() {
             let now = plugins.registry.get(&plugin.id);
             if now.and_then(|p| notice_address(&p.kind)) != notice_address(&plugin.kind) {
-                self.notify(&plugin.id, &plugin.kind, &old.roots, &live);
+                let of_plugin = sessions.with_ticket_for(&plugin.id);
+                self.notify(&plugin.id, &plugin.kind, &old.roots, of_plugin);
             }
         }
     }
@@ -172,17 +222,24 @@ impl<T: UbusTransport> BrokerEngine<T> {
         };
 
         // Before any question: without the key the answers would be in vain.
-        let key = match PluginKey::read(
-            Path::new(&key_path),
+        let not_ready = || BrokerResponse::err(503, "the plugin is not ready; see the system log");
+        let (path, owner, gateway_gid) = (
+            key_path.clone(),
             self.staging_expected_uid,
             self.gateway_gid,
-        ) {
+        );
+        let read = beside(move || PluginKey::read(Path::new(&path), owner, gateway_gid));
+        let key = match read.await {
             Ok(key) => key,
             Err(e) => {
                 error!(plugin = %plugin_id, "the ticket key {key_path} is not usable: {e}");
-                return BrokerResponse::err(503, "the plugin is not ready; see the system log");
+                return not_ready();
             }
         };
+        if self.lock_notices().waiting_for(plugin_id) >= MAX_WAITING_NOTICES {
+            error!(plugin = %plugin_id, "no ticket: the plugin does not take the notices of ended sessions");
+            return not_ready();
+        }
         let step_up = sess.verified_within(self.step_up_fresh, Instant::now());
         if spec.step_up && !step_up {
             let mut resp = BrokerResponse::err(428, "enter your password again to continue");
@@ -212,7 +269,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if now.and_then(|p| notice_address(&p.kind)) != notice_address(&kind) {
             return BrokerResponse::err(404, "plugin not found");
         }
-        if !self.sessions.lock().await.contains(cookie) {
+        let (live, expired) = {
+            let mut store = self.sessions.lock().await;
+            let found = store.get(cookie, false, Instant::now());
+            store.note_ticket(cookie, plugin_id);
+            found
+        };
+        if live.is_none() {
+            drop(plugins);
+            self.destroy_rpcd(expired).await;
             return BrokerResponse::err(401, "session expired or invalid");
         }
         let signed = new_token_id().map_err(|e| e.to_string()).and_then(|jti| {
@@ -293,13 +358,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
     /// the last call, so that nothing they opened goes on. Runs beside the
     /// request: a daemon that does not answer holds nobody up.
     pub(super) async fn announce_ended_sessions(&self) {
+        // The plugins first: a reload that comes between the two would find
+        // these sessions nowhere and leave a plugin out that it takes away.
+        let plugins = self.plugins.read().await;
         let ended = self.sessions.lock().await.take_ended();
         if ended.is_empty() {
             return;
         }
-        let plugins = self.plugins.read().await;
         for plugin in plugins.registry.iter() {
-            self.notify(&plugin.id, &plugin.kind, &plugins.roots, &ended);
+            let of_plugin = ended
+                .iter()
+                .filter(|session| session.plugins.contains(&plugin.id))
+                .map(|session| session.mgmt_id.clone())
+                .collect();
+            self.notify(&plugin.id, &plugin.kind, &plugins.roots, of_plugin);
         }
     }
 
@@ -308,7 +380,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
     pub(super) async fn end_all_sessions(&self) {
         self.sessions.lock().await.end_all();
         self.announce_ended_sessions().await;
-        let mut notices = std::mem::take(&mut *self.lock_notices());
+        let mut notices = std::mem::take(&mut self.lock_notices().tasks);
         let all = async { while notices.join_next().await.is_some() {} };
         if tokio::time::timeout(LAST_NOTICES_TIMEOUT, all)
             .await
@@ -318,7 +390,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
     }
 
-    fn lock_notices(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+    fn lock_notices(&self) -> std::sync::MutexGuard<'_, Notices> {
         self.notices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -326,58 +398,45 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
     /// Tells the daemon of one plugin, beside the caller, that these sessions
     /// have ended.
-    fn notify(&self, id: &str, kind: &PluginKind, roots: &PluginRoots, ended: &[String]) {
-        let Some((socket, key_path)) = notice_address(kind) else {
+    fn notify(&self, id: &str, kind: &PluginKind, roots: &PluginRoots, ended: Vec<String>) {
+        let Some((socket, key_path)) = notice_address(kind).filter(|_| !ended.is_empty()) else {
             return;
         };
-        let (owner, gateway_gid) = (self.staging_expected_uid, self.gateway_gid);
-        let sockets = roots.sockets.clone();
-        let (id, socket, key_path) = (id.to_owned(), socket.to_owned(), key_path.to_owned());
-        let ended = ended.to_vec();
-        let mut notices = self.lock_notices();
-        while notices.try_join_next().is_some() {}
-        notices.spawn(async move {
-            let key = match PluginKey::read(Path::new(&key_path), owner, gateway_gid) {
-                Ok(key) => key,
-                // The daemon makes the key when it starts: without a key
-                // there is no session to end.
-                Err(e) => {
-                    warn!(plugin = %id, "no notice of ended sessions: {key_path}: {e}");
-                    return;
-                }
-            };
-            // Side by side: a daemon that is slow to answer must not keep the
-            // later ones from being sent before the broker stops.
-            let shared = Arc::new((key, id, sockets, socket));
-            let mut running = JoinSet::new();
-            for session_id in ended {
-                if running.len() >= NOTICES_AT_ONCE {
-                    running.join_next().await;
-                }
-                let shared = Arc::clone(&shared);
-                running.spawn(async move {
-                    let (key, id, sockets, socket) = &*shared;
-                    let told = send_revocation(key, id, &session_id, sockets, socket);
-                    if let Err(e) = told.await {
-                        warn!(plugin = %id, "the plugin was not told that a session ended: {e}");
-                    }
-                });
-            }
-            while running.join_next().await.is_some() {}
+        let to = Arc::new(Recipient {
+            plugin_id: id.to_owned(),
+            key_path: key_path.to_owned(),
+            key_owner: self.staging_expected_uid,
+            gateway_gid: self.gateway_gid,
+            sockets: roots.sockets.clone(),
+            socket: socket.to_owned(),
         });
+        let mut notices = self.lock_notices();
+        notices.forget_finished();
+        let places = notices.places.entry(id.to_owned());
+        let places = places.or_insert_with(|| Arc::new(Semaphore::new(NOTICES_AT_ONCE)));
+        let places = Arc::clone(places);
+        for session_id in ended {
+            let (to, places) = (Arc::clone(&to), Arc::clone(&places));
+            notices.tasks.spawn(async move {
+                // The semaphore is never closed.
+                let _place = places.acquire().await;
+                if let Err(e) = send_revocation(&to, session_id).await {
+                    warn!(plugin = %to.plugin_id, "the plugin was not told that a session ended: {e}");
+                }
+            });
+        }
     }
 }
 
-async fn send_revocation(
-    key: &PluginKey,
-    plugin_id: &str,
-    session_id: &str,
-    sockets: &Path,
-    socket: &str,
-) -> Result<(), String> {
+/// The socket of the daemon and the frame that ends a session.
+fn revocation(to: &Recipient, session_id: &str) -> Result<(PathBuf, Vec<u8>), String> {
+    // The daemon makes the key when it starts: without a key there is no
+    // session to end.
+    let key = PluginKey::read(Path::new(&to.key_path), to.key_owner, to.gateway_gid)
+        .map_err(|e| format!("{}: {e}", to.key_path))?;
     let jti = new_token_id().map_err(|e| e.to_string())?;
     let notice = Revocation {
-        plugin_id,
+        plugin_id: &to.plugin_id,
         session_id,
     };
     let signed = key.sign_revocation(&notice, &jti, unix_now())?;
@@ -386,10 +445,28 @@ async fn send_revocation(
     let mut frame = length.to_be_bytes().to_vec();
     frame.push(TAG_CONTROL);
     frame.extend_from_slice(message.as_bytes());
+    let path = resolve_socket_path(&to.sockets, &to.socket).map_err(|e| e.to_string())?;
+    Ok((path, frame))
+}
 
-    let path = resolve_socket_path(sockets, socket).map_err(|e| e.to_string())?;
+/// Connects to a daemon. Its queue may be full for a moment: on a Unix socket
+/// that is an error at once.
+async fn connect(path: &Path) -> std::io::Result<UnixStream> {
+    loop {
+        match UnixStream::connect(path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(CONNECT_PAUSE).await;
+            }
+            done => return done,
+        }
+    }
+}
+
+async fn send_revocation(to: &Arc<Recipient>, session_id: String) -> Result<(), String> {
+    let recipient = Arc::clone(to);
+    let (path, frame) = beside(move || revocation(&recipient, &session_id)).await?;
     let answer = tokio::time::timeout(NOTICE_TIMEOUT, async {
-        let mut stream = UnixStream::connect(path).await?;
+        let mut stream = connect(&path).await?;
         stream.write_all(&frame).await?;
         let length = stream.read_u32().await?.min(MAX_NOTICE_ANSWER);
         let mut answer = Vec::new();

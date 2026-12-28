@@ -22,7 +22,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixSocket};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Notify;
 
 const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
@@ -86,12 +87,10 @@ impl UbusTransport for FakeRpcd {
             _ => Ok(json!({})),
         };
         let call = format!("{object}.{method}");
-        let slow = self.slow.lock().unwrap().clone();
-        let slow = slow.filter(|_| text("scope") == "access-group");
-        let slow = if method == "destroy" {
-            self.slow_destroy.lock().unwrap().clone()
-        } else {
-            slow
+        let slow = match method {
+            "destroy" => self.slow_destroy.lock().unwrap().clone(),
+            _ if text("scope") == "access-group" => self.slow.lock().unwrap().clone(),
+            _ => None,
         };
         Box::pin(async move {
             if let Some([asked, go_on]) = slow {
@@ -236,6 +235,14 @@ impl Fixture {
             csrf: text("csrf"),
             mgmt_id: text("mgmt_id"),
         }
+    }
+
+    /// Logs in and gets a ticket for the plugin, which may have a session of
+    /// this one from then on.
+    async fn enter(&self) -> Login {
+        let me = self.login().await;
+        ticket(&self.ask(&me, Some("view"), None).await);
+        me
     }
 
     async fn ask(
@@ -621,18 +628,28 @@ async fn a_key_of_somebody_else_or_of_the_gateway_signs_nothing() {
 }
 
 /// The daemon: takes one notice per connection and answers each.
-fn listen(f: &Fixture) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
+fn listen(f: &Fixture) -> UnboundedReceiver<Value> {
     listen_slowly(f, Duration::ZERO)
 }
 
 /// Takes its time for each answer, but has several connections at once.
-fn listen_slowly(f: &Fixture, pause: Duration) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
-    let _ = fs::remove_file(f.socket());
-    let listener = UnixListener::bind(f.socket()).unwrap();
+fn listen_slowly(f: &Fixture, pause: Duration) -> UnboundedReceiver<Value> {
+    serve_notices(f.socket(), pause).0
+}
+
+/// Also tells the largest number of connections there were at a time.
+fn serve_notices(socket: PathBuf, pause: Duration) -> (UnboundedReceiver<Value>, Arc<AtomicUsize>) {
+    let _ = fs::remove_file(&socket);
+    let listener = UnixListener::bind(socket).unwrap();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let most = Arc::new(AtomicUsize::new(0));
+    let highest = Arc::clone(&most);
+    let open_now = Arc::new(());
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let tx = tx.clone();
+            let mine = Arc::clone(&open_now);
+            highest.fetch_max(Arc::strong_count(&open_now) - 1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut frame = vec![0; stream.read_u32().await.unwrap() as usize];
                 stream.read_exact(&mut frame).await.unwrap();
@@ -642,6 +659,8 @@ fn listen_slowly(f: &Fixture, pause: Duration) -> tokio::sync::mpsc::UnboundedRe
                 let signed = message["signed_revoke"].as_str().unwrap();
                 tokio::time::sleep(pause).await;
                 tx.send(open(REVOKE, signed)).unwrap();
+                // From the answer on the broker may open the next one.
+                drop(mine);
                 let answer = b"\x04{\"op\":\"revoked\"}";
                 stream.write_u32(answer.len() as u32).await.unwrap();
                 stream.write_all(answer).await.unwrap();
@@ -650,7 +669,15 @@ fn listen_slowly(f: &Fixture, pause: Duration) -> tokio::sync::mpsc::UnboundedRe
             });
         }
     });
-    rx
+    (rx, most)
+}
+
+/// The sessions named by the notices that have come so far.
+fn told(notices: &mut UnboundedReceiver<Value>) -> HashSet<String> {
+    let next = || notices.try_recv().ok();
+    std::iter::from_fn(next)
+        .map(|n| n["session_id"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 #[tokio::test]
@@ -659,7 +686,7 @@ async fn the_daemon_is_told_when_a_session_ends_whatever_ends_it() {
     let mut notices = listen(&f);
     let wait = Duration::from_secs(5);
 
-    let first = f.login().await;
+    let first = f.enter().await;
     let logout = first.logout();
     assert!(f.eng.handle(logout.clone()).await.ok);
     let notice = tokio::time::timeout(wait, notices.recv()).await.unwrap();
@@ -676,7 +703,7 @@ async fn the_daemon_is_told_when_a_session_ends_whatever_ends_it() {
     );
 
     // Another session ends one, then rpcd loses the last one.
-    let (admin, victim) = (f.login().await, f.login().await);
+    let (admin, victim) = (f.enter().await, f.enter().await);
     let revoke = BrokerRequest::RevokeSession {
         cookie: admin.cookie.clone(),
         csrf: admin.csrf.clone(),
@@ -700,7 +727,7 @@ async fn the_daemon_is_told_when_a_session_ends_whatever_ends_it() {
 async fn the_daemon_is_told_when_the_broker_stops() {
     let f = Fixture::new("stop").await;
     let mut notices = listen(&f);
-    let sessions = [f.login().await, f.login().await];
+    let sessions = [f.enter().await, f.enter().await];
     let stop = Arc::new(Notify::new());
     let stopped = Arc::clone(&stop);
     let socket = f.dir.join("broker.sock");
@@ -719,7 +746,7 @@ async fn the_daemon_is_told_when_the_broker_stops() {
     let f = Fixture::new("stop-slow").await;
     let mut notices = listen_slowly(&f, Duration::from_millis(300));
     for _ in 0..12 {
-        f.login().await;
+        f.enter().await;
     }
     let socket = f.dir.join("broker.sock");
     let served = serve_until(&socket, vec![], None, Arc::clone(&f.eng), async {});
@@ -730,7 +757,7 @@ async fn the_daemon_is_told_when_the_broker_stops() {
     let f = Fixture::new("stop-deaf").await;
     let _listener = UnixListener::bind(f.socket()).unwrap();
     for _ in 0..12 {
-        f.login().await;
+        f.enter().await;
     }
     let start = Instant::now();
     let socket = f.dir.join("broker.sock");
@@ -743,7 +770,7 @@ async fn the_daemon_is_told_when_the_broker_stops() {
 async fn a_plugin_that_is_taken_out_loses_its_sessions() {
     let f = Fixture::new("gone").await;
     let mut notices = listen(&f);
-    let me = f.login().await;
+    let me = f.enter().await;
     let soon = Duration::from_millis(200);
     // The same again changes nothing.
     f.reload().await;
@@ -797,7 +824,7 @@ async fn no_ticket_for_a_plugin_that_was_taken_out_meanwhile() {
 async fn a_session_that_ends_during_a_reload_is_not_forgotten() {
     let f = Fixture::new("logout-reload").await;
     let mut notices = listen(&f);
-    let me = f.login().await;
+    let me = f.enter().await;
     let [asked, go_on] = [(); 2].map(|()| Arc::new(Notify::new()));
     *f.rpcd.slow_destroy.lock().unwrap() = Some([asked.clone(), go_on.clone()]);
     let logout = f.eng.handle(me.logout());
@@ -819,7 +846,7 @@ async fn a_notice_does_not_leave_the_directory_of_the_sockets() {
     let outside = f.dir.join("outside.sock");
     let listener = UnixListener::bind(&outside).unwrap();
     symlink(&outside, f.socket()).unwrap();
-    let me = f.login().await;
+    let me = f.enter().await;
     assert!(f.eng.handle(me.logout()).await.ok);
     let came = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
     assert!(came.is_err(), "{came:?}");
@@ -830,8 +857,136 @@ async fn a_daemon_that_does_not_answer_holds_no_logout_up() {
     let f = Fixture::new("deaf").await;
     // It takes the connection and says nothing.
     let _listener = UnixListener::bind(f.socket()).unwrap();
-    let me = f.login().await;
+    let me = f.enter().await;
     let start = Instant::now();
     assert!(f.eng.handle(me.logout()).await.ok);
     assert!(start.elapsed() < Duration::from_millis(250));
+}
+
+/// Round 4 (B2): any account may log in and out as often as it likes. A plugin
+/// was told of each of these sessions, whether it could have anything of it or
+/// not.
+#[tokio::test]
+async fn a_plugin_hears_only_of_sessions_that_had_a_ticket_for_it() {
+    let f = Fixture::new("no-ticket").await;
+    let mut notices = listen(&f);
+    let me = f.enter().await;
+    for _ in 0..20 {
+        let other = f.login().await;
+        // It may ask, but its account has no right to this profile.
+        assert_eq!(f.ask(&other, Some("lab"), None).await.status, 403);
+        assert!(f.eng.handle(other.logout()).await.ok);
+    }
+    assert!(f.eng.handle(me.logout()).await.ok);
+    let last = tokio::time::timeout(Duration::from_secs(5), notices.recv()).await;
+    assert_eq!(last.unwrap().unwrap()["session_id"], *me.mgmt_id);
+    let more = tokio::time::timeout(Duration::from_millis(200), notices.recv()).await;
+    assert!(more.is_err(), "{more:?}");
+}
+
+/// Round 4 (B2): each notice was a connection of its own at once, and enough
+/// of them took every descriptor of the broker.
+#[tokio::test]
+async fn many_notices_wait_for_a_slow_daemon_and_none_is_lost() {
+    const AT_ONCE: usize = 16;
+    let f = Fixture::new("flood").await;
+    let (mut notices, most) = serve_notices(f.socket(), Duration::from_millis(300));
+    let mut sessions = Vec::new();
+    for _ in 0..100 {
+        sessions.push(f.enter().await);
+    }
+    for session in &sessions {
+        assert!(f.eng.handle(session.logout()).await.ok);
+    }
+    // What could not be ended is not opened.
+    let me = f.login().await;
+    let refused = f.ask(&me, Some("view"), None).await;
+
+    let mut heard = HashSet::new();
+    let start = Instant::now();
+    while heard.len() < sessions.len() && start.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        heard.extend(told(&mut notices));
+    }
+    assert_eq!(heard, sessions.into_iter().map(|s| s.mgmt_id).collect());
+    let most = most.load(Ordering::SeqCst);
+    assert!((2..=AT_ONCE).contains(&most), "{most}");
+    assert_eq!(refused.status, 503, "{refused:?}");
+    ticket(&f.ask(&me, Some("view"), None).await);
+}
+
+/// A daemon that does not answer takes the time of its own notices only, also
+/// when the broker stops and has little of it.
+#[tokio::test]
+async fn a_deaf_daemon_does_not_keep_the_notices_of_another_one() {
+    let f = Fixture::new("two").await;
+    let _deaf = UnixListener::bind(f.socket()).unwrap();
+    let other = f.dir.join("sockets/other/plugin.sock");
+    fs::create_dir(other.parent().unwrap()).unwrap();
+    let manifest = json!({
+        "id": "native-other", "title": "Other", "app_id": "native-other",
+        "route": "admin/services/other", "kind": {
+            "type": "socket", "socket_path": other, "ws_socket": other,
+            "ticket_key_path": f.dir.join("keys/console.key"),
+            "ws_profiles": { "view": { "acl": "console-view" } },
+        },
+    });
+    fs::write(f.dir.join("apps/other.json"), manifest.to_string()).unwrap();
+    f.reload().await;
+    let (mut notices, _) = serve_notices(other, Duration::ZERO);
+    let mut both = HashSet::new();
+    for _ in 0..100 {
+        let me = f.enter().await;
+        let ask = BrokerRequest::IssuePluginWsTicket {
+            cookie: me.cookie.clone(),
+            csrf: me.csrf.clone(),
+            plugin_id: "native-other".into(),
+            requested_profile: None,
+            confirm_id: None,
+            client_ip: "192.0.2.10".into(),
+        };
+        assert!(f.eng.handle(ask).await.ok);
+        both.insert(me.mgmt_id);
+    }
+    let start = Instant::now();
+    let socket = f.dir.join("broker.sock");
+    let served = serve_until(&socket, vec![], None, Arc::clone(&f.eng), async {});
+    served.await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert_eq!(told(&mut notices), both);
+}
+
+/// On a Unix socket a full queue is an error at once, and the queue of a small
+/// daemon is short.
+#[tokio::test]
+async fn a_daemon_with_a_short_queue_hears_of_every_session() {
+    let f = Fixture::new("queue").await;
+    let socket = UnixSocket::new_stream().unwrap();
+    socket.bind(f.socket()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    // One after the other.
+    let daemon = tokio::spawn(async move {
+        let mut heard = 0;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let mut frame = vec![0; stream.read_u32().await.unwrap() as usize];
+            stream.read_exact(&mut frame).await.unwrap();
+            stream
+                .write_all(&[0, 0, 0, 3, 4, b'{', b'}'])
+                .await
+                .unwrap();
+            heard += 1;
+            if heard == 12 {
+                return;
+            }
+        }
+    });
+    for _ in 0..12 {
+        f.enter().await;
+    }
+    let socket = f.dir.join("broker.sock");
+    let served = serve_until(&socket, vec![], None, Arc::clone(&f.eng), async {});
+    served.await.unwrap();
+    let all = tokio::time::timeout(Duration::from_millis(100), daemon).await;
+    all.expect("all of them").unwrap();
 }

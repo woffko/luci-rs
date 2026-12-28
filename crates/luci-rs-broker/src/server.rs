@@ -657,6 +657,9 @@ impl UploadRegistry {
 }
 
 /// Core stateful broker engine, decoupled from Unix sockets for clean testing.
+///
+/// Whoever needs several of the locks takes them in this order: `plugins`,
+/// `sessions`, `notices`. All others are taken alone.
 #[derive(Debug)]
 pub struct BrokerEngine<T: UbusTransport> {
     ubus: T,
@@ -667,7 +670,7 @@ pub struct BrokerEngine<T: UbusTransport> {
     firewall: RwLock<CapabilityFirewall>,
     plugins: RwLock<plugin_ws::Plugins>,
     /// Notices to the daemons of plugins that are under way.
-    notices: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    notices: std::sync::Mutex<plugin_ws::Notices>,
     step_up_fresh: Duration,
     /// Allowed root-owned staging directory for uploads and `InspectBackup`.
     staging_dir: PathBuf,
@@ -4530,6 +4533,7 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
+    use luci_rs_plugin_sdk::{PluginRegistry, PluginRoots};
     use luci_rs_policy::{AclSet, MenuIndex, PolicyMode};
     use luci_rs_ubus::UbusError;
     use std::sync::Mutex as StdMutex;
@@ -5042,5 +5046,129 @@ mod tests {
         assert_eq!(res2["https_port"], json!(8443));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A plugin "console" with a socket and a key in a directory of its own.
+    fn install_console(name: &str) -> (PathBuf, PluginRegistry, PluginRoots) {
+        let dir = std::env::temp_dir().join(format!("lrs-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let roots = PluginRoots {
+            apps: dir.join("apps"),
+            sockets: dir.join("sockets"),
+            keys: dir.join("keys"),
+        };
+        for sub in [&roots.apps, &roots.sockets, &roots.keys] {
+            fs::create_dir_all(sub).unwrap();
+        }
+        let key = roots.keys.join("console.key");
+        fs::write(&key, [7; 32]).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let socket = roots.sockets.join("console.sock");
+        let manifest = json!({
+            "id": "console", "title": "Console", "app_id": "console",
+            "route": "admin/services/console", "kind": {
+                "type": "socket", "socket_path": socket, "ws_socket": socket,
+                "ticket_key_path": key, "ws_acl_groups": ["console-view"],
+            },
+        });
+        fs::write(roots.apps.join("console.json"), manifest.to_string()).unwrap();
+        let (registry, errors) = PluginRegistry::load_with_roots(&roots);
+        assert!(errors.is_empty(), "{errors:?}");
+        (dir, registry, roots)
+    }
+
+    /// Logs in and asks for a ticket of the plugin "console". Returns the
+    /// cookie and the answer.
+    async fn ask_for_a_ticket<T: UbusTransport>(eng: &BrokerEngine<T>) -> (String, BrokerResponse) {
+        let login = eng
+            .handle(BrokerRequest::Login {
+                username: "root".into(),
+                password: "routerpass".into(),
+                client_ip: "192.0.2.10".into(),
+                user_agent: "Test".into(),
+            })
+            .await
+            .result
+            .unwrap();
+        let text = |key: &str| login[key].as_str().unwrap().to_owned();
+        let request = BrokerRequest::IssuePluginWsTicket {
+            cookie: text("cookie"),
+            csrf: text("csrf"),
+            plugin_id: "console".into(),
+            requested_profile: None,
+            confirm_id: None,
+            client_ip: "192.0.2.10".into(),
+        };
+        (text("cookie"), eng.handle(request).await)
+    }
+
+    /// Round 4 (B3): between the sessions that have ended and the plugins there
+    /// was room for a reload, which found those sessions nowhere. The plugin it
+    /// took out was never told.
+    #[tokio::test]
+    async fn a_reload_does_not_overtake_the_notice_of_an_ended_session() {
+        let (eng, _) = make_engine();
+        let (dir, registry, roots) = install_console("overtake");
+        let daemon = UnixListener::bind(roots.sockets.join("console.sock")).unwrap();
+        eng.reload_plugins(registry, roots).await;
+        let (cookie, answer) = ask_for_a_ticket(&eng).await;
+        assert!(answer.ok, "{answer:?}");
+
+        // Another request has the plugins, so that the reload has to wait, and
+        // behind the reload whoever asks for them now.
+        let reading = eng.plugins.read().await;
+        eng.sessions.lock().await.destroy(&cookie);
+        tokio::join!(
+            eng.reload_plugins(PluginRegistry::default(), PluginRoots::default()),
+            eng.announce_ended_sessions(),
+            async { drop(reading) },
+        );
+        let came = tokio::time::timeout(Duration::from_secs(2), daemon.accept()).await;
+        assert!(came.is_ok(), "no notice");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Round 4 (B6): rpcd is asked about each profile, and in that time the
+    /// session may expire.
+    #[tokio::test]
+    async fn no_ticket_for_a_session_that_expires_while_rpcd_is_asked() {
+        const IDLE: Duration = Duration::from_millis(300);
+
+        struct SlowUbus(FakeUbus);
+        impl UbusTransport for SlowUbus {
+            fn call<'a>(
+                &'a self,
+                object: &'a str,
+                method: &'a str,
+                args: Map<String, Value>,
+                timeout: Duration,
+            ) -> BoxFuture<'a, Result<Map<String, Value>, UbusError>> {
+                Box::pin(async move {
+                    if method == "access" {
+                        tokio::time::sleep(IDLE + Duration::from_millis(50)).await;
+                    }
+                    self.0.call(object, method, args, timeout).await
+                })
+            }
+        }
+
+        let log = CallLog::default();
+        let ubus = SlowUbus(FakeUbus {
+            log: Arc::clone(&log),
+        });
+        let firewall = CapabilityFirewall::new(
+            AclSet::default(),
+            &MenuIndex::default(),
+            PolicyMode::Enforcing,
+        );
+        let eng = BrokerEngine::new(ubus, firewall, "/nonexistent/staging", None);
+        *eng.sessions.lock().await = SessionStore::new(IDLE, IDLE * 100);
+        let (dir, registry, roots) = install_console("expires");
+        eng.reload_plugins(registry, roots).await;
+        let (_, answer) = ask_for_a_ticket(&eng).await;
+        assert_eq!((answer.status, &answer.result), (401, &None), "{answer:?}");
+        // What was behind it in rpcd goes with it.
+        assert!(log.lock().unwrap().iter().any(|(_, m, _)| m == "destroy"));
+        let _ = fs::remove_dir_all(dir);
     }
 }

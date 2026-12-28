@@ -58,6 +58,14 @@ pub struct RpcdSession {
     pub own: bool,
 }
 
+/// A web session that has ended, for the plugins that may still hold something
+/// of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedSession {
+    pub mgmt_id: String,
+    pub plugins: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub mgmt_id: String,
@@ -73,6 +81,9 @@ pub struct Session {
     pub last_seen: Instant,
     /// When the operator last entered the password again (`VerifyPassword`).
     pub last_verified_at: Option<Instant>,
+    /// The plugins that a ticket was signed for. No other plugin can have
+    /// anything open for this session.
+    pub ticket_plugins: BTreeSet<String>,
     /// Configs touched by this session mapped to the `app_id` that staged them.
     pub staged_by_app: BTreeMap<String, BTreeSet<String>>,
 }
@@ -100,8 +111,8 @@ impl Session {
 #[derive(Debug)]
 pub struct SessionStore {
     sessions: HashMap<String, Session>,
-    /// `mgmt_id` of the sessions that ended since [`Self::take_ended`].
-    ended: Vec<String>,
+    /// The sessions with a ticket that ended since [`Self::take_ended`].
+    ended: Vec<EndedSession>,
     idle: Duration,
     absolute: Duration,
 }
@@ -126,7 +137,12 @@ impl SessionStore {
     /// be in use: see [`crate::ubus_bridge::rpcd_destroy_unused`].
     fn end(&mut self, cookie: &str) -> Option<RpcdSession> {
         let session = self.sessions.remove(cookie)?;
-        self.ended.push(session.mgmt_id);
+        if !session.ticket_plugins.is_empty() {
+            self.ended.push(EndedSession {
+                mgmt_id: session.mgmt_id,
+                plugins: session.ticket_plugins,
+            });
+        }
         Some(RpcdSession {
             sid: session.rpcd_sid,
             own: session.own_rpcd_sid,
@@ -146,15 +162,30 @@ impl SessionStore {
         self.sessions.values().any(|s| s.rpcd_sid == sid)
     }
 
-    /// `mgmt_id` of every session in the store, and of those that have ended
-    /// without a call of [`Self::take_ended`] since.
-    pub fn ids(&self) -> Vec<String> {
-        let live = self.sessions.values().map(|s| &s.mgmt_id);
-        live.chain(&self.ended).cloned().collect()
+    /// Notes that this session gets a ticket for a plugin.
+    pub fn note_ticket(&mut self, cookie: &str, plugin_id: &str) {
+        if let Some(session) = self.sessions.get_mut(cookie) {
+            session.ticket_plugins.insert(plugin_id.to_owned());
+        }
     }
 
-    /// The sessions that have ended since the last call, whatever ended them.
-    pub fn take_ended(&mut self) -> Vec<String> {
+    /// `mgmt_id` of every session with a ticket for this plugin that is in the
+    /// store, or has ended without a call of [`Self::take_ended`] since.
+    pub fn with_ticket_for(&self, plugin_id: &str) -> Vec<String> {
+        let live = self
+            .sessions
+            .values()
+            .map(|s| (&s.mgmt_id, &s.ticket_plugins));
+        let ended = self.ended.iter().map(|e| (&e.mgmt_id, &e.plugins));
+        live.chain(ended)
+            .filter(|(_, plugins)| plugins.contains(plugin_id))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The sessions with a ticket that have ended since the last call,
+    /// whatever ended them.
+    pub fn take_ended(&mut self) -> Vec<EndedSession> {
         std::mem::take(&mut self.ended)
     }
 
@@ -201,6 +232,7 @@ impl SessionStore {
                 created_unix,
                 last_seen: now,
                 last_verified_at: None,
+                ticket_plugins: BTreeSet::new(),
                 staged_by_app: BTreeMap::new(),
             },
         );
@@ -655,8 +687,20 @@ mod tests {
         (cookie, mgmt_id)
     }
 
+    /// A session with a ticket for the plugin "console".
     fn add(store: &mut SessionStore, sid: &str, now: Instant) -> (String, String) {
-        add_for(store, "root", sid, now)
+        let ids = add_for(store, "root", sid, now);
+        store.note_ticket(&ids.0, "console");
+        ids
+    }
+
+    fn take_ended_ids(store: &mut SessionStore) -> Vec<String> {
+        let console = BTreeSet::from(["console".to_owned()]);
+        let ended = store.take_ended().into_iter().map(|e| {
+            assert_eq!(e.plugins, console);
+            e.mgmt_id
+        });
+        ended.collect()
     }
 
     #[test]
@@ -667,7 +711,7 @@ mod tests {
         let ids: Vec<_> = (0..6)
             .map(|i| add(&mut store, &format!("s{i}"), now))
             .collect();
-        assert!(store.take_ended().is_empty());
+        assert!(take_ended_ids(&mut store).is_empty());
         store.destroy(&ids[0].0);
         store.destroy_by_mgmt_id(&ids[1].1);
         store.evict_by_rpcd_sid("s2");
@@ -676,23 +720,47 @@ mod tests {
         let later = now + hour + Duration::from_secs(1);
         assert_eq!(store.get(&ids[3].0, true, later).1, Some(own("s3")));
         store.sweep_expired(later);
-        let mut ended = store.take_ended();
+        let mut ended = take_ended_ids(&mut store);
         ended[4..].sort();
         let mut want: Vec<_> = ids.iter().map(|(_, id)| id.clone()).collect();
         want[4..].sort();
         assert_eq!(ended, want);
-        assert!(store.take_ended().is_empty());
+        assert!(take_ended_ids(&mut store).is_empty());
         // The password was changed from another session; then the store is full.
         let (_, mine) = add(&mut store, "mine", later);
         store.destroy_account_except("root", &mine);
-        assert_eq!(store.take_ended(), [kept]);
+        assert_eq!(take_ended_ids(&mut store), [kept]);
         for i in 0..MAX_SESSIONS {
             add(&mut store, &format!("n{i}"), later + Duration::from_secs(1));
         }
-        assert_eq!(store.take_ended(), [mine]);
+        assert_eq!(take_ended_ids(&mut store), [mine]);
         store.end_all();
         assert_eq!(store.take_ended().len(), MAX_SESSIONS);
         assert!(store.summaries("", later).is_empty());
+    }
+
+    #[test]
+    fn a_plugin_has_to_do_only_with_the_sessions_it_got_a_ticket_for() {
+        let mut store = SessionStore::default();
+        let now = Instant::now();
+        let (_, first) = add(&mut store, "s1", now);
+        let (cookie, both) = add(&mut store, "s2", now);
+        store.note_ticket(&cookie, "other");
+        let (plain, _) = add_for(&mut store, "root", "s3", now);
+        assert_eq!(store.with_ticket_for("other"), std::slice::from_ref(&both));
+        assert_eq!(store.with_ticket_for("console").len(), 2);
+        assert!(store.with_ticket_for("third").is_empty());
+
+        // One that has just ended counts until it is taken.
+        store.destroy(&plain);
+        store.destroy(&cookie);
+        assert_eq!(store.with_ticket_for("other"), std::slice::from_ref(&both));
+        let ended = store.take_ended();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].mgmt_id, both);
+        assert!(ended[0].plugins.iter().eq(["console", "other"]));
+        assert_eq!(store.with_ticket_for("console"), [first]);
+        assert!(store.with_ticket_for("other").is_empty());
     }
 
     /// Any account may log in as often as it likes.
