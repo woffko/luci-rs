@@ -236,6 +236,26 @@ test("R3-S1 a mode switch goes on after its page is left, once the approved requ
 
 // ---- what a page staged, after it is left -----------------------------------
 
+test("Round 4 an older list of the staged changes does not replace a newer one", async () => {
+  const answers = [];
+  const sh = await open("admin/services/demo", {
+    api: (p) => {
+      if (p === "/api/uci/pending") return answers.push(deferred()) && answers.at(-1).promise;
+      return p === "/api/app/luci-app-demo/rpc" ? ok({ ubus_status: 0 }) : undefined;
+    },
+  });
+  sh.send({ type: "rpc.call", object: "uci", method: "set", params: { config: "network" } });
+  await flush();
+  assert.equal(answers.length, 2, "the start and the change ask for the list");
+  const list = (...changes) => ok({ changes: { changes: { network: changes } } });
+  answers[1].resolve(list(["set", "lan", "mtu", "1500"]));
+  await flush();
+  answers[0].resolve(list());
+  await flush();
+  assert.equal(sh.$("pending-count").textContent, "1");
+  assert.equal(sh.hidden("pending-btn"), false);
+});
+
 const pendingReads = (sh) => sh.requests.filter((r) => r.path === "/api/uci/pending").length;
 const BLOCKED = { ok: false, status: 403, error: "nope", audit_violation: { reason: "nope" } };
 

@@ -2959,9 +2959,12 @@
     }
   }
 
+  let pendingAsked = 0;
+  let pendingShown = 0;
   /** Shows the staged changes; the result is their number, if it is known. */
   async function refreshPending() {
     const csrf = state.csrf;
+    const turn = ++pendingAsked;
     const { ok, json } = await apiFetch("/api/uci/pending");
     // The changes belong to the session that asked: showLogin() has removed
     // them if it is over.
@@ -2972,6 +2975,9 @@
       (acc, list) => acc + (Array.isArray(list) ? list.length : 0),
       0
     );
+    // Answers can overtake each other: what was asked later is newer.
+    if (turn < pendingShown) return count;
+    pendingShown = turn;
     $("pending-count").textContent = String(count);
     $("pending-btn").classList.toggle("hidden", count === 0 && applyState.phase !== "confirming");
     const body = $("pending-body");
@@ -3834,6 +3840,9 @@
         if (res.ok && res.json && res.json.ok && res.json.result && res.json.result.ticket) {
           const a = document.createElement("a");
           a.href = `/api/download/${encodeURIComponent(res.json.result.ticket)}`;
+          // The name comes with the file. Without this an answer that is an
+          // error would be shown in place of the shell.
+          a.download = "";
           a.rel = "noopener";
           document.body.appendChild(a);
           a.click();
@@ -4170,6 +4179,7 @@
 
   function wireSearchController(inputEl, resultsEl, { hideWhenEmpty }) {
     let currentHits = [];
+    let hitsFor = null; // the words that `currentHits` belong to
     let selectedIdx = 0;
     let debounceTimer = null;
 
@@ -4180,6 +4190,7 @@
         searchSeq++;
         resultsEl.classList.add("hidden");
         currentHits = [];
+        hitsFor = q;
         return;
       }
       const hits = await queryFullTextSearch(q);
@@ -4188,9 +4199,29 @@
       // field was left does not open it over the page again.
       if (hideWhenEmpty && document.activeElement !== inputEl) return;
       currentHits = hits;
+      hitsFor = q;
       selectedIdx = 0;
       renderHitList(resultsEl, currentHits, q, selectedIdx);
       resultsEl.classList.remove("hidden");
+    };
+
+    const select = (idx) => {
+      selectedIdx = idx;
+      renderHitList(resultsEl, currentHits, inputEl.value.trim(), selectedIdx);
+      // The list is longer than its box.
+      resultsEl.querySelector(".selected").scrollIntoView({ block: "nearest" });
+    };
+
+    // Enter right after the last letter: the hits below the field are still
+    // those of other words, so the answer for these comes first.
+    const activateSelected = async () => {
+      const q = inputEl.value.trim();
+      if (q !== hitsFor) {
+        clearTimeout(debounceTimer);
+        await update(false);
+        if (q !== hitsFor || q !== inputEl.value.trim() || document.activeElement !== inputEl) return;
+      }
+      if (currentHits[selectedIdx]) activateSearchHit(currentHits[selectedIdx], q);
     };
 
     inputEl.addEventListener("input", () => {
@@ -4203,21 +4234,13 @@
     inputEl.addEventListener("keydown", (e) => {
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        if (currentHits.length) {
-          selectedIdx = (selectedIdx + 1) % currentHits.length;
-          renderHitList(resultsEl, currentHits, inputEl.value.trim(), selectedIdx);
-        }
+        if (currentHits.length) select((selectedIdx + 1) % currentHits.length);
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        if (currentHits.length) {
-          selectedIdx = (selectedIdx - 1 + currentHits.length) % currentHits.length;
-          renderHitList(resultsEl, currentHits, inputEl.value.trim(), selectedIdx);
-        }
+        if (currentHits.length) select((selectedIdx - 1 + currentHits.length) % currentHits.length);
       } else if (e.key === "Enter") {
-        if (currentHits[selectedIdx]) {
-          e.preventDefault();
-          activateSearchHit(currentHits[selectedIdx], inputEl.value.trim());
-        }
+        e.preventDefault();
+        activateSelected();
       } else if (e.key === "Escape") {
         resultsEl.classList.add("hidden");
         inputEl.blur();

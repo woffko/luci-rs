@@ -315,6 +315,31 @@ for (const width of [390, 320]) {
   });
 }
 
+browserTest("Round 4 Enter opens a hit for what was typed, not for the words before", async (h) => {
+  h.gw.state.search = (q) => (q === "adblock" ? [{ ...HIT, target: "admin/services/adblock", title: "Adblock" }] : [HIT]);
+  await h.start();
+  await h.page.keyboard.press("Control+k");
+  await h.page.keyboard.type("dhcp");
+  const hits = h.page.locator("#cmdk-results .search-hit-title");
+  await h.until(async () => (await hits.allTextContents()).join() === "DHCP and DNS", "the hits for the first words");
+  await h.page.fill("#cmdk-input", "adblock");
+  await h.page.keyboard.press("Enter");
+  await h.until(async () => /adblock$/.test(await h.page.evaluate(() => location.hash)), "the page of the hit");
+  assert.equal(await h.visible("#cmdk-backdrop"), false);
+});
+
+browserTest("Round 4 the hit that the arrow keys choose is in sight", async (h) => {
+  h.gw.state.search = Array.from({ length: 30 }, (_, i) => ({ ...HIT, title: `Hit ${i}` }));
+  await h.start();
+  await h.page.keyboard.press("Control+k");
+  await h.page.keyboard.type("dhcp");
+  const hits = h.page.locator("#cmdk-results .search-hit");
+  await h.until(async () => (await hits.count()) === 30, "the hits are shown");
+  for (let i = 0; i < 15; i++) await h.page.keyboard.press("ArrowDown");
+  assert.equal(await h.page.textContent("#cmdk-results .selected .search-hit-title"), "Hit 15");
+  assert.equal(await h.onTop("#cmdk-results .selected"), true);
+});
+
 // ---- the end of the session ------------------------------------------------
 
 const SECRET = "wpa-key-of-the-test";

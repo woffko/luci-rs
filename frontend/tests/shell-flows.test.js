@@ -42,6 +42,24 @@ browserTest("R3-S6 a file that stalls does not hold its connection after the pag
   await h.until(() => closed, "the transfer is ended");
 });
 
+browserTest("Round 4 a download that fails does not take the place of the shell", async (h) => {
+  const frame = await h.start("admin/system/flash");
+  h.gw.state.files["/tmp/backup.bin"] = "x";
+  const gone = h.gw.on("GET /api/download/:ticket", () => reply.fail(404, "download ticket not found or expired"));
+  await h.page.evaluate(() => (window.same = true));
+  h.bridge(frame, { type: "cgi.download", path: "/tmp/backup.bin" }, { reply: false });
+  await h.gw.waitForCalls("GET /api/download/*");
+  await h.page.waitForTimeout(300);
+  assert.equal(await h.page.evaluate(() => window.same), true, "the tab still shows the shell");
+  gone();
+  // The name is still the one that comes with the file.
+  const [file] = await Promise.all([
+    h.page.waitForEvent("download"),
+    h.bridge(frame, { type: "cgi.download", path: "/tmp/backup.bin" }, { reply: false }),
+  ]);
+  assert.equal(file.suggestedFilename(), "backup.bin");
+});
+
 browserTest("R3-S6 a session that ends elsewhere brings up the log-in form, and nothing opens behind it", async (h) => {
   const frame = await h.start("admin/system/flash");
   h.gw.expireSessions();
