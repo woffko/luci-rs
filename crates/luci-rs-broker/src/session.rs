@@ -47,10 +47,23 @@ pub struct SessionSummary {
     pub current: bool,
 }
 
+/// The rpcd session that a log-in has given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcdSession {
+    pub sid: String,
+    /// Made by a log-in of this broker, this one or an earlier one. While an
+    /// apply waits for its confirmation, rpcd answers a log-in of the same
+    /// account with the session that applied, and that may be one of stock
+    /// LuCI, which is not ours to destroy.
+    pub own: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub mgmt_id: String,
     pub rpcd_sid: String,
+    /// See [`RpcdSession::own`].
+    pub own_rpcd_sid: bool,
     pub username: String,
     pub csrf: String,
     pub client_ip: String,
@@ -109,17 +122,23 @@ impl SessionStore {
         }
     }
 
-    /// Every session leaves the store through here.
-    fn end(&mut self, cookie: &str) -> Option<String> {
+    /// Every session leaves the store through here. The rpcd session may still
+    /// be in use: see [`crate::ubus_bridge::rpcd_destroy_unused`].
+    fn end(&mut self, cookie: &str) -> Option<RpcdSession> {
         let session = self.sessions.remove(cookie)?;
         self.ended.push(session.mgmt_id);
-        Some(session.rpcd_sid)
+        Some(RpcdSession {
+            sid: session.rpcd_sid,
+            own: session.own_rpcd_sid,
+        })
     }
 
     /// Ends every session, because the broker stops.
     pub fn end_all(&mut self) {
-        self.ended
-            .extend(self.sessions.drain().map(|(_, s)| s.mgmt_id));
+        let all: Vec<String> = self.sessions.keys().cloned().collect();
+        for cookie in all {
+            self.end(&cookie);
+        }
     }
 
     /// Whether a session in the store has this rpcd session behind it.
@@ -146,31 +165,23 @@ impl SessionStore {
     }
 
     /// Creates a new session, returning `(cookie_token, csrf_token, mgmt_id)` and
-    /// any expired `rpcd_sid`s swept during insertion.
+    /// the rpcd sessions of those that had to go for it.
     pub fn create(
         &mut self,
-        rpcd_sid: String,
+        rpcd: RpcdSession,
         username: String,
         client_ip: String,
         user_agent: String,
         now: Instant,
-    ) -> std::io::Result<(String, String, String, Vec<String>)> {
-        let mut evicted = self.sweep_expired(now);
-        if self.sessions.len() >= MAX_SESSIONS {
-            // Evict oldest session by `last_seen` to keep memory strictly bounded.
-            if let Some(oldest_key) = self
-                .sessions
-                .iter()
-                .min_by_key(|(_, s)| s.last_seen)
-                .map(|(k, _)| k.clone())
-            {
-                evicted.extend(self.end(&oldest_key));
-            }
-        }
-
+    ) -> std::io::Result<(String, String, String, Vec<RpcdSession>)> {
+        // First what can fail: after that nothing is evicted in vain.
         let cookie = random_hex_256()?;
         let csrf = random_hex_256()?;
         let mgmt_id = random_hex_256()?;
+        let mut evicted = self.sweep_expired(now);
+        if self.sessions.len() >= MAX_SESSIONS {
+            evicted.extend(self.surplus_session().and_then(|key| self.end(&key)));
+        }
         let created_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -180,7 +191,8 @@ impl SessionStore {
             cookie.clone(),
             Session {
                 mgmt_id: mgmt_id.clone(),
-                rpcd_sid,
+                rpcd_sid: rpcd.sid,
+                own_rpcd_sid: rpcd.own,
                 username,
                 csrf: csrf.clone(),
                 client_ip,
@@ -195,15 +207,32 @@ impl SessionStore {
         Ok((cookie, csrf, mgmt_id, evicted))
     }
 
+    /// The session to give up when the store is full: of the account with the
+    /// most sessions the one that was used last the longest time ago. So an
+    /// account that logs in again and again ends its own sessions only.
+    fn surplus_session(&self) -> Option<String> {
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for session in self.sessions.values() {
+            *count.entry(&session.username).or_default() += 1;
+        }
+        self.sessions
+            .iter()
+            .min_by_key(|(_, s)| {
+                let of_account = count.get(s.username.as_str()).copied();
+                (std::cmp::Reverse(of_account), s.last_seen)
+            })
+            .map(|(key, _)| key.clone())
+    }
+
     /// Looks up a live session, optionally sliding its idle clock.
-    /// Returns `(Some(session), None)` when live, `(None, Some(expired_rpcd_sid))`
+    /// Returns `(Some(session), None)` when live, `(None, Some(rpcd_session))`
     /// when expired so the caller can immediately call `rpcd session.destroy`.
     pub fn get(
         &mut self,
         cookie: &str,
         touch: bool,
         now: Instant,
-    ) -> (Option<Session>, Option<String>) {
+    ) -> (Option<Session>, Option<RpcdSession>) {
         let expired = self
             .sessions
             .get(cookie)
@@ -240,11 +269,11 @@ impl SessionStore {
         }
     }
 
-    pub fn destroy(&mut self, cookie: &str) -> Option<String> {
+    pub fn destroy(&mut self, cookie: &str) -> Option<RpcdSession> {
         self.end(cookie)
     }
 
-    pub fn destroy_by_mgmt_id(&mut self, mgmt_id: &str) -> Option<String> {
+    pub fn destroy_by_mgmt_id(&mut self, mgmt_id: &str) -> Option<RpcdSession> {
         let key = self
             .sessions
             .iter()
@@ -253,7 +282,11 @@ impl SessionStore {
         self.end(&key)
     }
 
-    pub fn destroy_account_except(&mut self, username: &str, keep_mgmt_id: &str) -> Vec<String> {
+    pub fn destroy_account_except(
+        &mut self,
+        username: &str,
+        keep_mgmt_id: &str,
+    ) -> Vec<RpcdSession> {
         let to_remove: Vec<String> = self
             .sessions
             .iter()
@@ -289,7 +322,7 @@ impl SessionStore {
             .collect()
     }
 
-    pub fn sweep_expired(&mut self, now: Instant) -> Vec<String> {
+    pub fn sweep_expired(&mut self, now: Instant) -> Vec<RpcdSession> {
         let expired_keys: Vec<String> = self
             .sessions
             .iter()
@@ -299,17 +332,19 @@ impl SessionStore {
         expired_keys.iter().filter_map(|k| self.end(k)).collect()
     }
 
-    pub fn live_rpcd_sids(&mut self, now: Instant) -> (Vec<String>, Vec<String>) {
+    pub fn live_rpcd_sids(&mut self, now: Instant) -> (Vec<String>, Vec<RpcdSession>) {
         let expired = self.sweep_expired(now);
         let live = self.sessions.values().map(|s| s.rpcd_sid.clone()).collect();
         (live, expired)
     }
 
-    pub fn summaries(&mut self, current_cookie: &str, now: Instant) -> Vec<SessionSummary> {
-        let _ = self.sweep_expired(now);
+    /// The live sessions. An expired one stays for the next sweep, which has
+    /// its rpcd session destroyed.
+    pub fn summaries(&self, current_cookie: &str, now: Instant) -> Vec<SessionSummary> {
         let mut out: Vec<SessionSummary> = self
             .sessions
             .iter()
+            .filter(|(_, s)| !s.is_expired(now, self.idle, self.absolute))
             .map(|(k, s)| SessionSummary {
                 mgmt_id: s.mgmt_id.clone(),
                 username: s.username.clone(),
@@ -608,12 +643,20 @@ mod tests {
         accepted
     }
 
-    fn add(store: &mut SessionStore, name: &str, now: Instant) -> (String, String) {
-        let text = |s: &str| s.to_owned();
+    fn own(sid: &str) -> RpcdSession {
+        let sid = sid.to_owned();
+        RpcdSession { sid, own: true }
+    }
+
+    fn add_for(store: &mut SessionStore, user: &str, sid: &str, now: Instant) -> (String, String) {
         let (cookie, _, mgmt_id, _) = store
-            .create(text(name), text("root"), text("192.0.2.1"), text(""), now)
+            .create(own(sid), user.into(), "192.0.2.1".into(), "".into(), now)
             .unwrap();
         (cookie, mgmt_id)
+    }
+
+    fn add(store: &mut SessionStore, sid: &str, now: Instant) -> (String, String) {
+        add_for(store, "root", sid, now)
     }
 
     #[test]
@@ -631,7 +674,7 @@ mod tests {
         let (_, kept) = add(&mut store, "kept", now + hour);
         // The others have expired: one is asked for, the rest are swept.
         let later = now + hour + Duration::from_secs(1);
-        assert_eq!(store.get(&ids[3].0, true, later).1.as_deref(), Some("s3"));
+        assert_eq!(store.get(&ids[3].0, true, later).1, Some(own("s3")));
         store.sweep_expired(later);
         let mut ended = store.take_ended();
         ended[4..].sort();
@@ -647,6 +690,39 @@ mod tests {
             add(&mut store, &format!("n{i}"), later + Duration::from_secs(1));
         }
         assert_eq!(store.take_ended(), [mine]);
+        store.end_all();
+        assert_eq!(store.take_ended().len(), MAX_SESSIONS);
+        assert!(store.summaries("", later).is_empty());
+    }
+
+    /// Any account may log in as often as it likes.
+    #[test]
+    fn an_account_that_logs_in_again_and_again_ends_its_own_sessions_only() {
+        let mut store = SessionStore::default();
+        let t0 = Instant::now();
+        let (admin, _) = add_for(&mut store, "root", "admin", t0);
+        let logged_in: Vec<_> = (1..=2 * MAX_SESSIONS as u64)
+            .map(|n| add_for(&mut store, "guest", "g", t0 + Duration::from_secs(n)))
+            .collect();
+        assert!(store.contains(&admin));
+        // The oldest went, and there are not more than allowed.
+        let live = |n: &usize| store.contains(&logged_in[*n].0);
+        let first_live = MAX_SESSIONS + 1;
+        assert!((first_live..2 * MAX_SESSIONS).all(|n| live(&n)));
+        assert_eq!((0..first_live).filter(live).count(), 0);
+        assert_eq!(store.sessions.len(), MAX_SESSIONS);
+    }
+
+    #[test]
+    fn a_list_of_the_sessions_takes_no_expired_one_out_unseen() {
+        let hour = Duration::from_secs(3600);
+        let mut store = SessionStore::new(hour, 12 * hour);
+        let now = Instant::now();
+        add_for(&mut store, "root", "s1", now);
+        let later = now + hour + Duration::from_secs(1);
+        assert!(store.summaries("", later).is_empty());
+        // Somebody has to destroy the rpcd session.
+        assert_eq!(store.sweep_expired(later), [own("s1")]);
     }
 
     #[test]
@@ -779,7 +855,7 @@ mod tests {
             assert!(rl.try_acquire(ip, now));
             rl.release(ip, AttemptOutcome::Success, now);
             let (cookie, ..) = store
-                .create("s".into(), "root".into(), ip.into(), "UA".into(), now)
+                .create(own("s"), "root".into(), ip.into(), "UA".into(), now)
                 .unwrap();
             rl.remember_client(ip, &store.live_client_keys(now), now);
             cookie
@@ -963,7 +1039,7 @@ mod tests {
         let t0 = Instant::now();
         let (cookie, _csrf, _mgmt, _) = store
             .create(
-                "sid1".into(),
+                own("sid1"),
                 "root".into(),
                 "192.168.1.2".into(),
                 "UA".into(),
@@ -980,6 +1056,6 @@ mod tests {
         // Absolute cap at t0 + 121s expires and returns rpcd_sid for immediate destroy
         let (s, exp) = store.get(&cookie, true, t0 + Duration::from_secs(121));
         assert!(s.is_none());
-        assert_eq!(exp.as_deref(), Some("sid1"));
+        assert_eq!(exp, Some(own("sid1")));
     }
 }

@@ -792,7 +792,7 @@ async fn low04_inspect_backup_checks_the_write_grant() {
 /// through either stock call, and not when the change failed.
 #[tokio::test]
 async fn low10_sessions_end_only_after_a_successful_password_change() {
-    let (eng, _, dir) = engine("l10", allow_all, "true");
+    let (eng, calls, dir) = engine("l10", allow_all, "true");
     let mut acls = AclSet::default();
     acls.merge_file(
         AclSet::parse_str(
@@ -944,6 +944,8 @@ async fn low10_sessions_end_only_after_a_successful_password_change() {
     assert_eq!(st, 200);
     assert!(!alive(&eng, &third).await);
     assert!(alive(&eng, &me).await);
+    // Round 4 (B4): all of them had the same rpcd session, which `me` needs.
+    assert!(!calls.lock().unwrap().iter().any(|c| c.1 == "destroy"));
     let _ = std::fs::remove_dir_all(dir);
 }
 

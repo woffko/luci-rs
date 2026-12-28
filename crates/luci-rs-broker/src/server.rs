@@ -20,10 +20,12 @@ use crate::fs_safe::{
 };
 use crate::peercred::{lchown_path, peer_credentials};
 use crate::protocol::{BrokerRequest, BrokerResponse, PluginWsSession, MAX_IPC_REQUEST_BYTES};
-use crate::session::{ct_eq, random_hex_256, AttemptOutcome, RateLimiter, SessionStore};
+use crate::session::{
+    ct_eq, random_hex_256, AttemptOutcome, RateLimiter, RpcdSession, SessionStore,
+};
 use crate::ubus_bridge::{
-    extract_rpc_checks, rpcd_access, rpcd_access_triple, rpcd_destroy, rpcd_destroy_probe,
-    rpcd_login, rpcd_renew, scrub_sids, LoginError, UbusTransport,
+    extract_rpc_checks, rpcd_access, rpcd_access_triple, rpcd_destroy_unused, rpcd_login,
+    rpcd_renew, scrub_sids, LoginError, UbusTransport,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -741,9 +743,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             let mut store = self.sessions.lock().await;
             store.live_rpcd_sids(Instant::now())
         };
-        for sid in expired {
-            rpcd_destroy(&self.ubus, &sid).await;
-        }
+        self.destroy_rpcd(expired).await;
         for sid in live {
             if !rpcd_renew(&self.ubus, &sid).await {
                 let mut store = self.sessions.lock().await;
@@ -752,6 +752,13 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
         self.sweep_session_state().await;
         self.announce_ended_sessions().await;
+    }
+
+    /// For the rpcd sessions of web sessions that have ended.
+    async fn destroy_rpcd(&self, ended: impl IntoIterator<Item = RpcdSession>) {
+        for session in ended {
+            rpcd_destroy_unused(&self.ubus, &session, &self.sessions).await;
+        }
     }
 
     /// Discards staged uploads and pending confirmations that timed out or
@@ -2199,8 +2206,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let login_res = rpcd_login(&self.ubus, username, password, &self.sessions).await;
         guard.release(attempt_outcome(&login_res));
 
-        let rpcd_sid = match login_res {
-            Ok(session) => session.sid,
+        let rpcd = match login_res {
+            Ok(session) => session,
             Err(LoginError::InvalidCredentials) => {
                 return BrokerResponse::err(401, "invalid username or password");
             }
@@ -2212,7 +2219,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let created = {
             let mut store = self.sessions.lock().await;
             store.create(
-                rpcd_sid,
+                rpcd.clone(),
                 username.to_owned(),
                 client_ip.to_owned(),
                 user_agent.chars().take(256).collect(),
@@ -2223,12 +2230,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(v) => v,
             Err(e) => {
                 error!("failed to allocate session: {e}");
+                self.destroy_rpcd([rpcd]).await;
                 return BrokerResponse::err(500, "session allocation failed");
             }
         };
-        for old_sid in evicted {
-            rpcd_destroy(&self.ubus, &old_sid).await;
-        }
+        self.destroy_rpcd(evicted).await;
         self.remember_client(client_ip).await;
         BrokerResponse::ok(json!({
             "cookie": cookie,
@@ -2252,17 +2258,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
     /// Ends the session, if there is one: else what the caller wants is so
     /// already.
     async fn handle_logout(&self, cookie: &str, csrf: &str) -> BrokerResponse {
-        let sid = {
+        let ended = {
             let mut store = self.sessions.lock().await;
-            let (sess, expired_sid) = store.get(cookie, false, Instant::now());
+            let (sess, expired) = store.get(cookie, false, Instant::now());
             if sess.is_some_and(|s| !ct_eq(s.csrf.as_bytes(), csrf.as_bytes())) {
                 return BrokerResponse::err(403, "invalid CSRF token");
             }
-            expired_sid.or_else(|| store.destroy(cookie))
+            expired.or_else(|| store.destroy(cookie))
         };
-        if let Some(sid) = sid {
-            rpcd_destroy(&self.ubus, &sid).await;
-        }
+        self.destroy_rpcd(ended).await;
         self.confirms.lock().await.drop_session(cookie);
         // Staged uploads of this session are discarded with it.
         let own = self
@@ -2279,13 +2283,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
         cookie: &str,
         touch: bool,
     ) -> Result<crate::session::Session, Box<BrokerResponse>> {
-        let (sess, expired_sid) = {
+        let (sess, expired) = {
             let mut store = self.sessions.lock().await;
             store.get(cookie, touch, Instant::now())
         };
-        if let Some(sid) = expired_sid {
-            rpcd_destroy(&self.ubus, &sid).await;
-        }
+        self.destroy_rpcd(expired).await;
         sess.ok_or_else(|| Box::new(BrokerResponse::err(401, "session expired or invalid")))
     }
 
@@ -2330,7 +2332,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             .await
             .unwrap_or(false);
         let mut summaries = {
-            let mut store = self.sessions.lock().await;
+            let store = self.sessions.lock().await;
             store.summaries(cookie, Instant::now())
         };
         if !can_list_all {
@@ -2351,7 +2353,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         };
         // Check target ownership or `session.destroy` grant before revoking.
         let target_owner = {
-            let mut store = self.sessions.lock().await;
+            let store = self.sessions.lock().await;
             store
                 .summaries(cookie, Instant::now())
                 .into_iter()
@@ -2373,12 +2375,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Err(_) => return BrokerResponse::err(503, "ACL verification unavailable"),
             }
         }
-        let sid = {
+        let ended = {
             let mut store = self.sessions.lock().await;
             store.destroy_by_mgmt_id(mgmt_id)
         };
-        if let Some(sid) = sid {
-            rpcd_destroy(&self.ubus, &sid).await;
+        if ended.is_some() {
+            self.destroy_rpcd(ended).await;
             self.sweep_session_state().await;
             BrokerResponse::ok(json!({"revoked": true}))
         } else {
@@ -2404,7 +2406,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         guard.release(attempt_outcome(&res));
         match res {
             Ok(probe) => {
-                rpcd_destroy_probe(&self.ubus, &probe, &self.sessions).await;
+                self.destroy_rpcd([probe]).await;
                 self.remember_client(client_ip).await;
                 self.note_password_entered(cookie).await;
                 BrokerResponse::ok(json!({"verified": true}))
@@ -2563,7 +2565,6 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 landing = Some(target);
             }
         }
-
         // Before the confirmation: it holds for the call as rpcd gets it.
         if object == "file" && method == "write" {
             let in_upload_dir = checks.iter().any(|check| {
@@ -2661,9 +2662,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 let mut store = self.sessions.lock().await;
                 store.destroy_account_except(target_user, &sess.mgmt_id)
             };
-            for old_sid in evicted {
-                rpcd_destroy(&self.ubus, &old_sid).await;
-            }
+            self.destroy_rpcd(evicted).await;
             self.sweep_session_state().await;
         }
 

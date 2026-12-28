@@ -14,7 +14,8 @@ use std::time::Duration;
 type Calls = Arc<Mutex<Vec<(String, String, Map<String, Value>)>>>;
 
 /// rpcd stand-in: `staged` configs have changes; `awaiting_confirm` mirrors
-/// rpcd's `apply_sid`.
+/// rpcd's `apply_sid`. Every log-in gets the session that applies, as while
+/// an apply waits: for the account "in-luci" one that stock LuCI made.
 struct FakeRpcd {
     calls: Calls,
     staged: Mutex<Vec<String>>,
@@ -39,10 +40,12 @@ impl UbusTransport for FakeRpcd {
             .push((object.to_owned(), method.to_owned(), args.clone()));
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
         let out: Result<Map<String, Value>, UbusError> = match (object, method) {
-            ("session", "login") => Ok(if s("password") == "pw" {
-                obj(json!({"ubus_rpc_session": "rpcd-sid"}))
-            } else {
-                Map::new()
+            ("session", "login") => Ok(match (s("password").as_str(), s("username").as_str()) {
+                ("pw", "in-luci") => obj(json!({"ubus_rpc_session": "of-luci", "timeout": 3600})),
+                ("pw", _) => {
+                    obj(json!({"ubus_rpc_session": "rpcd-sid", "timeout": args["timeout"]}))
+                }
+                _ => Map::new(),
             }),
             // Like the stock `luci-base` ACL: a session may call `uci apply`
             // over ubus, but not `revert` or `commit`.
@@ -139,9 +142,13 @@ fn engine(tag: &str, staged: &[&str]) -> (BrokerEngine<FakeRpcd>, Calls) {
 }
 
 async fn login(eng: &BrokerEngine<FakeRpcd>) -> (String, String) {
+    login_as(eng, "operator").await
+}
+
+async fn login_as(eng: &BrokerEngine<FakeRpcd>, user: &str) -> (String, String) {
     let r = eng
         .handle(BrokerRequest::Login {
-            username: "operator".into(),
+            username: user.into(),
             password: "pw".into(),
             client_ip: "192.0.2.10".into(),
             user_agent: "test".into(),
@@ -437,4 +444,68 @@ async fn apply_reports_a_language_write_in_the_staged_session() {
         })
         .await;
     assert_eq!(reply.result.unwrap()["language_staged"], true);
+}
+
+/// Round 4 (B4): while an apply waits for its confirmation, rpcd gives the
+/// session that applied to every log-in of the account. The first of them to
+/// leave took it from the others.
+#[tokio::test]
+async fn round4_an_rpcd_session_in_use_is_not_destroyed() {
+    let (eng, calls) = engine("shared", &["demo"]);
+    let destroyed = || -> Vec<Value> {
+        let calls = calls.lock().unwrap();
+        let destroy = calls.iter().filter(|(_, method, _)| method == "destroy");
+        destroy.map(|c| c.2["ubus_rpc_session"].clone()).collect()
+    };
+    let logout = |(cookie, csrf): (String, String)| {
+        let eng = &eng;
+        async move { assert!(eng.handle(BrokerRequest::Logout { cookie, csrf }).await.ok) }
+    };
+
+    let (cookie, csrf) = login(&eng).await;
+    let apply = BrokerRequest::UciApply {
+        cookie: cookie.clone(),
+        csrf: csrf.clone(),
+        app_id: "luci-rs-shell".into(),
+        rollback: true,
+    };
+    assert!(eng.handle(apply).await.ok);
+    // From the new address, say. One leaves and one is thrown out.
+    logout(login(&eng).await).await;
+    let (other, _) = login(&eng).await;
+    let info = BrokerRequest::SessionInfo {
+        cookie: other,
+        touch: false,
+    };
+    let other = eng.handle(info).await.result.unwrap();
+    let revoke = BrokerRequest::RevokeSession {
+        cookie: cookie.clone(),
+        csrf: csrf.clone(),
+        mgmt_id: other["mgmt_id"].as_str().unwrap().into(),
+    };
+    assert!(eng.handle(revoke).await.ok);
+    assert!(destroyed().is_empty(), "{:?}", destroyed());
+    let confirm = BrokerRequest::UciConfirm {
+        cookie: cookie.clone(),
+        csrf: csrf.clone(),
+    };
+    let confirmed = eng.handle(confirm).await;
+    assert_eq!(confirmed.result.unwrap()["confirmed"], true);
+
+    // Whoever leaves last takes it along, not only the one it was made for.
+    let last = login(&eng).await;
+    logout((cookie, csrf)).await;
+    assert!(destroyed().is_empty(), "{:?}", destroyed());
+    logout(last).await;
+    assert_eq!(destroyed(), ["rpcd-sid"]);
+
+    // The one of stock LuCI is never ours to destroy.
+    let guests = [
+        login_as(&eng, "in-luci").await,
+        login_as(&eng, "in-luci").await,
+    ];
+    for guest in guests {
+        logout(guest).await;
+    }
+    assert_eq!(destroyed(), ["rpcd-sid"]);
 }
