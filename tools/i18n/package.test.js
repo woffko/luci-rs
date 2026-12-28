@@ -15,10 +15,12 @@ const name = "luci-rs-" + /^PKG_VERSION:=(.+)$/m.exec(recipe)[1];
 const digest = "0123456789abcdef".repeat(4);
 const codes = fs.readdirSync(path.join(pkg, "po")).filter(code => code !== "templates");
 const aliases = { bn_BD: "bn", nb_NO: "no", pt_BR: "pt-br", zh_Hans: "zh-cn", zh_Hant: "zh-tw" };
-const catalogs = codes.map(code => "luci-rs." + (aliases[code] || code) + ".lmo").sort();
+const languages = codes.map(code => aliases[code] || code).sort();
+const catalogs = languages.map(lang => "luci-rs." + lang + ".lmo");
 
 // What the recipe needs of OpenWrt's make files, without an SDK or a compiler.
-// BuildPackage expands the install section twice there, too.
+// BuildPackage expands the install section twice there, too. Each package gets
+// a directory of its own, and a file with what the recipe says about it.
 const stubs = {
   "rules.mk": [
     "INSTALL_DIR:=mkdir -p", "INSTALL_BIN:=cp", "INSTALL_DATA:=cp", "INSTALL_CONF:=cp", "CP:=cp -fpR", "LN:=ln -sf",
@@ -29,8 +31,10 @@ const stubs = {
     "PKG_INSTALL_DIR:=$(TOPDIR)/bin-dir",
     "define Build/Prepare/Default", "\ttar -C $(PKG_BUILD_DIR)/.. -xzf $(TOPDIR)/dl/$(PKG_SOURCE)", "endef",
     "Build/Prepare=$(call Build/Prepare/Default,)",
-    "define BuildPackage", "$(file >$(TOPDIR)/prerm,$(Package/$(1)/prerm))", "package:",
-    "\tmkdir -p $(PKG_BUILD_DIR)", "\t$(Build/Prepare)", "\t$(call Package/$(1)/install,$$(TOPDIR)/root)", "endef",
+    "define BuildPackage", "$(eval $(Package/$(1)))",
+    "$(file >$(TOPDIR)/$(1).info,$(DEPENDS)|$(PKGARCH)|$(DEFAULT))", "$(file >$(TOPDIR)/$(1).prerm,$(Package/$(1)/prerm))",
+    "package: pack-$(1)", "pack-$(1): prepare", "\t$(call Package/$(1)/install,$$(TOPDIR)/root/$(1))", "endef",
+    "prepare:", "\tmkdir -p $(PKG_BUILD_DIR)", "\t$(Build/Prepare)",
   ],
   "feeds/packages/lang/rust/rust-package.mk": [],
   // Like po2lmo it writes no file for an empty catalog, and exits with 0.
@@ -65,12 +69,10 @@ function build(t, { copy, hash, args = [], tarball = () => {} } = {}) {
   const result = spawnSync("make", ["TOPDIR=" + dir, "INCLUDE_DIR=" + dir, "package", ...args], {
     cwd, encoding: "utf8", env: { ...env, PATH: path.join(dir, "tools") + ":" + env.PATH },
   });
-  const root = path.join(dir, "root");
-  const installed = path.join(root, "usr/share/luci-rs/i18n");
-  return {
-    ...result, dir, root, installed,
-    lmo: fs.existsSync(installed) ? fs.readdirSync(installed).sort() : [],
-  };
+  const root = path.join(dir, "root/luci-rs");
+  const catalog = lang => path.join(dir, "root/luci-i18n-luci-rs-" + lang, "usr/share/luci-rs/i18n/luci-rs." + lang + ".lmo");
+  const files = fs.existsSync(path.join(dir, "root")) ? fs.readdirSync(path.join(dir, "root"), { recursive: true }) : [];
+  return { ...result, dir, root, catalog, lmo: files.filter(file => file.endsWith(".lmo")).map(file => path.basename(file)).sort() };
 }
 
 function good(result) {
@@ -78,20 +80,30 @@ function good(result) {
   assert.deepEqual(result.lmo, catalogs);
 }
 
-test("the main OpenWrt package discovers all PO directories and uses LuCI file names", t => {
+test("every PO directory has a package, with the names that LuCI uses", t => {
   assert.match(recipe, /^PKG_BUILD_DEPENDS.*\bluci-base\/host\b/m);
   for (const code of ["de", "es", "fr", "it", "pl", "pt_BR", "ru", "uk", "zh_Hans"]) assert.ok(codes.includes(code), code);
   const result = build(t);
   good(result);
   assert.doesNotMatch(result.stderr, /PKG_HASH/);
-  // The jail gets the directory of LuCI's language packs at the start. It
-  // must exist before the first pack is installed.
-  assert.deepEqual(fs.readdirSync(path.join(result.root, "usr/lib/lua/luci/i18n")), []);
+  // The jail gets the directories of the language packs at the start. They must
+  // exist before the first pack is installed.
+  for (const dir of ["usr/lib/lua/luci/i18n", "usr/share/luci-rs/i18n"]) {
+    assert.deepEqual(fs.readdirSync(path.join(result.root, dir)), []);
+  }
+  for (const code of codes) {
+    const lang = aliases[code] || code;
+    assert.ok(fs.statSync(result.catalog(lang)).size > 0, lang);
+    // The same file for every architecture. A plus sign in front of luci-rs would
+    // install it wherever somebody chooses the language for LuCI.
+    const info = fs.readFileSync(path.join(result.dir, "luci-i18n-luci-rs-" + lang + ".info"), "utf8").trim();
+    assert.equal(info, "luci-rs|all|LUCI_LANG_" + code + "||(ALL&&m)");
+  }
   if (!process.env.PO2LMO) return;
   for (const code of codes) {
     const file = "luci-rs." + (aliases[code] || code) + ".lmo";
     const po = path.join(pkg, "po", code, "luci-rs.po");
-    const bytes = fs.readFileSync(path.join(result.installed, file));
+    const bytes = fs.readFileSync(result.catalog(aliases[code] || code));
     const expected = testCatalog(po);
     for (let p = bytes.readUInt32BE(bytes.length - 4); p < bytes.length - 4; p += 16) {
       const key = bytes.toString("hex", p, p + 4);
@@ -127,16 +139,16 @@ test("a build from the release tarball has the catalogs, wherever the recipe is"
   // They are those of the tarball, like the program that looks them up.
   const other = build(t, {
     args: ["LUCI_RS_FROM_TARBALL=1"],
-    tarball: po => fs.renameSync(path.join(po, "de"), path.join(po, "nb_NO")),
+    tarball: po => fs.copyFileSync(path.join(po, "fr/luci-rs.po"), path.join(po, "de/luci-rs.po")),
   });
   assert.equal(other.status, 0, other.stderr);
-  assert.deepEqual(other.lmo, catalogs.map(file => file.replace(".de.", ".no.")).sort());
+  assert.deepEqual(fs.readFileSync(other.catalog("de")), fs.readFileSync(other.catalog("fr")));
 });
 
 test("a package without catalogs is not built", t => {
   const none = build(t, { copy: ["files", "po"], tarball: po => fs.renameSync(po, po + ".old") });
   assert.notEqual(none.status, 0);
-  assert.match(none.stderr, /no translation catalogs/);
+  assert.match(none.stderr, /no translation catalog .*\/de\/luci-rs\.po/);
   const empty = build(t, { copy: ["files"], tarball: po => fs.writeFileSync(path.join(po, "fr/luci-rs.po"), "") });
   assert.notEqual(empty.status, 0);
   assert.match(empty.stderr, /no translations in .*\/fr\/luci-rs\.po/);
@@ -155,7 +167,7 @@ test("a tarball that was not verified is reported", t => {
 test("removing the package brings uhttpd back where luci-rs had replaced it", t => {
   const { dir } = build(t);
   const log = path.join(dir, "log");
-  const script = fs.readFileSync(path.join(dir, "prerm"), "utf8").replaceAll("/etc/init.d/", dir + "/init.d/");
+  const script = fs.readFileSync(path.join(dir, "luci-rs.prerm"), "utf8").replaceAll("/etc/init.d/", dir + "/init.d/");
   fs.mkdirSync(path.join(dir, "init.d"));
   for (const service of ["luci-rs", "luci-rs-broker", "uhttpd"]) {
     fs.writeFileSync(path.join(dir, "init.d", service), '#!/bin/sh\necho "${0##*/} $1" >>' + log + "\n", { mode: 0o755 });

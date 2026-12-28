@@ -3213,6 +3213,61 @@ async fn login_language_and_bootstrap_share_the_setting_and_luci_takes_priority(
     assert_eq!(texts("/api/i18n/ru?part=shell").await["00000003"], "page");
 }
 
+/// The texts of luci-rs come in a package for each language, which may be
+/// installed long after that of LuCI. A page that is loaded then has them, and
+/// without them the interface works all the same.
+#[tokio::test]
+async fn a_catalog_of_luci_rs_that_is_installed_later_is_noticed() {
+    use luci_rs_lmo::LmoArchive;
+    let env = setup("shell-pack");
+    let (cookie, _) = login(&env).await;
+    let mut config = env.state.config.clone();
+    config.shell_lmo_dir = env.dir.join("shell-i18n");
+    fs::create_dir(&config.shell_lmo_dir).unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(60);
+    let stamp =
+        |dir: &std::path::Path, time| fs::File::open(dir).unwrap().set_modified(time).unwrap();
+    let pack = |id, text: &str| LmoArchive::encode(&[(id, text.into())].into());
+    fs::write(config.lmo_dir.join("base.ru.lmo"), pack(0, "stock")).unwrap();
+    stamp(&config.lmo_dir, long_ago);
+    stamp(&config.shell_lmo_dir, long_ago);
+    let app = build_router(Arc::new(AppState::new(
+        config.clone(),
+        LanguageBroker {
+            inner: env.state.clone(),
+            setting: Some("ru"),
+            delay: Duration::ZERO,
+            asked: Arc::default(),
+        },
+        None,
+    )));
+    let texts = || {
+        let req = Request::builder()
+            .uri("/api/bootstrap")
+            .header(header::HOST, "router.lan")
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let boot = body_json(app.oneshot(req).await.unwrap()).await;
+            assert_eq!(boot["result"]["lang"], "ru");
+            boot["result"]["i18n"].clone()
+        }
+    };
+    assert_eq!(texts().await, json!({"00000000":"stock"}));
+    let file = config.shell_lmo_dir.join("luci-rs.ru.lmo");
+    fs::write(&file, pack(1, "ours")).unwrap();
+    assert_eq!(
+        texts().await,
+        json!({"00000000":"stock", "00000001":"ours"})
+    );
+    stamp(&config.shell_lmo_dir, long_ago);
+    assert_eq!(texts().await["00000001"], "ours");
+    fs::remove_file(&file).unwrap();
+    assert_eq!(texts().await, json!({"00000000":"stock"}));
+}
+
 /// Round 4 (G6): who only asks for the language does not make the gateway look
 /// at the catalog directory each time. New languages show up all the same.
 #[tokio::test]

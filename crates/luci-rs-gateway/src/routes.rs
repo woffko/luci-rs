@@ -149,7 +149,7 @@ impl<B: BrokerClient> AppState<B> {
             return;
         }
         let now = LanguageLook::now(&self.config);
-        if now.stamp != seen.stamp || !seen.settled {
+        if now.stamps != seen.stamps || !seen.settled {
             self.reload_languages();
             return;
         }
@@ -1094,7 +1094,9 @@ async fn api_verify_password<B: BrokerClient>(
 #[derive(Debug, Clone, Copy)]
 struct LanguageLook {
     at: Instant,
-    stamp: Option<SystemTime>,
+    /// Of the directories with the catalogs of LuCI and with those of luci-rs,
+    /// which come in packages of their own.
+    stamps: [Option<SystemTime>; 2],
     /// The next change will give the directory another stamp. Some file
     /// systems count in whole seconds, so one file of a package may come
     /// before a look and the next one after it, with the same stamp.
@@ -1103,15 +1105,14 @@ struct LanguageLook {
 
 impl LanguageLook {
     fn now(config: &GatewayConfig) -> Self {
-        let stamp = std::fs::metadata(&config.lmo_dir)
-            .and_then(|m| m.modified())
-            .ok();
+        let stamps = [&config.lmo_dir, &config.shell_lmo_dir]
+            .map(|dir| std::fs::metadata(dir).and_then(|m| m.modified()).ok());
         // A stamp in the future is no reason to look again and again.
-        let age = stamp.and_then(|stamp| stamp.elapsed().ok());
+        let mut ages = stamps.iter().flatten().filter_map(|s| s.elapsed().ok());
         Self {
             at: Instant::now(),
-            stamp,
-            settled: age.is_none_or(|age| age > Duration::from_secs(2)),
+            stamps,
+            settled: ages.all(|age| age > Duration::from_secs(2)),
         }
     }
 }

@@ -102,41 +102,56 @@ define Build/Prepare
 endef
 endif
 
-# Build/Compile/Cargo takes the crate directory (relative to PKG_BUILD_DIR)
-# and extra `cargo install` arguments.
 # The page shows the version with the release, which Cargo does not know.
 CARGO_PKG_VARS+=LUCI_RS_PKG_RELEASE=$(PKG_RELEASE)
 
+# Build/Compile/Cargo takes the crate directory (relative to PKG_BUILD_DIR)
+# and extra `cargo install` arguments.
 define Build/Compile
 	$(call Build/Compile/Cargo,crates/luci-rs-bin,$(LUCI_RS_CARGO_FLAGS))
 endef
 
-# The shell looks for the catalogs: a tarball is not unpacked yet when make
-# reads this. po2lmo writes no file for a catalog without translations and calls
-# that a success, so the result is tested. BuildPackage expands the text twice.
-#
-# Use the same directory-to-file aliases as luci.mk. Keep the catalogs
-# separate from LuCI's directory, which determines the installed languages.
-define Install/Catalogs
-	$(INSTALL_DIR) $(1)/usr/share/luci-rs/i18n
-	set -e; for po in $(LUCI_RS_PO)/*/luci-rs.po; do \
-		[ -f "$$$$po" ] || { echo "luci-rs: no translation catalogs in $(LUCI_RS_PO)" >&2; exit 1; }; \
-		lang="$$$$(basename "$$$$(dirname "$$$$po")")"; \
-		case "$$$$lang" in \
-			bn_BD) lang=bn;; \
-			nb_NO) lang=no;; \
-			pt_BR) lang=pt-br;; \
-			zh_Hans) lang=zh-cn;; \
-			zh_Hant) lang=zh-tw;; \
-		esac; \
-		lmo="$(1)/usr/share/luci-rs/i18n/luci-rs.$$$$lang.lmo"; \
-		po2lmo "$$$$po" "$$$$lmo"; \
-		[ -s "$$$$lmo" ] || { echo "luci-rs: no translations in $$$$po" >&2; exit 1; }; \
-	done
+# One package per language, as LuCI has them: the spelling of the directory in po
+# and, after the colon, that of the package and the file. They are listed here
+# because a tarball is not unpacked yet when make reads this.
+LUCI_RS_LANGUAGES:=de:de es:es fr:fr it:it pl:pl pt_BR:pt-br ru:ru uk:uk zh_Hans:zh-cn
+
+# They follow the languages that are chosen for LuCI. The catalogs stay apart
+# from LuCI's directory, which determines the installed languages. po2lmo writes
+# no file for a catalog without translations and calls that a success, so the
+# result is tested.
+define LuciRsTranslation
+  define Package/luci-i18n-luci-rs-$(2)
+    SECTION:=luci
+    CATEGORY:=LuCI
+    TITLE:=luci-rs - $(2) translation
+    URL:=https://github.com/woffko/luci-rs
+    HIDDEN:=1
+    DEFAULT:=LUCI_LANG_$(1)||(ALL&&m)
+    DEPENDS:=luci-rs
+    PKGARCH:=all
+  endef
+
+  define Package/luci-i18n-luci-rs-$(2)/description
+    Translation ($(2)) of the texts of luci-rs itself. The pages and the menu
+    have theirs from the language packages of LuCI.
+  endef
+
+  define Package/luci-i18n-luci-rs-$(2)/install
+	[ -f $$(LUCI_RS_PO)/$(1)/luci-rs.po ] || { \
+		echo "luci-rs: no translation catalog $$(LUCI_RS_PO)/$(1)/luci-rs.po" >&2; exit 1; }
+	$$(INSTALL_DIR) $$(1)/usr/share/luci-rs/i18n
+	po2lmo $$(LUCI_RS_PO)/$(1)/luci-rs.po $$(1)/usr/share/luci-rs/i18n/luci-rs.$(2).lmo
+	[ -s $$(1)/usr/share/luci-rs/i18n/luci-rs.$(2).lmo ] || { \
+		echo "luci-rs: no translations in $$(LUCI_RS_PO)/$(1)/luci-rs.po" >&2; exit 1; }
+  endef
+
+  LUCI_RS_PACKAGES+=luci-i18n-luci-rs-$(2)
 endef
 
+$(foreach lang,$(LUCI_RS_LANGUAGES),$(eval $(call LuciRsTranslation,$(firstword $(subst :, ,$(lang))),$(lastword $(subst :, ,$(lang))))))
+
 define Package/luci-rs/install
-	$(call Install/Catalogs,$(1))
 	# One executable for both daemons: the name of the link selects the daemon. It
 	# has a name of its own, or `pidof luci-rs` would find the broker as well.
 	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/sbin $(1)/usr/libexec
@@ -167,7 +182,8 @@ define Package/luci-rs/install
 	# to exist before the first pack is installed and after the last is removed.
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/i18n
 
-	$(INSTALL_DIR) $(1)/usr/share/luci-rs/apps
+	# For the language packages of luci-rs and for plugins.
+	$(INSTALL_DIR) $(1)/usr/share/luci-rs/i18n $(1)/usr/share/luci-rs/apps
 	# Intentionally NO /usr/share/acl.d/luci-rs.json — gateway must never have ambient ubus access.
 endef
 
@@ -233,3 +249,4 @@ exit 0
 endef
 
 $(eval $(call BuildPackage,luci-rs))
+$(foreach pkg,$(LUCI_RS_PACKAGES),$(eval $(call BuildPackage,$(pkg))))

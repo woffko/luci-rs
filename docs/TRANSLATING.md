@@ -1,8 +1,8 @@
 # Translating luci-rs
 
-The main `luci-rs` package includes the shell catalogs. LuCI supplies translations for its pages and menu entries. Install `luci-i18n-base-<lang>` and the matching language packs for the applications in use, such as `luci-i18n-firewall-<lang>`, `luci-i18n-openvpn-<lang>` and `luci-i18n-commands-<lang>`. For example, a Russian installation with the firewall page uses `luci-i18n-base-ru` and `luci-i18n-firewall-ru`.
+The texts of `luci-rs` itself come in one package per language, `luci-i18n-luci-rs-<lang>`. LuCI supplies translations for its pages and menu entries. Install `luci-i18n-luci-rs-<lang>`, `luci-i18n-base-<lang>` and the matching language packs for the applications in use, such as `luci-i18n-firewall-<lang>`, `luci-i18n-openvpn-<lang>` and `luci-i18n-commands-<lang>`. For example, a Russian installation with the firewall page uses `luci-i18n-luci-rs-ru`, `luci-i18n-base-ru` and `luci-i18n-firewall-ru`. Without a language package the interface is in English; with that of LuCI alone, the texts of `luci-rs` stay English.
 
-Choose **System → System → Language and Style → Language** in LuCI. Both interfaces read `luci.main.lang`. The automatic setting follows the browser. An explicit choice without an installed LuCI catalog falls back to English. Signing in again or reloading the shell triggers a check for newly installed packs, also for the first one: the package owns the directory of the packs, so the jail of the gateway always has it.
+Choose **System → System → Language and Style → Language** in LuCI. Both interfaces read `luci.main.lang`. The automatic setting follows the browser. An explicit choice without an installed LuCI catalog falls back to English. Signing in again or reloading the shell triggers a check for newly installed packs, also for the first one: the package owns the directories of the packs, so the jail of the gateway always has them. No restart is needed.
 
 | Language | PO directory | UCI value | Package and LMO suffix |
 | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ node tools/i18n merge
 node tools/i18n check
 ```
 
-No registration step is needed. The package recipe finds every `po/*/luci-rs.po` and uses the host `po2lmo` from `luci-base`. An SDK therefore needs the luci feed besides the packages feed: `./scripts/feeds update packages luci && ./scripts/feeds install rust luci-base`. It installs the results under `/usr/share/luci-rs/i18n/`. Only files in `/usr/lib/lua/luci/i18n/` advertise a language as installed.
+Add the language to `LUCI_RS_LANGUAGES` in `openwrt/luci-rs/Makefile`, for Dutch `nl:nl`: the directory, and after the colon the suffix of the package, which differs for a few (`LUCI_LC_ALIAS` in LuCI's `luci.mk`). The recipe cannot look for the directories, because a tarball is not unpacked yet when `make` reads it; `package.test.js` compares the two. It uses the host `po2lmo` from `luci-base`. An SDK therefore needs the luci feed besides the packages feed: `./scripts/feeds update packages luci && ./scripts/feeds install rust luci-base`. The packages install the results under `/usr/share/luci-rs/i18n/`. Only files in `/usr/lib/lua/luci/i18n/` advertise a language as installed.
 
 The offline checker uses the LuCI plural headers in `tools/i18n/plurals.json`. Set `LUCI_FEED` to validate directly against the local feed. When updating the feed snapshot, run `node tools/i18n/plurals.js "$LUCI_FEED"` and review any changed rules before merging translations.
 

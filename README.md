@@ -78,7 +78,7 @@
 ### Modern UX, Theming & Operations
 - **Dual navigation layouts:** Switch live between the **OPNsense-inspired Sidebar Rail** (with persisted collapsed section state) and a **Classic Top Menu Bar**.
 - **Orthogonal theming (`luci-color-patch` compatible):** `Auto` / `Light` / `Dark` modes × 15 surfaces (`Neutral`, `Graphite`, `Sand`, `Nord`, `Gruvbox`, `Solarized`, `Everforest`, `Rosé Pine`, `Atom One`, `High Contrast`, `Catppuccin Latte`, `Tokyo Night`, `Catppuccin Mocha`, `Dracula`, `Midnight Black`) × one accent color shared with stock LuCI (`luci.main.accent`: the 48 names of `luci-color-patch`) + validated custom `#RRGGBB` hex colors with WCAG contrast + optional HA cluster role tinting.
-- **Ten languages:** English, Russian, Ukrainian, German, French, Spanish, Italian, Polish, Brazilian Portuguese, and Simplified Chinese. The language is the one chosen in LuCI (`luci.main.lang`); pages and menu entries of LuCI use the installed `luci-i18n-*` packages ([docs/TRANSLATING.md](docs/TRANSLATING.md)).
+- **Ten languages:** English, Russian, Ukrainian, German, French, Spanish, Italian, Polish, Brazilian Portuguese, and Simplified Chinese. Each but English is a package of its own, `luci-i18n-luci-rs-<lang>`. The language is the one chosen in LuCI (`luci.main.lang`); pages and menu entries of LuCI use the installed `luci-i18n-*` packages ([docs/TRANSLATING.md](docs/TRANSLATING.md)).
 - **Full-text settings search (`Ctrl+K`):** Indexes menu titles, descriptions, and view option labels across installed packages, filtered per session ACL, with direct jump & highlight inside tabs.
 - **Safe coexistence & one-click Port 443 takeover:** Installs cleanly on **`:8443`** alongside existing `uHTTPd` (`:443`) by default. Switch to primary mode (`:443` + HTTP `:80` redirect) from **`Services › Web Server (luci-rs)`** with pre-flight port checks and automatic rollback if `:443` cannot be bound.
 - **OpenWrt ACME TLS integration:** Discovers certificates issued by OpenWrt `acme` (`/etc/ssl/acme/`, `/etc/acme/<domain>{,_ecc}/`), installs them atomically into `/etc/luci-rs/{cert,key}.pem`, and hot-reloads TLS on `SIGHUP` automatically via `/etc/hotplug.d/acme/99-luci-rs` without dropping active connections.
@@ -136,6 +136,9 @@ make -C /path/to/openwrt-sdk package/luci-rs/compile LUCI_RS_REPO=/path/to/luci-
 
 ```sh
 apk add --allow-untrusted /tmp/luci-rs-0.1.0-r*.apk
+
+# Optional: another language than English, for example Russian
+apk add --allow-untrusted /tmp/luci-i18n-luci-rs-ru-0.1.0-r*.apk
 
 # Optional: the web terminal, built from its own repository
 apk add --allow-untrusted /tmp/luci-rs-terminal-0.1.0-r*.apk

@@ -43,10 +43,13 @@ make -C /path/to/openwrt-sdk \
   When `openwrt/luci-rs/` is copied standalone into an OpenWrt package feed (no enclosing `Cargo.lock`), the Makefile automatically switches to `PKG_SOURCE`, `PKG_SOURCE_URL`, and `PKG_HASH` for release tag `v$(PKG_VERSION)`. For strictly offline buildbots, vendor crates with `cargo vendor` or pre-populate `DL_DIR/cargo`.
   The translations come from the tarball as well: `Makefile` and `files/` are all that the feed needs. While `PKG_HASH` is `skip`, the build accepts any tarball and prints a warning.
 
-The resulting package is written to:
+The resulting packages are written to:
 ```text
 <sdk>/bin/packages/<arch>/base/luci-rs-0.1.0-r*.apk
+<sdk>/bin/packages/<arch>/base/luci-i18n-luci-rs-<lang>-0.1.0-r*.apk
 ```
+
+The language packages (`de`, `es`, `fr`, `it`, `pl`, `pt-br`, `ru`, `uk`, `zh-cn`) are the same for every architecture. An SDK builds them all. In a full build tree they follow the languages chosen for LuCI (`LuCI → 2. Modules → Translations` in `make menuconfig`) once `luci-rs` is selected.
 
 ### Release Checklist
 
@@ -81,6 +84,8 @@ Copy the `.apk` to your router and install it with `apk`:
 scp -O luci-rs-*.apk root@192.168.1.1:/tmp/
 ssh root@192.168.1.1 'apk add --allow-untrusted /tmp/luci-rs-*.apk && rm -f /tmp/luci-rs-*.apk'
 ```
+
+The interface is in English then. For another language add its package, `luci-i18n-luci-rs-<lang>`, in the same way; the pages and the menu have their texts from `luci-i18n-base-<lang>` and the other language packages of LuCI (see [TRANSLATING.md](TRANSLATING.md)). A reload of the page is enough to see it. Up to 0.1.0-r15 all languages were in `luci-rs` itself: when you upgrade from there, install the language package in the same command.
 
 What happens on install:
 1. Creates the unprivileged `luci-rs:luci-rs` system user and group.
