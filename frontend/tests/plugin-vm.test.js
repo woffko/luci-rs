@@ -174,8 +174,36 @@ test("the page says when the session has ended", async () => {
   assert.equal(loads, 1, "another session in this browser: the shell takes it over");
 });
 
+test("a second Enter after a wrong password sends nothing", async () => {
+  const { sh, say } = await open((p) => (p === "/api/auth/verify" ? fail(401, "invalid password") : undefined));
+  say(PASSWORD);
+  await enter(sh, "wrong");
+  sh.$("confirm-password").onkeydown({ key: "Enter" });
+  await flush();
+  assert.deepEqual(sh.posts("/api/auth/verify").map((r) => r.body), [{ password: "wrong" }]);
+});
+
+test("a new question takes away the reason of the last one only", async () => {
+  const { sh, say } = await open((p) => (p === "/api/confirm" ? fail(404, "confirmation not found or expired") : undefined));
+  const banner = () => (sh.hidden("policy-banner") ? "" : sh.$("policy-banner").textContent);
+  say(CONFIRM);
+  await sh.waitDialog();
+  sh.accept();
+  await flush();
+  assert.match(banner(), /expired/);
+  say(CONFIRM);
+  await sh.waitDialog();
+  assert.equal(banner(), "");
+  sh.accept();
+  await flush();
+  sh.$("policy-banner").textContent = "The language was changed.";
+  say(CONFIRM);
+  await sh.waitDialog();
+  assert.equal(banner(), "The language was changed.");
+});
+
 test("a question ends with the document that asked it", async () => {
-  const { sh, say, heard, reload } = await open();
+  const { sh, frame, say, heard, reload } = await open();
   await reload();
   heard();
   say(CONFIRM);
@@ -189,6 +217,28 @@ test("a question ends with the document that asked it", async () => {
   sh.accept();
   await flush();
   assert.equal(heard()[0].confirm_id, "c2");
+
+  // The new document is there but still loads: its question takes the place.
+  heard();
+  say(CONFIRM);
+  await sh.waitDialog();
+  frame.contentDocument = {};
+  say({ ...CONFIRM, confirm_id: "c3" });
+  await flush();
+  assert.deepEqual(heard(), [], "not cancelled");
+  await sh.waitDialog();
+  sh.accept();
+  await flush();
+  assert.deepEqual(sh.posts("/api/confirm").map((r) => r.body.confirm_id), ["c2", "c3"]);
+  assert.equal(heard()[0].confirm_id, "c3");
+
+  // Agreed to when the document is gone: nothing is approved.
+  say(CONFIRM);
+  await sh.waitDialog();
+  frame.contentDocument = {};
+  sh.accept();
+  await flush();
+  assert.equal(sh.posts("/api/confirm").length, 2);
 
   // Asked while it was loading: its load event does not end the question.
   const early = await open();

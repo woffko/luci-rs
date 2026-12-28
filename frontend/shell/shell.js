@@ -1352,19 +1352,23 @@
       title,
     });
     pluginPage = { title, frame, asking: null };
-    // Each time: the page may load itself again. A question it has asked before
-    // is nobody's then; one it asked while it was loading is its own.
+    // Each time: the page may load itself again.
     frame.addEventListener("load", () => {
       if (!pluginPage || pluginPage.frame !== frame) return;
-      if (pluginPage.asking && pluginPage.asking !== frame.contentDocument) {
-        pluginPage.asking = null;
-        cancelAllShellConfirms();
-      }
+      dropOldQuestion();
       syncThemeToPlugin();
       tellPlugin({ type: "luci-rs:csrf", csrf: state.csrf });
     });
     frame.src = `/app/${encodeURIComponent(id)}/index.html?mode=luci-rs`;
     $("stage").appendChild(frame);
+  }
+
+  // A question is nobody's when the document that asked it is gone. One that
+  // the page asked while it was loading is its own.
+  function dropOldQuestion() {
+    if (!pluginPage.asking || pluginPage.asking === pluginPage.frame.contentDocument) return;
+    pluginPage.asking = null;
+    cancelAllShellConfirms();
   }
 
   function tellPlugin(message) {
@@ -1392,13 +1396,22 @@
     const doc = page.frame.contentDocument;
     const alive = () => pluginPage === page && page.frame.contentDocument === doc;
     let answer = null;
+    dropOldQuestion();
     if (!page.asking) {
       page.asking = doc;
-      showPolicyBanner(null);
+      if (pluginNotice && $("policy-banner").textContent === pluginNotice) showPolicyBanner(null);
       answer = await ask(page.title, profile, msg.confirm_id, alive);
       if (page.asking === doc) page.asking = null;
     }
     if (alive()) tellPlugin(answer || { type: "luci-rs:plugin:cancelled", profile });
+  }
+
+  // Why the last question came to nothing. The next one takes the text away,
+  // but no other notice of the shell.
+  let pluginNotice = null;
+  function showPluginFailure(title, res) {
+    pluginNotice = plainText(format(_("%s: %s"), title, failure(res)));
+    showPolicyBanner(pluginNotice);
   }
 
   // The requests of a plugin's page do not go through apiFetch(). It says when
@@ -1410,18 +1423,21 @@
     if (ok && csrf && csrf === state.csrf && json?.result?.csrf && json.result.csrf !== csrf) loadShellAgain();
   }
 
-  // rpcd is asked twice for one password; each time it has 5 s.
-  const VERIFY_TIMEOUT_MS = 15000;
+  // The broker asks rpcd twice for one password and gives it 10 s each time.
+  const VERIFY_TIMEOUT_MS = 30000;
   async function askPluginPassword(title, profile, _confirmId, alive) {
     const message = format(_("%s needs your password again to open a session (%s)."), title, profile);
     let failed = null;
     const check = async (password) => {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), VERIFY_TIMEOUT_MS);
       const res = await apiFetch("/api/auth/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password }),
-        signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
+        signal: ctl.signal,
       });
+      clearTimeout(timer);
       if (res.status === 401) return _("The password is wrong. Please try again.");
       if (!res.ok) failed = res;
       return null;
@@ -1429,7 +1445,7 @@
     const entered = await requestShellPassword(_("Enter your password again"), message, alive, check);
     if (!entered || !alive()) return null;
     if (!failed) return { type: "luci-rs:plugin:step-up-verified", profile };
-    showPolicyBanner(format(_("%s: %s"), title, failure(failed)));
+    showPluginFailure(title, failed);
     return null;
   }
 
@@ -1437,6 +1453,7 @@
     if (typeof confirmId !== "string") return null;
     const message = format(_("%s is about to open a session with special rights on this device."), title);
     if (!(await requestShellConfirm(_("Confirm Privileged Action"), message, { plugin: title, profile }, alive))) return null;
+    if (!alive()) return null;
     const res = await apiFetch("/api/confirm", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1444,7 +1461,7 @@
     });
     if (!alive()) return null;
     if (res.ok) return { type: "luci-rs:plugin:confirmed", profile, confirm_id: confirmId };
-    showPolicyBanner(format(_("%s: %s"), title, failure(res)));
+    showPluginFailure(title, res);
     return null;
   }
 
@@ -1713,10 +1730,14 @@
 
     const okBtn = $("confirm-ok");
     okBtn.className = next.check ? "btn-primary" : "btn-danger";
-    okBtn.disabled = true;
-    const armTimer = setTimeout(() => {
-      okBtn.disabled = false;
-    }, CONFIRM_ARM_MS);
+    let armTimer;
+    const arm = () => {
+      okBtn.disabled = true;
+      armTimer = setTimeout(() => {
+        okBtn.disabled = false;
+      }, CONFIRM_ARM_MS);
+    };
+    arm();
     // Enter and Space go to "Cancel" unless the operator moves the focus.
     if (!confirmReturnFocus) confirmReturnFocus = document.activeElement;
     (next.check ? password : $("confirm-cancel")).focus();
@@ -1751,8 +1772,10 @@
         if (again) {
           $("confirm-message").textContent = plainText(again);
           password.value = "";
-          okBtn.disabled = password.disabled = false;
+          password.disabled = false;
           password.focus();
+          // Not at once: a second Enter would send the empty field.
+          arm();
           return;
         }
       }
