@@ -20,8 +20,10 @@ use bytes::{Buf, BytesMut};
 use futures_util::{poll, SinkExt, StreamExt};
 use luci_rs_broker::protocol::BrokerRequest;
 use serde_json::{Map, Value};
+use std::future::Future;
 use std::net::IpAddr;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -57,6 +59,8 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time to answer one that is leaving or has shown no sign of life.
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Time the daemon has to take the last input of a browser that has left.
+const LAST_INPUT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Room for what the daemon sends, so that small frames do not need a read each.
 const READ_BYTES: usize = 16 * 1024;
 
@@ -145,22 +149,23 @@ async fn bridge<B: BrokerClient>(
     let (mut to_browser, mut from_browser) = browser.split();
     let (mut from_plugin, mut to_plugin) = plugin.into_split();
     let ping_interval = state.config.ws_ping_interval.max(Duration::from_millis(10));
-    let (typed, taking) = (Notify::new(), Notify::new());
+    let typed = Notify::new();
+    let outflow = Outflow::default();
     let alive = |touch| async move {
         let answer = state.broker.send(session_info(cookie, touch)).await;
         answer.is_ok_and(|info| info.ok)
     };
 
+    let mut waiting = BytesMut::new();
     // The browser is read while the daemon takes nothing: else nobody would
     // notice that it has left or wants the session ended.
     let up = async {
         let started = Instant::now();
         let (mut open, mut killed) = (false, None);
-        let (mut heard, mut taken_at) = (started, started);
+        let (mut heard, mut taken_at, mut held_up) = (started, started, started);
         // The daemon still takes frames. After that its last words are still
         // on their way to the browser, so this is not the end yet.
         let mut taken = true;
-        let mut waiting = BytesMut::new();
         loop {
             let full = waiting.len() >= MAX_WAITING_BYTES;
             let (deadline, late) = match killed {
@@ -169,8 +174,11 @@ async fn bridge<B: BrokerClient>(
                     (started + OPEN_TIMEOUT, late)
                 }
                 Some(at) => {
-                    let limit = KILL_TIMEOUT.min(ping_interval);
-                    (at + limit, end(close_code::NORMAL, ""))
+                    // The time in which a slow browser holds up the last
+                    // output of the daemon does not count, within limits.
+                    let limit = held_up.max(at) + KILL_TIMEOUT.min(ping_interval);
+                    let limit = limit.min(at + 3 * ping_interval);
+                    (limit, end(close_code::NORMAL, ""))
                 }
                 None if full => {
                     let late = end(close_code::ERROR, "the plugin takes no input");
@@ -194,11 +202,20 @@ async fn bridge<B: BrokerClient>(
                     continue;
                 }
                 // It takes output: its answers to the pings are behind that.
-                () = taking.notified() => {
+                () = outflow.moved.notified() => {
                     heard = Instant::now();
+                    held_up = heard;
                     continue;
                 }
-                () = sleep_until(deadline) => return late,
+                () = sleep_until(deadline) => {
+                    if outflow.waits.load(Ordering::Relaxed)
+                        && killed.is_some_and(|at| at.elapsed() < 3 * ping_interval)
+                    {
+                        held_up = Instant::now();
+                        continue;
+                    }
+                    return late;
+                }
             };
             heard = Instant::now();
             let frame = match next {
@@ -237,40 +254,36 @@ async fn bridge<B: BrokerClient>(
         let mut ping = tokio::time::interval(ping_interval);
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ping.tick().await;
+        // A browser that takes nothing for so long is as good as gone.
+        let limit = 3 * ping_interval;
         let mut read = BytesMut::new();
         loop {
-            if read.capacity() - read.len() < READ_BYTES / 4 {
-                read.reserve(READ_BYTES);
-            }
             let message = match take_plugin_frame(&mut read) {
                 Err(reason) => return end(close_code::ERROR, reason),
                 Ok(Some(frame)) if matches!(frame[0], TAG_DATA | TAG_STATUS | TAG_CONTROL) => {
                     Message::Binary(frame)
                 }
                 Ok(Some(_)) => continue,
-                Ok(None) => tokio::select! {
-                    // Keeps what it has read when the other one is first.
-                    n = from_plugin.read_buf(&mut read) => match n {
-                        Ok(n) if n > 0 => continue,
-                        _ if read.is_empty() => return end(close_code::NORMAL, ""),
-                        _ => return end(close_code::ERROR, "the plugin sent half a frame"),
-                    },
-                    _ = ping.tick() => Message::Ping(Bytes::new()),
-                },
-            };
-            let mut send = pin!(to_browser.send(message));
-            let sent = match poll!(send.as_mut()) {
-                Poll::Ready(sent) => sent,
-                // A browser that takes nothing for so long is as good as gone.
-                Poll::Pending => match timeout(3 * ping_interval, send).await {
-                    Ok(sent) => {
-                        taking.notify_one();
-                        sent
+                Ok(None) => {
+                    // What came together goes on together.
+                    if !outflow.run(to_browser.flush(), limit).await {
+                        return LEFT;
                     }
-                    Err(_) => return LEFT,
-                },
+                    if read.capacity() - read.len() < READ_BYTES / 4 {
+                        read.reserve(READ_BYTES);
+                    }
+                    tokio::select! {
+                        // Keeps what it has read when the other one is first.
+                        n = from_plugin.read_buf(&mut read) => match n {
+                            Ok(n) if n > 0 => continue,
+                            _ if read.is_empty() => return end(close_code::NORMAL, ""),
+                            _ => return end(close_code::ERROR, "the plugin sent half a frame"),
+                        },
+                        _ = ping.tick() => Message::Ping(Bytes::new()),
+                    }
+                }
             };
-            if sent.is_err() {
+            if !outflow.run(to_browser.feed(message), limit).await {
                 return LEFT;
             }
         }
@@ -302,7 +315,22 @@ async fn bridge<B: BrokerClient>(
         end = watch => end,
         end = keep_alive => end,
     };
-    drop((from_plugin, to_plugin));
+    let last_input = async move {
+        // What the browser has sent before it left is still for the daemon,
+        // which must not be held up by its own output meanwhile.
+        if end.code == LEFT.code && !waiting.is_empty() {
+            let mut nowhere = tokio::io::sink();
+            let deliver = async {
+                tokio::select! {
+                    _ = to_plugin.write_all(&waiting) => {}
+                    _ = tokio::io::copy(&mut from_plugin, &mut nowhere) => {}
+                }
+            };
+            let _ = timeout(LAST_INPUT_TIMEOUT, deliver).await;
+        }
+        // The daemon learns of the end now, not when the browser has answered.
+        drop((from_plugin, to_plugin));
+    };
     let farewell = async {
         if end.code == LEFT.code {
             // Sends the answer to a browser that has closed properly.
@@ -326,8 +354,35 @@ async fn bridge<B: BrokerClient>(
         close_code::NORMAL => CLOSE_TIMEOUT.max(3 * ping_interval),
         _ => CLOSE_TIMEOUT,
     };
-    let _ = timeout(patience, farewell).await;
+    let _ = tokio::join!(last_input, timeout(patience, farewell));
     end
+}
+
+/// The way to the browser, and what the other direction has to know of it.
+#[derive(Default)]
+struct Outflow {
+    /// The browser has to take something before the next step.
+    waits: AtomicBool,
+    /// It has done so.
+    moved: Notify,
+}
+
+impl Outflow {
+    /// False if the browser has gone or has taken nothing for `limit`.
+    async fn run<F>(&self, step: F, limit: Duration) -> bool
+    where
+        F: Future<Output = Result<(), axum::Error>>,
+    {
+        let mut step = pin!(step);
+        if let Poll::Ready(done) = poll!(step.as_mut()) {
+            return done.is_ok();
+        }
+        self.waits.store(true, Ordering::Relaxed);
+        let done = timeout(limit, step).await;
+        self.waits.store(false, Ordering::Relaxed);
+        self.moved.notify_one();
+        matches!(done, Ok(Ok(())))
+    }
 }
 
 /// Takes the next frame out of what the daemon has sent, if it is complete.

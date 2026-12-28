@@ -621,6 +621,90 @@ async fn a_slow_browser_gets_all_of_the_output() {
 }
 
 #[tokio::test]
+async fn a_slow_browser_gets_the_last_output_of_a_session_that_is_ended() {
+    // The browser takes nothing for longer than the daemon has for the end.
+    let f = Fixture::with("slow-kill", Duration::from_millis(800)).await;
+    let (mut browser, daemon) = f.session().await;
+    let (mut from_gateway, mut to_gateway) = daemon.into_split();
+    let block = [&(64 * 1024u32).to_be_bytes()[..], &[0; 64 * 1024]].concat();
+    let print = async {
+        let mut sent = 0;
+        let pause = Duration::from_millis(100);
+        while let Ok(n) = timeout(pause, to_gateway.write(&block[sent % block.len()..])).await {
+            sent += n.unwrap();
+        }
+        // Everything is full. The daemon obeys at once, but it has to get rid
+        // of what it has begun to say.
+        let mut kill = [0; 4 + 22];
+        from_gateway.read_exact(&mut kill).await.unwrap();
+        let rest = sent.next_multiple_of(block.len()) - sent;
+        to_gateway
+            .write_all(&block[block.len() - rest..])
+            .await
+            .unwrap();
+        to_gateway.write_all(b"\0\0\0\x03\x03{}").await.unwrap();
+        drop((from_gateway, to_gateway));
+        (sent + rest) / block.len()
+    };
+    let read = async {
+        say(&mut browser, b"\x04{\"op\":\"kill_session\"}").await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (mut blocks, mut states) = (0, 0);
+        loop {
+            match timeout(WAIT, browser.next()).await.unwrap() {
+                Some(Ok(Message::Binary(frame))) if frame[0] == 0 => blocks += 1,
+                Some(Ok(Message::Binary(_))) => states += 1,
+                Some(Ok(Message::Ping(_))) => {}
+                Some(Ok(Message::Close(Some(close)))) => {
+                    return (blocks, states, u16::from(close.code))
+                }
+                other => panic!("after {blocks} blocks: {other:?}"),
+            }
+        }
+    };
+    let (sent, read) = tokio::join!(print, read);
+    assert_eq!(read, (sent, 1, 1000));
+}
+
+#[tokio::test]
+async fn the_last_input_of_a_browser_that_leaves_reaches_the_daemon() {
+    let f = Fixture::new("last-input").await;
+    let mut last = b"\x00reboot\n".to_vec();
+    // The gateway sees the input and the close at the same time.
+    for blocks in [0; 30].into_iter().chain([12]) {
+        let (mut browser, mut daemon) = f.session().await;
+        for _ in 0..blocks {
+            let block = Message::Binary(vec![0; 64 * 1024].into());
+            browser.feed(block).await.unwrap();
+        }
+        let word = Message::Binary(last.clone().into());
+        browser.feed(word).await.unwrap();
+        browser.close(None).await.unwrap();
+        // The daemon is busy with something else, its own output above all.
+        if blocks > 0 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            give(&mut daemon, &[0; 64 * 1024]).await;
+        }
+        let mut got = Vec::new();
+        // It may be told that nobody has read its output.
+        let _ = timeout(WAIT, daemon.read_to_end(&mut got)).await.unwrap();
+        assert_eq!(got.len(), blocks * (4 + 64 * 1024) + 4 + last.len());
+        assert!(got.ends_with(&last));
+    }
+    f.all_ended().await;
+    // Not when the web session is over.
+    let (mut browser, mut daemon) = f.session().await;
+    paste(&mut browser, 12).await;
+    last = b"\x00too late\n".to_vec();
+    f.broker.ended.store(true, Ordering::SeqCst);
+    say(&mut browser, &last).await;
+    assert_eq!(told(&mut browser).await.0, 1008);
+    let mut got = Vec::new();
+    let _ = timeout(WAIT, daemon.read_to_end(&mut got)).await.unwrap();
+    assert!(!got.ends_with(&last));
+}
+
+#[tokio::test]
 async fn a_browser_that_is_gone_or_reads_nothing_is_noticed() {
     let f = Fixture::with("quiet", Duration::from_millis(100)).await;
     // One that is there answers the pings and keeps its quiet session. A frame
