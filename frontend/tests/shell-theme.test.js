@@ -6,6 +6,8 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { PHONE, assert, browserTest } = require("./lib/harness");
 const fixtures = require("./lib/fixtures");
+const { shown, styleSheet } = require("./lib/css-colors");
+const { ROOT } = require("./lib/source");
 
 const PAGE = "admin/system/system";
 const EMERALD = { high: "#10b981", medium: "#059669", low: "#047857", on_primary: "#ffffff" };
@@ -109,7 +111,7 @@ browserTest("a colour applied on the System page shows at once", {}, async (h) =
   assert.deepEqual(await h.page.$$eval("#accent-swatches .swatch.active", (all) => all.map((b) => b.title)), ["emerald"]);
 });
 
-const source = (file) => fs.readFileSync(path.join(__dirname, "../..", file), "utf8");
+const source = (file) => fs.readFileSync(path.join(ROOT, file), "utf8");
 
 test("the panel offers every colour and every surface of the policy crate", () => {
   const rust = source("crates/luci-rs-policy/src/accent.rs");
@@ -146,7 +148,7 @@ browserTest("every surface can be read in every mode", {}, async (h) => {
       return (x + 0.05) / (y + 0.05);
     };
     const pairs = [["--sidebar-text", "--sidebar-bg", 7], ["--sidebar-secondary", "--sidebar-surface", 4.5]];
-    for (const on of ["--bg-canvas", "--bg-surface", "--bg-elevated", "--bg-subtle"]) pairs.push(["--text-primary", on, 7], ["--text-secondary", on, 4.5], ["--text-muted", on, 3.3]);
+    for (const on of ["--bg-canvas", "--bg-surface", "--bg-elevated", "--bg-subtle"]) pairs.push(["--text-primary", on, 7], ["--text-secondary", on, 4.5], ["--text-muted", on, 4.5]);
     const weak = pairs.map(([a, b, least]) => [a, b, ratio(a, b), least]).filter((p) => p[2] < p[3]).map((p) => `${p[0]} on ${p[1]}: ${p[2].toFixed(2)}`);
     const out = { weak, dark: luminance("--bg-surface") < 0.2, tones: ["--bg-canvas", "--bg-surface", "--text-muted"].map((t) => luminance(t).toFixed(5)).join(), scheme: getComputedStyle(document.documentElement).colorScheme };
     probe.remove();
@@ -236,25 +238,71 @@ for (const [mode, high] of [
     const frame = await h.start("admin/network/dhcp");
     await h.setView(frame, '<a id="link" href="#">A link</a>');
     const got = await contrast(frame, "#link");
-    assert.ok(got >= 4, `contrast ${got.toFixed(1)}`);
+    assert.ok(got >= 4.5, `contrast ${got.toFixed(2)}`);
   });
 }
 
-browserTest("the usual accents keep their exact shade as text", {}, async (h) => {
-  const frame = await h.start("admin/network/dhcp");
-  await h.setView(frame, '<a id="link" href="#">A link</a>');
-  for (const mode of ["light", "dark"]) {
-    await h.page.click("#theme-btn");
-    await h.page.click(`#mode-group [data-mode="${mode}"]`);
-    await h.until(() => frame.evaluate((m) => document.documentElement.dataset.theme === m, mode), mode);
-    const [text, accent] = await frame.evaluate(() => {
-      const probe = document.body.appendChild(document.createElement("i"));
-      probe.style.color = "var(--primary-color-high)";
-      const out = [getComputedStyle(document.querySelector("#link")).color, getComputedStyle(probe).color];
-      probe.remove();
-      return out;
+browserTest("the browser sees the colours that the test of the contrast computes", {}, async (h) => {
+  await h.start();
+  const sheet = styleSheet(source("frontend/themes/tokens.css"));
+  const names = [...sheet.names].filter((n) => /^--(bg|text|ok|warn|danger|accent|on|sidebar)-/.test(n) && !/-(l|y)$/.test(n));
+  assert.ok(names.length > 35, `${names.length} colours`);
+  const surfaces = ["neutral", "nord", "gruvbox", "catppuccin-latte", "midnight", "contrast"];
+  const accents = ["#0069d6", "#18181b", "#f8fafc", "#0d9488", "#e879f9", "#7f1d1d", "#000000", "#ffffff", "#ff00ff"];
+  const looks = surfaces.flatMap((surface) => ["light", "dark"].flatMap((mode) => accents.map((accent) => ({ surface, mode, accent }))));
+  const seen = await h.page.evaluate(({ all, tokens }) => {
+    const root = document.documentElement;
+    const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    const probe = document.body.appendChild(document.createElement("i"));
+    const style = getComputedStyle(probe);
+    return all.map(({ surface, mode, accent }) => {
+      root.dataset.surface = surface;
+      root.dataset.theme = mode;
+      root.style.setProperty("--primary-color-high", accent);
+      root.style.setProperty("--on-primary-color", "#111827");
+      return tokens.map((token) => {
+        // The background: a browser may keep a colour of text away from it.
+        probe.style.backgroundColor = `var(${token})`;
+        ctx.clearRect(0, 0, 1, 1);
+        ctx.fillStyle = style.backgroundColor;
+        ctx.fillRect(0, 0, 1, 1);
+        return [...ctx.getImageData(0, 0, 1, 1).data];
+      });
     });
-    assert.equal(text, accent, mode);
-    await h.page.click("#theme-btn");
+  }, { all: looks, tokens: names });
+  looks.forEach(({ surface, mode, accent }, i) => {
+    const look = sheet.look({ "data-theme": mode, "data-surface": surface }, { inline: { "--primary-color-high": accent, "--on-primary-color": "#111827" } });
+    names.forEach((name, k) => {
+      const mine = shown(look.color(`var(${name})`)).map((v) => v * 255);
+      const [r, g, b, alpha] = seen[i][k];
+      const what = `${name}, ${surface}, ${mode}, ${accent}: ${mine.map(Math.round)} and ${seen[i][k]}`;
+      assert.ok(Math.abs(mine[3] - alpha) <= 1, what);
+      // The canvas keeps a colour times its alpha: a faint one is rounded.
+      const near = 1.5 + 255 / Math.max(alpha, 1) / 2;
+      if (alpha > 8) [r, g, b].forEach((v, c) => assert.ok(Math.abs(v - mine[c]) <= near, what));
+    });
+  });
+});
+
+browserTest("the focus shows on what has no border of its own", {}, async (h) => {
+  h.gw.state.theme = styled({ mode: "dark", accent: "black" }, { high: "#18181b", medium: "#09090b", low: "#000000", on_primary: "#ffffff" });
+  const frame = await h.start("admin/network/dhcp");
+  await h.setView(frame, `<button class="btn cbi-button">Save</button><input type="radio">
+    <div class="cbi-value"><div class="cbi-value-field"><div class="cbi-checkbox"><input type="checkbox"></div></div></div>`);
+  await frame.focus("#view button");
+  for (const [part, property] of [["button", "outlineColor"], ["[type=radio]", "outlineColor"], ["[type=checkbox]", "outlineColor"]]) {
+    // As with the keyboard: a click does not show the focus of a button.
+    if (part !== "button") await h.page.keyboard.press("Tab");
+    const seen = await frame.$eval(`#view ${part}`, (node, name) => {
+      const style = getComputedStyle(node);
+      return { focused: node === document.activeElement, outline: style.outlineStyle, width: parseFloat(style.outlineWidth), colour: style[name] };
+    }, property);
+    assert.equal(seen.focused, true, part);
+    assert.equal(seen.outline, "solid", part);
+    assert.ok(seen.width >= 2, part);
+    await frame.$eval("#view", (view, colour) => view.style.setProperty("color", colour), seen.colour);
+    await frame.waitForTimeout(200);
+    const got = await contrast(frame, "#view");
+    assert.ok(got >= 3, `${part}: ${got.toFixed(2)}`);
   }
 });

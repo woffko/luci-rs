@@ -336,15 +336,23 @@ input:focus,
 select:focus,
 textarea:focus {
   outline: none;
-  border-color: var(--primary-color-high);
+  border-color: var(--accent-text);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
 input[disabled],
 select[disabled],
-textarea[disabled],
-input[readonly]:not([type="checkbox"]):not([type="radio"]) {
+textarea[disabled] {
   opacity: 0.7;
+}
+/* It is there to be read. */
+input[readonly]:not([type="checkbox"]):not([type="radio"]) {
+  opacity: 0.8;
+}
+/* Often the value that counts while the field is empty. */
+::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
 }
 
 .cbi-input-invalid,
@@ -520,13 +528,11 @@ input[type="radio"] {
   transition: transform 0.18s ease;
 }
 .cbi-value-field > .cbi-checkbox > input[type="checkbox"]:checked {
-  background: var(--primary-color-high);
+  background: var(--accent-fill);
 }
 .cbi-value-field > .cbi-checkbox > input[type="checkbox"]:checked::after {
+  background: var(--on-accent);
   transform: translateX(18px);
-}
-.cbi-value-field > .cbi-checkbox > input[type="checkbox"]:focus-visible {
-  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .cbi-value-field > .cbi-checkbox > input[type="checkbox"][disabled] {
   opacity: 0.5;
@@ -554,7 +560,7 @@ input[type="radio"] {
 .cbi-dropdown:focus,
 .cbi-dropdown[open] {
   outline: none;
-  border-color: var(--primary-color-high);
+  border-color: var(--accent-text);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .cbi-dropdown[disabled] {
@@ -797,18 +803,17 @@ input[type="radio"] {
   background: var(--accent-soft);
 }
 .cbi-dropdown[open] > ul.dropdown > li[selected] {
-  background: var(--primary-color-high);
-  color: var(--on-primary-color);
+  background: var(--accent-fill);
+  color: var(--on-accent);
 }
 .cbi-dropdown[open] > ul.dropdown > li[selected]:hover,
 .cbi-dropdown[open] > ul.dropdown > li[selected].focus {
-  background: var(--primary-color-medium);
-  color: var(--on-primary-color);
+  background: var(--accent-fill-strong);
+  color: var(--on-accent);
 }
 .cbi-dropdown[open] > ul.dropdown > li[selected] .hide-close,
 .cbi-dropdown[open] > ul.dropdown > li[selected] .hide-close small {
-  color: var(--on-primary-color);
-  opacity: 0.88;
+  color: var(--on-accent);
 }
 /* Multi-select selected rows use a soft accent fill so accent-colored checkboxes
  * remain high-contrast and crisp even when multiple items are checked. */
@@ -819,17 +824,16 @@ input[type="radio"] {
 }
 .cbi-dropdown[multiple][open] > ul.dropdown > li[selected]:hover,
 .cbi-dropdown[multiple][open] > ul.dropdown > li[selected].focus {
-  background: color-mix(in srgb, var(--primary-color-high) 24%, transparent);
+  background: color-mix(in srgb, var(--accent-tint) 24%, transparent);
   color: var(--text-primary);
 }
 .cbi-dropdown[multiple][open] > ul.dropdown > li[selected] .hide-close,
 .cbi-dropdown[multiple][open] > ul.dropdown > li[selected] .hide-close small {
   color: var(--text-secondary);
-  opacity: 1;
 }
 .cbi-dropdown[open] > ul.dropdown > li[selected] .zonebadge,
 .cbi-dropdown[open] > ul.dropdown > li[selected] .ifacebadge {
-  box-shadow: 0 0 0 1px var(--on-primary-color);
+  box-shadow: 0 0 0 1px var(--on-accent);
 }
 
 /* ComboButton, e.g. "Save & Apply" with its mode list. */
@@ -909,12 +913,12 @@ input[type="radio"] {
   transition: background 0.14s;
 }
 .cbi-dynlist > .item:hover::after {
-  background: color-mix(in srgb, var(--danger-color) 20%, transparent);
+  background: var(--danger-soft-strong);
 }
 .cbi-dynlist > .item.dragging { opacity: 0.5; }
 .cbi-dynlist > .item.drag-over,
 .cbi-dynlist > .add-item.drag-over {
-  box-shadow: 0 -3px 0 var(--primary-color-high);
+  box-shadow: 0 -3px 0 var(--accent-text);
 }
 .cbi-dynlist > .add-item {
   display: flex;
@@ -1015,8 +1019,8 @@ input[type="radio"] {
   background: var(--accent-soft);
 }
 .cbi-tabmenu > li.cbi-tab > a {
-  background: var(--primary-color-high);
-  color: var(--on-primary-color);
+  background: var(--accent-fill);
+  color: var(--on-accent);
   font-weight: 600;
 }
 .cbi-tabmenu > li[data-errors]::after {
@@ -1028,7 +1032,7 @@ input[type="radio"] {
   height: 17px;
   padding: 0 4px;
   border-radius: 999px;
-  background: var(--danger-color);
+  background: var(--danger-fill);
   color: #ffffff;
   font-size: 11px;
   font-weight: 700;
@@ -1202,8 +1206,8 @@ input[type="radio"] {
 
 .cbi-section-table-row[draggable="true"] > .td:first-child,
 .drag-handle { cursor: grab; }
-.tr.drag-over-above > .td { box-shadow: inset 0 3px 0 var(--primary-color-high); }
-.tr.drag-over-below > .td { box-shadow: inset 0 -3px 0 var(--primary-color-high); }
+.tr.drag-over-above > .td { box-shadow: inset 0 3px 0 var(--accent-text); }
+.tr.drag-over-below > .td { box-shadow: inset 0 -3px 0 var(--accent-text); }
 
 /* Row buttons (Edit, Delete, ...) stay on one line, right-aligned with
  * consistent minimum widths across rows. */
@@ -1270,9 +1274,11 @@ button:not([class]):hover {
 }
 .btn:focus-visible,
 .cbi-button:focus-visible,
-button:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--accent-ring);
+button:focus-visible,
+input:is([type="checkbox"], [type="radio"], [type="range"], [type="file"]):focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+  box-shadow: none;
 }
 /* A check box with its text looks like a button too. The text may be a whole
  * warning, as in the dialog before flashing. */
@@ -1300,9 +1306,9 @@ button[disabled] {
 .btn.primary,
 .btn.important,
 .cbi-button.important {
-  background: var(--primary-color-high);
+  background: var(--accent-fill);
   border-color: transparent;
-  color: var(--on-primary-color);
+  color: var(--on-accent);
 }
 .cbi-button-action:hover,
 .cbi-button-apply:hover,
@@ -1312,29 +1318,32 @@ button[disabled] {
 .btn.primary:hover,
 .btn.important:hover,
 .cbi-button.important:hover {
-  background: var(--primary-color-medium);
+  background: var(--accent-fill-strong);
 }
 
 /* Inside dense action tables (Startup, Processes), secondary action buttons
  * use a restrained soft-accent fill so Enabled/Start/Hang Up do not visually
- * scream louder than Stop/Terminate/Kill. */
+ * scream louder than Stop/Terminate/Kill. The tint of these buttons lies on the
+ * colour of the card: the row under the mouse has a tint of its own, and text
+ * cannot be read on both. */
 .td .cbi-button-action:not(.important) {
-  background: var(--accent-soft);
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg-surface);
   border-color: color-mix(in srgb, var(--primary-color-high) 35%, transparent);
   color: var(--accent-text);
 }
 .td .cbi-button-action:not(.important):hover {
-  background: var(--accent-soft-strong);
+  background: linear-gradient(var(--accent-soft-strong), var(--accent-soft-strong)), var(--bg-surface);
+  color: var(--text-primary);
 }
 
 .cbi-button-add {
   border-color: color-mix(in srgb, var(--ok-color) 45%, transparent);
   color: var(--ok-color);
-  background: var(--ok-soft);
+  background: linear-gradient(var(--ok-soft), var(--ok-soft)), var(--bg-surface);
 }
 .cbi-button-add:hover,
 .cbi-button.cbi-button-add:hover {
-  background: color-mix(in srgb, var(--ok-color) 22%, transparent);
+  background: linear-gradient(var(--ok-soft-strong), var(--ok-soft-strong)), var(--bg-surface);
   border-color: color-mix(in srgb, var(--ok-color) 55%, transparent);
 }
 
@@ -1342,7 +1351,7 @@ button[disabled] {
 .cbi-button-negative,
 .cbi-button-reset.important,
 .btn.danger {
-  background: var(--danger-soft);
+  background: linear-gradient(var(--danger-soft), var(--danger-soft)), var(--bg-surface);
   border-color: color-mix(in srgb, var(--danger-color) 35%, transparent);
   color: var(--danger-color);
 }
@@ -1350,14 +1359,14 @@ button[disabled] {
 .cbi-button-negative:hover,
 .cbi-button.cbi-button-reset.important:hover,
 .btn.danger:hover {
-  background: color-mix(in srgb, var(--danger-color) 20%, transparent);
+  background: linear-gradient(var(--danger-soft-strong), var(--danger-soft-strong)), var(--bg-surface);
   color: var(--danger-color);
 }
 .cbi-button-negative.important,
 .cbi-button-remove.important,
 .cbi-button.cbi-button-negative.important,
 .cbi-button.cbi-button-remove.important {
-  background: var(--danger-color);
+  background: var(--danger-fill);
   border-color: transparent;
   color: #ffffff;
 }
@@ -1365,7 +1374,7 @@ button[disabled] {
 .cbi-button-remove.important:hover,
 .cbi-button.cbi-button-negative.important:hover,
 .cbi-button.cbi-button-remove.important:hover {
-  background: color-mix(in srgb, var(--danger-color) 85%, #000000);
+  background: color-mix(in srgb, var(--danger-fill) 85%, #000000);
   color: #ffffff;
 }
 
@@ -1447,6 +1456,9 @@ select + :is(.btn, .cbi-button),
 .alert-message > :last-child { margin-bottom: 0; }
 .alert-message > h4,
 .alert-message > h5 { margin-bottom: 6px; }
+/* The accent is made for the surfaces, not for these tints. */
+.alert-message :is(a:not([class]), var) { color: inherit; }
+.alert-message a:not([class]) { text-decoration: underline; }
 /* Use a neutral cool-blue tint for informational notices so they never look
  * like red error banners on HA Backup nodes using the red accent. */
 .alert-message.info,
@@ -1482,22 +1494,22 @@ select + :is(.btn, .cbi-button),
   white-space: nowrap;
 }
 .label.notice {
-  background: var(--accent-soft);
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg-surface);
   border-color: color-mix(in srgb, var(--primary-color-high) 30%, transparent);
   color: var(--accent-text);
 }
 .label.success {
-  background: var(--ok-soft);
+  background: linear-gradient(var(--ok-soft), var(--ok-soft)), var(--bg-surface);
   border-color: color-mix(in srgb, var(--ok-color) 35%, transparent);
   color: var(--ok-color);
 }
 .label.warning {
-  background: var(--warn-soft);
+  background: linear-gradient(var(--warn-soft), var(--warn-soft)), var(--bg-surface);
   border-color: color-mix(in srgb, var(--warn-color) 35%, transparent);
   color: var(--warn-color);
 }
 .label.important {
-  background: var(--danger-soft);
+  background: linear-gradient(var(--danger-soft), var(--danger-soft)), var(--bg-surface);
   border-color: color-mix(in srgb, var(--danger-color) 35%, transparent);
   color: var(--danger-color);
 }
@@ -1513,7 +1525,7 @@ select + :is(.btn, .cbi-button),
   margin-right: 8px;
   vertical-align: -2px;
   border: 2px solid var(--border-strong);
-  border-top-color: var(--primary-color-high);
+  border-top-color: var(--accent-text);
   border-radius: 50%;
   animation: luciRsSpin 0.8s linear infinite;
 }
@@ -1535,7 +1547,7 @@ select + :is(.btn, .cbi-button),
 .cbi-progressbar > div {
   height: 100%;
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--primary-color-high) 70%, transparent);
+  background: color-mix(in srgb, var(--accent-bar) 70%, transparent);
   transition: width 0.3s ease;
 }
 .cbi-progressbar::after {
@@ -1590,12 +1602,12 @@ select + :is(.btn, .cbi-button),
 }
 .cbi-tooltip.error {
   border-color: var(--danger-color);
-  background: color-mix(in srgb, var(--danger-color) 12%, var(--bg-elevated));
+  background: linear-gradient(var(--danger-soft), var(--danger-soft)), var(--bg-elevated);
   color: var(--danger-color);
 }
 .cbi-tooltip.warning {
   border-color: var(--warn-color);
-  background: color-mix(in srgb, var(--warn-color) 12%, var(--bg-elevated));
+  background: linear-gradient(var(--warn-soft), var(--warn-soft)), var(--bg-elevated);
 }
 
 /* ui.showModal(): #modal_overlay holds one .modal. */
@@ -1670,8 +1682,8 @@ body.modal-overlay-active #modal_overlay {
 /* Zone colors are light pastels in both themes: keep the text dark on them. */
 .ifacebox > .ifacebox-head[style*="background"] { color: #141923; }
 .ifacebox > .ifacebox-head.active {
-  background: var(--primary-color-high);
-  color: var(--on-primary-color);
+  background: var(--accent-fill);
+  color: var(--on-accent);
 }
 .ifacebox > .ifacebox-head ~ .ifacebox-head {
   border-top: 1px solid var(--border-subtle);
@@ -1718,7 +1730,7 @@ body.modal-overlay-active #modal_overlay {
   text-align: left;
 }
 .ifacebadge-active {
-  border-color: var(--primary-color-high);
+  border-color: var(--accent-text);
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 

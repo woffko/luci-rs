@@ -173,7 +173,7 @@ accent_presets! {
     // With the shades of luci-rs.
     #[default]
     Blue("blue", "#0069d6", "#0059b8", "#004a99", "#ffffff"),
-    Sky("sky", "#23a8e0", "#168ec1", "#0f739e", "#ffffff"),
+    Sky("sky", "#23a8e0", "#168ec1", "#0f739e", "#111827"),
     Green("green", "#2f9f5a", "#26884b", "#1d6b3a", "#ffffff"),
     Red("red", "#d84b4b", "#c53a3a", "#a92a2a", "#ffffff"),
     Yellow("yellow", "#b08a00", "#967500", "#7b5f00", "#ffffff"),
@@ -183,12 +183,12 @@ accent_presets! {
     Rose("rose", "#e11d48", "#be123c", "#9f1239", "#ffffff"),
     Slate("slate", "#475569", "#334155", "#1e293b", "#ffffff"),
     // The other colours of the System page, with the shades of its swatches.
-    Cyan("cyan", "#06b6d4", "#0891b2", "#0e7490", "#ffffff"),
-    Emerald("emerald", "#10b981", "#059669", "#047857", "#ffffff"),
+    Cyan("cyan", "#06b6d4", "#0891b2", "#0e7490", "#111827"),
+    Emerald("emerald", "#10b981", "#059669", "#047857", "#111827"),
     Mint("mint", "#34d399", "#10b981", "#059669", "#111827"),
     Lime("lime", "#84cc16", "#65a30d", "#4d7c0f", "#111827"),
     Amber("amber", "#f59e0b", "#d97706", "#b45309", "#111827"),
-    Coral("coral", "#f97316", "#ea580c", "#c2410c", "#ffffff"),
+    Coral("coral", "#f97316", "#ea580c", "#c2410c", "#111827"),
     Pink("pink", "#ec4899", "#db2777", "#be185d", "#ffffff"),
     Fuchsia("fuchsia", "#d946ef", "#c026d3", "#a21caf", "#ffffff"),
     Violet("violet", "#8b5cf6", "#7c3aed", "#6d28d9", "#ffffff"),
@@ -210,13 +210,13 @@ accent_presets! {
     Scarlet("scarlet", "#ef4444", "#dc2626", "#b91c1c", "#ffffff"),
     Crimson("crimson", "#dc143c", "#b01030", "#8c1028", "#ffffff"),
     Maroon("maroon", "#7f1d1d", "#631717", "#450a0a", "#ffffff"),
-    Orchid("orchid", "#e879f9", "#d946ef", "#c026d3", "#ffffff"),
+    Orchid("orchid", "#e879f9", "#d946ef", "#c026d3", "#111827"),
     Plum("plum", "#a21caf", "#86198f", "#701a75", "#ffffff"),
-    Mauve("mauve", "#c084fc", "#a855f7", "#9333ea", "#ffffff"),
+    Mauve("mauve", "#c084fc", "#a855f7", "#9333ea", "#111827"),
     Lavender("lavender", "#ddd6fe", "#c4b5fd", "#a78bfa", "#111827"),
-    Periwinkle("periwinkle", "#818cf8", "#6366f1", "#4f46e5", "#ffffff"),
+    Periwinkle("periwinkle", "#818cf8", "#6366f1", "#4f46e5", "#111827"),
     Cobalt("cobalt", "#3b82f6", "#2563eb", "#1d4ed8", "#ffffff"),
-    Azure("azure", "#0ea5e9", "#0284c7", "#0369a1", "#ffffff"),
+    Azure("azure", "#0ea5e9", "#0284c7", "#0369a1", "#111827"),
     Ocean("ocean", "#0891b2", "#0e7490", "#155e75", "#ffffff"),
     Petrol("petrol", "#0f766e", "#115e59", "#134e4a", "#ffffff"),
     Forest("forest", "#15803d", "#166534", "#14532d", "#ffffff"),
@@ -374,6 +374,25 @@ fn rgb(hex: &str) -> [u8; 3] {
     [r, g, b]
 }
 
+/// The text on an accent above this luminance is dark, also while the pointer
+/// is on the button and the accent a little darker. On one below it the text is
+/// white, and `--accent-fill` in `themes/tokens.css` takes the accent as dark
+/// as that text needs. The number stands there as well.
+const DARK_TEXT_ABOVE: f64 = 0.29;
+
+/// Relative luminance (WCAG 2) of an sRGB colour.
+fn luminance(rgb: [u8; 3]) -> f64 {
+    let [r, g, b] = rgb.map(|c| {
+        let s = f64::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 fn derive_hex_palette(hex: &str) -> AccentPalette {
     let [r, g, b] = rgb(hex);
 
@@ -381,17 +400,11 @@ fn derive_hex_palette(hex: &str) -> AccentPalette {
         |c: u8, factor: f32| -> u8 { (f32::from(c) * factor).round().clamp(0.0, 255.0) as u8 };
     let fmt_rgb = |rr: u8, gg: u8, bb: u8| format!("#{rr:02x}{gg:02x}{bb:02x}");
 
-    // Relative luminance (sRGB) to choose high-contrast foreground (#ffffff vs #111827).
-    let lin = |c: u8| -> f64 {
-        let s = f64::from(c) / 255.0;
-        if s <= 0.03928 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
+    let on_primary = if luminance([r, g, b]) > DARK_TEXT_ABOVE {
+        "#111827"
+    } else {
+        "#ffffff"
     };
-    let lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
-    let on_primary = if lum > 0.36 { "#111827" } else { "#ffffff" };
 
     AccentPalette {
         high: fmt_rgb(r, g, b),
@@ -480,6 +493,27 @@ mod tests {
         assert_eq!(light_yellow.on_primary, "#111827");
         let deep_indigo = Accent::parse("#312e81").expect("hex").palette();
         assert_eq!(deep_indigo.on_primary, "#ffffff");
+    }
+
+    /// Round 4 (S4): white text on cyan or emerald had a contrast of 2.5.
+    #[test]
+    fn the_text_on_every_accent_is_the_one_that_can_be_read() {
+        let contrast = |a: f64, b: f64| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        let white = luminance([255; 3]);
+        for preset in AccentPreset::ALL {
+            let p = preset.palette();
+            let on = luminance(rgb(&p.high));
+            let hex = Accent::CustomHex(p.high.clone()).palette();
+            assert_eq!(p.on_primary, hex.on_primary, "{preset:?}, chosen by value");
+            if p.on_primary == "#ffffff" {
+                // Darker ones of the same hue exist for white text only.
+                assert!(on <= DARK_TEXT_ABOVE, "{preset:?}: {on}");
+            } else {
+                let dark = luminance(rgb(&p.on_primary));
+                assert!(contrast(dark, on) >= 4.5, "{preset:?}");
+                assert!(contrast(white, on) < 4.5, "{preset:?}");
+            }
+        }
     }
 
     #[test]

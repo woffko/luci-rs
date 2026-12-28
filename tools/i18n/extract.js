@@ -148,7 +148,7 @@ function javascript(source, add, warn) {
   }
 }
 
-const exceptions = new Set(["luci-rs", "LuCI", "OpenWrt", "uHTTPd", "luci-rs — OpenWrt", "Ctrl+K", "root", "R", "new_instance", "luci.main.accent", "%s / %s (%d%%)", "(prefers-color-scheme: dark)"]);
+const exceptions = new Set(["luci-rs", "LuCI", "OpenWrt", "uHTTPd", "luci-rs — OpenWrt", "Ctrl+K", "root", "R", "new_instance", "luci.main.accent", "%s / %s (%d%%)", "(prefers-color-scheme: dark)", "color-mix(in srgb, var(${token}) 100%, black)"]);
 
 function visible(value, display) {
   if (exceptions.has(value) || !/[a-z]/i.test(value)) return false;

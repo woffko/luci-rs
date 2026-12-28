@@ -20,8 +20,8 @@ html, body {
   width: 40px;
   height: 40px;
   border-radius: 12px;
-  background: linear-gradient(135deg, var(--primary-color-high), var(--primary-color-low));
-  color: var(--on-primary-color);
+  background: linear-gradient(135deg, var(--accent-fill), color-mix(in srgb, var(--accent-fill) 74%, black));
+  color: var(--on-accent);
   display: grid;
   place-items: center;
   flex-shrink: 0;
@@ -86,10 +86,14 @@ html, body {
   font: inherit;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
+::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
 .field input:focus,
 .input-select:focus {
   outline: none;
-  border-color: var(--primary-color-high);
+  border-color: var(--accent-text);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
@@ -139,7 +143,7 @@ html, body {
 .brand-sub {
   font-size: 11px;
   font-weight: 500;
-  color: var(--sidebar-muted);
+  color: var(--sidebar-secondary);
   text-transform: uppercase;
   letter-spacing: 0.08em;
 }
@@ -156,7 +160,7 @@ html, body {
   transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
 }
 .sidebar-search-wrap:focus-within {
-  border-color: var(--primary-color-high);
+  border-color: var(--sidebar-accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-color-high) 26%, transparent);
   background: rgba(255, 255, 255, 0.08);
 }
@@ -196,7 +200,7 @@ html, body {
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.11);
-  color: var(--sidebar-secondary);
+  color: var(--sidebar-text);
 }
 .sidebar-search-results {
   position: fixed;
@@ -365,7 +369,7 @@ html, body {
 /* A folded section that holds the open page keeps a mark. */
 .nav-section.collapsed.has-active > .nav-group-btn {
   color: #f8fafc;
-  box-shadow: inset 3px 0 0 var(--primary-color-high);
+  box-shadow: inset 3px 0 0 var(--sidebar-accent);
 }
 /* The layers of the shell, from the page up. Those of the classic bar (its
  * lists, its search hits) count inside the bar only.
@@ -451,7 +455,7 @@ html, body {
   bottom: 6px;
   width: 3px;
   border-radius: 999px;
-  background: var(--primary-color-high);
+  background: var(--sidebar-accent);
 }
 .nav-item-top {
   padding: 9px 11px;
@@ -475,7 +479,7 @@ html, body {
   width: 26px;
   height: 26px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--primary-color-high) 28%, var(--sidebar-surface));
+  background: color-mix(in srgb, var(--primary-color-high) 25%, var(--sidebar-surface));
   color: #f8fafc;
   font-size: 12px;
   font-weight: 700;
@@ -603,6 +607,7 @@ html, body {
   border-bottom-color: var(--accent-text);
   font-weight: 600;
 }
+.route-tab.active:hover { color: var(--text-primary); }
 .route-tab-row + .route-tab-row .route-tab {
   font-size: 12.5px;
   padding: 6px 12px;
@@ -656,19 +661,19 @@ html, body {
   transition: background 0.14s, border-color 0.14s, box-shadow 0.14s, transform 0.05s;
 }
 .btn-primary {
-  background: linear-gradient(180deg, var(--primary-color-high), var(--primary-color-medium));
-  color: var(--on-primary-color);
+  background: linear-gradient(180deg, var(--accent-fill), var(--accent-fill-strong));
+  color: var(--on-accent);
   box-shadow: 0 2px 6px color-mix(in srgb, var(--primary-color-high) 30%, transparent);
 }
 .btn-primary:hover {
-  background: var(--primary-color-medium);
+  background: var(--accent-fill-strong);
 }
 .btn-primary:active,
 .btn-danger:active {
   transform: translateY(1px);
 }
 .btn-danger {
-  background: var(--danger-color);
+  background: var(--danger-fill);
   color: #ffffff;
 }
 .btn-ghost {
@@ -693,7 +698,7 @@ html, body {
   min-width: 18px;
   padding: 0 5px;
   border-radius: 999px;
-  background: var(--warn-color);
+  background: var(--warn-fill);
   color: #fff;
   font-size: 11px;
   text-align: center;
@@ -706,7 +711,8 @@ html, body {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   background: var(--accent-soft-strong);
-  color: var(--accent-text);
+  /* It lies on the menu, which is dark in every mode. */
+  color: var(--sidebar-text);
 }
 .swatch-dot {
   width: 11px;
@@ -805,8 +811,8 @@ a.btn-primary { text-decoration: none; }
   transition: background 0.14s, color 0.14s;
 }
 .seg-group button.active {
-  background: var(--primary-color-high);
-  color: var(--on-primary-color);
+  background: var(--accent-fill);
+  color: var(--on-accent);
   font-weight: 600;
   box-shadow: var(--shadow-sm);
 }
@@ -904,9 +910,9 @@ a.btn-primary { text-decoration: none; }
   font-size: 13px;
   line-height: 1.45;
 }
-.drawer-status.ok { color: var(--success-color, #16a34a); }
-.drawer-status.warn { color: var(--warning-color, #d97706); }
-.drawer-status.err { color: var(--danger-color, #dc2626); }
+.drawer-status.ok { color: var(--ok-color); }
+.drawer-status.warn { color: var(--warn-color); }
+.drawer-status.err { color: var(--danger-color); }
 .pending-config {
   margin: 0 0 14px;
 }
@@ -928,8 +934,8 @@ a.btn-primary { text-decoration: none; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.pending-line.op-set, .pending-line.op-add, .pending-line.op-list-add { border-left-color: var(--ok-color, #16a34a); }
-.pending-line.op-remove, .pending-line.op-list-del { border-left-color: var(--danger-color, #dc2626); }
+.pending-line.op-set, .pending-line.op-add, .pending-line.op-list-add { border-left-color: var(--ok-color); }
+.pending-line.op-remove, .pending-line.op-list-del { border-left-color: var(--danger-color); }
 
 .popover-divider {
   height: 1px;
@@ -1068,7 +1074,7 @@ a.btn-primary { text-decoration: none; }
 .lrs-field select:focus,
 .lrs-field textarea:focus {
   outline: none;
-  border-color: var(--primary-color-high);
+  border-color: var(--accent-text);
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 .lrs-field textarea {
@@ -1368,11 +1374,11 @@ html[data-menu="classic"] .nav-section.has-active > .nav-group-btn {
 }
 html[data-menu="classic"] .nav-section.has-active > .nav-group-btn,
 html[data-menu="classic"] .nav-section.collapsed.has-active > .nav-group-btn {
-  box-shadow: inset 0 -2px 0 var(--primary-color-high);
+  box-shadow: inset 0 -2px 0 var(--sidebar-accent);
 }
 html[data-menu="classic"] .nav-item-top.active::before { display: none; }
 html[data-menu="classic"] .nav-item-top.active {
-  box-shadow: inset 0 -2px 0 var(--primary-color-high);
+  box-shadow: inset 0 -2px 0 var(--sidebar-accent);
 }
 html[data-menu="classic"] .nav-children,
 html[data-menu="classic"] .nav-section.collapsed > .nav-children {

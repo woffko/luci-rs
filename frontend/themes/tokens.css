@@ -24,7 +24,7 @@
   --border-strong: rgba(15, 23, 42, 0.16);
   --text-primary: #141923;
   --text-secondary: #475569;
-  --text-muted: #64748b;
+  --text-muted: #5a687d;
 
   /* Signature OPNsense-inspired dark charcoal navigation rail (even in Light mode) */
   --sidebar-bg: #181c24;
@@ -32,7 +32,6 @@
   --sidebar-border: rgba(255, 255, 255, 0.08);
   --sidebar-text: #e2e8f0;
   --sidebar-secondary: #94a3b8;
-  --sidebar-muted: #64748b;
   --sidebar-hover: rgba(255, 255, 255, 0.06);
 
   /* Layered ambient shadows (soft, organic — never boxy) */
@@ -40,23 +39,36 @@
   --shadow-md: 0 4px 16px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.05);
   --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.18), 0 4px 12px rgba(15, 23, 42, 0.08);
 
-  /* Semantic status tokens */
-  --ok-color: #16a34a;
+  /* Semantic status tokens: the colour of text and lines, the tint that may lie
+   * behind it, and the fill below white text. */
+  --ok-color: light-dark(#0b6a2e, #4ade80);
   --ok-soft: rgba(22, 163, 74, 0.13);
-  --warn-color: #d97706;
+  --ok-soft-strong: rgba(22, 163, 74, 0.22);
+  --warn-color: light-dark(#8e4c02, #f7ab45);
   --warn-soft: rgba(217, 119, 6, 0.14);
-  --danger-color: #dc2626;
+  --warn-fill: #b06002;
+  --danger-color: light-dark(#b01c1c, #f87575);
   --danger-soft: rgba(220, 38, 38, 0.12);
+  --danger-soft-strong: rgba(220, 38, 38, 0.2);
+  --danger-fill: #dc2626;
 
   /* Default Accent: blue (exact luci-color-patch palette) */
   --primary-color-high: #0069d6;
   --primary-color-medium: #0059b8;
   --primary-color-low: #004a99;
   --on-primary-color: #ffffff;
-  /* The accent as the colour of text; see data-accent-tone below. */
-  --accent-text: var(--primary-color-high);
-  --accent-soft: color-mix(in srgb, var(--primary-color-high) 12%, transparent);
-  --accent-soft-strong: color-mix(in srgb, var(--primary-color-high) 20%, transparent);
+  /* The accent may be any colour. Where it is the colour of text, or lies below
+   * text, one of these stands for it. They are for a browser without relative
+   * colours; the exact ones follow below. */
+  --accent-text: color-mix(in srgb, var(--primary-color-high) 35%, var(--text-primary));
+  --accent-fill: var(--primary-color-high);
+  --accent-fill-strong: color-mix(in srgb, var(--accent-fill) 88%, black);
+  --on-accent: var(--on-primary-color);
+  --sidebar-accent: var(--primary-color-high);
+  --accent-tint: var(--primary-color-high);
+  --accent-bar: var(--primary-color-high);
+  --accent-soft: color-mix(in srgb, var(--accent-tint) 12%, transparent);
+  --accent-soft-strong: color-mix(in srgb, var(--accent-tint) 20%, transparent);
   --accent-ring: color-mix(in srgb, var(--primary-color-high) 28%, transparent);
 
   /* Legacy LuCI / Bootstrap compatibility aliases */
@@ -72,6 +84,7 @@
   --border-color-low: var(--border-subtle);
   --on-color: var(--on-primary-color);
   --error-color-high: var(--danger-color);
+  --warn-color-high: var(--warn-color);
   --warning-color-high: var(--warn-color);
   --success-color-high: var(--ok-color);
 }
@@ -92,7 +105,7 @@
   --border-strong: rgba(255, 255, 255, 0.14);
   --text-primary: #eef2f8;
   --text-secondary: #b6c2d6;
-  --text-muted: #7c8aa3;
+  --text-muted: #8290a9;
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.28);
   --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
   --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.65);
@@ -115,21 +128,63 @@
     --border-strong: rgba(255, 255, 255, 0.14);
     --text-primary: #eef2f8;
     --text-secondary: #b6c2d6;
-    --text-muted: #7c8aa3;
+    --text-muted: #8290a9;
     --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.28);
     --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
     --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.65);
   }
 }
 
-/* An accent about as light as the light surfaces, or as dark as the dark ones,
- * cannot be read there as text. It is mixed with the colour of the text then.
- * The shell sets the attribute for such accents only. */
-:root[data-accent-tone="light"] {
-  --accent-text: light-dark(color-mix(in srgb, var(--primary-color-high) 35%, var(--text-primary)), var(--primary-color-high));
-}
-:root[data-accent-tone="dark"] {
-  --accent-text: light-dark(var(--primary-color-high), color-mix(in srgb, var(--primary-color-high) 35%, var(--text-primary)));
+/* The accent keeps its hue and gets only as much darker or lighter as the
+ * contrast needs: 4.5, and 7 in the high contrast palette.
+ *
+ * Darker is less light of the same kind: `y` is the luminance that WCAG counts
+ * with. Lighter is a part of white, in OKLab, where a blue stays a blue.
+ * Text on a light surface has at most the luminance --accent-y, text on a dark
+ * one at least the lightness --accent-l. A fill below white text has at most
+ * 0.183. An accent above 0.29 has dark text (`on_primary` in the policy crate)
+ * and needs no change. --sidebar-accent marks the open page in the menu, which
+ * is always dark, and needs 3. On a dark surface the tint of a nearly white
+ * accent is a little darker, so that the text on it can be read. So is a bar
+ * with the text of the page over it, or lighter on a light surface. */
+@supports (color: oklab(from white l a b)) {
+  :root {
+    --accent-y: 0.12;
+    --accent-l: 0.725;
+    --sidebar-accent-l: 0.553;
+    --bar-l: 0.55;
+    --bar-y: 0.2;
+    --accent-text: light-dark(
+      color(from var(--primary-color-high) xyz-d65
+        calc(x * min(1, var(--accent-y) / max(y, 0.0001)))
+        calc(y * min(1, var(--accent-y) / max(y, 0.0001)))
+        calc(z * min(1, var(--accent-y) / max(y, 0.0001)))),
+      oklab(from var(--primary-color-high)
+        max(l, var(--accent-l))
+        calc(a * min(1, (1 - var(--accent-l)) / max(1 - l, 0.0001)))
+        calc(b * min(1, (1 - var(--accent-l)) / max(1 - l, 0.0001)))));
+    --accent-fill: color(from var(--primary-color-high) xyz-d65
+      calc(x * max(min(1, 0.183 / max(y, 0.0001)), min(1, (y - 0.29) * 1000000)))
+      calc(y * max(min(1, 0.183 / max(y, 0.0001)), min(1, (y - 0.29) * 1000000)))
+      calc(z * max(min(1, 0.183 / max(y, 0.0001)), min(1, (y - 0.29) * 1000000))));
+    --accent-tint: light-dark(var(--primary-color-high), color(from var(--primary-color-high) xyz-d65
+      calc(x * min(1, 0.5 / max(y, 0.0001)))
+      calc(y * min(1, 0.5 / max(y, 0.0001)))
+      calc(z * min(1, 0.5 / max(y, 0.0001)))));
+    --accent-bar: light-dark(
+      oklab(from var(--primary-color-high)
+        max(l, var(--bar-l))
+        calc(a * min(1, (1 - var(--bar-l)) / max(1 - l, 0.0001)))
+        calc(b * min(1, (1 - var(--bar-l)) / max(1 - l, 0.0001)))),
+      color(from var(--primary-color-high) xyz-d65
+        calc(x * min(1, var(--bar-y) / max(y, 0.0001)))
+        calc(y * min(1, var(--bar-y) / max(y, 0.0001)))
+        calc(z * min(1, var(--bar-y) / max(y, 0.0001)))));
+    --sidebar-accent: oklab(from var(--primary-color-high)
+      max(l, var(--sidebar-accent-l))
+      calc(a * min(1, (1 - var(--sidebar-accent-l)) / max(1 - l, 0.0001)))
+      calc(b * min(1, (1 - var(--sidebar-accent-l)) / max(1 - l, 0.0001))));
+  }
 }
 
 /* Surface palettes. Those with two values per colour follow the mode, the others
@@ -163,7 +218,7 @@
   --border-strong: rgba(192, 202, 245, 0.16);
   --text-primary: #c8d3f5;
   --text-secondary: #a9b1d6;
-  --text-muted: #787c99;
+  --text-muted: #9196b6;
 }
 
 :root[data-surface="catppuccin-mocha"] {
@@ -200,7 +255,6 @@
   --sidebar-surface: light-dark(#27272a, #1d1d20);
   --sidebar-text: #ededf0;
   --sidebar-secondary: #a8a8b3;
-  --sidebar-muted: #7d7d88;
 }
 
 :root[data-surface="nord"] {
@@ -219,7 +273,6 @@
   --sidebar-surface: light-dark(#3b4252, #2b303b);
   --sidebar-text: #eceff4;
   --sidebar-secondary: #c0c8d6;
-  --sidebar-muted: #8c96a9;
 }
 
 :root[data-surface="gruvbox"] {
@@ -238,7 +291,6 @@
   --sidebar-surface: light-dark(#3c3836, #252525);
   --sidebar-text: #ebdbb2;
   --sidebar-secondary: #c5b697;
-  --sidebar-muted: #a09280;
 }
 
 :root[data-surface="solarized"] {
@@ -257,7 +309,6 @@
   --sidebar-surface: light-dark(#073642, #00262f);
   --sidebar-text: #eee8d5;
   --sidebar-secondary: #a3b1b1;
-  --sidebar-muted: #7d9096;
 }
 
 :root[data-surface="everforest"] {
@@ -276,7 +327,6 @@
   --sidebar-surface: light-dark(#343f44, #272e33);
   --sidebar-text: #e1d7bf;
   --sidebar-secondary: #b5b29f;
-  --sidebar-muted: #8d978d;
 }
 
 :root[data-surface="rose-pine"] {
@@ -295,7 +345,6 @@
   --sidebar-surface: light-dark(#312d48, #1d1a2a);
   --sidebar-text: #e0def4;
   --sidebar-secondary: #aeaaca;
-  --sidebar-muted: #87829f;
 }
 
 :root[data-surface="atom-one"] {
@@ -314,7 +363,6 @@
   --sidebar-surface: light-dark(#2c313a, #262a31);
   --sidebar-text: #dcdfe4;
   --sidebar-secondary: #a9b0bd;
-  --sidebar-muted: #828a98;
 }
 
 :root[data-surface="catppuccin-latte"] {
@@ -334,7 +382,6 @@
   --sidebar-surface: #292a3c;
   --sidebar-text: #cdd6f4;
   --sidebar-secondary: #a6adc8;
-  --sidebar-muted: #7f849c;
 }
 
 :root[data-surface="dracula"] {
@@ -354,7 +401,6 @@
   --sidebar-surface: #232530;
   --sidebar-text: #f8f8f2;
   --sidebar-secondary: #b9bccf;
-  --sidebar-muted: #8f94b3;
 }
 
 :root[data-surface="midnight"] {
@@ -374,7 +420,6 @@
   --sidebar-surface: #101013;
   --sidebar-text: #f2f2f5;
   --sidebar-secondary: #a5a5b0;
-  --sidebar-muted: #7c7c88;
 }
 
 :root[data-surface="contrast"] {
@@ -394,7 +439,33 @@
   --sidebar-border: rgba(255, 255, 255, 0.50);
   --sidebar-text: #ffffff;
   --sidebar-secondary: #f0f0f0;
-  --sidebar-muted: #d4d4d4;
+  --ok-color: light-dark(#065423, #4ade80);
+  --warn-color: light-dark(#6b3800, #f7ab45);
+  --warn-fill: #864a01;
+  --danger-color: light-dark(#861313, #fa9898);
+  --danger-fill: #ab1b1b;
+  --accent-y: 0.07;
+  --accent-l: 0.775;
+  --bar-l: 0.65;
+  --bar-y: 0.17;
+  --accent-fill: var(--accent-text);
+  --on-accent: var(--bg-surface);
+}
+
+/* The dark sides of these are lighter than those of the others, and so is what
+ * is read on them. */
+:root:is([data-surface="nord"], [data-surface="everforest"], [data-surface="atom-one"], [data-surface="dracula"]) {
+  --accent-l: 0.79;
+  --danger-color: light-dark(#b01c1c, #fa9898);
+}
+/* And the menu of these is not nearly black. */
+:root:is([data-surface="nord"], [data-surface="gruvbox"], [data-surface="solarized"], [data-surface="everforest"], [data-surface="rose-pine"], [data-surface="atom-one"]) {
+  --sidebar-accent-l: 0.615;
+}
+/* The text of these is further from black and white. */
+:root:is([data-surface="tokyo-night"], [data-surface="catppuccin-mocha"], [data-surface="catppuccin-latte"], [data-surface="nord"], [data-surface="gruvbox"], [data-surface="solarized"], [data-surface="everforest"], [data-surface="rose-pine"], [data-surface="atom-one"]) {
+  --bar-l: 0.75;
+  --bar-y: 0.14;
 }
 
 /* Canonical 6 luci-color-patch presets + 4 extended router accents */
@@ -408,7 +479,7 @@
   --primary-color-high: #23a8e0;
   --primary-color-medium: #168ec1;
   --primary-color-low: #0f739e;
-  --on-primary-color: #ffffff;
+  --on-primary-color: #111827;
 }
 :root[data-accent="green"] {
   --primary-color-high: #2f9f5a;
@@ -429,9 +500,9 @@
   --on-primary-color: #ffffff;
 }
 :root[data-accent="orange"] {
-  --primary-color-high: #d96b16;
-  --primary-color-medium: #be5a0e;
-  --primary-color-low: #9a4708;
+  --primary-color-high: #cf7a12;
+  --primary-color-medium: #b8670b;
+  --primary-color-low: #965106;
   --on-primary-color: #ffffff;
 }
 :root[data-accent="purple"] {

@@ -321,22 +321,8 @@
     };
   }
 
-  /** "light" or "dark" for an accent that has a contrast below 2 to the
-   * surfaces of that mode, or "": tokens.css then changes it for text. */
-  function accentTone(palette) {
-    const m = /^#(..)(..)(..)$/.exec((palette && palette.high) || "");
-    if (!m) return "";
-    const [r, g, b] = m.slice(1).map((part) => {
-      const c = parseInt(part, 16) / 255;
-      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-    });
-    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    return luminance > 0.475 ? "light" : luminance < 0.072 ? "dark" : "";
-  }
-
   function applyThemeToDoc(docEl, theme) {
     docEl.setAttribute("data-theme", theme.mode || "auto");
-    docEl.setAttribute("data-accent-tone", accentTone(theme.palette));
     docEl.setAttribute("data-surface", theme.surface || "neutral");
     const acc = theme.effectiveAccent || theme.accent || "blue";
     if (acc.startsWith("#")) {
@@ -362,7 +348,6 @@
         surface: state.theme.surface,
         accent: state.theme.effectiveAccent || state.theme.accent,
         palette: state.theme.palette,
-        tone: accentTone(state.theme.palette),
       },
     });
   }
@@ -1463,8 +1448,8 @@
     text: "--text-primary",
     text_secondary: "--text-secondary",
     text_muted: "--text-muted",
-    accent: "--primary-color-high",
-    on_accent: "--on-primary-color",
+    accent: "--accent-fill",
+    on_accent: "--on-accent",
   };
   function colorsInForce() {
     const probe = document.body.appendChild(el("i"));
@@ -1472,7 +1457,11 @@
     const colors = {};
     for (const [name, token] of Object.entries(PLUGIN_COLORS)) {
       probe.style.color = `var(${token})`;
-      colors[name] = style.color;
+      // tokens.css gives some by their light. A page gets the usual notation.
+      if (/^(color|oklab)\(/.test(style.color)) probe.style.color = `color-mix(in srgb, var(${token}) 100%, black)`;
+      const parts = /^color\(srgb (\S+) (\S+) (\S+)\)$/.exec(style.color);
+      const byte = (part) => Math.round(255 * Math.min(1, Math.max(0, part)));
+      colors[name] = parts ? `rgb(${parts.slice(1).map(byte).join(", ")})` : style.color;
     }
     probe.remove();
     return { dark: getComputedStyle(document.documentElement).colorScheme === "dark", colors };

@@ -75,7 +75,6 @@
       const root = document.documentElement;
       root.setAttribute("data-theme", msg.theme.mode || "auto");
       root.setAttribute("data-surface", msg.theme.surface || "neutral");
-      root.setAttribute("data-accent-tone", msg.theme.tone || "");
       const acc = msg.theme.accent || "blue";
       if (acc.startsWith("#")) {
         root.removeAttribute("data-accent");
