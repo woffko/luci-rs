@@ -179,6 +179,11 @@ pub enum BrokerRequest {
     },
     /// Session-independent, limited to luci.main.lang for the login screen.
     GetUiLanguage,
+    /// Session-independent: what the ACME client has put down for the
+    /// certificate authority (HTTP-01), and nothing else.
+    AcmeChallenge {
+        token: String,
+    },
     GetTheme {
         cookie: String,
     },

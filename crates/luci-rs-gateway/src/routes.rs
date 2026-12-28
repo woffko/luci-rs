@@ -284,6 +284,7 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route("/cgi-bin/luci/", get(nav_stub::<B>))
         .route("/cgi-bin/luci/{*path}", get(nav_stub::<B>))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
+        .route(ACME_CHALLENGE, get(acme_challenge::<B>))
         .route("/api/health", get(api_health::<B>))
         .route("/api/ui/language", get(api_ui_language::<B>))
         .route("/api/i18n/{lang}", get(api_i18n::<B>))
@@ -381,6 +382,62 @@ pub fn build_router_with_budget<B: BrokerClient>(
             host_validation_middleware::<B>,
         ))
         .with_state(state)
+}
+
+/// The path at which a certificate authority looks for the proof that the
+/// router has the name (RFC 8555, HTTP-01).
+const ACME_CHALLENGE: &str = "/.well-known/acme-challenge/{token}";
+
+/// Answers the certificate authority. In place of uhttpd this server is the one
+/// that has to: without it no certificate of the `webroot` kind, the default of
+/// OpenWrt's `acme`, could be renewed.
+async fn acme_challenge<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(token): Path<String>,
+) -> Response {
+    let is_token = !token.is_empty()
+        && token.len() <= 128
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !is_token {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let reply = match state
+        .broker
+        .send(BrokerRequest::AcmeChallenge { token })
+        .await
+    {
+        Ok(reply) => reply,
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    let answer = reply.result.as_ref().and_then(|r| r.get("answer"));
+    match answer.and_then(Value::as_str) {
+        Some(answer) if reply.ok => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            answer.to_owned(),
+        )
+            .into_response(),
+        _ if reply.status == 503 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// What answers on port 80 while everything else is on HTTPS: the challenge of
+/// a certificate authority, whatever name it was sent to, and redirects.
+pub fn build_plain_http_router<B: BrokerClient>(
+    state: Arc<AppState<B>>,
+    https_port: u16,
+) -> Router {
+    let redirect = build_redirect_router(https_port, state.config.allowed_hosts.clone());
+    Router::new()
+        .route(ACME_CHALLENGE, get(acme_challenge::<B>))
+        .with_state(state)
+        .merge(redirect)
 }
 
 /// Builds a hardened HTTP `:80` -> HTTPS redirector that validates `Host` BEFORE

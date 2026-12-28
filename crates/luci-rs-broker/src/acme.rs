@@ -28,6 +28,15 @@ pub const DEFAULT_TLS_CERT_PATH: &str = "/etc/luci-rs/cert.pem";
 pub const DEFAULT_TLS_KEY_PATH: &str = "/etc/luci-rs/key.pem";
 const MAX_PEM_BYTES: u64 = 256 * 1024; // 256 KiB
 
+/// Where the `webroot` validation of OpenWrt's `acme` puts its answers: its own
+/// directory, or `/www` with the old option `webroot`.
+pub const ACME_CHALLENGE_DIRS: [&str; 2] = [
+    "/var/run/acme/challenge/.well-known/acme-challenge",
+    "/www/.well-known/acme-challenge",
+];
+/// A token of 128 bits or more and a SHA-256 thumbprint, both base64url.
+const MAX_CHALLENGE_BYTES: u64 = 512;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmeCertInfo {
     pub section: String,
@@ -107,6 +116,32 @@ pub fn read_validated_key_pem(path: &Path) -> Result<Vec<u8>, String> {
         return Err("private key is encrypted".into());
     }
     Ok(bytes)
+}
+
+fn is_base64url(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// The answer to an HTTP-01 challenge (RFC 8555, 8.3): `<token>.<thumbprint>`.
+/// Anybody may ask for it, so a file with any other content is not there,
+/// whoever has put it into the directory.
+pub fn read_challenge(dirs: &[impl AsRef<Path>], token: &str) -> Option<String> {
+    if !is_base64url(token) || token.len() > 128 {
+        return None;
+    }
+    dirs.iter().find_map(|dir| {
+        let file = open_regular_nofollow(&dir.as_ref().join(token), None).ok()?;
+        let mut text = String::new();
+        file.take(MAX_CHALLENGE_BYTES)
+            .read_to_string(&mut text)
+            .ok()?;
+        let answer = text.trim_end();
+        let thumbprint = answer.strip_prefix(token)?.strip_prefix('.')?;
+        is_base64url(thumbprint).then(|| answer.to_owned())
+    })
 }
 
 /// Checks that `candidate` canonicalizes inside one of the allowed ACME roots.
@@ -678,6 +713,50 @@ mod tests {
         assert_eq!(chosen("/tmp"), fallback);
         assert_eq!(chosen("/etc/../tmp"), fallback);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_challenge_file_is_shown_only_when_it_is_the_answer_to_its_token() {
+        let base = std::env::temp_dir().join(format!("lrs-challenge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dirs = [base.join("run"), base.join("www")];
+        for dir in &dirs {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let read = |token: &str| read_challenge(&dirs, token);
+        fs::write(dirs[0].join("tok_1-A"), "tok_1-A.thumb_print-9\n").unwrap();
+        assert_eq!(read("tok_1-A").as_deref(), Some("tok_1-A.thumb_print-9"));
+        fs::write(dirs[1].join("old"), "old.print").unwrap();
+        assert_eq!(read("old").as_deref(), Some("old.print"));
+
+        // Something else that got there, a link, or a name that is no token.
+        let secret = base.join("secret");
+        fs::write(&secret, "leaked.print").unwrap();
+        std::os::unix::fs::symlink(&secret, dirs[0].join("leaked")).unwrap();
+        fs::write(dirs[0].join("notes"), "root:$5$abc:1::\n").unwrap();
+        fs::write(dirs[0].join("more"), "more.print\nand another line").unwrap();
+        fs::write(dirs[0].join("long"), format!("long.{}", "a".repeat(600))).unwrap();
+        fs::write(dirs[0].join("bytes"), b"bytes.\xff").unwrap();
+        fs::write(dirs[0].join("a.b"), "a.b.print").unwrap();
+        fs::create_dir(dirs[0].join("dir")).unwrap();
+        for token in [
+            "leaked",
+            "notes",
+            "more",
+            "bytes",
+            "a.b",
+            "dir",
+            "missing",
+            "",
+            ".",
+            "..",
+            "../secret",
+        ] {
+            assert_eq!(read(token), None, "{token:?}");
+        }
+        // Cut off rather than read without end, and then no answer to use.
+        assert!(read("long").is_none_or(|text| text.len() <= 512));
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

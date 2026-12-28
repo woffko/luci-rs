@@ -138,6 +138,8 @@ If OpenWrt's `acme` package (e.g. `acme-acmesh` + `luci-app-acme`) is installed 
 3. `luci-rs-broker` validates the PEM certificate and private key, stages both files atomically into `/etc/luci-rs/cert.pem` (`0644`) and `/etc/luci-rs/key.pem` (`0640 root:luci-rs`), stores `luci-rs.main.acme_domain`, and sends `SIGHUP` to `luci-rs` for zero-downtime TLS hot-reload.
 4. Future renewals are automatically synced by `/etc/hotplug.d/acme/99-luci-rs` on `issued` and `renewed` ACME hotplug events.
 
+The `webroot` validation (HTTP-01), the default of the `acme` package, goes on to work after luci-rs has replaced `uHTTPd`: port `80` then answers `/.well-known/acme-challenge/<token>` itself, from the directory of the `acme` package (`/var/run/acme/challenge`) or from `/www`. It shows only files that hold the answer to their own token. The `standalone` and `alpn` validations need the port for themselves and do not work next to any web server.
+
 ### Custom PEM Certificate Pair
 
 Place your certificate chain and unencrypted private key in `/etc/luci-rs/`:

@@ -2,8 +2,8 @@
 
 use crate::acme::{
     discover_acme_certs, install_tls_pair_atomic, is_managed_tls_path, is_valid_acme_domain,
-    resolve_acme_cert_files, DEFAULT_ACME_SSL_DIR, DEFAULT_ACME_STATE_DIR, DEFAULT_TLS_CERT_PATH,
-    DEFAULT_TLS_KEY_PATH,
+    read_challenge, resolve_acme_cert_files, ACME_CHALLENGE_DIRS, DEFAULT_ACME_SSL_DIR,
+    DEFAULT_ACME_STATE_DIR, DEFAULT_TLS_CERT_PATH, DEFAULT_TLS_KEY_PATH,
 };
 use crate::cmdline::{
     display_command_line, split_command_line, split_command_words, unsupported_template_syntax,
@@ -1061,6 +1061,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 self.handle_upload_abort(&cookie, &upload_id).await
             }
             BrokerRequest::GetUiLanguage => self.handle_ui_language().await,
+            BrokerRequest::AcmeChallenge { token } => {
+                match read_challenge(&ACME_CHALLENGE_DIRS, &token) {
+                    Some(answer) => BrokerResponse::ok(json!({ "answer": answer })),
+                    None => BrokerResponse::err(404, "no such challenge"),
+                }
+            }
             BrokerRequest::GetTheme { cookie } => self.handle_get_theme(&cookie).await,
             BrokerRequest::SetTheme {
                 cookie,

@@ -174,7 +174,7 @@ impl Lane {
 fn cookie_of(req: &BrokerRequest) -> Option<&str> {
     use BrokerRequest as R;
     match req {
-        R::Ping | R::Login { .. } | R::GetUiLanguage => None,
+        R::Ping | R::Login { .. } | R::GetUiLanguage | R::AcmeChallenge { .. } => None,
         R::Logout { cookie, .. }
         | R::SessionInfo { cookie, .. }
         | R::ListSessions { cookie }

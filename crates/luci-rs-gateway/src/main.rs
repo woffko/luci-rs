@@ -4,7 +4,7 @@
 
 use luci_rs_gateway::broker_client::UnixBrokerClient;
 use luci_rs_gateway::config::GatewayConfig;
-use luci_rs_gateway::routes::{build_redirect_router, build_router, AppState};
+use luci_rs_gateway::routes::{build_plain_http_router, build_router, AppState};
 use luci_rs_gateway::serve::{serve_listener, ConnLimits};
 use luci_rs_gateway::tls::TlsManager;
 use luci_rs_gateway::ws_proxy::loopback_ws_addrs;
@@ -127,7 +127,7 @@ async fn main() {
         let http_router = if cfg.redirect_http_to_https {
             if let Some(https_addr) = cfg.listen_https {
                 info!(%addr, target_port = https_addr.port(), "HTTP -> HTTPS redirect listener");
-                build_redirect_router(https_addr.port(), cfg.allowed_hosts.clone())
+                build_plain_http_router(Arc::clone(&state), https_addr.port())
             } else {
                 router.clone()
             }
