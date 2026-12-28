@@ -5,7 +5,6 @@ use crate::security::sha256_hex;
 use crate::shared_buf::read_bounded;
 use luci_rs_broker::tls_pair::{check_der_pair, PairCheck};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::ParsedCertificate;
 use rustls::ServerConfig;
 use serde::Serialize;
 use std::io::BufReader;
@@ -194,8 +193,14 @@ fn tls_state_from_pair(
     let leaf = certs.first().ok_or(TlsError::NoCertificate)?;
     // Not every provider can tell the public key of a private one. With such a
     // one rustls takes any certificate and any key, and no handshake succeeds.
-    ParsedCertificate::try_from(leaf)
-        .map_err(|e| TlsError::Unusable(format!("the certificate cannot be read: {e}")))?;
+    // The certificate is not checked for more than that: how a client judges
+    // version 1 or an extension is up to the client, and without the listener
+    // there is no page on which to replace the certificate.
+    if !is_one_sequence(leaf) {
+        return Err(TlsError::Unusable(
+            "the certificate is cut off, or something follows it".into(),
+        ));
+    }
     if check_der_pair(leaf, &key).map_err(TlsError::Unusable)? == PairCheck::Mismatch {
         return Err(TlsError::Unusable(
             "the private key does not belong to the certificate".into(),

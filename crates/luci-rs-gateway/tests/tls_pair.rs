@@ -7,9 +7,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use luci_rs_gateway::security::sha256_hex;
 use luci_rs_gateway::tls::TlsManager;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -252,6 +253,80 @@ async fn a_pair_that_cannot_work_is_refused_at_the_start_and_on_reload() {
     assert!(!connects(&gateway, &ec).await);
 }
 
+/// Looks at the signature of the handshake only, like an operator who goes on
+/// after the warning of the browser.
+#[derive(Debug)]
+struct AnyCertificate(CryptoProvider);
+
+impl ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// `openssl x509 -req` wrote version 1 for a long time, and a certificate may
+/// have an extension that nobody here knows. The build that cannot make a
+/// certificate served them before and must not end over them: there would be no
+/// page left on which to install another one.
+#[tokio::test]
+async fn a_certificate_that_only_a_browser_can_judge_is_served_where_it_can_be() {
+    let files = Files::new("odd");
+    for (what, cert) in [
+        ("version 1", der(V1_CERT)),
+        ("an unknown critical extension", der(CRITICAL_CERT)),
+    ] {
+        files.write(&pem("CERTIFICATE", &cert), &der(EC_KEY_SEC1));
+        let gateway = files.start().unwrap_or_else(|e| panic!("{what}: {e}"));
+        // ring refuses it, and such a build makes a certificate of its own.
+        let own = cfg!(feature = "tls-ring");
+        assert_eq!(gateway.meta().self_signed, own, "{what}");
+        let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider())))
+            .with_no_client_auth();
+        let name = ServerName::try_from("router.example.com").unwrap();
+        let (near, far) = tokio::io::duplex(16 * 1024);
+        let connector = TlsConnector::from(Arc::new(config));
+        let (browser, server) = tokio::join!(
+            connector.connect(name, near),
+            gateway.acceptor().accept(far)
+        );
+        browser.unwrap_or_else(|e| panic!("{what}: {e}"));
+        server.unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
 /// A build that cannot make a certificate says what is wrong with the files,
 /// not that it cannot make one.
 #[cfg(not(feature = "tls-ring"))]
@@ -280,6 +355,19 @@ const EC_CERT: &str = "
     s6mOCKV5Xm/tcsV9DP5jB0gAGPD7v4Wzq0kCICNyUnpHMjzrEIJilxVO0Bx1u5EhkHyq4uOYfDwGshxa
 ";
 /// The key of `EC_CERT` in two forms.
+const V1_CERT: &str = "
+    MIIBNTCB3QIUZeQaGxauFNvfODalRMOUW3mu8rEwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwScm91dGVyLmV4YW1wbGUu
+    Y29tMCAXDTI2MTIyODEzMzMwOFoYDzIxMjYxMjA0MTMzMzA4WjAdMRswGQYDVQQDDBJyb3V0ZXIuZXhhbXBsZS5jb20w
+    WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR12Brn2z16VJAReYOy/tQARO4vkkfZyQJNjt27rxhyEEFAvk10TPFYQHkd
+    MPwb5mMNwM0g9Ie4x8OrjDt2RvowMAoGCCqGSM49BAMCA0cAMEQCIFDUEpV13rea6WcJfVnm+ByVyK00LCX6yV5LckFG
+    W92pAiAPcQQ+X4YrJEzUt1pMfXCCvloCvsSc3HaWrZvAmk912A==";
+const CRITICAL_CERT: &str = "
+    MIIBkjCCATigAwIBAgIUen1PDLBTFfb5BhjlM2NjqZ3hfL4wCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwScm91dGVyLmV4
+    YW1wbGUuY29tMCAXDTI2MTIyODEzMzMwOFoYDzIxMjYxMjA0MTMzMzA4WjAdMRswGQYDVQQDDBJyb3V0ZXIuZXhhbXBs
+    ZS5jb20wWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAR12Brn2z16VJAReYOy/tQARO4vkkfZyQJNjt27rxhyEEFAvk10
+    TPFYQHkdMPwb5mMNwM0g9Ie4x8OrjDt2Rvowo1QwUjAdBgNVHREEFjAUghJyb3V0ZXIuZXhhbXBsZS5jb20wEgYJKwYB
+    BAGDsgMBAQH/BAIFADAdBgNVHQ4EFgQUFk57oY9eBhcoBkjHxTaXz20uW2MwCgYIKoZIzj0EAwIDSAAwRQIhALQWQ1iF
+    gqZCwAFJTnWSXForu2y82E+B6Q483gELTXNKAiANI7cY1zS0vI2Bmq+nUa2cPcHTS/lowV5+r55iMKngLg==";
 const EC_KEY_SEC1: &str = "
     MHcCAQEEIFvWy8/dBw/rKLjrygJLjovFuThhoeZ7qYO8BWnADwULoAoGCCqGSM49AwEHoUQDQgAEddga59s9elSQEXmD
     sv7UAETuL5JH2ckCTY7du68YchBBQL5NdEzxWEB5HTD8G+ZjDcDNIPSHuMfDq4w7dkb6MA==
