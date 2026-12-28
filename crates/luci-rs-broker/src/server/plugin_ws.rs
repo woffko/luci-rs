@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -25,6 +26,8 @@ pub(super) const STEP_UP_FRESH: Duration = Duration::from_secs(120);
 const NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Time for all notices together when the broker stops. procd waits for 5 s.
 const LAST_NOTICES_TIMEOUT: Duration = Duration::from_secs(2);
+/// Notices that one daemon gets at the same time.
+const NOTICES_AT_ONCE: usize = 16;
 /// Tag of a control message in the stream to a plugin's daemon.
 const TAG_CONTROL: u8 = 0x04;
 /// Longest answer to a notice that is looked at.
@@ -102,6 +105,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let Some(plugin) = found else {
             return BrokerResponse::err(404, "plugin not found");
         };
+        let kind = plugin.kind.clone();
         let PluginKind::Socket {
             ws_socket: Some(_),
             ticket_key_path: Some(key_path),
@@ -190,8 +194,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
-        // It may have ended while rpcd was asked. The daemon has had its notice
-        // then and gets no other one.
+        // The session may have ended while rpcd was asked, or a reload may have
+        // taken the plugin out. The daemon has had its notice then and gets no
+        // other one. The next reload waits until the ticket is signed.
+        let plugins = self.plugins.read().await;
+        let now = plugins.registry.get(plugin_id);
+        if now.and_then(|p| notice_address(&p.kind)) != notice_address(&kind) {
+            return BrokerResponse::err(404, "plugin not found");
+        }
         if !self.sessions.lock().await.contains(cookie) {
             return BrokerResponse::err(401, "session expired or invalid");
         }
@@ -287,12 +297,24 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     return;
                 }
             };
-            for session_id in &ended {
-                let told = send_revocation(&key, &id, session_id, &sockets, &socket);
-                if let Err(e) = told.await {
-                    warn!(plugin = %id, "the plugin was not told that a session ended: {e}");
+            // Side by side: a daemon that is slow to answer must not keep the
+            // later ones from being sent before the broker stops.
+            let shared = Arc::new((key, id, sockets, socket));
+            let mut running = JoinSet::new();
+            for session_id in ended {
+                if running.len() >= NOTICES_AT_ONCE {
+                    running.join_next().await;
                 }
+                let shared = Arc::clone(&shared);
+                running.spawn(async move {
+                    let (key, id, sockets, socket) = &*shared;
+                    let told = send_revocation(key, id, &session_id, sockets, socket);
+                    if let Err(e) = told.await {
+                        warn!(plugin = %id, "the plugin was not told that a session ended: {e}");
+                    }
+                });
             }
+            while running.join_next().await.is_some() {}
         });
     }
 }

@@ -122,14 +122,16 @@ impl SessionStore {
             .extend(self.sessions.drain().map(|(_, s)| s.mgmt_id));
     }
 
-    /// The rpcd session behind every session in the store.
-    pub fn rpcd_sids(&self) -> Vec<String> {
-        self.sessions.values().map(|s| s.rpcd_sid.clone()).collect()
+    /// Whether a session in the store has this rpcd session behind it.
+    pub fn uses_rpcd_sid(&self, sid: &str) -> bool {
+        self.sessions.values().any(|s| s.rpcd_sid == sid)
     }
 
-    /// `mgmt_id` of every session in the store.
+    /// `mgmt_id` of every session in the store, and of those that have ended
+    /// without a call of [`Self::take_ended`] since.
     pub fn ids(&self) -> Vec<String> {
-        self.sessions.values().map(|s| s.mgmt_id.clone()).collect()
+        let live = self.sessions.values().map(|s| &s.mgmt_id);
+        live.chain(&self.ended).cloned().collect()
     }
 
     /// The sessions that have ended since the last call, whatever ended them.

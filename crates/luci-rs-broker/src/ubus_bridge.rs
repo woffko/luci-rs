@@ -8,7 +8,7 @@
 //!   `rpcd` restarts (`Phase::Lookup`) never evict live operators.
 //! - Responses are scrubbed so raw `ubus_rpc_session` values never leave the broker.
 
-use crate::session::random_hex_256;
+use crate::session::{random_hex_256, SessionStore};
 use luci_rs_policy::{FilePerm, RpcCheck};
 use luci_rs_ubus::client::{STATUS_NOT_FOUND, STATUS_PERMISSION_DENIED};
 use luci_rs_ubus::{Client, Phase, StatusError, UbusError, DEFAULT_SOCKET, DEFAULT_TIMEOUT};
@@ -17,6 +17,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -72,8 +73,8 @@ pub async fn rpcd_login<T: UbusTransport>(
     ubus: &T,
     username: &str,
     password: &str,
-    in_use: &[String],
-) -> Result<String, LoginError> {
+    store: &Mutex<SessionStore>,
+) -> Result<RpcdSession, LoginError> {
     if username.is_empty()
         || username.len() > 64
         || username.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -83,7 +84,7 @@ pub async fn rpcd_login<T: UbusTransport>(
         return Err(LoginError::InvalidCredentials);
     }
 
-    let sid = call_login(ubus, username, password).await?;
+    let session = call_login(ubus, username, password).await?;
 
     if !password.is_empty() {
         let decoy = format!(
@@ -94,21 +95,35 @@ pub async fn rpcd_login<T: UbusTransport>(
             // Decoy was rejected -> real password verification actually ran.
             Err(LoginError::InvalidCredentials) => {}
             // Decoy ALSO succeeded -> account has no password / accepts anything!
-            Ok(probe_sid) => {
-                rpcd_destroy_probe(ubus, &sid, in_use).await;
-                rpcd_destroy_probe(ubus, &probe_sid, in_use).await;
+            Ok(probe) => {
+                rpcd_destroy_probe(ubus, &session, store).await;
+                rpcd_destroy_probe(ubus, &probe, store).await;
                 return Err(LoginError::InvalidCredentials);
             }
             // Transport / lookup error -> fail closed and clean up first sid!
             Err(LoginError::BackendUnavailable) => {
-                rpcd_destroy_probe(ubus, &sid, in_use).await;
+                rpcd_destroy_probe(ubus, &session, store).await;
                 return Err(LoginError::BackendUnavailable);
             }
         }
     }
 
-    Ok(sid)
+    Ok(session)
 }
+
+/// What rpcd has answered to a log-in.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RpcdSession {
+    pub sid: String,
+    /// Made for this log-in. While an apply waits for its confirmation, rpcd
+    /// answers a log-in of the same account with the session that applied.
+    new: bool,
+}
+
+/// The time limit in seconds that a log-in asks for. A new session has it; the
+/// one of an apply, for instance of stock LuCI, has its own, usually 300 or
+/// 3600.
+const LOGIN_TIME_LIMIT: u64 = 301;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginError {
@@ -120,13 +135,19 @@ async fn call_login<T: UbusTransport>(
     ubus: &T,
     username: &str,
     password: &str,
-) -> Result<String, LoginError> {
+) -> Result<RpcdSession, LoginError> {
     let mut args = Map::new();
     args.insert("username".into(), Value::String(username.to_owned()));
     args.insert("password".into(), Value::String(password.to_owned()));
+    args.insert("timeout".into(), LOGIN_TIME_LIMIT.into());
     match ubus.call("session", "login", args, DEFAULT_TIMEOUT).await {
         Ok(res) => match res.get("ubus_rpc_session").and_then(Value::as_str) {
-            Some(sid) if !sid.is_empty() => Ok(sid.to_owned()),
+            Some(sid) if !sid.is_empty() => Ok(RpcdSession {
+                sid: sid.to_owned(),
+                new: res
+                    .get("timeout")
+                    .is_none_or(|limit| *limit == LOGIN_TIME_LIMIT),
+            }),
             _ => Err(LoginError::InvalidCredentials),
         },
         Err(UbusError::Status(StatusError {
@@ -138,13 +159,15 @@ async fn call_login<T: UbusTransport>(
     }
 }
 
-/// Destroys the session of a log-in that was only a check. It may be no new
-/// one: while an apply waits for its confirmation, rpcd answers a log-in of the
-/// same account with the session that applied. `in_use` are those of the
-/// operators.
-pub async fn rpcd_destroy_probe<T: UbusTransport>(ubus: &T, sid: &str, in_use: &[String]) {
-    if !in_use.iter().any(|s| s == sid) {
-        rpcd_destroy(ubus, sid).await;
+/// Destroys the session of a log-in that was only a check, unless somebody
+/// works with it. Those of `store` have the time limit of a new one.
+pub async fn rpcd_destroy_probe<T: UbusTransport>(
+    ubus: &T,
+    session: &RpcdSession,
+    store: &Mutex<SessionStore>,
+) {
+    if session.new && !store.lock().await.uses_rpcd_sid(&session.sid) {
+        rpcd_destroy(ubus, &session.sid).await;
     }
 }
 
@@ -454,7 +477,7 @@ mod tests {
             }))),
         };
 
-        let res = rpcd_login(&mock, "root", "secret", &[]).await;
+        let res = rpcd_login(&mock, "root", "secret", &tokio::sync::Mutex::default()).await;
         assert_eq!(res, Err(LoginError::BackendUnavailable));
         assert_eq!(
             *destroyed.lock().expect("lock"),

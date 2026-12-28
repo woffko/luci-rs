@@ -39,8 +39,13 @@ struct FakeRpcd {
     /// While set, an answer about a group waits: it tells the first that it was
     /// asked and goes on when the second says so.
     slow: Arc<Mutex<Option<[Arc<Notify>; 2]>>>,
-    /// An apply waits for its confirmation: a log-in gets this session.
-    applying: Arc<Mutex<Option<&'static str>>>,
+    /// The same for the end of a session.
+    slow_destroy: Arc<Mutex<Option<[Arc<Notify>; 2]>>>,
+    /// An apply waits for its confirmation: a log-in gets this session, which
+    /// has this time limit.
+    applying: Arc<Mutex<Option<(&'static str, u64)>>>,
+    /// The decoy of a log-in gets no answer.
+    no_decoy: Arc<Mutex<bool>>,
     destroyed: Arc<Mutex<Vec<String>>>,
 }
 
@@ -55,13 +60,15 @@ impl UbusTransport for FakeRpcd {
         let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
         let answer = match (object, method) {
             ("session", "login") if text("password") == "pw" => {
-                if let Some(sid) = *self.applying.lock().unwrap() {
-                    let answer = json!({ "ubus_rpc_session": sid });
+                if let Some((sid, limit)) = *self.applying.lock().unwrap() {
+                    let answer = json!({ "ubus_rpc_session": sid, "timeout": limit });
                     return Box::pin(async move { Ok(answer.as_object().unwrap().clone()) });
                 }
                 let n = self.logins.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "ubus_rpc_session": format!("rpcd-{n}") }))
+                let limit = args["timeout"].clone();
+                Ok(json!({ "ubus_rpc_session": format!("rpcd-{n}"), "timeout": limit }))
             }
+            ("session", "login") if *self.no_decoy.lock().unwrap() => Err(7),
             ("session", "login") => Err(6),
             ("session", "access") => match *self.broken.lock().unwrap() {
                 Some(code) => Err(code),
@@ -81,6 +88,11 @@ impl UbusTransport for FakeRpcd {
         let call = format!("{object}.{method}");
         let slow = self.slow.lock().unwrap().clone();
         let slow = slow.filter(|_| text("scope") == "access-group");
+        let slow = if method == "destroy" {
+            self.slow_destroy.lock().unwrap().clone()
+        } else {
+            slow
+        };
         Box::pin(async move {
             if let Some([asked, go_on]) = slow {
                 asked.notify_one();
@@ -417,9 +429,16 @@ async fn entering_the_password_does_not_destroy_a_session_in_use() {
     let f = Fixture::new("probe").await;
     let me = f.login().await;
     f.rpcd.groups.lock().unwrap().insert("console-lab");
-    *f.rpcd.applying.lock().unwrap() = Some("rpcd-0");
-    assert!(f.enter_password(&me, "pw").await.ok);
-    assert!(f.rpcd.destroyed.lock().unwrap().is_empty());
+    // One of this broker, and one of stock LuCI.
+    for session in [("rpcd-0", 301), ("of-luci", 3600)] {
+        *f.rpcd.applying.lock().unwrap() = Some(session);
+        assert!(f.enter_password(&me, "pw").await.ok);
+        // Nor when the check comes to nothing.
+        *f.rpcd.no_decoy.lock().unwrap() = true;
+        assert_eq!(f.enter_password(&me, "pw").await.status, 503);
+        *f.rpcd.no_decoy.lock().unwrap() = false;
+        assert!(f.rpcd.destroyed.lock().unwrap().is_empty(), "{session:?}");
+    }
     ticket(&f.ask(&me, Some("lab"), None).await);
     // A session that was made for the check only does not stay.
     *f.rpcd.applying.lock().unwrap() = None;
@@ -530,23 +549,32 @@ async fn a_key_of_somebody_else_or_of_the_gateway_signs_nothing() {
 
 /// The daemon: takes one notice per connection and answers each.
 fn listen(f: &Fixture) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
+    listen_slowly(f, Duration::ZERO)
+}
+
+/// Takes its time for each answer, but has several connections at once.
+fn listen_slowly(f: &Fixture, pause: Duration) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
     let _ = fs::remove_file(f.socket());
     let listener = UnixListener::bind(f.socket()).unwrap();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut frame = vec![0; stream.read_u32().await.unwrap() as usize];
-            stream.read_exact(&mut frame).await.unwrap();
-            assert_eq!(frame[0], 0x04);
-            let message: Value = serde_json::from_slice(&frame[1..]).unwrap();
-            assert_eq!(message["op"], "revoke_session");
-            let signed = message["signed_revoke"].as_str().unwrap();
-            tx.send(open(REVOKE, signed)).unwrap();
-            let answer = b"\x04{\"op\":\"revoked\"}";
-            stream.write_u32(answer.len() as u32).await.unwrap();
-            stream.write_all(answer).await.unwrap();
-            // One frame, and nothing after it.
-            assert_eq!(stream.read(&mut [0; 8]).await.unwrap(), 0);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let mut frame = vec![0; stream.read_u32().await.unwrap() as usize];
+                stream.read_exact(&mut frame).await.unwrap();
+                assert_eq!(frame[0], 0x04);
+                let message: Value = serde_json::from_slice(&frame[1..]).unwrap();
+                assert_eq!(message["op"], "revoke_session");
+                let signed = message["signed_revoke"].as_str().unwrap();
+                tokio::time::sleep(pause).await;
+                tx.send(open(REVOKE, signed)).unwrap();
+                let answer = b"\x04{\"op\":\"revoked\"}";
+                stream.write_u32(answer.len() as u32).await.unwrap();
+                stream.write_all(answer).await.unwrap();
+                // One frame, and nothing after it.
+                assert_eq!(stream.read(&mut [0; 8]).await.unwrap(), 0);
+            });
         }
     });
     rx
@@ -616,6 +644,17 @@ async fn the_daemon_is_told_when_the_broker_stops() {
         .into();
     assert_eq!(told, sessions.map(|s| s.mgmt_id).into());
 
+    // All of many, by a daemon that is slow to answer.
+    let f = Fixture::new("stop-slow").await;
+    let mut notices = listen_slowly(&f, Duration::from_millis(300));
+    for _ in 0..12 {
+        f.login().await;
+    }
+    let socket = f.dir.join("broker.sock");
+    let served = serve_until(&socket, vec![], None, Arc::clone(&f.eng), async {});
+    served.await.unwrap();
+    assert!((0..12).all(|_| notices.try_recv().is_ok()));
+
     // A daemon that does not answer holds the stop up for a short time only.
     let f = Fixture::new("stop-deaf").await;
     let _listener = UnixListener::bind(f.socket()).unwrap();
@@ -643,6 +682,66 @@ async fn a_plugin_that_is_taken_out_loses_its_sessions() {
     let wait = Duration::from_secs(5);
     let notice = tokio::time::timeout(wait, notices.recv()).await.unwrap();
     assert_eq!(notice.unwrap()["session_id"], *me.mgmt_id);
+
+    // Another key or another socket is another daemon.
+    let one = json!({"ws_acl_groups": ["console-view"]});
+    f.install(one.clone()).await;
+    fs::copy(f.dir.join("keys/console.key"), f.dir.join("keys/other.key")).unwrap();
+    for (what, name) in [
+        ("ticket_key_path", "keys/other.key"),
+        ("ws_socket", "sockets/other.sock"),
+    ] {
+        let mut other = one.clone();
+        other[what] = json!(f.dir.join(name));
+        f.install(other).await;
+        let notice = tokio::time::timeout(wait, notices.recv()).await.unwrap();
+        assert_eq!(notice.unwrap()["session_id"], *me.mgmt_id, "{what}");
+        f.install(one.clone()).await;
+        while tokio::time::timeout(soon, notices.recv()).await.is_ok() {}
+    }
+}
+
+/// The plugin goes while rpcd is asked about its groups: the daemon has had its
+/// last notice, so there is no ticket any more.
+#[tokio::test]
+async fn no_ticket_for_a_plugin_that_was_taken_out_meanwhile() {
+    let f = Fixture::new("late-reload").await;
+    let me = f.login().await;
+    let [asked, go_on] = [(); 2].map(|()| Arc::new(Notify::new()));
+    *f.rpcd.slow.lock().unwrap() = Some([asked.clone(), go_on.clone()]);
+    let answer = f.ask(&me, Some("view"), None);
+    let reload = async {
+        asked.notified().await;
+        *f.rpcd.slow.lock().unwrap() = None;
+        fs::remove_file(f.dir.join("apps/console.json")).unwrap();
+        f.reload().await;
+        go_on.notify_one();
+    };
+    let (answer, ()) = tokio::join!(answer, reload);
+    assert_eq!(answer.status, 404, "{answer:?}");
+}
+
+/// A reload between the end of a session and its notice.
+#[tokio::test]
+async fn a_session_that_ends_during_a_reload_is_not_forgotten() {
+    let f = Fixture::new("logout-reload").await;
+    let mut notices = listen(&f);
+    let me = f.login().await;
+    let [asked, go_on] = [(); 2].map(|()| Arc::new(Notify::new()));
+    *f.rpcd.slow_destroy.lock().unwrap() = Some([asked.clone(), go_on.clone()]);
+    let logout = f.eng.handle(BrokerRequest::Logout {
+        cookie: me.cookie.clone(),
+    });
+    let reload = async {
+        asked.notified().await;
+        fs::remove_file(f.dir.join("apps/console.json")).unwrap();
+        f.reload().await;
+        go_on.notify_one();
+    };
+    let (answer, ()) = tokio::join!(logout, reload);
+    assert!(answer.ok, "{answer:?}");
+    let notice = tokio::time::timeout(Duration::from_secs(5), notices.recv()).await;
+    assert_eq!(notice.unwrap().unwrap()["session_id"], *me.mgmt_id);
 }
 
 #[tokio::test]

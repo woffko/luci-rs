@@ -2163,12 +2163,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::err(429, "too many login attempts");
         };
 
-        let in_use = self.sessions.lock().await.rpcd_sids();
-        let login_res = rpcd_login(&self.ubus, username, password, &in_use).await;
+        let login_res = rpcd_login(&self.ubus, username, password, &self.sessions).await;
         guard.release(attempt_outcome(&login_res));
 
         let rpcd_sid = match login_res {
-            Ok(sid) => sid,
+            Ok(session) => session.sid,
             Err(LoginError::InvalidCredentials) => {
                 return BrokerResponse::err(401, "invalid username or password");
             }
@@ -2362,12 +2361,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let Some(guard) = RateLimitGuard::acquire(&self.limiter, client_ip, Instant::now()) else {
             return BrokerResponse::err(429, "too many verification attempts");
         };
-        let in_use = self.sessions.lock().await.rpcd_sids();
-        let res = rpcd_login(&self.ubus, &sess.username, password, &in_use).await;
+        let res = rpcd_login(&self.ubus, &sess.username, password, &self.sessions).await;
         guard.release(attempt_outcome(&res));
         match res {
-            Ok(probe_sid) => {
-                rpcd_destroy_probe(&self.ubus, &probe_sid, &in_use).await;
+            Ok(probe) => {
+                rpcd_destroy_probe(&self.ubus, &probe, &self.sessions).await;
                 self.remember_client(client_ip).await;
                 self.note_password_entered(cookie).await;
                 BrokerResponse::ok(json!({"verified": true}))
