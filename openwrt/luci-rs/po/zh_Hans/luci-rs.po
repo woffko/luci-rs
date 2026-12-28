@@ -11,12 +11,12 @@ msgctxt "button"
 msgid "Apply"
 msgstr "应用"
 
-#: frontend/shell/shell.js:2438
+#: frontend/shell/shell.js:2440
 msgctxt "certificate"
 msgid "Active"
 msgstr "活动"
 
-#: frontend/shell/shell.js:2438
+#: frontend/shell/shell.js:2440
 msgctxt "certificate"
 msgid "Ready"
 msgstr "就绪"
@@ -36,28 +36,28 @@ msgctxt "service button"
 msgid "Enable"
 msgstr "启用"
 
-#: frontend/shell/shell.js:2751
+#: frontend/shell/shell.js:2756
 msgctxt "session button"
 msgid "Revoke"
 msgstr "撤销"
 
-#: frontend/shell/shell.js:2770
+#: frontend/shell/shell.js:2775
 msgctxt "session time"
 msgid "Remaining"
 msgstr "剩余时间"
 
-#: frontend/shell/shell.js:2726
+#: frontend/shell/shell.js:2731
 msgctxt "session"
 msgid "Current"
 msgstr "当前"
 
-#: frontend/shell/shell.js:2760
+#: frontend/shell/shell.js:2765
 msgctxt "sessions"
 msgid "%d active"
 msgid_plural "%d active"
 msgstr[0] "%d 个活动会话"
 
-#: frontend/shell/shell.js:2771
+#: frontend/shell/shell.js:2776
 msgctxt "table heading"
 msgid "Action"
 msgstr "操作"
@@ -122,16 +122,16 @@ msgctxt "theme palette"
 msgid "Surface"
 msgstr "配色"
 
-#: frontend/shell/shell.js:2730
+#: frontend/shell/shell.js:2735
 msgid "%d min left"
 msgid_plural "%d min left"
 msgstr[0] "还剩 %d 分钟"
 
-#: frontend/shell/shell.js:4284
+#: frontend/shell/shell.js:4297
 msgid "%s Trying again…"
 msgstr "%s 正在重试…"
 
-#: frontend/shell/shell.js:3820
+#: frontend/shell/shell.js:3830
 msgid "%s could not be downloaded: %s"
 msgstr "无法下载 %s：%s"
 
@@ -160,11 +160,11 @@ msgstr "%s: %s"
 msgid "%s: not carried out, because the page was left first."
 msgstr "%s：因提前离开页面，操作未执行。"
 
-#: frontend/shell/shell.js:2683
+#: frontend/shell/shell.js:2688
 msgid "0.0.0.0 (all IPv4), :: (IPv4+IPv6), or a specific LAN IP to keep the WebUI off WAN."
 msgstr "0.0.0.0（所有 IPv4）、::（IPv4 和 IPv6），或指定 LAN IP 以阻止从 WAN 访问网页界面。"
 
-#: frontend/shell/shell.js:2619
+#: frontend/shell/shell.js:2621
 msgid "A loopback listen address would make the interface unreachable from this browser."
 msgstr "监听回环地址后，此浏览器将无法访问界面。"
 
@@ -180,11 +180,11 @@ msgstr "无法检查 ACL"
 msgid "ACME TLS Certificate"
 msgstr "ACME TLS 证书"
 
-#: frontend/shell/shell.js:2390
+#: frontend/shell/shell.js:2392
 msgid "ACME certificate for %s installed and reloaded. Future renewals sync automatically."
 msgstr "已安装并重新加载 %s 的 ACME 证书。后续续期将自动同步。"
 
-#: frontend/shell/shell.js:2402
+#: frontend/shell/shell.js:2404
 msgid "ACME: %s"
 msgstr "ACME: %s"
 
@@ -192,7 +192,7 @@ msgstr "ACME: %s"
 msgid "Access denied"
 msgstr "拒绝访问"
 
-#: frontend/shell/shell.js:2768
+#: frontend/shell/shell.js:2773
 msgid "Account"
 msgstr "账户"
 
@@ -208,7 +208,7 @@ msgstr "当前 HTTPS 端口"
 msgid "Active Sessions"
 msgstr "活动会话"
 
-#: frontend/shell/shell.js:2759
+#: frontend/shell/shell.js:2764
 msgid "Active WebUI Sessions"
 msgstr "活动网页会话"
 
@@ -216,15 +216,15 @@ msgstr "活动网页会话"
 msgid "Active WebUI sessions"
 msgstr "活动网页会话"
 
-#: frontend/shell/shell.js:2578
+#: frontend/shell/shell.js:2580
 msgid "Admin Unrestricted — operator rpcd ACL only"
 msgstr "管理员无限制 — 仅遵循操作员的 rpcd ACL"
 
-#: frontend/shell/shell.js:2697
+#: frontend/shell/shell.js:2702
 msgid "Allowed Host headers (optional)"
 msgstr "允许的 Host 标头（可选）"
 
-#: frontend/shell/shell.js:3541
+#: frontend/shell/shell.js:3551
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "%s 的操作需要确认，但页面已提前关闭或重新加载。操作未执行。"
 
@@ -232,17 +232,17 @@ msgstr "%s 的操作需要确认，但页面已提前关闭或重新加载。操
 msgid "App '%s' mounted (%s)."
 msgstr "已挂载应用“%s”（%s）。"
 
-#: frontend/shell/shell.js:4099
+#: frontend/shell/shell.js:4112
 #: frontend/shell/index.html:114
 #: crates/luci-rs-gateway/src/search.rs:437
 msgid "Appearance & Color Accent"
 msgstr "外观与强调色"
 
-#: frontend/shell/shell.js:2713
+#: frontend/shell/shell.js:2718
 msgid "Appearance & Color Accent…"
 msgstr "外观与强调色…"
 
-#: frontend/shell/shell.js:4100
+#: frontend/shell/shell.js:4113
 msgid "Appearance & Theme"
 msgstr "外观与主题"
 
@@ -250,7 +250,7 @@ msgstr "外观与主题"
 msgid "Appearance of luci-rs…"
 msgstr "luci-rs 外观…"
 
-#: frontend/shell/shell.js:2689
+#: frontend/shell/shell.js:2694
 msgid "Applies immediately on broker reload without dropping active sessions."
 msgstr "重新加载 luci-rs-broker 后立即生效，不会断开活动会话。"
 
@@ -258,11 +258,11 @@ msgstr "重新加载 luci-rs-broker 后立即生效，不会断开活动会话�
 msgid "Apply changes with 90s rollback"
 msgstr "应用更改，90 秒后可自动回滚"
 
-#: frontend/shell/shell.js:3172
+#: frontend/shell/shell.js:3177
 msgid "Apply failed: %s"
 msgstr "应用失败：%s"
 
-#: frontend/shell/shell.js:3074
+#: frontend/shell/shell.js:3079
 msgid "Applying configuration changes… %ds"
 msgstr "正在等待配置被应用… %ds"
 
@@ -274,7 +274,7 @@ msgstr "参数…"
 msgid "Atom One"
 msgstr "Atom One"
 
-#: frontend/shell/shell.js:4387
+#: frontend/shell/shell.js:4400
 msgid "Authentication failed"
 msgstr "身份验证失败"
 
@@ -282,9 +282,9 @@ msgstr "身份验证失败"
 msgid "Cancel"
 msgstr "取消"
 
-#: frontend/shell/shell.js:3557
-#: frontend/shell/shell.js:3669
-#: frontend/shell/shell.js:3789
+#: frontend/shell/shell.js:3567
+#: frontend/shell/shell.js:3679
+#: frontend/shell/shell.js:3799
 msgid "Cancelled by operator"
 msgstr "操作员已取消"
 
@@ -292,11 +292,11 @@ msgstr "操作员已取消"
 msgid "Capability Firewall Policy Mode"
 msgstr "权限防火墙模式"
 
-#: frontend/shell/shell.js:3532
+#: frontend/shell/shell.js:3542
 msgid "Capability Firewall blocked %s: %s"
 msgstr "权限防火墙已阻止 %s：%s"
 
-#: frontend/shell/shell.js:2687
+#: frontend/shell/shell.js:2692
 #: crates/luci-rs-gateway/src/search.rs:424
 msgid "Capability Firewall policy mode"
 msgstr "权限防火墙模式"
@@ -309,11 +309,11 @@ msgstr "Catppuccin Latte"
 msgid "Catppuccin Mocha"
 msgstr "Catppuccin Mocha"
 
-#: frontend/shell/shell.js:2414
+#: frontend/shell/shell.js:2416
 msgid "Certificate file"
 msgstr "证书文件"
 
-#: frontend/shell/shell.js:2475
+#: frontend/shell/shell.js:2477
 msgid "Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal."
 msgstr "OpenWrt ACME 签发的证书会以原子方式安装到 /etc/luci-rs（0640 root:luci-rs），续期时自动同步。"
 
@@ -329,7 +329,7 @@ msgstr "循环依赖：%s"
 msgid "Classic"
 msgstr "经典"
 
-#: frontend/shell/shell.js:2769
+#: frontend/shell/shell.js:2774
 msgid "Client IP"
 msgstr "客户端 IP"
 
@@ -337,7 +337,7 @@ msgstr "客户端 IP"
 msgid "Coexistence (:%d)"
 msgstr "共存模式 (:%d)"
 
-#: frontend/shell/shell.js:4093
+#: frontend/shell/shell.js:4106
 msgid "Coexistence port 8443"
 msgstr "共存端口 8443"
 
@@ -357,19 +357,19 @@ msgstr "命令执行失败"
 msgid "Config: %s"
 msgstr "配置：%s"
 
-#: frontend/shell/shell.js:3180
+#: frontend/shell/shell.js:3185
 msgid "Configuration changes applied (without rollback)."
 msgstr "已应用配置更改（不回滚）。"
 
-#: frontend/shell/shell.js:3105
+#: frontend/shell/shell.js:3110
 msgid "Configuration changes applied."
 msgstr "配置更改已应用。"
 
-#: frontend/shell/shell.js:2509
+#: frontend/shell/shell.js:2511
 msgid "Configure in Services › ACME"
 msgstr "在“服务 › ACME”中配置"
 
-#: frontend/shell/shell.js:3641
+#: frontend/shell/shell.js:3651
 msgid "Confirm %s action (%d)"
 msgid_plural "Confirm %s actions (%d)"
 msgstr[0] "确认 %s 的操作（%d 项）"
@@ -392,11 +392,11 @@ msgstr "确认特权操作"
 msgid "Confirm file upload (luci-app-openvpn)"
 msgstr "确认上传文件 (luci-app-openvpn)"
 
-#: frontend/shell/shell.js:3783
+#: frontend/shell/shell.js:3793
 msgid "Confirm sensitive file upload (%s)"
 msgstr "确认上传敏感文件 (%s)"
 
-#: frontend/shell/shell.js:2455
+#: frontend/shell/shell.js:2457
 msgid "Copy the issued ACME certificate for %s into /etc/luci-rs and hot-reload luci-rs TLS (auto-renewals will sync via /etc/hotplug.d/acme/99-luci-rs)."
 msgstr "将为 %s 签发的 ACME 证书复制到 /etc/luci-rs 并热重载 luci-rs 的 TLS。自动续期将通过 /etc/hotplug.d/acme/99-luci-rs 同步。"
 
@@ -417,7 +417,7 @@ msgstr "从模板创建"
 msgid "Custom Commands"
 msgstr "自定义命令"
 
-#: frontend/shell/shell.js:2404
+#: frontend/shell/shell.js:2406
 msgid "Custom PEM"
 msgstr "自定义 PEM"
 
@@ -433,7 +433,7 @@ msgstr "自定义十六进制颜色 (luci.main.accent)"
 msgid "Dark / Light / Auto mode"
 msgstr "深色 / 浅色 / 自动"
 
-#: frontend/shell/shell.js:4101
+#: frontend/shell/shell.js:4114
 msgid "Dark / Light"
 msgstr "深色 / 浅色"
 
@@ -458,11 +458,11 @@ msgstr "禁用 %s"
 msgid "Disabled"
 msgstr "已禁用"
 
-#: frontend/shell/shell.js:2549
+#: frontend/shell/shell.js:2551
 msgid "Disconnects ACME sync for luci-rs, generates a new self-signed certificate in /etc/luci-rs, and reloads TLS."
 msgstr "停用 luci-rs 的 ACME 同步，在 /etc/luci-rs 中生成新的自签名证书并重新加载 TLS。"
 
-#: frontend/shell/shell.js:2470
+#: frontend/shell/shell.js:2472
 msgid "Discovered ACME Certificates"
 msgstr "找到的 ACME 证书"
 
@@ -474,7 +474,7 @@ msgstr "Dracula"
 msgid "Enable %s"
 msgstr "启用 %s"
 
-#: frontend/shell/shell.js:2576
+#: frontend/shell/shell.js:2578
 msgid "Enforcing — strict per-app Capability Firewall (Recommended)"
 msgstr "强制 — 严格检查每个应用的权限（推荐）"
 
@@ -514,7 +514,7 @@ msgstr "无法加载原生插件清单：%s"
 msgid "Failed to load view/%s:"
 msgstr "无法加载 view/%s:"
 
-#: frontend/shell/shell.js:2655
+#: frontend/shell/shell.js:2660
 msgid "Failed to save settings"
 msgstr "保存设置失败"
 
@@ -522,8 +522,8 @@ msgstr "保存设置失败"
 msgid "Failed to switch server port"
 msgstr "切换服务器端口失败"
 
-#: frontend/shell/shell.js:3855
-#: frontend/shell/shell.js:3869
+#: frontend/shell/shell.js:3867
+#: frontend/shell/shell.js:3881
 msgid "File too large to read into a page"
 msgstr "文件过大，无法在页面中读取"
 
@@ -559,7 +559,7 @@ msgstr "主机名"
 msgid "IPv6 is not available on this device; use 0.0.0.0"
 msgstr "此设备不支持 IPv6，请使用 0.0.0.0"
 
-#: frontend/shell/shell.js:2459
+#: frontend/shell/shell.js:2461
 msgid "Install ACME Certificate"
 msgstr "安装 ACME 证书"
 
@@ -567,15 +567,15 @@ msgstr "安装 ACME 证书"
 msgid "Install ACME TLS certificate"
 msgstr "安装 ACME TLS 证书"
 
-#: frontend/shell/shell.js:2454
+#: frontend/shell/shell.js:2456
 msgid "Install ACME TLS certificate?"
 msgstr "安装 ACME TLS 证书？"
 
-#: frontend/shell/shell.js:2520
+#: frontend/shell/shell.js:2522
 msgid "Install OpenWrt's acme + luci-app-acme packages to manage Let's Encrypt certificates here, or place your own PEM files in /etc/luci-rs/cert.pem and /etc/luci-rs/key.pem."
 msgstr "安装 OpenWrt 的 acme 和 luci-app-acme 软件包以管理 Let's Encrypt 证书，或将自己的 PEM 文件放在 /etc/luci-rs/cert.pem 和 /etc/luci-rs/key.pem。"
 
-#: frontend/shell/shell.js:2426
+#: frontend/shell/shell.js:2428
 msgid "Installed"
 msgstr "已安装"
 
@@ -583,7 +583,7 @@ msgstr "已安装"
 msgid "Invalid Request"
 msgstr "请求无效"
 
-#: frontend/shell/shell.js:3158
+#: frontend/shell/shell.js:3163
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "无法确定更改是否已应用：%s。仍在列表中的更改尚未生效，请重新应用或撤销。"
 
@@ -591,7 +591,7 @@ msgstr "无法确定更改是否已应用：%s。仍在列表中的更改尚未�
 msgid "Kernel Version"
 msgstr "内核版本"
 
-#: frontend/shell/shell.js:2577
+#: frontend/shell/shell.js:2579
 msgid "Learning — allow & log ACL suggestions"
 msgstr "学习 — 允许操作并记录 ACL 建议"
 
@@ -599,7 +599,7 @@ msgstr "学习 — 允许操作并记录 ACL 建议"
 msgid "Legacy LuCI (uHTTPd)"
 msgstr "传统 LuCI (uHTTPd)"
 
-#: frontend/shell/shell.js:2830
+#: frontend/shell/shell.js:2835
 msgid "Legacy LuCI Web Server (uHTTPd)"
 msgstr "传统 LuCI Web 服务器 (uHTTPd)"
 
@@ -611,11 +611,11 @@ msgstr "监听地址与允许的主机"
 msgid "Listen address & allowed hosts"
 msgstr "监听地址与允许的主机"
 
-#: frontend/shell/shell.js:2678
+#: frontend/shell/shell.js:2683
 msgid "Listen address"
 msgstr "监听地址"
 
-#: frontend/shell/shell.js:2673
+#: frontend/shell/shell.js:2678
 msgid "Listener, Security Policy & Terminal"
 msgstr "监听、安全策略与终端"
 
@@ -631,11 +631,11 @@ msgstr "正在加载 %s…"
 msgid "Loading luci-rs Web Server settings…"
 msgstr "正在加载 luci-rs Web 服务器设置…"
 
-#: frontend/shell/shell.js:2532
+#: frontend/shell/shell.js:2534
 msgid "Loads the certificate files of luci-rs again."
 msgstr "重新加载 luci-rs 的证书文件。"
 
-#: frontend/shell/shell.js:2694
+#: frontend/shell/shell.js:2699
 msgid "Local ttyd endpoint behind /ws/app/luci-app-ttyd."
 msgstr "/ws/app/luci-app-ttyd 使用的本地 ttyd 端点。"
 
@@ -688,11 +688,11 @@ msgstr "中性石板灰"
 msgid "No OpenVPN instances configured yet."
 msgstr "尚未配置 OpenVPN 实例。"
 
-#: frontend/shell/shell.js:2776
+#: frontend/shell/shell.js:2781
 msgid "No active sessions reported."
 msgstr "未报告活动会话。"
 
-#: frontend/shell/shell.js:3074
+#: frontend/shell/shell.js:3079
 msgid "No answer yet, checking whether the changes were applied… %ds"
 msgstr "尚无响应，正在检查更改是否已应用… %d 秒"
 
@@ -700,11 +700,11 @@ msgstr "尚无响应，正在检查更改是否已应用… %d 秒"
 msgid "No custom commands configured in UCI (`luci.@command[*]`)."
 msgstr "UCI 中未配置自定义命令 (`luci.@command[*]`)。"
 
-#: frontend/shell/shell.js:2960
+#: frontend/shell/shell.js:2965
 msgid "No pending changes."
 msgstr "没有待应用的更改。"
 
-#: frontend/shell/shell.js:4050
+#: frontend/shell/shell.js:4063
 msgid "No settings found for \"%s\""
 msgstr "未找到与“%s”匹配的设置"
 
@@ -713,19 +713,19 @@ msgid "Nord"
 msgstr "Nord"
 
 #: frontend/shell/shell.js:2323
-#: frontend/shell/shell.js:2426
+#: frontend/shell/shell.js:2428
 msgid "Not installed"
 msgstr "未安装"
 
-#: frontend/shell/shell.js:2438
+#: frontend/shell/shell.js:2440
 msgid "Not issued yet"
 msgstr "尚未签发"
 
-#: frontend/shell/shell.js:2897
+#: frontend/shell/shell.js:2902
 msgid "Not secure"
 msgstr "不安全"
 
-#: frontend/shell/shell.js:2588
+#: frontend/shell/shell.js:2590
 msgid "One hostname or IP per line (leave empty to allow any valid Host header)"
 msgstr "每行一个主机名或 IP。留空允许任何有效的 Host 标头。"
 
@@ -737,15 +737,15 @@ msgstr "仅适用于传统 LuCI 界面。"
 msgid "Open %s now"
 msgstr "立即打开 %s"
 
-#: frontend/shell/shell.js:2488
+#: frontend/shell/shell.js:2490
 msgid "Open Services › ACME"
 msgstr "打开“服务 › ACME”"
 
-#: frontend/shell/shell.js:2888
+#: frontend/shell/shell.js:2893
 msgid "Open System › Software"
 msgstr "打开“系统 › 软件包”"
 
-#: frontend/shell/shell.js:2802
+#: frontend/shell/shell.js:2807
 msgid "Open Web Server (luci-rs) Settings"
 msgstr "打开 Web 服务器 (luci-rs) 设置"
 
@@ -753,7 +753,7 @@ msgstr "打开 Web 服务器 (luci-rs) 设置"
 msgid "Open full-text search (Ctrl+K)"
 msgstr "打开全文搜索 (Ctrl+K)"
 
-#: frontend/shell/shell.js:2821
+#: frontend/shell/shell.js:2826
 msgid "Open legacy uHTTPd settings anyway"
 msgstr "仍然打开传统 LuCI 的 uHTTPd 设置"
 
@@ -761,7 +761,7 @@ msgstr "仍然打开传统 LuCI 的 uHTTPd 设置"
 msgid "Open new address now"
 msgstr "立即打开新地址"
 
-#: frontend/shell/shell.js:2877
+#: frontend/shell/shell.js:2882
 msgid "Open ttyd settings"
 msgstr "打开 ttyd 设置"
 
@@ -777,11 +777,11 @@ msgstr "OpenVPN 实例"
 msgid "OpenWrt 25.12 Appliance Console"
 msgstr "OpenWrt 25.12 设备控制台"
 
-#: frontend/shell/shell.js:2498
+#: frontend/shell/shell.js:2500
 msgid "OpenWrt ACME is installed, but no issued certificates were found yet. Configure and issue a domain certificate in Services › ACME, then install it here with one click."
 msgstr "已安装 OpenWrt ACME，但尚未找到已签发的证书。请在“服务 › ACME”中配置并申请签发域名证书，然后在此一键安装。"
 
-#: frontend/shell/shell.js:2422
+#: frontend/shell/shell.js:2424
 msgid "OpenWrt ACME package"
 msgstr "OpenWrt ACME 软件包"
 
@@ -790,7 +790,7 @@ msgstr "OpenWrt ACME 软件包"
 msgid "Overview"
 msgstr "概览"
 
-#: frontend/shell/shell.js:3784
+#: frontend/shell/shell.js:3794
 msgid "Overwriting this file requires confirmation."
 msgstr "覆盖此文件需要确认。"
 
@@ -813,7 +813,7 @@ msgstr "密码"
 msgid "Pending UCI Changes"
 msgstr "待应用的 UCI 更改"
 
-#: frontend/shell/shell.js:3206
+#: frontend/shell/shell.js:3211
 msgid "Pending changes were reverted."
 msgstr "待应用的更改已撤销。"
 
@@ -829,11 +829,11 @@ msgstr "主模式 (:%d)"
 msgid "Provide a valid instance name and .ovpn file."
 msgstr "请提供有效的实例名称和 .ovpn 文件。"
 
-#: frontend/shell/shell.js:3616
+#: frontend/shell/shell.js:3626
 msgid "RPC batch failed"
 msgstr "批量 RPC 调用失败"
 
-#: frontend/shell/shell.js:3568
+#: frontend/shell/shell.js:3578
 #: frontend/sandbox/shim.js:905
 msgid "RPC error"
 msgstr "RPC 错误"
@@ -842,24 +842,24 @@ msgstr "RPC 错误"
 msgid "RPC failed"
 msgstr "RPC 调用失败"
 
-#: frontend/shell/shell.js:3842
+#: frontend/shell/shell.js:3852
 msgid "Read denied"
 msgstr "禁止读取"
 
-#: frontend/shell/shell.js:3851
+#: frontend/shell/shell.js:3862
 msgid "Read failed"
 msgstr "读取失败"
 
-#: frontend/shell/shell.js:2534
+#: frontend/shell/shell.js:2536
 msgid "Reload TLS from Disk"
 msgstr "从磁盘重新加载 TLS"
 
-#: frontend/shell/shell.js:2532
+#: frontend/shell/shell.js:2534
 msgid "Reload the TLS certificate?"
 msgstr "重新加载 TLS 证书？"
 
 #: frontend/shell/shell.js:2289
-#: frontend/shell/shell.js:4093
+#: frontend/shell/shell.js:4106
 #: crates/luci-rs-gateway/src/search.rs:418
 msgid "Replace LuCI on port 443"
 msgstr "替换端口 443 上的 LuCI"
@@ -872,7 +872,7 @@ msgstr "替换端口 443 上的 LuCI？"
 msgid "Replacing LuCI on port 443…"
 msgstr "正在替换端口 443 上的 LuCI…"
 
-#: frontend/shell/shell.js:3633
+#: frontend/shell/shell.js:3643
 msgid "Requires confirmation"
 msgstr "需要确认"
 
@@ -897,7 +897,7 @@ msgstr "恢复与 LuCI 共存（端口 8443）？"
 msgid "Restoring coexistence on port 8443…"
 msgstr "正在恢复端口 8443 上的共存模式…"
 
-#: frontend/shell/shell.js:2699
+#: frontend/shell/shell.js:2704
 msgid "Restricts accepted Host/:authority values and adds them to generated TLS SANs."
 msgstr "限制可接受的 Host/:authority 值，并将其添加到生成的 TLS 证书的 SAN 中。"
 
@@ -909,19 +909,19 @@ msgstr "全部撤销"
 msgid "Revert all pending changes"
 msgstr "撤销所有待应用的更改"
 
-#: frontend/shell/shell.js:3208
+#: frontend/shell/shell.js:3213
 msgid "Revert failed: %s"
 msgstr "撤销失败：%s"
 
-#: frontend/shell/shell.js:2552
+#: frontend/shell/shell.js:2554
 msgid "Revert to Self-Signed"
 msgstr "恢复自签名证书"
 
-#: frontend/shell/shell.js:2548
+#: frontend/shell/shell.js:2550
 msgid "Revert to self-signed TLS certificate?"
 msgstr "恢复自签名 TLS 证书？"
 
-#: frontend/shell/shell.js:3642
+#: frontend/shell/shell.js:3652
 msgid "Review the %d privileged action before confirming:"
 msgid_plural "Review all %d privileged actions before confirming:"
 msgstr[0] "确认前请检查全部 %d 项特权操作："
@@ -930,7 +930,7 @@ msgstr[0] "确认前请检查全部 %d 项特权操作："
 msgid "Review uncommitted UCI changes"
 msgstr "查看未提交的 UCI 更改"
 
-#: frontend/shell/shell.js:2747
+#: frontend/shell/shell.js:2752
 msgid "Revoke session"
 msgstr "撤销会话"
 
@@ -946,7 +946,7 @@ msgstr "运行自定义命令：%s"
 msgid "Run router shell command"
 msgstr "运行路由器 Shell 命令"
 
-#: frontend/shell/shell.js:2834
+#: frontend/shell/shell.js:2839
 msgid "Running (Coexistence)"
 msgstr "运行中 (共存模式)"
 
@@ -954,7 +954,7 @@ msgstr "运行中 (共存模式)"
 msgid "Running"
 msgstr "运行中"
 
-#: frontend/shell/shell.js:2418
+#: frontend/shell/shell.js:2420
 msgid "SHA-256 fingerprint"
 msgstr "SHA-256 指纹"
 
@@ -967,11 +967,11 @@ msgstr "沙箱中的 LuCI 应用"
 msgid "Save & Apply"
 msgstr "保存并应用"
 
-#: frontend/shell/shell.js:2667
+#: frontend/shell/shell.js:2672
 msgid "Save Server Settings"
 msgstr "保存服务器设置"
 
-#: frontend/shell/shell.js:2643
+#: frontend/shell/shell.js:2645
 msgid "Save luci-rs Server Settings?"
 msgstr "保存 luci-rs 服务器设置？"
 
@@ -992,15 +992,15 @@ msgstr "搜索设置"
 msgid "Search settings…"
 msgstr "搜索设置…"
 
-#: frontend/shell/shell.js:2392
+#: frontend/shell/shell.js:2394
 msgid "Self-signed certificate regenerated and reloaded."
 msgstr "已重新生成并加载自签名证书。"
 
-#: frontend/shell/shell.js:2405
+#: frontend/shell/shell.js:2407
 msgid "Self-signed"
 msgstr "自签名"
 
-#: frontend/shell/shell.js:3100
+#: frontend/shell/shell.js:3105
 msgid "Session expired during apply confirmation. Please sign in again."
 msgstr "确认应用更改时会话已过期。请重新登录。"
 
@@ -1008,11 +1008,11 @@ msgstr "确认应用更改时会话已过期。请重新登录。"
 msgid "Session expired. Please sign in again."
 msgstr "会话已过期。请重新登录。"
 
-#: frontend/shell/shell.js:2662
+#: frontend/shell/shell.js:2667
 msgid "Settings saved and applied."
 msgstr "设置已保存并应用。"
 
-#: frontend/shell/shell.js:2661
+#: frontend/shell/shell.js:2666
 msgid "Settings saved. Gateway is restarting to apply listener changes…"
 msgstr "设置已保存。网关正在重启以应用监听设置更改…"
 
@@ -1045,7 +1045,7 @@ msgstr "暂存更改"
 msgid "Start / Stop OpenVPN tunnel"
 msgstr "启动或停止 OpenVPN 隧道"
 
-#: frontend/shell/shell.js:3132
+#: frontend/shell/shell.js:3137
 msgid "Starting configuration apply…"
 msgstr "开始应用配置…"
 
@@ -1053,7 +1053,7 @@ msgstr "开始应用配置…"
 msgid "Stop and disable uhttpd"
 msgstr "停止并禁用 uhttpd"
 
-#: frontend/shell/shell.js:2834
+#: frontend/shell/shell.js:2839
 msgid "Stopped (Replaced by luci-rs)"
 msgstr "已停止 (已由 luci-rs 替代)"
 
@@ -1082,12 +1082,12 @@ msgstr "正在切换 Web 界面端口…"
 msgid "System Overview"
 msgstr "系统概览"
 
-#: frontend/shell/shell.js:2409
-#: frontend/shell/shell.js:2563
+#: frontend/shell/shell.js:2411
+#: frontend/shell/shell.js:2565
 msgid "TLS Certificate & ACME"
 msgstr "TLS 证书和 ACME"
 
-#: frontend/shell/shell.js:2393
+#: frontend/shell/shell.js:2395
 msgid "TLS certificate reloaded from disk."
 msgstr "已从磁盘重新加载 TLS 证书。"
 
@@ -1099,7 +1099,7 @@ msgstr "TLS 证书"
 msgid "TLS update failed"
 msgstr "TLS 更新失败"
 
-#: frontend/shell/shell.js:2896
+#: frontend/shell/shell.js:2901
 msgid "Terminal for stock LuCI (ttyd)"
 msgstr "传统 LuCI 的终端 (ttyd)"
 
@@ -1107,15 +1107,15 @@ msgstr "传统 LuCI 的终端 (ttyd)"
 msgid "The OpenVPN instances could not be read: %s"
 msgstr "无法读取 OpenVPN 实例：%s"
 
-#: frontend/shell/shell.js:2616
+#: frontend/shell/shell.js:2618
 msgid "The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."
 msgstr "允许的主机必须包含用于打开此页面的名称 (%s)，否则网关会拒绝此浏览器的下一个请求。"
 
-#: frontend/shell/shell.js:3313
+#: frontend/shell/shell.js:3318
 msgid "The change was not saved: %s."
 msgstr "更改未保存：%s。"
 
-#: frontend/shell/shell.js:3747
+#: frontend/shell/shell.js:3757
 msgid "The configuration backup could not be created: %s"
 msgstr "无法创建配置备份：%s"
 
@@ -1127,7 +1127,7 @@ msgstr "确认在使用前已过期。 %s"
 msgid "The custom commands could not be read: %s"
 msgstr "无法读取自定义命令：%s"
 
-#: frontend/shell/shell.js:3117
+#: frontend/shell/shell.js:3122
 msgid "The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert."
 msgstr "应用更改后未能及时连接到设备，已恢复之前的配置。更改仍处于待应用状态。请编辑、重新应用或撤销这些更改。"
 
@@ -1135,11 +1135,11 @@ msgstr "应用更改后未能及时连接到设备，已恢复之前的配置。
 msgid "The device did not answer. Check the connection and try again."
 msgstr "设备未响应。请检查连接并重试。"
 
-#: frontend/shell/shell.js:4282
+#: frontend/shell/shell.js:4295
 msgid "The device did not answer."
 msgstr "设备未响应。"
 
-#: frontend/shell/shell.js:4281
+#: frontend/shell/shell.js:4294
 msgid "The interface could not start: %s."
 msgstr "无法启动界面：%s。"
 
@@ -1147,15 +1147,15 @@ msgstr "无法启动界面：%s。"
 msgid "The interface was updated. Reload this browser tab."
 msgstr "界面已更新。请重新加载此浏览器标签页。"
 
-#: frontend/shell/shell.js:3055
+#: frontend/shell/shell.js:3060
 msgid "The language was changed. Reload this browser tab to see it."
 msgstr "语言已更改。请重新加载此浏览器标签页以生效。"
 
-#: frontend/shell/shell.js:4404
+#: frontend/shell/shell.js:4417
 msgid "The log-out was not confirmed (%s). The session may still be open: log out again."
 msgstr "未确认退出 (%s)。会话可能仍然有效，请再次退出。"
 
-#: frontend/shell/shell.js:2913
+#: frontend/shell/shell.js:2918
 msgid "The new terminal does not stop the ttyd service. Switch ttyd off in its settings before you install it, or remove the packages luci-app-ttyd and ttyd."
 msgstr "新终端不会停止 ttyd 服务。请在安装之前在 ttyd 设置中将其关闭，或删除软件包 luci-app-ttyd 和 ttyd。"
 
@@ -1176,7 +1176,7 @@ msgstr "此标签页的会话已被另一个会话替换。请重新登录。"
 msgid "The settings could not be read: %s"
 msgstr "无法读取设置：%s"
 
-#: frontend/shell/shell.js:2564
+#: frontend/shell/shell.js:2566
 msgid "The state of the certificate is not available: %s"
 msgstr "无法获取证书状态：%s"
 
@@ -1200,11 +1200,11 @@ msgstr "主题和强调色"
 msgid "Theme"
 msgstr "主题"
 
-#: frontend/shell/shell.js:3175
+#: frontend/shell/shell.js:3180
 msgid "There are no changes to apply."
 msgstr "没有需要应用的更改。"
 
-#: frontend/shell/shell.js:2735
+#: frontend/shell/shell.js:2740
 msgid "This browser"
 msgstr "此浏览器"
 
@@ -1216,7 +1216,7 @@ msgstr "无法读取数据：%s"
 msgid "This executes the configured command on the router via luci-rs-broker."
 msgstr "通过 luci-rs-broker 在路由器上执行已配置的命令。"
 
-#: frontend/shell/shell.js:2903
+#: frontend/shell/shell.js:2908
 msgid "This is an old plugin made for stock LuCI, and it is not secure. It opens a port of its own on this device, does not use the sign-in and the access rights of luci-rs, and by default sends the password and everything you type over the network without encryption."
 msgstr "这是为传统 LuCI 制作的旧插件，并不安全。它在此设备上打开自己的端口，不使用 luci-rs 的登录和访问权限，并且默认以未加密方式通过网络发送密码和您输入的所有内容。"
 
@@ -1237,7 +1237,7 @@ msgstr "此特权操作需要确认。"
 msgid "Tint header by HA cluster role"
 msgstr "根据 HA 集群角色为页眉着色"
 
-#: frontend/shell/shell.js:4101
+#: frontend/shell/shell.js:4114
 #: frontend/shell/index.html:150
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
@@ -1247,11 +1247,11 @@ msgid "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate"
 msgstr "Tokyo Night、Catppuccin Mocha、暖沙、中性石板灰"
 
 #: frontend/shell/shell.js:2264
-#: frontend/shell/shell.js:4261
+#: frontend/shell/shell.js:4274
 msgid "Try again"
 msgstr "重试"
 
-#: frontend/shell/shell.js:4050
+#: frontend/shell/shell.js:4063
 msgid "Type to search settings, options, or pages…"
 msgstr "输入关键词搜索设置、选项或页面…"
 
@@ -1259,7 +1259,7 @@ msgstr "输入关键词搜索设置、选项或页面…"
 msgid "UCI section is not a custom command"
 msgstr "此 UCI 节并非自定义命令"
 
-#: frontend/shell/shell.js:2645
+#: frontend/shell/shell.js:2647
 msgid "Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway."
 msgstr "更新 /etc/config/luci-rs。更改监听地址、允许的主机或 ttyd 上游服务器会重启 luci-rs 网关。"
 
@@ -1279,7 +1279,7 @@ msgstr "上传 %s"
 msgid "Uptime"
 msgstr "已运行时长"
 
-#: frontend/shell/shell.js:2908
+#: frontend/shell/shell.js:2913
 msgid "Use the luci-rs-terminal package instead. Its terminal runs inside luci-rs, with the same encryption, sign-in and access rights. The package is not in the OpenWrt package lists: use firmware that includes it, or copy its .apk file to the device and install it over SSH with apk add --allow-untrusted. Then reload this page, and the new terminal takes the place of this menu entry."
 msgstr "请改用 luci-rs-terminal 软件包。它的终端在 luci-rs 内运行，使用相同的加密、登录和访问权限。该软件包不在 OpenWrt 的软件包列表中：请使用包含它的固件，或将其 .apk 文件复制到设备，并通过 SSH 使用 apk add --allow-untrusted 安装。然后重新加载此页面，新终端将取代此菜单项。"
 
@@ -1299,7 +1299,7 @@ msgstr "暖沙"
 msgid "Web Server & Port 443 Takeover"
 msgstr "Web 服务器与接管端口 443"
 
-#: frontend/shell/shell.js:4091
+#: frontend/shell/shell.js:4104
 msgid "Web Server & Port 443"
 msgstr "Web 服务器和端口 443"
 
@@ -1307,7 +1307,7 @@ msgstr "Web 服务器和端口 443"
 msgid "Web Server & Port Mode"
 msgstr "Web 服务器和端口模式"
 
-#: frontend/shell/shell.js:4092
+#: frontend/shell/shell.js:4105
 msgid "Web Server (Port 443)"
 msgstr "Web 服务器 (端口 443)"
 
@@ -1319,7 +1319,7 @@ msgstr "Web 服务器 (luci-rs) — 端口 443 和 ACME TLS"
 msgid "Web Server (luci-rs)"
 msgstr "Web 服务器 (luci-rs)"
 
-#: frontend/shell/shell.js:2652
+#: frontend/shell/shell.js:2655
 msgid "Web Server settings"
 msgstr "Web 服务器设置"
 
@@ -1327,7 +1327,7 @@ msgstr "Web 服务器设置"
 msgid "Writing this file requires confirmation."
 msgstr "写入此文件需要确认。"
 
-#: frontend/shell/shell.js:2840
+#: frontend/shell/shell.js:2845
 msgid "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
 msgstr "您正在通过 luci-rs 管理此路由器。uHTTPd 设置仅适用于传统 LuCI Web 服务器，不会更改 luci-rs 的端口、TLS 证书或 ACME 集成。"
 
@@ -1339,7 +1339,7 @@ msgstr "listen_addr 不能使用 IPv6 链路本地地址"
 msgid "amber"
 msgstr "琥珀色"
 
-#: frontend/shell/shell.js:3130
+#: frontend/shell/shell.js:3135
 msgid "an apply is already in progress"
 msgstr "正在应用更改"
 
@@ -1351,7 +1351,7 @@ msgstr "正在更改服务器设置，请稍后几秒再试"
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "已应用的更改仍在等待确认，请在一两分钟后重试"
 
-#: frontend/shell/shell.js:3993
+#: frontend/shell/shell.js:4006
 #: frontend/sandbox/shim.js:417
 msgid "apply failed"
 msgstr "应用失败"
@@ -1404,11 +1404,11 @@ msgstr "棕色"
 msgid "cannot read the current server settings; nothing was changed"
 msgstr "无法读取当前服务器设置，未做任何更改"
 
-#: frontend/shell/shell.js:3193
+#: frontend/shell/shell.js:3198
 msgid "cannot revert while an apply is being confirmed"
 msgstr "确认应用更改期间无法撤销"
 
-#: frontend/shell/shell.js:2972
+#: frontend/shell/shell.js:2977
 msgid "changed by %s"
 msgstr "已由 %s 更改"
 
@@ -1516,7 +1516,7 @@ msgstr "祖母绿"
 msgid "exactly one `filedata` part is allowed"
 msgstr "必须且只能有一个 `filedata` 部分"
 
-#: frontend/shell/shell.js:3720
+#: frontend/shell/shell.js:3730
 msgid "exec failed"
 msgstr "执行失败"
 
@@ -1636,7 +1636,7 @@ msgstr "青柠色"
 msgid "listen_addr must be a valid IPv4 or IPv6 address (e.g. 0.0.0.0, ::, 192.168.1.1)"
 msgstr "listen_addr 必须为有效的 IPv4 或 IPv6 地址 (0.0.0.0, ::, 192.168.1.1)"
 
-#: frontend/shell/shell.js:2846
+#: frontend/shell/shell.js:2851
 msgid "luci-rs is currently running alongside uHTTPd. To switch luci-rs to port 443, install an ACME certificate, or adjust listener settings, use Services › Web Server (luci-rs)."
 msgstr "luci-rs 正与 uHTTPd 同时运行。要将 luci-rs 切换到端口 443、安装 ACME 证书或调整监听设置，请打开“服务 › Web 服务器 (luci-rs)”。"
 
@@ -1813,7 +1813,7 @@ msgstr "未及时收到请求正文"
 msgid "request body too large"
 msgstr "请求正文过大"
 
-#: frontend/shell/shell.js:4004
+#: frontend/shell/shell.js:4017
 msgid "revert failed"
 msgstr "撤销失败"
 
@@ -1897,7 +1897,7 @@ msgstr "source 的允许值：'acme', 'self-signed', 'reload'"
 msgid "stone"
 msgstr "石色"
 
-#: frontend/shell/shell.js:3947
+#: frontend/shell/shell.js:3960
 msgid "storage limit"
 msgstr "存储上限"
 
@@ -1961,7 +1961,7 @@ msgstr "正在处理的请求过多，请重试"
 msgid "too many verification attempts"
 msgstr "验证尝试次数过多"
 
-#: frontend/shell/shell.js:2692
+#: frontend/shell/shell.js:2697
 msgid "ttyd WebSocket upstream"
 msgstr "ttyd WebSocket 上游服务器"
 
@@ -1973,7 +1973,7 @@ msgstr "ttyd_upstream 必须为有效的 ws:// 或 wss:// 网址，不能包含�
 msgid "ttyd_upstream must be a ws:// URL on 127.0.0.1, [::1] or localhost"
 msgstr "ttyd_upstream 必须为以下主机之一的 ws:// 网址：127.0.0.1, [::1], localhost"
 
-#: frontend/shell/shell.js:2847
+#: frontend/shell/shell.js:2852
 msgid "uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs)."
 msgstr "由于 luci-rs 是端口 443 上的主 Web 界面，uHTTPd 已停止并禁用。要管理端口、ACME TLS 证书和安全策略，请打开“服务 › Web 服务器 (luci-rs)”。"
 
@@ -1993,7 +1993,7 @@ msgstr "上传属于另一个会话"
 msgid "upload exceeded maximum allowed size"
 msgstr "上传超过大小上限"
 
-#: frontend/shell/shell.js:3797
+#: frontend/shell/shell.js:3807
 #: frontend/sandbox/shim.js:526
 msgid "upload failed"
 msgstr "上传失败"

@@ -229,6 +229,43 @@ test("a certificate change that is only half done says so and stays on the page"
   }
 });
 
+test("Round 4 (S5) a certificate change that ends after its page was left is not silent", async () => {
+  const tls = ok({ tls_source: "acme", acme_domain: "router.example.org", acme_installed: true, acme_certs: [] });
+  for (const [answer, text] of [
+    [ok({ source: "self-signed", reloaded: true, warning: "The ACME setting could not be removed." }), "The ACME setting could not be removed."],
+    [refused, "TLS certificate: no grant"],
+    [ok({ source: "self-signed", reloaded: true }), null],
+  ]) {
+    const slow = deferred();
+    const sh = await open(SETTINGS, device((p, b, init) => (p === "/api/server/tls" ? (init && init.method === "POST" ? slow.promise : tls) : undefined)));
+    const change = click(sh, "Revert to Self-Signed");
+    await flush();
+    await sh.go(OTHER);
+    slow.resolve(answer);
+    await change;
+    assert.equal(banner(sh), text);
+  }
+});
+
+test("Round 4 (S5) saved settings whose page was left are reported once, and nothing is read again", async () => {
+  for (const [answer, text] of [
+    [ok({ restarting_gateway: false }), null],
+    [refused, "Web Server settings: no grant"],
+  ]) {
+    const slow = deferred();
+    const sh = await open(SETTINGS, device((p) => (p === "/api/server/config" ? slow.promise : undefined)));
+    const save = click(sh, "Save Server Settings");
+    await flush();
+    await sh.go(OTHER);
+    const asked = sh.requests.length;
+    slow.resolve(answer);
+    await save;
+    await flush();
+    assert.equal(banner(sh), text);
+    assert.equal(sh.requests.length, asked);
+  }
+});
+
 test("a command whose output was cut says so", async () => {
   const commands = ok({ values: { list: { ".type": "command", name: "List", command: "ls" } } });
   for (const truncated of [true, undefined]) {

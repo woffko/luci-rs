@@ -1,7 +1,9 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
 const { test } = require("node:test");
 const { defaultApi, flush, need, startShell } = require("./lib/shell-vm");
 const { ROOT } = require("./lib/source");
@@ -31,6 +33,17 @@ test("broker text is translated only for display and the confirmation details st
   sh.decline();
   await flush();
   assert.equal(sh.posts("/api/confirm").length, 0);
+});
+
+test("Round 4 (S5) what is no text is not looked up as one", () => {
+  const context = vm.createContext({ TextEncoder });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "frontend/common/i18n.js"), "utf8"), context);
+  const { _, setCatalog } = context.LuciI18n;
+  const names = ["undefined", "null", "7", "[object Object]"];
+  setCatalog("de", Object.fromEntries([...names, "Mode"].map((id) => [hash(id), "wrong"])));
+  const node = {};
+  for (const value of [undefined, null, 7, node, ""]) assert.equal(_(value), value);
+  assert.equal(_("Mode"), "wrong");
 });
 
 // Each answer of the gateway in turn; the last one is repeated.

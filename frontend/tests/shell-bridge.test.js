@@ -217,6 +217,53 @@ test("the empty search field offers the Web Server page only to who has it", asy
   }
 });
 
+// ---- files that are read into the page ----
+
+/** An answer that never ends; `events` hears how the shell gets rid of it. */
+function endless(events, headers) {
+  let feed;
+  const body = new ReadableStream({
+    start(c) {
+      feed = c;
+      c.enqueue(new Uint8Array(1024));
+    },
+    cancel() {
+      events.push("cancel");
+    },
+  });
+  return { status: 200, headers, body, stream: { abort: (why) => (events.push("abort"), feed.error(why)) } };
+}
+
+test("Round 4 (S5) a file that is too large is not left on its connection", async () => {
+  const large = { "content-length": String(64 * 1024 * 1024) };
+  for (const [msg, status] of [
+    [{ type: "cgi.read", path: "/tmp/x" }, 413],
+    [{ type: "static.get", path: "/luci-static/resources/x.svg" }, 413],
+  ]) {
+    const events = [];
+    const sh = await demo({
+      api: (p) => {
+        if (p.endsWith("/download-ticket")) return { status: 200, json: { ok: true, status: 200, result: { ticket: "t1" } } };
+        return p === "/api/download/t1" || p === msg.path ? endless(events, large) : undefined;
+      },
+    });
+    const sent = sh.send(msg);
+    await flush();
+    assert.equal(sent.reply().status, status, msg.type);
+    assert.deepEqual(events, ["cancel"], msg.type);
+  }
+});
+
+test("Round 4 (S5) a resource that stalls ends with its page", async () => {
+  const events = [];
+  const sh = await demo({ api: (p) => (p === "/luci-static/x.txt" ? endless(events) : undefined) });
+  sh.send({ type: "static.get", path: "/luci-static/x.txt" });
+  await flush();
+  assert.deepEqual(events, []);
+  await sh.go("admin/services/other");
+  assert.deepEqual(events, ["abort"]);
+});
+
 // ---- commands and downloads ---------------------------------------------------
 
 test("a page that runs many commands at once gets an answer to each", async () => {

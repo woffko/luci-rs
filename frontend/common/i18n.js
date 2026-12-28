@@ -152,8 +152,10 @@
   }
 
   // Without a translation the argument itself comes back, as from cbi.js: a
-  // view that wants no heading calls _() and passes the result on.
+  // view that wants no heading calls _() and passes the result on. Only a text
+  // is looked up: null is not the message "null".
   function _(text, context) {
+    if (typeof text !== "string" || !text) return text;
     return lookup(hash(text, context), text);
   }
 

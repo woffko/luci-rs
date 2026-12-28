@@ -2365,7 +2365,7 @@
         null,
         alive
       );
-      if (!alive()) writeDone(_("TLS certificate"), { res, cancelled }, alive);
+      if (!alive() && !writeDone(_("TLS certificate"), { res, cancelled }, alive)) return;
       if (cancelled) return;
       if (!res.ok || !res.json || !res.json.ok) {
         tlsErr.textContent = (res.json && res.json.error && _(res.json.error)) || _("TLS update failed");
@@ -2379,12 +2379,14 @@
         problems.push(_("The web server could not be told to load the certificate. It uses the one from before until it is restarted."));
       }
       if (r.warning) problems.push(_(String(r.warning)));
-      if (problems.length) {
+      if (problems.length && alive()) {
         // Not followed by a new drawing of the page, which would remove it.
         tlsErr.textContent = problems.join(" ");
         tlsErr.classList.remove("hidden");
-        return;
+      } else if (problems.length) {
+        showPolicyBanner(problems.join(" "));
       }
+      if (problems.length || !alive()) return;
       tlsOk.textContent =
         source === "acme"
           ? format(_("ACME certificate for %s installed and reloaded. Future renewals sync automatically."), domain)
@@ -2649,7 +2651,10 @@
             alive
           );
           saveCfgBtn.disabled = false;
-          if (!alive()) writeDone(_("Web Server settings"), { res, cancelled }, alive);
+          if (!alive()) {
+            writeDone(_("Web Server settings"), { res, cancelled }, alive);
+            return;
+          }
           if (cancelled) return;
           if (!res.ok || !res.json || !res.json.ok) {
             cfgErr.textContent = (res.json && res.json.error && _(res.json.error)) || _("Failed to save settings");
@@ -3514,6 +3519,11 @@
     };
   }
 
+  // For an answer whose body nobody reads: it would hold its connection.
+  function dropBody(resp) {
+    if (resp.body) resp.body.cancel().catch(() => {});
+  }
+
   // A message of the mounted page. `port` belongs to that page alone.
   async function handlePageMessage(msg, port) {
     if (!msg || typeof msg !== "object" || state.channelPort !== port) return;
@@ -3848,10 +3858,12 @@
         });
         if (endsSession(resp.status, null, csrf)) return;
         if (!resp.ok) {
+          dropBody(resp);
           reply({ ok: false, status: resp.status, error: _("Read failed") });
           return;
         }
         if (Number(resp.headers.get("content-length") || 0) > READ_DIRECT_LIMIT) {
+          dropBody(resp);
           reply({ ok: false, status: 413, error: _("File too large to read into a page") });
           return;
         }
@@ -3901,9 +3913,10 @@
           reply({ ok: false, status: 400 });
           return;
         }
-        const resp = await fetch(path, { credentials: "same-origin" });
+        const resp = await fetch(path, { credentials: "same-origin", signal: viewAbort.signal });
         const limit = 2 * 1024 * 1024;
         const declared = Number(resp.headers.get("content-length") || 0);
+        if (declared > limit) dropBody(resp);
         const text = declared > limit ? "" : await resp.text();
         if (declared > limit || text.length > limit) {
           reply({ ok: false, status: 413 });
