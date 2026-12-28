@@ -2061,12 +2061,18 @@ async fn api_download_stream<B: BrokerClient>(
     };
 
     let filename = ticket.filename.clone();
-    let content_len = ticket.size;
+    // Pseudo-files (/proc, /sys) report st_size == 0 or 4096 while streaming
+    // dynamic bytes; omit Content-Length so chunked/HTTP2 framing delivers the
+    // full payload without truncation.
     let is_pseudo_fs = ticket.path.starts_with("/proc/") || ticket.path.starts_with("/sys/");
+    let declared = (!is_pseudo_fs && ticket.size > 0).then_some(ticket.size);
     let stream_state = (Arc::clone(&state), cookie, ticket, 0u64, false);
 
-    let body_stream = stream::unfold(stream_state, |(st, ck, tk, offset, done)| async move {
-        if done {
+    let body_stream = stream::unfold(stream_state, move |(st, ck, tk, offset, done)| async move {
+        // A log grows while it is sent. A browser drops a download that
+        // brings more than the declared length.
+        let left = declared.map_or(u64::MAX, |size| size.saturating_sub(offset));
+        if done || left == 0 {
             return None;
         }
         let resp = st
@@ -2078,7 +2084,8 @@ async fn api_download_stream<B: BrokerClient>(
                 expected_dev: tk.dev,
                 expected_ino: tk.ino,
                 offset,
-                max_len: DOWNLOAD_CHUNK_BYTES,
+                max_len: usize::try_from(left)
+                    .map_or(DOWNLOAD_CHUNK_BYTES, |left| left.min(DOWNLOAD_CHUNK_BYTES)),
             })
             .await;
 
@@ -2126,13 +2133,8 @@ async fn api_download_stream<B: BrokerClient>(
     if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
         h.insert(header::CONTENT_DISPOSITION, cd);
     }
-    // Pseudo-files (/proc, /sys) report st_size == 0 or 4096 while streaming
-    // dynamic bytes; omit Content-Length so chunked/HTTP2 framing delivers the
-    // full payload without truncation.
-    if !is_pseudo_fs && content_len > 0 {
-        if let Ok(cl) = HeaderValue::from_str(&content_len.to_string()) {
-            h.insert(header::CONTENT_LENGTH, cl);
-        }
+    if let Some(size) = declared {
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
     }
     resp
 }

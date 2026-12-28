@@ -3626,3 +3626,73 @@ fn round4_a_reload_during_the_start_is_not_lost() {
     gateway.wait().unwrap();
     assert_eq!(caught & 1, 1, "{caught:x}");
 }
+
+/// A broker client with one file to download, which another program writes to.
+#[derive(Debug)]
+struct GrowingFileBroker {
+    via: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
+    file: Arc<Mutex<Vec<u8>>>,
+}
+
+impl BrokerClient for GrowingFileBroker {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> luci_rs_gateway::broker_client::BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>
+    {
+        Box::pin(async move {
+            let mut file = self.file.lock().unwrap().clone();
+            let answer = match req {
+                BrokerRequest::AuthorizeDownload { path, .. } => {
+                    json!({ "path": path, "size": file.len(), "dev": 1, "ino": 1 })
+                }
+                BrokerRequest::ReadDownloadChunk {
+                    offset, max_len, ..
+                } => {
+                    let mut piece = file.split_off(offset as usize);
+                    let eof = piece.len() <= max_len;
+                    piece.truncate(max_len);
+                    let data = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, piece);
+                    self.file.lock().unwrap().extend_from_slice(b"more\n");
+                    json!({ "data_b64": data, "eof": eof })
+                }
+                _ => return self.via.broker.send(req).await,
+            };
+            Ok(BrokerResponse::ok(answer))
+        })
+    }
+}
+
+/// Round 4: a log that grew after the ticket was issued was sent with more
+/// than the declared length, and browsers drop such a download over HTTP/2.
+#[tokio::test]
+async fn round4_a_download_has_the_declared_length() {
+    let env = setup("r4-grow");
+    let (cookie, csrf) = login(&env).await;
+    for size in [10, 128 * 1024, 300_000] {
+        let file = Arc::new(Mutex::new(vec![b'x'; size]));
+        let broker = GrowingFileBroker {
+            via: Arc::clone(&env.state),
+            file: Arc::clone(&file),
+        };
+        let state = AppState::new(env.state.config.clone(), broker, None);
+        let app = build_router(Arc::new(state));
+        let ask = json!({ "path": "/var/log/messages" });
+        let ticket = post(
+            "/api/app/luci-app-demo/download-ticket",
+            &cookie,
+            &csrf,
+            ask,
+        );
+        let ticket = body_json(app.clone().oneshot(ticket).await.unwrap()).await;
+        let ticket = ticket["result"]["ticket"].as_str().unwrap().to_owned();
+        file.lock().unwrap().extend_from_slice(b"another line\n");
+        let mut get = post(&format!("/api/download/{ticket}"), &cookie, "", json!({}));
+        *get.method_mut() = axum::http::Method::GET;
+        let resp = app.oneshot(get).await.unwrap();
+        assert_eq!(resp.headers()[header::CONTENT_LENGTH], size.to_string());
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.len(), size);
+        assert!(body.iter().all(|b| *b == b'x'));
+    }
+}
