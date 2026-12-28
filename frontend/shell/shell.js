@@ -1524,16 +1524,25 @@
   async function askPluginPassword({ title }, profile, _confirmId, alive) {
     const message = format(_("%s needs your password again to open a session (%s)."), title, profile);
     let failed = null;
-    const check = async (password) => {
+    // A password that is found right counts for the whole session for a while,
+    // so a question that was given up does not leave its request behind.
+    const check = async (password, givenUp) => {
       const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), VERIFY_TIMEOUT_MS);
-      const res = await apiFetch("/api/auth/verify", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ password }),
-        signal: ctl.signal,
-      });
-      clearTimeout(timer);
+      const stop = () => ctl.abort();
+      const timer = setTimeout(stop, VERIFY_TIMEOUT_MS);
+      givenUp.addEventListener("abort", stop);
+      let res;
+      try {
+        res = await apiFetch("/api/auth/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password }),
+          signal: ctl.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+        givenUp.removeEventListener("abort", stop);
+      }
       if (res.status === 401) return _("The password is wrong. Please try again.");
       if (!res.ok) failed = res;
       return null;
@@ -1794,8 +1803,9 @@
   // The same dialog with a field for the password. It stays while `check` looks
   // at what was entered, so that nobody types it into the page behind. What
   // `check` returns is the reason to ask again, or null. Resolves with false
-  // when the operator has given up. The field may be empty: an account of
-  // OpenWrt has no password until one is set.
+  // when the operator has given up; the signal that `check` gets as well tells
+  // it. The field may be empty: an account of OpenWrt has no password until one
+  // is set.
   function requestShellPassword(title, message, alive, check) {
     return requestShellDialog({ title, message, alive, check });
   }
@@ -1855,9 +1865,11 @@
     (next.check ? password : $("confirm-cancel")).focus();
 
     let settled = false;
+    const givenUp = new AbortController();
     const cleanup = (val) => {
       if (settled) return;
       settled = true;
+      if (!val) givenUp.abort();
       clearTimeout(armTimer);
       password.value = "";
       password.onkeydown = null;
@@ -1879,7 +1891,7 @@
       if (okBtn.disabled || (ev && ev.detail > 1)) return;
       if (next.check) {
         okBtn.disabled = password.disabled = true;
-        const again = await next.check(password.value);
+        const again = await next.check(password.value, givenUp.signal);
         if (settled) return;
         if (again) {
           $("confirm-message").textContent = plainText(again);

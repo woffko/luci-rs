@@ -3,7 +3,7 @@
  * theme and the token, and asks the operator two questions for it. */
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { deferred, flush, startShell } = require("./lib/shell-vm");
+const { deferred, flush, stalled, startShell } = require("./lib/shell-vm");
 
 const ORIGIN = "https://router.lan";
 const ok = (result = {}) => ({ status: 200, json: { ok: true, status: 200, result } });
@@ -16,7 +16,7 @@ const CANCELLED = { type: "luci-rs:plugin:cancelled", profile: "admin" };
 async function open(api = () => undefined) {
   const sh = startShell({
     href: `${ORIGIN}/#/admin/services/console`,
-    api: (p, b) => api(p, b) || (p === "/api/plugins/native-console/manifest" ? MANIFEST : undefined),
+    api: (p, b, init) => api(p, b, init) || (p === "/api/plugins/native-console/manifest" ? MANIFEST : undefined),
   });
   await flush();
   const [frame] = sh.$("stage").all((e) => e.tagName === "IFRAME" && e.id !== "sandbox-frame");
@@ -353,6 +353,54 @@ test("a theme that changes before the first page is there is kept for it", async
   win.at = undefined;
   await frame.dispatch("load");
   assert.equal(heard()[0].surface, "nord");
+});
+
+test("Round 4 (S3) a password question that is given up ends its request", async () => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const ways = {
+    "Cancel": ({ sh }) => sh.decline(),
+    "Escape": ({ sh }) => sh.key("Escape"),
+    "the page loads itself again": ({ reload }) => reload(),
+    "another page is opened": ({ sh }) => sh.go("admin/services/demo"),
+    "Log out": ({ sh }) => sh.$("logout-btn").click(),
+  };
+  for (const [way, giveUp] of Object.entries(ways)) {
+    let asked = 0;
+    const page = await open((p, _b, init) => {
+      if (p !== "/api/auth/verify") return undefined;
+      return asked++ ? stalled(init) : fail(401, "invalid password");
+    });
+    const { sh, say } = page;
+    say(PASSWORD);
+    await enter(sh, "wrong");
+    await enter(sh, "right");
+    const signals = () => sh.posts("/api/auth/verify").map((r) => r.init.signal.aborted);
+    assert.deepEqual(signals(), [false, false], way);
+    await giveUp(page);
+    await flush();
+    assert.deepEqual(signals(), [false, true], way);
+    assert.equal(sh.dialog(), null, way);
+    assert.ok(sh.hidden("policy-banner"), "it is no failure");
+  }
+
+  // The limit of one request does not outlive it.
+  const { sh, say, heard } = await open((p) => (p === "/api/auth/verify" ? ok({ verified: true }) : undefined));
+  say(PASSWORD);
+  await enter(sh, "right");
+  assert.equal(heard()[0].type, "luci-rs:plugin:step-up-verified");
+  await wait(1600);
+  assert.equal(sh.posts("/api/auth/verify")[0].init.signal.aborted, false);
+});
+
+test("a password that is looked at for too long is given up with a reason", async () => {
+  const { sh, say, heard } = await open((p, _b, init) => (p === "/api/auth/verify" ? stalled(init) : undefined));
+  say(PASSWORD);
+  await enter(sh, "right");
+  assert.ok(sh.dialog());
+  await new Promise((r) => setTimeout(r, 1600));
+  assert.equal(sh.dialog(), null);
+  assert.deepEqual(heard(), [CANCELLED]);
+  assert.match(sh.$("policy-banner").textContent, /did not answer/);
 });
 
 test("there is one question at a time, and none for others", async () => {
