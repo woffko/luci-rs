@@ -24,10 +24,12 @@ async fn main() {
         )
         .init();
 
-    // Take over SIGTERM before anything else. The service runs as PID 1 of
+    // Take over the signals before anything else. The service runs as PID 1 of
     // its jail, where a signal without a handler is ignored: a stop that
     // arrived during start-up used to be lost and procd had to kill the
-    // process after its timeout.
+    // process after its timeout, and a certificate that was replaced meanwhile
+    // stayed unused until the next reload.
+    let sighup = signal(SignalKind::hangup()).ok();
     let mut sigterm = signal(SignalKind::terminate()).ok();
 
     let cfg = match GatewayConfig::from_args(std::env::args()) {
@@ -89,7 +91,7 @@ async fn main() {
     let reload_state = Arc::clone(&state);
     let reload_tls = tls_mgr.clone();
     tokio::spawn(async move {
-        let Ok(mut sighup) = signal(SignalKind::hangup()) else {
+        let Some(mut sighup) = sighup else {
             return;
         };
         while sighup.recv().await.is_some() {
