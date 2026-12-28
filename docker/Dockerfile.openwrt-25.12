@@ -1,25 +1,33 @@
 # OpenWrt 25.12 integration lab for luci-rs (NEVER requires --privileged!)
 #
-# Builds static musl binaries of `luci-rs` and `luci-rs-broker` and installs them
-# alongside OpenWrt's standard `ubusd`, `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-file`,
-# and `luci-base` for real-world package compatibility testing.
+# Builds `luci-rs` and `luci-rs-broker` and puts them beside OpenWrt's own
+# `ubusd`, `rpcd` and LuCI for real-world package compatibility testing.
+#
+# The binaries are static: the musl target of rustup links musl statically, so
+# they do not depend on the C library of the runtime image. (The OpenWrt
+# package links dynamically, like every Rust package of the feed.)
 
-FROM rust:1.85-alpine AS builder
-RUN apk add --no-cache musl-dev pkgconfig
+# The Rust version of the OpenWrt 25.12 packages feed.
+FROM rust:1.96-alpine AS builder
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY frontend ./frontend
-RUN cargo build --release --bin luci-rs --bin luci-rs-broker
+RUN cargo build --release --locked --bin luci-rs --bin luci-rs-broker
 
-FROM openwrt/rootfs:x86_64-25.12.0-rc2 AS runtime
-# OpenWrt 25.12 uses `apk` by default.
-RUN mkdir -p /var/lock /var/run/ubus /var/run/luci-rs-broker /etc/luci-rs && \
-    apk update && \
-    apk add --no-cache \
-      ubus ubusd rpcd rpcd-mod-file rpcd-mod-luci rpcd-mod-ucode rpcd-mod-rrdns \
-      uci luci-base || true
+FROM openwrt/rootfs:x86_64-25.12.7 AS runtime
+# What the package depends on, except the jail, which needs procd. The image has
+# it already; the build stops here if a later one does not.
+RUN apk add --no-cache \
+      ubus ubusd uci rpcd rpcd-mod-file rpcd-mod-luci rpcd-mod-ucode \
+      rpcd-mod-rrdns luci-base
 
+# The directories and files that the package installs. /var is a link to /tmp
+# here, and /tmp is empty at every start: entrypoint.sh makes what belongs there.
+RUN mkdir -p /etc/luci-rs /usr/lib/lua/luci/i18n \
+      /usr/share/luci-rs/apps /usr/share/luci-rs/i18n
+COPY openwrt/luci-rs/files/luci-rs.config /etc/config/luci-rs
+COPY openwrt/luci-rs/files/luci-rs.rpcd-acl.json /usr/share/rpcd/acl.d/luci-rs.json
 COPY --from=builder /src/target/release/luci-rs /usr/bin/luci-rs
 COPY --from=builder /src/target/release/luci-rs-broker /usr/sbin/luci-rs-broker
 COPY docker/entrypoint.sh /usr/local/bin/luci-rs-lab-entrypoint.sh

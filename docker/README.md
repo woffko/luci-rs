@@ -11,7 +11,17 @@ cd docker
 docker compose up --build
 ```
 
-Once started, open `https://127.0.0.1:8443`. The lab starts the gateway directly, without the init script, so no certificate is stored: a temporary self-signed ECDSA certificate is generated at every start unless `/etc/luci-rs/cert.pem` and `/etc/luci-rs/key.pem` exist.
+Once started, open `https://127.0.0.1:8443` and sign in as `root` with an empty password. To use a password, set one in the running container:
+
+```bash
+docker compose exec openwrt-lab passwd root
+```
+
+The lab starts the gateway directly, without the init script, so no certificate is stored: a temporary self-signed ECDSA certificate is generated at every start unless `/etc/luci-rs/cert.pem` and `/etc/luci-rs/key.pem` exist. The key has to be readable by the group `luci-rs`.
+
+## What It Is Not
+
+Only `ubusd`, `rpcd`, the broker and the gateway run in the container. `procd`, `netifd` and the init scripts do not, so there is no `ujail` around the gateway, and pages that ask for the state of the system, the network or the services stay empty or report an error. Moving to port 443 and the start of services need a virtual machine or a router.
 
 ## Translations
 

@@ -19,8 +19,8 @@ services:
       - SETGID
       - NET_BIND_SERVICE
     security_opt:
-      - no-new-privileges:false
+      - no-new-privileges:true
     read_only: false
+    # OpenWrt's /var is a link to /tmp, so this holds /var/run as well.
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=64m
-      - /var/run:rw,nosuid,nodev,size=16m
