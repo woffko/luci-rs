@@ -25,6 +25,7 @@ use crate::security::{
 };
 use crate::shared_buf::{FileStamp, SharedBuffers};
 use crate::slots::ClientSlots;
+use crate::stored_language::StoredLanguage;
 use crate::tls::CertMeta;
 use crate::ws_proxy::{ws_app_handler, WS_SESSIONS};
 use axum::body::Body;
@@ -72,6 +73,7 @@ pub struct AppState<B: BrokerClient> {
     pub plugins: RwLock<PluginRegistry>,
     pub languages: RwLock<Vec<String>>,
     language_stamp: RwLock<Option<SystemTime>>,
+    stored_language: StoredLanguage,
     pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
     /// The `/api/i18n/<lang>` answers, serialised once and shared by all
     /// requests.
@@ -110,6 +112,7 @@ impl<B: BrokerClient> AppState<B> {
             plugins: RwLock::new(plugins),
             languages: RwLock::new(languages),
             language_stamp: RwLock::new(stamp),
+            stored_language: StoredLanguage::default(),
             catalogs: RwLock::new(HashMap::new()),
             i18n_json: SharedBuffers::new(MAX_CACHED_CATALOGS, MAX_CACHED_I18N_BYTES),
             js_wrapper,
@@ -189,12 +192,7 @@ impl<B: BrokerClient> AppState<B> {
         }
         let mut catalog =
             Catalog::load_dir(&self.config.lmo_dir, lang).unwrap_or_else(|_| Catalog::new(lang));
-        catalog.add_fallback(
-            &self
-                .config
-                .shell_lmo_dir
-                .join(format!("luci-rs.{}.lmo", lang.replace('_', "-"))),
-        );
+        catalog.add_fallback(&self.shell_catalog(lang));
         let cat = Arc::new(catalog);
         let mut cache = self.catalogs.write().unwrap_or_else(|e| e.into_inner());
         while cache.len() >= MAX_CACHED_CATALOGS {
@@ -210,11 +208,24 @@ impl<B: BrokerClient> AppState<B> {
     /// The body of `GET /api/i18n/<lang>` for an installed language (or
     /// `en`). It is built once per language; later requests share the buffer,
     /// so requests in flight do not multiply the memory a catalog takes.
-    fn i18n_response_body(&self, lang: &str) -> Bytes {
-        if let Some(hit) = self.i18n_json.get(lang, FileStamp::default()) {
+    ///
+    /// `shell_only` leaves the texts of the LuCI pages out, which are most of
+    /// it. The log-in page is not translated when the answer takes too long.
+    fn i18n_response_body(&self, lang: &str, shell_only: bool) -> Bytes {
+        let key = format!("{lang}{}", if shell_only { "/shell" } else { "" });
+        if let Some(hit) = self.i18n_json.get(&key, FileStamp::default()) {
             return hit;
         }
-        let map = self.load_catalog(lang).to_client_map();
+        let mut map = self.load_catalog(lang).to_client_map();
+        if shell_only {
+            let mut own = Catalog::new(lang);
+            own.add_fallback(&self.shell_catalog(lang));
+            let own = own.to_client_map();
+            // A language that luci-rs has no texts for: LuCI knows some.
+            if !own.is_empty() {
+                map.retain(|id, _| own.contains_key(id));
+            }
+        }
         let body = json!({"ok": true, "lang": lang, "entries": map}).to_string();
         // `en` and languages that are not installed give a tiny document that
         // is not worth a cache entry; request input never grows the cache.
@@ -222,7 +233,13 @@ impl<B: BrokerClient> AppState<B> {
             return Bytes::from(body);
         }
         self.i18n_json
-            .insert(lang.to_owned(), FileStamp::default(), body.into_bytes())
+            .insert(key, FileStamp::default(), body.into_bytes())
+    }
+
+    /// The file with the texts of luci-rs itself.
+    fn shell_catalog(&self, lang: &str) -> std::path::PathBuf {
+        let name = format!("luci-rs.{}.lmo", lang.replace('_', "-"));
+        self.config.shell_lmo_dir.join(name)
     }
 }
 
@@ -980,26 +997,33 @@ fn language_stamp(config: &GatewayConfig) -> Option<SystemTime> {
         .ok()
 }
 
+/// The log-in page does not wait longer for the language set in LuCI.
+const LOGIN_LANGUAGE_WAIT: Duration = Duration::from_millis(250);
+/// With a session it is worth to wait, as for the menu and the theme.
+const SESSION_LANGUAGE_WAIT: Duration = Duration::from_secs(3);
+
+struct UiLanguage {
+    /// The language to use.
+    lang: String,
+    /// What is set in LuCI; `None` when it could not be read now.
+    setting: Option<String>,
+    installed: Vec<String>,
+}
+
 async fn ui_language<B: BrokerClient>(
-    state: &AppState<B>,
+    state: &Arc<AppState<B>>,
     headers: &HeaderMap,
-) -> (String, String, Vec<String>) {
-    // Limit this optional request even when the broker has no free slot.
-    let response = tokio::time::timeout(
-        Duration::from_millis(250),
-        state.broker.send(BrokerRequest::GetUiLanguage),
-    )
-    .await;
-    let setting = match &response {
-        Ok(Ok(reply)) if reply.ok => reply
-            .result
-            .as_ref()
-            .and_then(|m| m.get("setting"))
-            .and_then(Value::as_str)
-            .map(language_setting)
-            .unwrap_or("auto"),
-        _ => "auto",
+    wait: Duration,
+) -> UiLanguage {
+    let read = || {
+        let state = Arc::clone(state);
+        async move {
+            let reply = state.broker.send(BrokerRequest::GetUiLanguage).await.ok()?;
+            let result = reply.result.filter(|_| reply.ok)?;
+            Some(language_setting(result.get("setting")?.as_str()?).to_owned())
+        }
     };
+    let stored = state.stored_language.get(wait, read).await;
     state.refresh_languages(false);
     let installed = state
         .languages
@@ -1010,21 +1034,25 @@ async fn ui_language<B: BrokerClient>(
         .get(header::ACCEPT_LANGUAGE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("en");
-    (
-        choose_language(setting, header, &installed),
-        setting.into(),
+    UiLanguage {
+        lang: choose_language(
+            stored.known.as_deref().unwrap_or("auto"),
+            header,
+            &installed,
+        ),
+        setting: stored.setting,
         installed,
-    )
+    }
 }
 
 async fn api_ui_language<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
 ) -> Response {
-    let (lang, setting, _) = ui_language(&state, &headers).await;
+    let ui = ui_language(&state, &headers, LOGIN_LANGUAGE_WAIT).await;
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({"ok": true, "lang": lang, "setting": setting})),
+        Json(json!({"ok": true, "lang": ui.lang, "setting": ui.setting})),
     )
         .into_response()
 }
@@ -1101,8 +1129,8 @@ async fn api_bootstrap<B: BrokerClient>(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .build_tree_excluding("admin", &hidden_routes);
-    let (lang, setting, available_langs) = ui_language(&state, &headers).await;
-    let i18n = state.load_catalog(&lang).to_client_map();
+    let ui = ui_language(&state, &headers, SESSION_LANGUAGE_WAIT).await;
+    let i18n = state.load_catalog(&ui.lang).to_client_map();
     let status_cards = discover_status_cards(&state.config.www_root);
 
     let mut resp = (
@@ -1112,9 +1140,9 @@ async fn api_bootstrap<B: BrokerClient>(
             "result": {
                 "menu": menu_tree,
                 "status_cards": status_cards,
-                "lang": lang,
-                "available_languages": available_langs,
-                "language_setting": setting,
+                "lang": ui.lang,
+                "available_languages": ui.installed,
+                "language_setting": ui.setting,
                 "i18n": i18n,
                 "theme": theme_resp.result,
             }
@@ -1206,9 +1234,17 @@ async fn api_search<B: BrokerClient>(
     resp
 }
 
+#[derive(Debug, Deserialize)]
+struct I18nQuery {
+    /// `shell`: only the texts of luci-rs itself.
+    #[serde(default)]
+    part: String,
+}
+
 async fn api_i18n<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(lang): Path<String>,
+    Query(query): Query<I18nQuery>,
 ) -> Response {
     if lang.is_empty()
         || lang.len() > 16
@@ -1228,7 +1264,7 @@ async fn api_i18n<B: BrokerClient>(
             (header::CONTENT_TYPE, "application/json"),
             (header::CACHE_CONTROL, "public, max-age=300"),
         ],
-        state.i18n_response_body(&clean),
+        state.i18n_response_body(&clean, query.part == "shell"),
     )
         .into_response()
 }

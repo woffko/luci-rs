@@ -20,5 +20,6 @@ pub mod security;
 pub mod serve;
 pub mod shared_buf;
 pub mod slots;
+pub mod stored_language;
 pub mod tls;
 pub mod ws_proxy;

@@ -336,4 +336,10 @@ async fn language_before_login_exposes_only_a_valid_committed_option() {
             .unwrap(),
         json!({"setting": "auto"})
     );
+    // An unread setting is not "auto": the interface keeps the one it knows.
+    rpcd.state()
+        .fail
+        .insert("get:luci".into(), PERMISSION_DENIED);
+    let unread = engine.handle(BrokerRequest::GetUiLanguage).await;
+    assert!(!unread.ok && unread.result.is_none(), "{unread:?}");
 }
