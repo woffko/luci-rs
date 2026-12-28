@@ -1,6 +1,6 @@
-# Security Model & Audit Overview
+# Security Model
 
-`luci-rs` is engineered as a defense-in-depth replacement for OpenWrt's legacy web stack (`uhttpd` + `uhttpd-mod-ubus` + `cgi-io`). This document summarizes the threat model, architectural boundaries, and verification practices.
+`luci-rs` takes the place of OpenWrt's web stack (`uhttpd` + `uhttpd-mod-ubus` + `cgi-io`). This document says what it protects against and how, what has been hardened, and what is not covered.
 
 ---
 
@@ -29,13 +29,14 @@ Out of scope:
   - Never holds or sees real `rpcd` `ubus_rpc_session` IDs.
 - **`luci-rs-broker` (`/usr/sbin/luci-rs-broker`):**
   - Runs as `root:root` behind `/var/run/luci-rs-broker/broker.sock` (`0750 root:luci-rs`).
-  - Authenticates every peer connection via `SO_PEERCRED` against the dynamically resolved `luci-rs` account (the only `unsafe` block in the workspace is quarantined to `crates/luci-rs-broker/src/peercred.rs`).
+  - Authenticates every peer connection via `SO_PEERCRED` against the dynamically resolved `luci-rs` account.
+  - Has the only `unsafe` code of the workspace, in one file, `crates/luci-rs-broker/src/peercred.rs`: three calls into the C library (`getsockopt` for the peer credentials, `lchown`, `kill` for a process group) and one in a test. The compiler refuses it everywhere else, and the CI looks for it.
   - Owns the entire session table (`cookie_token -> rpcd_sid`), injects `ubus_rpc_session` server-side on every `ubus` call, and recursively scrubs `ubus_rpc_session` from all responses.
 
 ### 2.2. Per-App Browser Sandbox & Zero `'unsafe-eval'`
 - The **Trusted App Shell** runs on the router origin with strict CSP (`script-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'`), `HttpOnly; Secure; SameSite=Strict` cookies, and constant-time `X-CSRF-Token` verification on every mutating endpoint.
 - Every legacy `luci-app-*` runs inside `<iframe sandbox="allow-scripts allow-forms allow-downloads allow-modals">` **without `allow-same-origin`**, giving it a unique opaque `null` origin.
-- Each mount receives a fresh `<iframe>` element and a fresh 256-bit ephemeral `channelNonce`; replies are bound to the receiving `event.source` and nonce.
+- Each mount gets a fresh `<iframe>` and a fresh 256-bit nonce. Before any code of the app runs, the page document makes a `MessageChannel` and hands one end to the Shell, which takes it once per mount and only from that frame, with that nonce and the app it mounted. Everything else goes over this `MessagePort`, so no other document can speak for the app or read an answer meant for it.
 - Stock `luci-base` modules are wrapped server-side (`/sandbox/mod/*.js` → `__luci_rs_define`) so `LuCI.prototype.require` executes cleanly with **zero `eval()` or `new Function()`**.
 - Static HTML/SVG assets served under `/luci-static/` are isolated with a `sandbox` CSP header so package documents cannot execute in the shell's origin.
 
@@ -43,11 +44,11 @@ Out of scope:
 - Every sandboxed RPC is checked against the intersection:
   $$\text{Allowed} = \text{rpcd.session.access}(\text{operator}) \;\cap\; \text{AppPolicy}(\text{app\_id})$$
 - `session.{login,list,set,grant,destroy}` are **hard-denied** from every sandbox in all policy modes.
-- High-risk mutations (e.g., `system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` / `dropbear` / `luci-rs` writes, sensitive file writes such as `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/crontabs/*`, `/etc/apk/keys/*`, and custom command execution) require a **single-use, session-bound, request-digest-bound confirmation** (`HTTP 428`) approved by the operator in the Trusted App Shell outside the iframe.
+- High-risk mutations (e.g., `system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` / `dropbear` / `luci-rs` writes, sensitive file writes such as `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/crontabs/*`, `/etc/apk/keys/*`, and the commands of `luci-app-commands`) require a **single-use, session-bound, request-digest-bound confirmation** (`HTTP 428`) approved by the operator in the Trusted App Shell outside the iframe.
 
 ### 2.4. Hardened File, Upload, Download & Exec Handling
 - **No-symlink writes & reads:** Staging, commits, downloads, and ACME installs canonicalize parent paths, enforce `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, lock `(dev, ino)` across streamed chunks, and strip SUID/SGID/exec bits (`mode & 0o666`).
-- **Backup archive inspection:** Rejects path traversal, absolute paths, devices, FIFOs, unsafe symlinks/hardlinks, and gzip bombs (enforcing both declared tar size and decompressed byte ceilings + CRC32 trailer drain).
+- **Backup archive inspection:** `/api/app/<id>/inspect-backup` can refuse path traversal, absolute paths, devices, FIFOs, unsafe symlinks/hardlinks, and gzip bombs. No page uses it yet: restoring a backup on the page of stock LuCI is not checked by it, see [Known Limits](#known-limits).
 - **Bounded command execution:** Direct `exec` without invoking a shell (`env_clear()`, fixed `PATH`), `process_group(0)`, output and wall-clock caps, concurrency limits, and process-group `SIGKILL` on timeout or client disconnect.
 
 ### 2.5. Plugins with Pages and WebSocket Sessions
@@ -60,15 +61,34 @@ Out of scope:
 
 ---
 
-## 3. Iterative Independent Security Audits
+## 3. What Has Been Hardened
 
-`luci-rs` undergoes structured, adversarial external code and lab audits before release:
+The code was reviewed in several rounds in December 2026, before the first release. The findings were fixed with regression tests: `tests/audit_regression.rs` of the broker and of the gateway, `frontend/tests/`, and `openwrt/luci-rs/tests/`. These reviews are not a certification. [ARCHITECTURE.md](ARCHITECTURE.md) has the details and the limits in numbers.
 
-| Round | Scope | Outcome |
+| Against | Protection | Details |
 |---|---|---|
-| **Round 1** | Full initial codebase (`ubus`, `lmo`, `policy`, `broker`, `gateway`, `plugin-sdk`, frontend, OpenWrt packaging) | Identified critical/high/medium findings across sandbox nonce binding, symlink canonicalization, `file.exec` env filtering, slowloris/HTTP2 limits, and init-script quoting; remediated with regression tests. |
-| **Round 2** | Adversarial re-audit + side-by-side QEMU/hardware OpenWrt 25.12.7 lab comparison across 115+ pages and 400+ dialogs | Hardened TLS path validation, `BodyBudget`, HTTP/2 stream limits, `procd` reload/cutover rollback, backup downloads, and real-world table/mobile parity. |
-| **Round 3** | Independent verification of Round 2 fixes (`AUDIT_ROUND3_FIX_BRIEF.md`) | Ongoing pre-release hardening pass targeting remaining edge cases before tagging `v0.1.0`. |
+| A page that runs under the rights of another app | The page address has to name a view of that app; the app and its port are fixed when the Shell mounts the page | 3.2 |
+| A page that hides what it asks for | The confirmation is drawn by the Shell and names the real file behind a link and the command line; characters that hide or turn text are written out. It holds once, for exactly that request | 3.2 |
+| A document of a package that is opened by itself | HTML and SVG below `/luci-static/` get an opaque origin and a policy of their own | 3.2 |
+| Writes and commands that go through a symbolic link | The place the link leads to needs the right as well, and a refusal does not tell what exists | 3.3 |
+| A command that outlives its request | Fixed environment, limits for time and output; the whole process group is ended with the request | 3.4 |
+| Guessing of passwords | Limits per address, per IPv6 `/64` and in total; an address that signed in within 7 days is not kept out by the guesses of others | 3.1 |
+| Exhaustion without a session | No request body is read before the session is proven, except the log-in form; places for connections, stalled streams and large files are limited | 3.6 to 3.8 |
+| A change of ports, certificate or theme that goes wrong | Checked first, taken back when a step fails, refused while other changes are staged; a key that does not match the certificate is not installed | 3.5 |
+| The WebSocket proxy as a way to other hosts | Connects to the device itself only; needs the session, the own `Origin` and the write right for `luci-app-ttyd` | 3.4 |
+| Plugins | Rights are checked before the daemon hears of a connection; tickets are signed by the broker; sockets are not reached through symbolic links | 3.9 |
+
+### Known Limits
+
+- **Rights of a page are those of its package.** What the ACL file of a package grants, its page can do without a question, unless it is on the list for confirmations. That list names places and calls that lead to root access; it cannot know every program that reads a file.
+- **Commands of a page run without a question of the Shell** when the ACL file grants them. The page Backup / Flash Firmware of stock LuCI flashes, restores a backup and resets the device in this way; the dialogs there are its own, and `sysupgrade` unpacks the backup as it is.
+- **Every page may read what stock LuCI gives to all pages**, among it the network and the wireless configuration with its keys, if the account may.
+- **A policy cannot stop every way out.** `preconnect`, `dns-prefetch` and WebRTC reach other hosts from a sandboxed page. A page can also draw anything in its own frame, a false question for the password included. The Shell asks for the password of the account only in its log-in form and in a dialog above the page.
+- **`file.read` and `file.md5`** are judged by the path as written. If a granted path is a symbolic link, its target is not checked before `rpcd` 2026.07.19.
+- **`luci-rs-admin` is a right for administrators.** Whoever may write it can change the listener, the certificate and the policy for all accounts, and stop or start every service.
+- **Log-in limits count addresses, not accounts.** While somebody uses up the total limit, nobody can sign in from an address that has not done so within 7 days or since the last start of the broker.
+- **A flood of connections from ever new addresses** can take all places of a listener. Keep the interface off networks you do not trust.
+- **`ttyd`** listens on a port of its own if it is installed, without the protection described here.
 
 ---
 

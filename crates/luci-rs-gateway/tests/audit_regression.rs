@@ -1,6 +1,6 @@
-//! Regression tests for the findings of the 2026-12 security audit
-//! (`docs/AUDIT_REPORT.md`) on the gateway side. Each test asserts the fixed
-//! behaviour.
+//! Regression tests for the findings of the security audits of 2026-12 on the
+//! gateway side.
+//! Each test asserts the fixed behaviour.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use axum::body::Body;

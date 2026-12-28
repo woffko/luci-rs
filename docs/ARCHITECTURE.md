@@ -10,10 +10,10 @@
 
 `luci-rs` is a pure-Rust WebUI gateway, privileged `ubus` broker, and modern browser sandbox runtime for OpenWrt 25.12+ designed to:
 
-1. **Replace `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, and legacy LuCI themes** while preserving 100% file-level compatibility with installed `luci-app-*` packages (no edits to package files or Makefiles).
+1. **Replace `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, and legacy LuCI themes** and run the installed `luci-app-*` packages without edits to their files. What does not work is in the [matrix](COMPATIBILITY_MATRIX.md).
 2. **Modernize UX and visual presentation on the fly** across all installed `luci-app-*` packages via a unified Trusted App Shell, orthogonal theming (`light`/`dark`/`auto`, surfaces, and `luci.main.accent` color accents), and a drop-in theme stylesheet (`luci-rs-compat.css`).
-3. **Dramatically strengthen the security model** compared to stock LuCI (browser-exposed `sid`, zero cross-app isolation, LAN-exposed `ttyd`) and compared to designs that grant an unprivileged web server direct `/usr/share/acl.d/` access to `ubusd`.
-4. **Stay compact on embedded routers** (including `mt7621` / `mipsel_24kc` with 16–32 MB flash): `opt-level = "z"`, LTO, stripped static musl binaries, single-threaded Tokio runtime, low idle RAM (~5–10 MB).
+3. **Strengthen the security model** compared to stock LuCI (browser-exposed `sid`, zero cross-app isolation, LAN-exposed `ttyd`) and compared to designs that grant an unprivileged web server direct `/usr/share/acl.d/` access to `ubusd`.
+4. **Stay compact on embedded routers** (including `mt7621` / `mipsel_24kc` with 16–32 MB flash): `opt-level = "z"`, LTO, stripped binaries that use the musl of the device, a single-threaded Tokio runtime, and a few MB of RAM when idle.
 5. **Enable incremental migration to native modules** via a declarative JSON & Unix-socket Plugin SDK (`luci-rs-plugin-sdk`) with `replaces` route shadowing.
 
 ### Design Rationale (OpenWrt 25.12 Ecosystem)
@@ -43,7 +43,7 @@ flowchart TB
     end
 
     Bridge <-->|"MessagePort (JSON-RPC single/batch, storage, theme.sync, upload/download)"| Shim
-    Shell <-->|"HTTPS (TLS 1.2/1.3, HTTP/2) · HttpOnly Cookie + X-CSRF-Token\nWSS /ws/app/ttyd"| Gateway
+    Shell <-->|"HTTPS (TLS 1.2/1.3, HTTP/2) · HttpOnly Cookie + X-CSRF-Token\nWSS /ws/app/{id}"| Gateway
 
     subgraph Router["OpenWrt 25.12+ Router"]
         Gateway["luci-rs (webui-gateway)\nUser: luci-rs:luci-rs · procd ujail + CAP_NET_BIND_SERVICE\n#![forbid(unsafe_code)] · NO access to /var/run/ubus!"]
@@ -91,12 +91,13 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
 
 - **Trusted App Shell** runs on the router origin with strict CSP:
   ```http
-  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://<this host>:443 https://<this host>:8443; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'
   X-Frame-Options: DENY
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
   Cache-Control: no-store
   ```
+  The two ports are for a change of the server mode: the Shell asks there whether the gateway has arrived.
 - **Each `luci-app-*`** runs inside:
   ```html
   <iframe
@@ -111,7 +112,7 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
     - Default (most apps): `connect-src 'none'; frame-src 'none'`.
     - External metadata (`luci-app-attendedsysupgrade`, `luci-app-tailscale-community`): narrow HTTPS allowlist in `connect-src` (safe because `null` origin carries no router cookies).
     - Local subframe (`luci-app-adblock`, `luci-app-banip`): `frame-src 'self'` for local `map.html`.
-    - Terminal (`luci-app-ttyd`): `frame-src 'self'` + authenticated `/ws/app/ttyd`.
+    - Terminal (`luci-app-ttyd`): `frame-src 'self'` + authenticated `/ws/app/luci-app-ttyd`.
   - **Documents a Package Ships** (`/luci-static/**.html`, `.svg`): an app page can send its own frame to one, with data in the address, so such a document gets an opaque origin and no more ways out than the app page. SVG: no script. HTML: scripts and styles inline or from the device, no `connect-src`, no forms, no pop-ups. The `map.html` of adblock and banIP may also load from `unpkg.com` (Leaflet) and `*.basemaps.cartocdn.com` (map tiles).
     - *What a policy cannot stop:* a document opened as a page of its own can navigate to any address (`location`, a link, `<meta http-equiv=refresh>`, a download link). Inside the interface the shell's `frame-src 'self'` refuses that request, but Chromium may already have looked up the host name and opened a connection. `<link rel=preconnect>`, `<link rel=dns-prefetch>` and WebRTC (STUN) reach other hosts from every sandboxed document, app pages included; Chromium implements neither CSP `webrtc 'block'` nor `X-DNS-Prefetch-Control` for them.
   - **Page address:** the policy follows from `<app-id>` alone, so the gateway serves the page document only when the menu entry `<route>` belongs to that app and opens that `<view>` (plus LuCI's own status overview for the Dashboard). Any other mix gets a plain 404 document without script: a page cannot have its own code run under the wider policy of another app.
@@ -119,7 +120,7 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
     - The page document makes a `MessageChannel` and hands one end to the Trusted Shell with its first message, `sandbox.ready`. The Shell takes it once per mount, and only with the 256-bit nonce and the app it mounted; the document does this before any code of the app runs. Everything else goes over that port. A page may send its own frame to any document of the router, but the port ends with the page document, so no other document can speak for the app or receive an answer meant for it.
     - A second `sandbox.ready` means that the page loaded itself again, as stock LuCI does after every "Save & Apply". The Shell then mounts the same page anew, with a new nonce and a new port; menu position, address and stored values stay. More than 5 times in 10 seconds stops the page. The Shell reports a confirmation that was still open for the old document as not carried out.
     - At the window itself the Shell only accepts `sandbox.ready` and `nav.request`, and only from the page frame. `nav.request` comes from the document the gateway serves for addresses of stock LuCI inside the frame (`/cgi-bin/luci/...`, a relative address, `/`) and names a page to open, as a link does.
-    - Supports `rpc.call`, `rpc.batch`, `cgi.exec`, `cgi.download` (single-use 30 s ticket), `cgi.upload` (`Transferable ArrayBuffer`), isolated per-app `storage.op`, `nav.push`, `uci.dirty`, and `theme.sync`.
+    - A page may send `rpc.call`, `rpc.batch`, `cgi.exec`, `cgi.read`, `cgi.backup`, `cgi.download` (single-use 30 s ticket), `cgi.upload` (`Transferable ArrayBuffer`), `static.get`, `storage.op` (values of its own app), `menu.get`, `nav.push`, `nav.external`, `theme.open`, `uci.apply`, `uci.confirm`, `uci.revert` and `uci.dirty`. The Shell sends `theme.sync` on its own.
     - The stored values of a page live in the `sessionStorage` of the Shell, at most 256 KiB per app, and end with the session.
   - **Confirmation dialog:** the broker answers a high-risk request with HTTP 428, a one-time `confirm_id`, a reason and, where the request alone does not say what it does, details in `result` (`path`: the real file behind a link; `command`: the command line). An acceptance covers exactly what the dialog showed, is used once, and ends when its page is left. One save has one dialog that lists its calls; a call that the broker describes differently when it is repeated, or whose confirmation has expired, is shown again. Characters that hide or turn text are written out as `\uXXXX`. While the dialog is up it has the keyboard: `Escape` answers "no" and closes nothing else, `Ctrl+K` does nothing.
   - **Pages of the Shell itself** (Commands, OpenVPN, plugins, Web Server) follow the same rules. They share one element of the window, so each asks after every wait whether it is still open.
@@ -135,20 +136,22 @@ $$\text{Allowed}(sid, app, scope, obj, fn) = \text{rpcd.session.access}(sid, sco
 
 - **Sources of `AppPolicy(app)`:**
   1. ACL groups from `/usr/share/rpcd/acl.d/*.json` bound via `menu.d` `depends.acl` and matching filename stem.
-  2. `MinimalBaseRead`: minimal read-only grants required by `luci.js` / `network.js` / `tools/widgets.js` (`system:{info,board}`, `luci:{getFeatures,getInitList,getTimezones,getLocaltime,getVersion}`, `luci-rpc:{getNetworkDevices,getHostHints,getBoardJSON}`, `network.interface:dump`, `network.device:status`, `network:get_proto_handlers`, `uci:{changes,configs,confirm}`, read-only `uci:luci`, `file.list("/www/luci-static/resources/preload")`, and intersected read-only `session.access`).
-  3. Audited narrow per-app compatibility overlays (`app_compat_overlay`) for the 48-package OpenWrt 25.12 set.
-  4. **Hard-deny in every sandbox (even under `admin-unrestricted`):** `session.{login,list,set,grant,destroy}`.
+  2. `is_minimal_base_read`: the reads that `luci.js` / `network.js` / `tools/widgets.js` need (`system:{info,board}`, `luci:{getFeatures,getInitList,getTimezones,getLocaltime,getVersion}`, `luci-rpc:{getNetworkDevices,getWirelessDevices,getHostHints,getBoardJSON}`, `network.interface:dump`, `network.device:status`, `network:get_proto_handlers`, `uci:{changes,configs}`, the UCI configs `luci`, `system`, `network` and `wireless`, `file.list("/www/luci-static/resources/preload")`, and `session.access`, whose answer is cut to what the page may do).
+  3. `base_groups_allow`: what stock LuCI gives to every page through the ACL groups `unauthenticated`, `luci-base` and `luci-base-network-status` (`BASE_GROUPS`). The `read` sections count, and of the `write` sections only the upload field: `cgi-io: upload`, and writing and removing below `/etc/luci-uploads/`.
+  4. Narrow per-app compatibility overlays (`app_compat_overlay`).
+  5. **Hard-deny in every sandbox (even under `admin-unrestricted`):** `session.{login,list,set,grant,destroy}`.
 - **Paths and programs are judged where they lead.** A path is authorised as the page wrote it first, before the file system is looked at, so a refusal says nothing about what exists. When a symbolic link other than the OS aliases (`/var -> /tmp`, `/var/run -> /run`) is on the way, `file.write` and `file.remove` are authorised once more for the place it leads to, and `rpcd` is given that place. The confirmation names this file (`result.path` of the `428`) and holds for it only. `file.exec` and `cgi-exec` share one gate, `authorize_exec`: directory links of the program are judged in the same way, the last component is not followed, because ACLs grant links such as `/sbin/reboot`. Reads through ubus (`file.read`, `file.md5`) are judged by the path as written only; `rpcd` 2026.07.19 and later checks the target against the session.
 - **Three policy modes (`uci: luci-rs.main.policy_mode`):**
   - `enforcing` (default) — rejects out-of-policy calls and returns structured audit violation details.
   - `learning` — permits within the operator's `rpcd` ACL while logging a ready-to-paste minimal `acl.d` JSON snippet.
-  - `admin-unrestricted` — explicit opt-in for root-equivalent admin tools (`filemanager`, `acl`), while high-risk actions (`system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` write, writing `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/apk/keys/*` or a device below `/dev`, removing a directory that holds such a file) return `HTTP 428 Precondition Required` for out-of-iframe confirmation in Trusted Shell.
+  - `admin-unrestricted` — explicit opt-in for root-equivalent admin tools (`filemanager`, `acl`).
+- **Confirmations, in every mode:** high-risk actions (`system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` write, writing `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/apk/keys/*` or a device below `/dev`, removing a directory that holds such a file) return `HTTP 428 Precondition Required` for out-of-iframe confirmation in Trusted Shell. Commands are not among them (`file.exec`, `cgi-exec`): status pages run them all the time, and they need a grant in an ACL file like everything else.
 
 ### 3.4. Hardened `cgi-io` & WebSocket Reverse Proxy
 
 - **Streaming Downloads (`POST /api/app/<id>/download-ticket` → `GET /api/download/<ticket>`):** Single-use 30 s session-bound tickets; broker verifies ACL + `open_regular_nofollow` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) and locks `(dev, ino)` across 128 KiB chunks (zero TOCTOU, zero tmpfs duplication, zero `sid` in URLs/forms).
 - **Streaming Uploads (`POST /api/app/<id>/upload`):** 64 MiB cap, 128 KiB chunks streamed to `0600` files in `/var/run/luci-rs-broker/staging` with RAII `Drop` cleanup on abort/error, strips SUID/SGID/exec bits (`mode & 0o666`), refuses at the start to overwrite symlinks, directories, FIFOs and devices, and checks again before the file is replaced.
-- **Backup Inspection (`inspect_backup_tar_gz`):** Streaming decompression cap against gzip bombs (checking both declared tar sizes and actual decompressed byte limit + gzip CRC32 trailer) and strict rejection of absolute paths, `..`, devices, FIFOs, and unsafe symlinks/hardlinks.
+- **Backup Inspection (`inspect_backup_tar_gz`):** `POST /api/app/<id>/inspect-backup`, not used by any page yet: LuCI's own page restores a backup with `sysupgrade`. Streaming decompression cap against gzip bombs (checking both declared tar sizes and actual decompressed byte limit + gzip CRC32 trailer) and strict rejection of absolute paths, `..`, devices, FIFOs, and unsafe symlinks/hardlinks.
 - **Subprocess Execution (`run_bounded_command`):** Direct `exec` without shell (or broker-fetched UCI command for `RunConfiguredCommand`), `env_clear()`, fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `process_group(0)` with `SIGKILL` of the entire process group on timeout, on output cap overflow, and when the client is gone. Output is cut (`truncated` in the answer of `RunConfiguredCommand`) or sent as base64 (`CgiExec`) when its JSON text would not fit the 24 MiB that the gateway takes.
 - **WebSocket Proxy (`/ws/app/{app_id}`):** Requires valid `HttpOnly` session cookie, mandatory same-origin `Origin` header (anti-CSWSH), and broker `AuthorizeWs` write-level ACL verification before `101 Switching Protocols` to local `ttyd` (`Sec-WebSocket-Protocol: tty`). The proxy speaks plain `ws://`, so it connects only to a loopback address; `localhost` is mapped, not looked up. Another `ttyd_upstream` in an older configuration is logged at start and refused with 403, while the web interface itself still starts. At most 8 sessions, 4 per address; a message or frame above 1 MiB in either direction ends the session.
 - **Unified `Host` Validation:** Enforced before `:80 -> :443` redirect and on every request, blocking host-header injection and open redirects.
@@ -240,7 +243,9 @@ The visual layer is organized along two orthogonal axes plus optional cluster co
 luci-rs/
 ├── Cargo.toml                      # Workspace (edition 2021, MSRV 1.89, panic="unwind", opt-level="z", LTO)
 ├── .cargo/config.toml              # Cross-compilation musl linkers
-├── .github/workflows/ci.yml        # fmt, clippy, tests, unsafe audit, JS/sh checks, musl cross-checks
+├── .github/
+│   ├── workflows/ci.yml            # fmt, clippy, tests, both TLS providers, oldest Rust, JS/sh checks, musl cross-checks
+│   └── scripts/                    # Search for unsafe code and 64-bit atomics, and its test
 ├── crates/
 │   ├── luci-rs-ubus/               # Pure-Rust native ubus/blobmsg codec & async Unix client
 │   ├── luci-rs-lmo/                # Pure-Rust .lmo reader, Plural-Forms evaluator, Accept-Language
@@ -249,22 +254,22 @@ luci-rs/
 │   ├── luci-rs-plugin-sdk/         # Declarative JSON & Unix-socket native plugin SDK (`replaces`)
 │   └── luci-rs-gateway/            # Unprivileged gateway (#![forbid(unsafe_code)]): TLS/H2/WS/Shell/Shim
 ├── frontend/
+│   ├── common/                     # Translation runtime of shell and pages (i18n.js)
 │   ├── shell/                      # Trusted App Shell (index.html, shell.css, shell.js)
 │   ├── sandbox/                    # Zero-eval Bootstrap Shim (shim.js), navigation stub (nav.js)
 │   ├── themes/                     # Design tokens (tokens.css) + LuCI compat theme (luci-rs-compat.css)
 │   └── tests/                      # Tests of the scripts, with and without a browser (see its README.md)
 ├── examples/plugins/               # Example declarative manifests (avahi.json, wol.json)
-├── openwrt/luci-rs/                # OpenWrt 25.12 apk Makefile, init.d, ujail, capabilities, uci-defaults
+├── tools/i18n/                     # Extracts, merges and checks the translations
+├── openwrt/luci-rs/
+│   ├── Makefile                    # OpenWrt 25.12 apk recipe
+│   ├── files/                      # Init scripts, default configuration, capabilities, ACL file, ACME hotplug script
+│   ├── po/                         # Translations of the shell
+│   └── tests/                      # Tests of the init and hotplug scripts
 ├── docker/                         # Unprivileged OpenWrt 25.12 container lab
-└── docs/
-    ├── ARCHITECTURE.md
-    ├── COMPATIBILITY_MATRIX.md
-    └── AUDIT_BRIEF.md
+└── docs/                           # This file, COMPATIBILITY_MATRIX, INSTALL, PLUGINS, SECURITY, TRANSLATING, screenshots
 ```
 
-### Measured Release Binary Footprint (`x86_64`, LTO + strip + `opt-level = "z"`)
+### Size of the Binaries
 
-| Binary | Raw ELF Size | Estimated SquashFS / `apk` Footprint | Role |
-|---|---:|---:|---|
-| `luci-rs` | **3.7 MB** | **~1.3 MB** | Unprivileged WebUI gateway (`rustls` + HTTP/2 + WS + embedded UI) |
-| `luci-rs-broker` | **1.6 MB** | **~0.6 MB** | Privileged broker (`ubus` + `policy` + sessions + safe FS/exec) |
+The [README](../README.md#architecture-overview) has the sizes for `x86_64`. The package links the binaries dynamically against the musl of the device; the container lab builds static ones, which are a little larger.

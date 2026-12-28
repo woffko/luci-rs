@@ -72,8 +72,8 @@
   - `luci-rs-broker` (**privileged broker**, `root:root`, `SO_PEERCRED` peer authentication) is the sole holder of `ubus_rpc_session` tokens, enforcing ACLs and safe file/exec operations. Real `rpcd` session IDs **never reach the browser or gateway memory**.
 - **Per-app `null`-origin browser sandbox:** Every `luci-app-*` runs inside `<iframe sandbox="allow-scripts allow-forms allow-downloads allow-modals">` (without `allow-same-origin`) over a `MessagePort` that the shell hands to that page only.
 - **Zero `'unsafe-eval'`:** Server-side LuCI JS module wrapping (`/sandbox/mod/*.js` → `__luci_rs_define`) runs unmodified OpenWrt `luci-base` (`luci.js`, `form.js`, `ui.js`, `rpc.js`, `uci.js`, `fs.js`, `network.js`) under strict `script-src 'self'`.
-- **Per-App Capability Firewall:** Every RPC is authorized against the intersection $\text{OperatorACL}(\text{rpcd}) \cap \text{AppPolicy}(\text{app\_id})$, with `enforcing` (default), `learning` (logs minimal `acl.d` diffs), and `admin-unrestricted` modes, plus **broker-held out-of-iframe confirmations (`HTTP 428`)** for critical mutations (reboot, sysupgrade, password change, SSH keys, init scripts, TLS/server changes).
-- **Hardened native `cgi-io` replacement:** Streaming chunked uploads/downloads with `O_NOFOLLOW`, single-use 30 s download tickets, gzip-bomb/symlink-safe backup archive inspection, and bounded `process_group(0)` subprocess execution with automatic kill-on-drop.
+- **Per-App Capability Firewall:** Every RPC is authorized against the intersection $\text{OperatorACL}(\text{rpcd}) \cap \text{AppPolicy}(\text{app\_id})$, with `enforcing` (default), `learning` (logs minimal `acl.d` diffs), and `admin-unrestricted` modes, plus **broker-held out-of-iframe confirmations (`HTTP 428`)** for calls and files that lead to root access (password change, SSH keys, init scripts, `system.reboot`, TLS/server changes). [Known limits](docs/SECURITY.md#known-limits) lists what is not asked for.
+- **Hardened native `cgi-io` replacement:** Streaming chunked uploads/downloads with `O_NOFOLLOW`, single-use 30 s download tickets, and bounded `process_group(0)` subprocess execution with automatic kill-on-drop.
 
 ### Modern UX, Theming & Operations
 - **Dual navigation layouts:** Switch live between the **OPNsense-inspired Sidebar Rail** (with persisted collapsed section state) and a **Classic Top Menu Bar**.
@@ -108,7 +108,7 @@ flowchart LR
 
 | Process | User / Isolation | Footprint (`x86_64` musl, stripped + LTO) | Responsibilities |
 |---|---|---|---|
-| `/usr/bin/luci-rs` | `luci-rs:luci-rs` + `procd` `ujail` (`no_new_privs`, `CAP_NET_BIND_SERVICE`) | ~4.8 MB ELF (~1.8 MB SquashFS) | HTTPS/HTTP2 listener, static/wrapped JS serving, Shell UI, search index, body budgets |
+| `/usr/bin/luci-rs` | `luci-rs:luci-rs` + `procd` `ujail` (`no_new_privs`, `CAP_NET_BIND_SERVICE`) | ~4.6 MB ELF (~1.8 MB SquashFS) | HTTPS/HTTP2 listener, static/wrapped JS serving, Shell UI, search index, body budgets |
 | `/usr/sbin/luci-rs-broker` | `root:root` (`0750 root:luci-rs` socket dir) | ~2.5 MB ELF (~1.0 MB SquashFS) | `SO_PEERCRED`, session store (`cookie <-> rpcd_sid`), Capability Firewall, `ubus` client, streaming uploads/downloads, ACME/cutover |
 
 Supported OpenWrt 25.12 target families: **`x86_64`**, **`aarch64`**, **`arm`**, **`mips`/`mipsel`** (pure-Rust `tls-rustcrypto` + `px5g-mbedtls`), and **`riscv64`**.
@@ -148,7 +148,7 @@ Open **`Services › Web Server (luci-rs)`** in the web interface to:
 - Install an existing OpenWrt `acme` certificate (with automatic renewal sync via `/etc/hotplug.d/acme/99-luci-rs`),
 - Configure `listen_addr`, `allowed_host`, and `policy_mode`, or revoke active WebUI sessions.
 
-See [docs/INSTALL.md](docs/INSTALL.md) for the complete UCI configuration reference, multi-architecture builds, and rollback procedures.
+See [docs/INSTALL.md](docs/INSTALL.md) for multi-architecture builds, certificates, and the switch to port 443 and back.
 
 ---
 
@@ -183,6 +183,13 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
+# The same for the TLS provider of the MIPS targets
+cargo clippy -p luci-rs-gateway --no-default-features --features tls-rustcrypto --all-targets --locked -- -D warnings
+cargo test -p luci-rs-gateway --no-default-features --features tls-rustcrypto --locked
+
+# Unsafe code outside peercred.rs, and 64-bit atomics, which 32-bit MIPS lacks
+sh .github/scripts/check-sources.sh
+
 # Frontend tests; those that need a browser are skipped without Playwright and Chromium
 node frontend/tests/run.js
 
@@ -201,9 +208,9 @@ cd docker && docker compose up --build
 
 ## Documentation Map
 
-- [docs/INSTALL.md](docs/INSTALL.md) — OpenWrt 25.12 SDK builds, installation, Port 443 cutover, ACME TLS setup, UCI reference, and troubleshooting.
+- [docs/INSTALL.md](docs/INSTALL.md) — OpenWrt 25.12 SDK builds, installation, Port 443 cutover, and certificates.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Full architecture, privilege boundary, Capability Firewall, zero-eval JS runtime, theming system, and Plugin SDK.
-- [docs/SECURITY.md](docs/SECURITY.md) — Threat model, security invariants, confirmation policy, hardening checklist, and audit summary.
+- [docs/SECURITY.md](docs/SECURITY.md) — Threat model, security boundaries, what has been hardened, known limits, and how to report a vulnerability.
 - [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — OpenWrt 25.12 `luci-base` JS SDK surface, sandbox tiers, and tested package matrix.
 - [docker/README.md](docker/README.md) — Unprivileged local OpenWrt 25.12 container lab.
 - [docs/PLUGINS.md](docs/PLUGINS.md) — Writing a plugin with its own pages and WebSocket sessions: manifest, key, ticket, frames, messages.

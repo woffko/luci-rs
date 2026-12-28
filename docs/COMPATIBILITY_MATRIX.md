@@ -7,9 +7,10 @@ This document maps how OpenWrt 25.12 LuCI applications (both official `openwrt/l
 ## 1. Compatibility Summary
 
 - **Client-side JS `view` apps** (official OpenWrt 25.12 `luci-mod-*` and `luci-app-*` packages plus third-party JS apps) run unmodified inside the `null`-origin sandbox over bridged `ubus` JSON-RPC and hardened native `cgi-{upload,download,exec,backup}` endpoints.
-- **Built-in native views (`replaces`)**:
+- **Built-in native views**:
   - `admin/services/luci-rs` — native **Services › Web Server (luci-rs)** settings (Port 443 cutover/coexistence, OpenWrt ACME TLS installation, listener/policy config, active sessions).
   - `admin/services/uhttpd` — native notice explaining that `uHTTPd` settings apply only to legacy LuCI, with a shortcut to `Services › Web Server (luci-rs)` and an optional coexistence escape hatch.
+  - `admin/services/ttyd` (`builtin-ttyd-notice`) — native notice in place of the terminal page of `luci-app-ttyd`, see below.
   - `admin/system/commands/dashboard` (`builtin-commands`) — replaces legacy `.ut`/`.uc` Custom Commands dashboard without Lua/ucode templates.
   - `admin/vpn/openvpn` (`builtin-openvpn`) — replaces OpenWrt 25.12's Lua CBI `luci-app-openvpn` view without Lua or `luci-compat`.
 - **Web terminals (`luci-app-ttyd`)**: stock `luci-app-ttyd` embeds an external-port `<iframe>` (`http://<host>:7681`), which browsers block as mixed content under HTTPS. An authenticated WS proxy (`/ws/app/luci-app-ttyd`) is present. The separate plugin package `luci-rs-terminal` works over Unix sockets and opens no TCP port; while it is installed, the entry of `luci-app-ttyd` is not in the menu. By default it offers a restricted diagnostics shell, and its root terminal has to be allowed in `/etc/config/luci-rs-terminal`. It does not stop `ttyd`: a `ttyd` that is installed as well goes on listening on `:7681` until it is switched off (`uci set ttyd.@ttyd[0].enable=0`, `uci commit ttyd`, `/etc/init.d/ttyd restart`) or removed. Without the plugin, a notice stands in for the page of `luci-app-ttyd`: it warns that this terminal is not secure, names `luci-rs-terminal` and links to the ttyd settings.
