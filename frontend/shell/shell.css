@@ -1481,7 +1481,16 @@ html[data-menu="classic"] .sidebar-footer {
   padding: 0;
   border-top: none;
 }
-html[data-menu="classic"] .topbar { height: 46px; }
+/* The path and the tabs of a page are in the middle, below the entries. A path
+ * that has no room there moves to the left, away from the buttons. */
+html[data-menu="classic"] .topbar {
+  height: 46px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(max-content, 1fr);
+}
+html[data-menu="classic"] .topbar-left { grid-column: 2; min-width: 0; }
+html[data-menu="classic"] .topbar-right { grid-column: 3; justify-self: end; }
+html[data-menu="classic"] .route-tab-row { justify-content: center; }
 html[data-menu="classic"] #mobile-menu-btn { display: none; }
 
 @media (min-width: 861px) {

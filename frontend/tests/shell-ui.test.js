@@ -115,6 +115,34 @@ browserTest("the entries of the classic bar are in the middle of the window", { 
   }
 });
 
+browserTest("the path and the tabs of a page are in the middle under the classic bar", { gateway: classic }, async (h) => {
+  const look = () => h.page.evaluate(() => {
+    const box = (el) => el.getBoundingClientRect().toJSON();
+    const lines = new Map();
+    for (const tab of document.querySelectorAll(".route-tab")) {
+      const b = box(tab);
+      const line = lines.get(b.top) || { left: b.left, right: b.right };
+      lines.set(b.top, { left: Math.min(line.left, b.left), right: Math.max(line.right, b.right) });
+    }
+    return { path: box(document.getElementById("breadcrumb")), buttons: box(document.querySelector(".topbar-right")), tabs: [...lines.values()] };
+  });
+  const middle = (b) => (b.left + b.right) / 2;
+  for (const width of [2560, 1366, 1024, PHONE.width]) {
+    await h.page.setViewportSize({ width, height: 800 });
+    await h.start("admin/status/logs/syslog");
+    const { path, buttons, tabs } = await look();
+    assert.ok(tabs.length > 0, `${width}: the page has tabs`);
+    for (const line of tabs) assert.ok(Math.abs(middle(line) - width / 2) < 2, `${width}: the middle of a line of tabs is at ${middle(line)}`);
+    assert.ok(path.left >= 0 && path.right <= buttons.left, `${width}: the path ends at ${path.right}, the buttons begin at ${buttons.left}`);
+    if (width > PHONE.width) assert.ok(Math.abs(middle(path) - width / 2) < 2, `${width}: the middle of the path is at ${middle(path)}`);
+    assert.ok(width - buttons.right < 26, `${width}: the buttons are at the right edge`);
+  }
+  await h.page.setViewportSize({ width: 1366, height: 800 });
+  await h.page.evaluate(() => document.documentElement.removeAttribute("data-menu"));
+  const side = await look();
+  assert.ok(side.path.left < 330 && side.tabs[0].left < 330, "with the side menu both begin at the left");
+});
+
 browserTest(
   "R3-S8 a list opened in the classic bar keeps no size in the side menu",
   {
