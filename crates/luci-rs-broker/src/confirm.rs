@@ -92,12 +92,21 @@ impl ConfirmStore {
             if !over_session && !over_total {
                 break;
             }
-            // Prefer evicting unapproved entries before already-approved ones
-            // so another session cannot evict an in-flight approval.
+            // An entry that is not approved goes before one that is. When all
+            // sessions together have too many, those with the most give way,
+            // and no other loses the question its operator is looking at.
+            let mut held: HashMap<&str, usize> = HashMap::new();
+            for p in self.entries.values() {
+                *held.entry(&p.cookie).or_default() += 1;
+            }
+            let most = held.values().max().copied();
             let victim = self
                 .entries
                 .iter()
-                .filter(|(_, p)| !over_session || p.cookie == cookie)
+                .filter(|(_, p)| match over_session {
+                    true => p.cookie == cookie,
+                    false => held.get(p.cookie.as_str()).copied() == most,
+                })
                 .min_by_key(|(_, p)| (p.approved, p.created))
                 .map(|(k, _)| k.clone());
             match victim {
@@ -303,6 +312,27 @@ mod tests {
             store.check("c1", d1, Some(&id), later, &mut next).unwrap(),
             ConfirmOutcome::Required(_)
         ));
+    }
+
+    /// One account with many sessions could push the open question of every
+    /// other operator out.
+    #[test]
+    fn sessions_with_many_questions_give_way_to_one_with_few() {
+        let mut store = ConfirmStore::default();
+        let mut next = ids();
+        let now = Instant::now();
+        let d = request_digest(&json!(["x"]));
+        let ConfirmOutcome::Required(mine) = store.check("admin", d, None, now, &mut next).unwrap()
+        else {
+            panic!();
+        };
+        for i in 0..2 * MAX_PENDING_TOTAL {
+            let other = format!("other-{}", i % 64);
+            let later = now + Duration::from_millis(1 + i as u64);
+            let _ = store.check(&other, d, None, later, &mut next).unwrap();
+        }
+        assert_eq!(store.len(), MAX_PENDING_TOTAL);
+        assert!(store.approve("admin", &mine, None, now));
     }
 
     #[test]

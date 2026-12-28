@@ -509,7 +509,8 @@
 
     if (cgi === "cgi-upload" && body instanceof FormData) {
       const filename = String(body.get("filename") || body.get("path") || "");
-      const chmod = String(body.get("chmod") || body.get("mode") || "");
+      // cgi-io knows the first name only.
+      const chmod = String(body.get("filemode") || body.get("chmod") || body.get("mode") || "");
       const file = body.get("filedata") || body.get("file");
       if (!filename || !(file instanceof Blob)) {
         return { status: 400, contentType: "application/json", text: JSON.stringify({ error: _("missing filedata") }) };
@@ -1031,7 +1032,8 @@
       matchEl.classList.remove("luci-rs-search-hit");
       void matchEl.offsetWidth;
       matchEl.classList.add("luci-rs-search-hit");
-      matchEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      matchEl.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "center" });
       return true;
     };
 

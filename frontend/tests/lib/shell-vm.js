@@ -111,7 +111,7 @@ function makeDocument(base) {
       };
       if (this.tagName === "IFRAME") {
         this.contentWindow = makeFrameWindow(() => new URL(this.src || "about:blank", base));
-        this.contentDocument = {};
+        this.contentDocument = { contentType: "text/html" };
       }
     }
     get className() {

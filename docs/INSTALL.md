@@ -105,7 +105,7 @@ Navigate to **`Services › Web Server (luci-rs)`**:
 1. Click **Replace LuCI on port 443** and confirm in the Trusted Shell dialog.
 2. `luci-rs-broker` runs a pre-flight check to verify no unexpected daemon owns ports `443`/`80`, stops and disables `uHTTPd`, switches `luci-rs` to `:443` (plus HTTP `:80` → HTTPS `:443` redirect), waits for the gateway to own the ports, and redirects your browser automatically.
 3. If either port cannot be bound, `luci-rs-broker` **automatically rolls back** to `:8443` and restores `uHTTPd`.
-4. To switch back at any time, click **Return to Coexistence (:8443)** on the same page.
+4. To switch back at any time, click **Restore LuCI coexistence (port 8443)** on the same page.
 
 ### Via SSH (Emergency Rollback)
 
@@ -116,6 +116,8 @@ uci set luci-rs.main.coexist='1'
 uci set luci-rs.main.https_port='8443'
 uci commit luci-rs
 /etc/init.d/luci-rs restart
+# uhttpd does not try again when a port is still taken by the old process.
+while netstat -ltnp | grep -E ':(80|443) .*luci-rs'; do sleep 1; done
 /etc/init.d/uhttpd enable
 /etc/init.d/uhttpd start
 ```
@@ -137,8 +139,10 @@ If OpenWrt's `acme` package (e.g. `acme-acmesh` + `luci-app-acme`) is installed 
 Place your certificate chain and unencrypted private key in `/etc/luci-rs/`:
 
 ```sh
-install -o root -g luci-rs -m 0644 fullchain.pem /etc/luci-rs/cert.pem
-install -o root -g luci-rs -m 0640 privkey.pem /etc/luci-rs/key.pem
+(umask 077; cp fullchain.pem /etc/luci-rs/cert.pem; cp privkey.pem /etc/luci-rs/key.pem)
+chown root:luci-rs /etc/luci-rs/cert.pem /etc/luci-rs/key.pem
+chmod 0644 /etc/luci-rs/cert.pem
+chmod 0640 /etc/luci-rs/key.pem
 /etc/init.d/luci-rs sighup
 ```
 

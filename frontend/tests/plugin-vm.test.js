@@ -29,7 +29,7 @@ async function open(api = () => undefined) {
     say: (msg, origin = ORIGIN) => sh.post(msg, [], win, origin),
     /** The page loads itself again. */
     async reload() {
-      frame.contentDocument = {};
+      frame.contentDocument = { contentType: "text/html" };
       await frame.dispatch("load");
       await flush();
     },
@@ -223,7 +223,7 @@ test("a question ends with the document that asked it", async () => {
   heard();
   say(CONFIRM);
   await sh.waitDialog();
-  frame.contentDocument = {};
+  frame.contentDocument = { contentType: "text/html" };
   say({ ...CONFIRM, confirm_id: "c3" });
   await flush();
   assert.deepEqual(heard(), [], "not cancelled");
@@ -236,7 +236,7 @@ test("a question ends with the document that asked it", async () => {
   // Agreed to when the document is gone: nothing is approved.
   say(CONFIRM);
   await sh.waitDialog();
-  frame.contentDocument = {};
+  frame.contentDocument = { contentType: "text/html" };
   sh.accept();
   await flush();
   assert.equal(sh.posts("/api/confirm").length, 2);
@@ -300,7 +300,7 @@ test("Round 4 (S1) a frame that has left the pages of its plugin learns nothing"
     const { sh, frame, win, heard } = await open();
     await frame.dispatch("load");
     assert.equal(heard().length, 2);
-    frame.contentDocument = {};
+    frame.contentDocument = { contentType: "text/html" };
     win.at = at;
     await frame.dispatch("load");
     assert.deepEqual(heard(), [], `${at}`);
@@ -308,6 +308,12 @@ test("Round 4 (S1) a frame that has left the pages of its plugin learns nothing"
     assert.equal(sh.$("policy-banner").textContent, STRAY);
     assert.equal(sh.hidden("policy-banner"), false);
   }
+  // The answer of the gateway when the page is not there.
+  const failed = await open();
+  failed.frame.contentDocument = { contentType: "application/json" };
+  await failed.frame.dispatch("load");
+  assert.deepEqual(failed.heard(), []);
+  assert.equal(failed.sh.$("policy-banner").textContent, STRAY);
   // Any page of its own is as good as the first one.
   const { frame, win, heard } = await open();
   win.at = "/app/native-console/help/index.html?x#y";
@@ -333,7 +339,7 @@ test("Round 4 (S1) a frame that has left the pages of its plugin asks nothing", 
   const { sh, frame, win, say, heard } = await open();
   say(CONFIRM);
   await sh.waitDialog();
-  frame.contentDocument = {};
+  frame.contentDocument = { contentType: "text/html" };
   win.at = "/app/other-console/index.html";
   await frame.dispatch("load");
   await flush();

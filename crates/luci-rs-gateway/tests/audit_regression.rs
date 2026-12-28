@@ -2008,7 +2008,8 @@ async fn read_answer(stream: &mut TcpStream) -> u16 {
         stream.read_exact(&mut vec![0; len]).await.unwrap();
         head[9..12].parse().unwrap()
     };
-    tokio::time::timeout(Duration::from_secs(5), read)
+    // Long, for a machine that is busy with other builds.
+    tokio::time::timeout(Duration::from_secs(30), read)
         .await
         .expect("no answer in time")
 }

@@ -123,7 +123,7 @@ fn parse_args() -> Result<Config, String> {
             "--help" | "-h" => {
                 return Err(
                     "usage: luci-rs-broker [--socket PATH] [--ubus PATH] [--menu-dir DIR] \
-                     [--acl-dir DIR] [--staging-dir DIR] [--gateway-user USER] \
+                     [--acl-dir DIR] [--plugins-dir DIR] [--staging-dir DIR] [--gateway-user USER] \
                      [--policy-mode enforcing|learning|admin-unrestricted]"
                         .into(),
                 );

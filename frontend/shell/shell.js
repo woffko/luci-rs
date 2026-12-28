@@ -1396,12 +1396,18 @@
   }
 
   // Whether the frame shows a page of the plugin that was opened. Before the
-  // first one is there it does not, and an address that may not be read is of
-  // another origin or of the browser's own page for an error.
+  // first one is there it does not, and neither does it show one when the
+  // gateway has answered with an error, which is JSON. An address that may not
+  // be read is of another origin or of the browser's own page for an error.
   function showsPlugin() {
     try {
-      const { origin, pathname } = pluginPage.frame.contentWindow.location;
-      return origin === window.location.origin && pathname.startsWith(pluginBase(pluginPage.id));
+      const { contentWindow, contentDocument } = pluginPage.frame;
+      const { origin, pathname } = contentWindow.location;
+      return (
+        origin === window.location.origin &&
+        pathname.startsWith(pluginBase(pluginPage.id)) &&
+        contentDocument.contentType === "text/html"
+      );
     } catch {
       return false;
     }
