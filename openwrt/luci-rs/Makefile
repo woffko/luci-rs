@@ -148,9 +148,6 @@ define Package/luci-rs/install
 	$(INSTALL_DIR) $(1)/etc/capabilities
 	$(INSTALL_DATA) ./files/luci-rs.capabilities $(1)/etc/capabilities/luci-rs.json
 
-	$(INSTALL_DIR) $(1)/etc/uci-defaults
-	$(INSTALL_BIN) ./files/luci-rs.uci-defaults $(1)/etc/uci-defaults/99-luci-rs
-
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/acme
 	$(INSTALL_BIN) ./files/luci-rs.acme-hotplug $(1)/etc/hotplug.d/acme/99-luci-rs
 
@@ -168,14 +165,16 @@ define Package/luci-rs/install
 	# Intentionally NO /usr/share/acl.d/luci-rs.json — gateway must never have ambient ubus access.
 endef
 
+# No uci-defaults script: default_postinst would commit whatever UCI changes are
+# staged on the device. The colour of stock LuCI (luci.main.accent) needs none,
+# the broker reads it there.
 define Package/luci-rs/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
-# default_postinst has run before this text: it applied the uci-defaults
-# script and, on a first install, enabled and started both services. Left to
-# do: rpcd reads the new ACL file, and whatever runs or is enabled moves to
-# the new binaries, the broker first (the gateway's jail mounts the directory
-# of the broker's socket, which has to exist by then).
+# default_postinst has run before this text: on a first install it enabled and
+# started both services. Left to do: rpcd reads the new ACL file, and whatever
+# runs or is enabled moves to the new binaries, the broker first (the gateway's
+# jail mounts the directory of the broker's socket, which has to exist by then).
 if [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd running >/dev/null 2>&1; then
 	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
 fi
@@ -193,6 +192,19 @@ define Package/luci-rs/prerm
 if [ -z "$${IPKG_INSTROOT}" ]; then
 	[ -x /etc/init.d/luci-rs ] && /etc/init.d/luci-rs stop >/dev/null 2>&1 || true
 	[ -x /etc/init.d/luci-rs-broker ] && /etc/init.d/luci-rs-broker stop >/dev/null 2>&1 || true
+	# On the standard ports luci-rs stands in for uhttpd, which it stopped and
+	# disabled: the device would be left with no web interface. uhttpd never
+	# tries a port again that was taken, so the gateway has to be gone first.
+	config_load luci-rs
+	config_get_bool coexist main coexist 1
+	if [ "$${PKG_UPGRADE}" != 1 ] && [ "$${coexist}" -eq 0 ] && [ -x /etc/init.d/uhttpd ]; then
+		for i in 1 2 3 4 5 6 7 8; do
+			pidof luci-rs >/dev/null || break
+			sleep 1
+		done
+		/etc/init.d/uhttpd enable
+		/etc/init.d/uhttpd start
+	fi
 fi
 exit 0
 endef

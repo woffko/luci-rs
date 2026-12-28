@@ -29,7 +29,7 @@ const stubs = {
     "PKG_INSTALL_DIR:=$(TOPDIR)/bin-dir",
     "define Build/Prepare/Default", "\ttar -C $(PKG_BUILD_DIR)/.. -xzf $(TOPDIR)/dl/$(PKG_SOURCE)", "endef",
     "Build/Prepare=$(call Build/Prepare/Default,)",
-    "define BuildPackage", "package:",
+    "define BuildPackage", "$(file >$(TOPDIR)/prerm,$(Package/$(1)/prerm))", "package:",
     "\tmkdir -p $(PKG_BUILD_DIR)", "\t$(Build/Prepare)", "\t$(call Package/$(1)/install,$$(TOPDIR)/root)", "endef",
   ],
   "feeds/packages/lang/rust/rust-package.mk": [],
@@ -138,4 +138,29 @@ test("a tarball that was not verified is reported", t => {
   const pinned = build(t, { copy: ["files"], hash: digest });
   good(pinned);
   assert.doesNotMatch(pinned.stderr, /PKG_HASH/);
+});
+
+// On the standard ports luci-rs has stopped and disabled uhttpd.
+test("removing the package brings uhttpd back where luci-rs had replaced it", t => {
+  const { dir } = build(t);
+  const log = path.join(dir, "log");
+  const script = fs.readFileSync(path.join(dir, "prerm"), "utf8").replaceAll("/etc/init.d/", dir + "/init.d/");
+  fs.mkdirSync(path.join(dir, "init.d"));
+  for (const service of ["luci-rs", "luci-rs-broker", "uhttpd"]) {
+    fs.writeFileSync(path.join(dir, "init.d", service), '#!/bin/sh\necho "${0##*/} $1" >>' + log + "\n", { mode: 0o755 });
+  }
+  // The gateway takes a moment to end.
+  const run = (coexist, env = {}) => {
+    fs.writeFileSync(log, "");
+    execFileSync("sh", ["-c", [
+      "config_load() { :; }", 'config_get_bool() { eval "$1=' + coexist + '"; }', "left=2",
+      'pidof() { left=$((left - 1)); [ "$left" -ge 0 ]; }', 'sleep() { echo wait >>' + log + "; }", script,
+    ].join("\n")], { env: { ...process.env, ...env } });
+    return fs.readFileSync(log, "utf8").trim().split("\n");
+  };
+  const stops = ["luci-rs stop", "luci-rs-broker stop"];
+  assert.deepEqual(run(0), [...stops, "wait", "wait", "uhttpd enable", "uhttpd start"]);
+  assert.deepEqual(run(1), stops);
+  assert.deepEqual(run(0, { PKG_UPGRADE: "1" }), stops);
+  assert.deepEqual(run(0, { IPKG_INSTROOT: "/image" }), [""]);
 });
