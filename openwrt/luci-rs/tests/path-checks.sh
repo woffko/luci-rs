@@ -92,12 +92,15 @@ watch_mkdir() {
 }
 # Stand-in for px5g and, under that name, for openssl. It writes down what it is
 # asked for. An address that is none ends it at once, a file "breaks" halfway.
+# An option after a name is an endless loop in the px5g of OpenWrt 25.12.6.
 cat >"$root/px5g" <<'EOP'
 #!/bin/sh
 dir="${0%/*}"
 echo "${0##*/} $*" >>"$dir/asked"
 case "$*" in
 	*"IP:300.1.1.1"*) exit 1 ;;
+	*subjectAltName=*" -"*)
+		case "${*##*subjectAltName=}" in *" -"*) exit 1 ;; esac ;;
 esac
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -312,11 +315,13 @@ regen 0 "$tls/cert.pem" "$tls/key.pem"
 asked "names for px5g" "$names"
 sed -n '$p' "$root/asked" | grep -q "^px5g selfsigned " || bad "px5g was not asked for a certificate"
 # What only looks like an address costs the other names, not the certificate.
-T_HOSTS="r.example 300.1.1.1"
+T_HOSTS="r.example 300.1.1.1" T_ADDRESSES="192.0.2.1"
+: >"$log"
 old_pair
 regen 0 "$tls/cert.pem" "$tls/key.pem"
 eq "pair with a bad address" "$(cat "$tls/cert.pem" "$tls/key.pem")" "$new_pair"
-asked "names after a bad address" "DNS:OpenWrt DNS:localhost IP:127.0.0.1 IP:::1 "
+asked "names after a bad address" "DNS:OpenWrt IP:192.0.2.1 DNS:localhost IP:127.0.0.1 IP:::1 "
+grep -q "daemon.warn an address in allowed_host may be wrong" "$log" || bad "nothing is said about a bad address"
 T_HOSTS="$(for i in $(seq 100); do echo "h$i.example"; done)"
 regen 0 "$tls/cert.pem" "$tls/key.pem"
 eq "number of names" "$(sed -n '$p' "$root/asked" | grep -o subjectAltName= | grep -c .)" 32

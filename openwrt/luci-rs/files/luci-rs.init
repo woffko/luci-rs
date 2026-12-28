@@ -17,6 +17,14 @@ BROKER_SOCK=/var/run/luci-rs-broker/broker.sock
 TLS_DIR=/etc/luci-rs
 FALLBACK_DIR=/var/run/luci-rs-tls
 
+# During an upgrade OpenWrt calls `start` for a service that runs, and procd
+# restarts it at once if its command line or jail is new. The Software page
+# would lose the answer that comes through this gateway. The package restarts it
+# when apk is through.
+if [ "$PKG_UPGRADE" = 1 ] && [ "$action" = start ] && /etc/init.d/luci-rs running; then
+	exit 0
+fi
+
 is_valid_cert_name() {
 	case "$1" in
 		""|-*|*..*|*[!A-Za-z0-9._:-]*) return 1 ;;
@@ -94,9 +102,11 @@ collect_cert_name() {
 }
 
 # Makes a certificate with px5g or openssl for the given names and addresses, up
-# to 32 of them. px5g wants one per -addext, openssl all of them in one.
+# to 32 of them. px5g wants one per -addext, openssl all of them in one. They
+# come last: the px5g of OpenWrt before 25.12.7 never ends if another option
+# follows a name. It also writes wrong addresses, only the names are right.
 run_cert_generator() {
-	local gen="$1" cert="$2" key="$3" host="$4" names="$5" name list=""
+	local gen="$1" cert="$2" key="$3" host="$4" names="$5" name list="" mode="selfsigned"
 	set --
 	# The names passed the character check: no blank and no glob character.
 	for name in $names; do
@@ -116,21 +126,24 @@ run_cert_generator() {
 		[ $# -lt 64 ] || break
 	done
 	case "$gen" in
-		*/openssl) set -- req -x509 -sha256 -nodes -addext "subjectAltName=$list" ;;
-		*) set -- selfsigned "$@" ;;
+		*/openssl)
+			mode="req -x509 -sha256 -nodes"
+			set -- -addext "subjectAltName=$list"
+			;;
 	esac
 	rm -f "$cert" "$key"
 	# Apple platforms refuse a certificate that is valid for more than 825 days.
 	( umask 077
-	"$gen" "$@" -days 824 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout "$key" -out "$cert" \
-		-subj "/O=luci-rs/CN=$host" -addext extendedKeyUsage=serverAuth ) >/dev/null 2>&1
+	# shellcheck disable=SC2086 # several words
+	"$gen" $mode -days 824 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout "$key" -out "$cert" \
+		-subj "/O=luci-rs/CN=$host" -addext extendedKeyUsage=serverAuth "$@" ) >/dev/null 2>&1
 }
 
 # Writes a new self-signed certificate and key to the two given paths, where
 # nothing exists yet. Needs the luci-rs config loaded (names for the
 # certificate).
 generate_certificate() {
-	local cert="$1" key="$2" host addr gen=/usr/sbin/px5g
+	local cert="$1" key="$2" host own gen=/usr/sbin/px5g
 	[ -x "$gen" ] || gen=/usr/bin/openssl
 	if [ ! -x "$gen" ]; then
 		logger -t luci-rs -p daemon.err "no way to create a TLS certificate; install px5g-mbedtls or put a certificate and key in $TLS_DIR"
@@ -141,18 +154,17 @@ generate_certificate() {
 		""|-*|*..*|*[!A-Za-z0-9_.-]*) host="OpenWrt" ;;
 	esac
 
-	CERT_NAME_LIST="${host}
-"
+	CERT_NAME_LIST=""
 	config_list_foreach main allowed_host collect_cert_name
-	for addr in $(ip -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }' | head -n 16); do
-		collect_cert_name "$addr"
-	done
+	own="$(ip -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4 }' | head -n 16) localhost 127.0.0.1 ::1"
 
 	# An address that is none, 300.1.1.1 in allowed_host for one, ends the
 	# generator. A certificate with fewer names is better than none.
-	run_cert_generator "$gen" "$cert" "$key" "$host" "$CERT_NAME_LIST localhost 127.0.0.1 ::1" ||
-		run_cert_generator "$gen" "$cert" "$key" "$host" "$host localhost 127.0.0.1 ::1" ||
-		rm -f "$cert" "$key"
+	if ! run_cert_generator "$gen" "$cert" "$key" "$host" "$host $CERT_NAME_LIST $own"; then
+		[ -z "$CERT_NAME_LIST" ] ||
+			logger -t luci-rs -p daemon.warn "an address in allowed_host may be wrong: the TLS certificate is made without the names in allowed_host"
+		run_cert_generator "$gen" "$cert" "$key" "$host" "$host $own" || rm -f "$cert" "$key"
+	fi
 	if [ ! -s "$cert" ] || [ ! -s "$key" ]; then
 		logger -t luci-rs -p daemon.err "creating a TLS certificate failed"
 		return 1
