@@ -10,6 +10,13 @@ SOCK_DIR=/var/run/luci-rs-broker
 SOCK_PATH=/var/run/luci-rs-broker/broker.sock
 STAGING_DIR=/var/run/luci-rs-broker/staging
 
+# Prepares the directory $1 for the owner $2 with the mode $3. A new one is
+# closed from the first moment: `mkdir -m` of BusyBox sets the mode in a second
+# step. A link in its place would have another directory re-owned.
+prepare_dir() {
+	[ ! -L "$1" ] && ( umask 077; mkdir -p "$1" ) && chown "$2" "$1" && chmod "$3" "$1"
+}
+
 start_service() {
 	local enabled policy_mode
 	config_load luci-rs
@@ -18,12 +25,12 @@ start_service() {
 
 	config_get policy_mode main policy_mode "enforcing"
 
-	# Strict socket directory permissions: 0750 root:luci-rs (staging stays 0700 root:root)
-	mkdir -p "$SOCK_DIR" "$STAGING_DIR"
-	chown root:luci-rs "$SOCK_DIR"
-	chmod 0750 "$SOCK_DIR"
-	chown root:root "$STAGING_DIR"
-	chmod 0700 "$STAGING_DIR"
+	# The gateway may enter the directory of the socket, but not the staging.
+	if ! prepare_dir "$SOCK_DIR" root:luci-rs 0750 ||
+		! prepare_dir "$STAGING_DIR" root:root 0700; then
+		logger -t luci-rs -p daemon.err "refusing to start the broker: cannot prepare $SOCK_DIR and $STAGING_DIR, which have to be directories and not links"
+		return 1
+	fi
 
 	procd_open_instance broker
 	procd_set_param command "$PROG" \
@@ -36,8 +43,20 @@ start_service() {
 	procd_close_instance
 }
 
+# On SIGHUP the broker reads its policy again and keeps the sessions. That
+# neither ends a broker that was disabled nor starts one that was enabled.
+# `start` does both: it registers the instances anew, none with `enabled` 0.
+# `stop` would remove the reload trigger too, so that enabling the broker again
+# went unnoticed.
 reload_service() {
-	procd_send_signal luci-rs-broker broker HUP
+	local enabled
+	config_load luci-rs
+	config_get_bool enabled main enabled 1
+	if [ "$enabled" -eq 1 ] && procd_running luci-rs-broker broker; then
+		procd_send_signal luci-rs-broker broker HUP
+	else
+		start
+	fi
 }
 
 service_triggers() {

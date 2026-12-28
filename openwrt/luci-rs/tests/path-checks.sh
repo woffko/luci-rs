@@ -1,19 +1,20 @@
 #!/bin/sh
-# Checks the init script and the ACME hook without root, uci or procd: which
+# Checks the init scripts and the ACME hook without root, uci or procd: which
 # values they accept, which files they mount, create and replace. The functions
-# of the init script are cut out and called, the hook runs as a whole; both
+# of the init scripts are cut out and called, the hook runs as a whole; all
 # work below a temporary directory, with stand-ins for what needs a router.
-# usage: sh path-checks.sh [INIT [HOOK]]
+# usage: sh path-checks.sh [INIT [HOOK [BROKER_INIT]]]
 # PATH_CHECKS_SH names the shell that runs the hook (default: sh). The shell of
 # OpenWrt: PATH_CHECKS_SH="busybox ash" busybox ash path-checks.sh
 here="$(cd "$(dirname "$0")" && pwd)"
 init="${1:-$here/../files/luci-rs.init}"
 hook="${2:-$here/../files/luci-rs.acme-hotplug}"
+broker="${3:-$here/../files/luci-rs-broker.init}"
 run_sh="${PATH_CHECKS_SH:-sh}"
 
-# Every function of a script, and the one constant they use. Nothing else of
-# its top level runs.
-functions_of() { sed -n '/^TLS_DIR=/p;/^[a-z_0-9]*() {$/,/^}$/p' "$1"; }
+# Every function of a script, and the constants they use. Nothing else of its
+# top level runs.
+functions_of() { sed -n '/^TLS_DIR=/p;/^SOCK_DIR=/p;/^STAGING_DIR=/p;/^[a-z_0-9]*() {$/,/^}$/p' "$1"; }
 
 fail=0
 bad() { echo "FAIL $*"; fail=1; }
@@ -25,6 +26,7 @@ eq() { # what got want
 	[ "$2" = "$3" ] || bad "$1: got '$2', want '$3'"
 }
 mode_of() { ls -ld "$1" | cut -c1-10; }
+umask 022
 
 # --- values ---
 eval "$(functions_of "$init")"
@@ -78,6 +80,15 @@ procd_send_signal() { echo "signal $*" >>"$log"; }
 # Stand-ins for the two certificate generators; a file with the same name and
 # "-fails" makes one fail. Like the gateway, the first writes only new files.
 PROG="$root/prog"
+# Logs the mode that a directory has right after mkdir.
+watch_mkdir() {
+	mkdir() {
+		command mkdir "$@" || return 1
+		for d in "$@"; do
+			[ ! -d "$d" ] || echo "mkdir $(mode_of "$d") $d" >>"$log"
+		done
+	}
+}
 cat >"$PROG" <<'EOP'
 #!/bin/sh
 [ -e "$0-fails" ] && exit 1
@@ -188,7 +199,10 @@ rm -f "$tls/out.pem" "$tls/in.pem"
 plugins="$root/run/luci-rs-plugins"
 for again in first second; do
 	[ "$again" = first ] && rm -rf "$root/run"
+	watch_mkdir
 	start 0 "$tls/cert.pem" "$tls/key.pem"
+	unset -f mkdir
+	grep -q "^mkdir drwxr-xr-x" "$log" && bad "$again start: the plugin directory is open at first"
 	eq "$again start: mounts that can be written" "$(tr '\n' ' ' <"$root/mounts-rw")" "/var/run/luci-rs-broker $plugins "
 	eq "$again start: mode of the plugin directory" "$(mode_of "$plugins")" "drwxr-x---"
 	grep -qxF "chown root:luci-rs $plugins" "$log" || bad "$again start: the plugin directory is not the gateway's to enter"
@@ -203,6 +217,15 @@ start 0 "$tls/cert.pem" "$tls/key.pem" 2>/dev/null
 eq "no plugin directory: mounts that can be written" "$(cat "$root/mounts-rw")" "/var/run/luci-rs-broker"
 grep -q "daemon.warn cannot prepare $plugins" "$log" || bad "nothing is said about a missing plugin directory"
 rm "$root/run"
+# Nor behind a link, whose target would be re-owned and mounted (Round 4, P4).
+mkdir "$root/run" "$root/elsewhere"
+ln -s "$root/elsewhere" "$plugins"
+start 0 "$tls/cert.pem" "$tls/key.pem"
+eq "linked plugin directory: mounts that can be written" "$(cat "$root/mounts-rw")" "/var/run/luci-rs-broker"
+eq "linked plugin directory: mode of the target" "$(mode_of "$root/elsewhere")" "drwxr-xr-x"
+grep -q "^chown .*$plugins" "$log" && bad "a link in place of the plugin directory was re-owned"
+grep -q "daemon.warn cannot prepare $plugins" "$log" || bad "nothing is said about a linked plugin directory"
+rm "$plugins"
 
 # --- init script: creating and replacing the pair (R3-B8) ---
 regen() { # want cert key
@@ -289,6 +312,66 @@ eq "first pair" "$(cat "$tls/cert.pem" "$tls/key.pem")" "$new_pair"
 rm -f "$tls"/*.pem
 start 1 "$tls/cert.pem" "$tls/cert.pem"
 eq "one name for a first pair" "$(ls -A "$tls")" ""
+# The gateway has to be able to enter the directory (Round 4, P4).
+rmdir "$tls"
+( umask 077; start 0 "$tls/cert.pem" "$tls/key.pem"; exit "$fail" ) || fail=1
+eq "umask 077: mode of a new TLS_DIR" "$(mode_of "$tls")" "drwxr-xr-x"
+eq "umask 077: mode of the certificate" "$(mode_of "$tls/cert.pem")" "-rw-r--r--"
+
+# --- init script of the broker (Round 4, P4) ---
+(
+eval "$(functions_of "$broker" | sed "s|/var/run/|$root/run/|g")"
+config_get_bool() { eval "$1=\$T_ENABLED"; }
+procd_open_instance() { echo "instance $1" >>"$log"; }
+# As in rc.common: procd ends the instances that are not registered again, and
+# after `stop` it also has no reload trigger any more.
+start() { echo "start" >>"$log"; start_service; }
+stop() { echo "stop" >>"$log"; }
+broker_start() { # want what
+	: >"$log"
+	if start_service 2>/dev/null; then r=0; else r=1; fi
+	[ "$r" = "$1" ] || bad "broker: $2 -> $r, want $1"
+	if grep -qx "instance broker" "$log"; then r=0; else r=1; fi
+	[ "$r" = "$1" ] || bad "broker: $2: instance -> $r, want $1"
+	[ "$1" = 0 ] || grep -q "daemon.err" "$log" || bad "broker: $2: no error in the log"
+}
+staging="$SOCK_DIR/staging"
+T_ENABLED=1
+watch_mkdir
+broker_start 0 "first start"
+unset -f mkdir
+for d in "$SOCK_DIR" "$staging"; do
+	grep -qxF "mkdir drwx------ $d" "$log" || bad "broker: $d is open at first"
+done
+broker_start 0 "second start"
+eq "broker: mode of the socket directory" "$(mode_of "$SOCK_DIR")" "drwxr-x---"
+eq "broker: mode of the staging directory" "$(mode_of "$staging")" "drwx------"
+grep -qxF "chown root:luci-rs $SOCK_DIR" "$log" || bad "broker: the socket directory is not the gateway's to enter"
+grep -qxF "chown root:root $staging" "$log" || bad "broker: the staging directory is not root's"
+for d in "$staging" "$SOCK_DIR"; do
+	rm -r "$d"
+	ln -s "$root/elsewhere" "$d"
+	broker_start 1 "a link at $d"
+	grep -q "^chown .* $d$" "$log" && bad "broker: a link at $d was re-owned"
+	eq "broker: target of a link at $d" "$(mode_of "$root/elsewhere")$(ls -A "$root/elsewhere")" "drwxr-xr-x"
+	rm "$d"
+done
+: >"$SOCK_DIR"
+broker_start 1 "a file at $SOCK_DIR"
+rm "$SOCK_DIR"
+
+reloads() { # enabled running(0|1) want
+	T_ENABLED="$1" running="$2"
+	: >"$log"
+	reload_service
+	eq "broker: reload with enabled=$1, procd_running=$2" "$(grep -v -e "^chown" "$log" | tr '\n' ' ')" "$3"
+}
+reloads 1 0 "signal luci-rs-broker broker HUP "
+reloads 1 1 "start instance broker "
+reloads 0 0 "start "
+reloads 0 1 "start "
+exit "$fail"
+) || fail=1
 
 # --- the hook (R3-P2) ---
 h="$root/h"

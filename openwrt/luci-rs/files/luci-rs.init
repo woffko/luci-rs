@@ -157,7 +157,9 @@ install_new_certificate() {
 		logger -t luci-rs -p daemon.err "not creating a TLS certificate: tls_cert and tls_key name the same file $cert"
 		return 1
 	fi
-	mkdir -p "$TLS_DIR"
+	# The unprivileged gateway has to enter the directory, whatever umask the
+	# caller has.
+	[ -d "$TLS_DIR" ] || mkdir -p -m 0755 "$TLS_DIR"
 	# What a power cut in the middle of an earlier run left behind.
 	find "$TLS_DIR/" -maxdepth 1 -type d -name '.new.*' -mmin +60 -exec rm -rf {} \; 2>/dev/null
 	if ! work="$(mktemp -d "$TLS_DIR/.new.XXXXXX")"; then
@@ -237,9 +239,12 @@ add_tls_jail_mount() {
 }
 
 # The sockets of plugins. A plugin may start after the gateway, at every boot
-# for one, and what is not there now does not get into the jail later.
+# for one, and what is not there now does not get into the jail later. A link in
+# its place would have another directory re-owned and mounted. The umask closes a
+# new directory from the first moment, which `mkdir -m` of BusyBox does not.
 prepare_plugin_dir() {
-	mkdir -p /var/run/luci-rs-plugins &&
+	[ ! -L /var/run/luci-rs-plugins ] &&
+		( umask 077; mkdir -p /var/run/luci-rs-plugins ) &&
 		chown root:luci-rs /var/run/luci-rs-plugins &&
 		chmod 0750 /var/run/luci-rs-plugins && return 0
 	logger -t luci-rs -p daemon.warn "cannot prepare /var/run/luci-rs-plugins: plugins with a socket will not work"
