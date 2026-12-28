@@ -35,6 +35,7 @@ use luci_rs_policy::{
     is_upgrade_question_answer, requires_shell_confirm, CapabilityFirewall, CspProfile, Decision,
     FilePerm, RpcCheck, Violation, BACKUP_COMMAND_LINE,
 };
+use luci_rs_ubus::{Phase, UbusError};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -68,12 +69,10 @@ const UCI_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const UBUS_STATUS_NO_DATA: i32 = 5;
 
 /// Maps a failed ubus call of a broker-driven operation to a response.
-fn ubus_failure(what: &str, e: &luci_rs_ubus::UbusError) -> BrokerResponse {
+fn ubus_failure(what: &str, e: &UbusError) -> BrokerResponse {
     match e {
-        luci_rs_ubus::UbusError::Timeout => BrokerResponse::err(504, format!("{what} timed out")),
-        luci_rs_ubus::UbusError::Status(se)
-            if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED =>
-        {
+        UbusError::Timeout => BrokerResponse::err(504, format!("{what} timed out")),
+        UbusError::Status(se) if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED => {
             BrokerResponse::err(403, format!("{what}: permission denied"))
         }
         other => BrokerResponse::err(502, format!("{what} failed: {other}")),
@@ -82,7 +81,7 @@ fn ubus_failure(what: &str, e: &luci_rs_ubus::UbusError) -> BrokerResponse {
 
 /// The gateway shows no menu then, and the shell asks again. An answer that
 /// takes "not known" for "no" would stay until the page is loaded anew.
-fn menu_not_known(e: &luci_rs_ubus::UbusError) -> BrokerResponse {
+fn menu_not_known(e: &UbusError) -> BrokerResponse {
     BrokerResponse::err(503, format!("the menu cannot be checked now: {e}"))
 }
 
@@ -1322,7 +1321,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         rpcd_sid: &str,
         method: &str,
         extra: Option<(&str, Value)>,
-    ) -> Result<Map<String, Value>, luci_rs_ubus::UbusError> {
+    ) -> Result<Map<String, Value>, UbusError> {
         self.call_uci_section(rpcd_sid, method, LUCI_RS_MAIN, extra)
             .await
     }
@@ -1334,7 +1333,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         method: &str,
         (config, section): (&str, &str),
         extra: Option<(&str, Value)>,
-    ) -> Result<Map<String, Value>, luci_rs_ubus::UbusError> {
+    ) -> Result<Map<String, Value>, UbusError> {
         let mut args = Map::new();
         args.insert("ubus_rpc_session".into(), Value::from(rpcd_sid));
         args.insert("config".into(), Value::from(config));
@@ -1359,16 +1358,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
     /// The options of `luci-rs.main`. Whoever writes settings has to know
     /// the present ones: a failed read must not pass for a device with the
     /// defaults.
-    async fn read_main_options(
-        &self,
-        rpcd_sid: &str,
-    ) -> Result<Map<String, Value>, luci_rs_ubus::UbusError> {
+    async fn read_main_options(&self, rpcd_sid: &str) -> Result<Map<String, Value>, UbusError> {
         let mut reply = self.call_uci_main(rpcd_sid, "get", None).await?;
         match reply.remove("values") {
             Some(Value::Object(options)) => Ok(options),
-            _ => Err(luci_rs_ubus::UbusError::Protocol(
-                "the reply has no values".to_owned(),
-            )),
+            _ => Err(UbusError::Protocol("the reply has no values".to_owned())),
         }
     }
 
@@ -1387,8 +1381,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 Some(Value::Object(options)) => Ok(options),
                 _ => Ok(Map::new()),
             },
-            Err(luci_rs_ubus::UbusError::Status(se))
-                if se.phase == luci_rs_ubus::Phase::Invoke
+            Err(UbusError::Status(se))
+                if se.phase == Phase::Invoke
                     && [
                         UBUS_STATUS_NOT_FOUND,
                         luci_rs_ubus::client::STATUS_PERMISSION_DENIED,
@@ -1458,7 +1452,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 .await
             {
                 Ok(_) => {}
-                Err(luci_rs_ubus::UbusError::Status(se))
+                Err(UbusError::Status(se))
                     if se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED =>
                 {
                     return Err(Box::new(BrokerResponse::err(
@@ -1496,8 +1490,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 {
                     Ok(_) => staged = true,
                     // It was not set.
-                    Err(luci_rs_ubus::UbusError::Status(se))
-                        if se.code == UBUS_STATUS_NOT_FOUND => {}
+                    Err(UbusError::Status(se)) if se.code == UBUS_STATUS_NOT_FOUND => {}
                     Err(e) => return Err(format!("failed to update luci-rs UCI: {e}")),
                 }
             }
@@ -2165,7 +2158,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     }
                 }
                 // There is no such config.
-                Err(luci_rs_ubus::UbusError::Status(_)) => {}
+                Err(UbusError::Status(_)) => {}
                 // Not known: the menu would lack pages until it is loaded anew.
                 Err(e) => return menu_not_known(&e),
             }
@@ -2665,10 +2658,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
             .await
         {
             Ok(map) => Value::Object(map),
-            Err(luci_rs_ubus::UbusError::Timeout) => {
+            Err(UbusError::Timeout) => {
                 return BrokerResponse::err(504, "ubus call timed out");
             }
-            Err(luci_rs_ubus::UbusError::Status(se)) => {
+            Err(UbusError::Status(se)) => {
                 // A ubus status code is the result of the call, not a
                 // transport failure: hand it to the page as LuCI's rpc layer
                 // expects it (`ubus_status`), e.g. 4 for a missing file.
@@ -2872,8 +2865,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             // Without rollback the commits above have written everything and
             // told the services, so rpcd finds no staged file any more. LuCI's
             // `apply_unchecked` counts that answer (204) as success.
-            Err(luci_rs_ubus::UbusError::Status(se))
-                if !rollback && se.code == UBUS_STATUS_NO_DATA => {}
+            Err(UbusError::Status(se)) if !rollback && se.code == UBUS_STATUS_NO_DATA => {}
             Err(e) => return ubus_failure("uci apply", &e),
         }
         {
@@ -2915,7 +2907,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 info!(user = %sess.username, "UCI apply confirmed");
                 BrokerResponse::ok(json!({ "confirmed": true }))
             }
-            Err(luci_rs_ubus::UbusError::Status(se)) if se.code == UBUS_STATUS_NO_DATA => {
+            Err(UbusError::Status(se)) if se.code == UBUS_STATUS_NO_DATA => {
                 BrokerResponse::ok(json!({ "confirmed": false }))
             }
             Err(e) => ubus_failure("uci confirm", &e),
@@ -3885,8 +3877,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let value = match &answer {
             Ok(map) => map.get("value").and_then(Value::as_str).unwrap_or_default(),
             // The option is not set.
-            Err(luci_rs_ubus::UbusError::Status(se))
-                if se.phase == luci_rs_ubus::Phase::Invoke && se.code == UBUS_STATUS_NOT_FOUND =>
+            Err(UbusError::Status(se))
+                if se.phase == Phase::Invoke && se.code == UBUS_STATUS_NOT_FOUND =>
             {
                 ""
             }
@@ -4039,7 +4031,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         rpcd_sid: &str,
         cfg: &ThemeConfig,
         with_menu: bool,
-    ) -> Result<(), luci_rs_ubus::UbusError> {
+    ) -> Result<(), UbusError> {
         let mut own = json!({
             "mode": cfg.mode.as_str(),
             "surface": cfg.surface.as_str(),
@@ -4056,7 +4048,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 .await
             {
                 // A configuration from before the section existed.
-                Err(luci_rs_ubus::UbusError::Status(se)) if se.code == UBUS_STATUS_NOT_FOUND => {
+                Err(UbusError::Status(se)) if se.code == UBUS_STATUS_NOT_FOUND => {
                     let args = json!({
                         "ubus_rpc_session": rpcd_sid,
                         "config": LUCI_RS_UI.0,
@@ -4596,7 +4588,6 @@ mod tests {
     }
     use luci_rs_plugin_sdk::{PluginRegistry, PluginRoots};
     use luci_rs_policy::{AclSet, MenuIndex, PolicyMode};
-    use luci_rs_ubus::UbusError;
     use std::sync::Mutex as StdMutex;
 
     type CallLog = Arc<StdMutex<Vec<(String, String, Map<String, Value>)>>>;
