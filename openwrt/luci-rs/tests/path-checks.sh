@@ -14,7 +14,7 @@ run_sh="${PATH_CHECKS_SH:-sh}"
 
 # Every function of a script, and the constants they use. Nothing else of its
 # top level runs.
-functions_of() { sed -n '/^TLS_DIR=/p;/^SOCK_DIR=/p;/^STAGING_DIR=/p;/^[a-z_0-9]*() {$/,/^}$/p' "$1"; }
+functions_of() { sed -n '/^TLS_DIR=/p;/^FALLBACK_DIR=/p;/^SOCK_DIR=/p;/^STAGING_DIR=/p;/^[a-z_0-9]*() {$/,/^}$/p' "$1"; }
 
 fail=0
 bad() { echo "FAIL $*"; fail=1; }
@@ -48,7 +48,7 @@ root="$(mktemp -d "${TMPDIR:-/tmp}/luci-rs-path-checks.XXXXXX")" || exit 1
 trap 'rm -rf "$root"' EXIT
 log="$root/log"
 # A script with its paths moved below the directory $1.
-moved() { sed "s|/etc/|$1/etc/|g;s|/var/run/luci-rs-plugins|$1/run/luci-rs-plugins|g;s|/usr/sbin/px5g|$1/px5g|;s|/usr/bin/openssl|$1/openssl|"; }
+moved() { sed "s|/etc/|$1/etc/|g;s|/var/run/luci-rs-plugins|$1/run/luci-rs-plugins|g;s|/var/run/luci-rs-tls|$1/run/luci-rs-tls|g;s|/usr/sbin/px5g|$1/px5g|;s|/usr/bin/openssl|$1/openssl|"; }
 
 # --- init script: stand-ins for rc.common, procd.sh and uci ---
 # T_CERT and T_KEY are the UCI values. Jail mounts go to one file, whatever
@@ -66,8 +66,11 @@ config_get() {
 	esac
 }
 config_get_bool() { eval "$1=\$4"; }
-config_list_foreach() { :; }
-for f in procd_open_instance procd_close_instance procd_set_param procd_append_param procd_add_jail; do
+T_HOSTS="" T_ADDRESSES=""
+config_list_foreach() { for h in $T_HOSTS; do "$3" "$h"; done; }
+ip() { for a in $T_ADDRESSES; do echo "2: br-lan    inet $a/24 scope global br-lan"; done; }
+procd_append_param() { echo "append $*" >>"$log"; }
+for f in procd_open_instance procd_close_instance procd_set_param procd_add_jail; do
 	eval "$f() { :; }"
 done
 procd_add_jail_mount() { for m in "$@"; do echo "$m" >>"$root/mounts"; done; }
@@ -77,8 +80,6 @@ procd_running() { return "$running"; }
 # The real one exits 0 as well when procd does not know the service.
 procd_send_signal() { echo "signal $*" >>"$log"; }
 
-# Stand-ins for the two certificate generators; a file with the same name and
-# "-fails" makes one fail. Like the gateway, the first writes only new files.
 PROG="$root/prog"
 # Logs the mode that a directory has right after mkdir.
 watch_mkdir() {
@@ -89,33 +90,28 @@ watch_mkdir() {
 		done
 	}
 }
-cat >"$PROG" <<'EOP'
+# Stand-in for px5g and, under that name, for openssl. It writes down what it is
+# asked for. An address that is none ends it at once, a file "breaks" halfway.
+cat >"$root/px5g" <<'EOP'
 #!/bin/sh
-[ -e "$0-fails" ] && exit 1
+dir="${0%/*}"
+echo "${0##*/} $*" >>"$dir/asked"
+case "$*" in
+	*"IP:300.1.1.1"*) exit 1 ;;
+esac
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--tls-cert) cert="$2" ;;
-		--tls-key) key="$2" ;;
+		-out) cert="$2" ;;
+		-keyout) key="$2" ;;
 	esac
 	shift
 done
-[ -e "$key" ] && exit 1
+[ ! -e "$key" ] && [ ! -e "$cert" ] || exit 1
 echo "new key" >"$key"
-[ -e "$cert" ] && { rm "$key"; exit 1; }
+[ ! -e "$dir/breaks" ] || { echo cut >"$cert"; exit 1; }
 echo "new cert" >"$cert"
 EOP
-cat >"$root/px5g.off" <<'EOP'
-#!/bin/sh
-while [ $# -gt 0 ]; do
-	case "$1" in
-		-out) echo "px5g cert" >"$2"; [ -e "$0-fails" ] && echo cut >"$2" ;;
-		-keyout) echo "px5g key" >"$2" ;;
-	esac
-	shift
-done
-[ ! -e "$0-fails" ]
-EOP
-chmod +x "$PROG" "$root/px5g.off"
+chmod +x "$root/px5g"
 
 tls="$root/etc/luci-rs"
 ssl="$root/etc/ssl"
@@ -133,7 +129,8 @@ mkfifo "$ssl/fifo"
 : >"$ssl/empty"
 
 # --- init script: what start_service accepts and mounts (R3-P1) ---
-start() { # want cert key; nothing but files and TLS_DIR may get into the jail
+fallback="$root/run/luci-rs-tls"
+start() { # want cert key; nothing but files and two directories may get into the jail
 	T_CERT="$2" T_KEY="$3"
 	: >"$log"
 	: >"$root/mounts"
@@ -142,7 +139,7 @@ start() { # want cert key; nothing but files and TLS_DIR may get into the jail
 	[ "$r" = "$1" ] || bad "start_service cert=$2 key=$3 -> $r, want $1"
 	while read -r m; do
 		case "$m" in
-			"$tls") ;;
+			"$tls"|"$fallback") ;;
 			"$root"/*) [ -f "$m" ] || bad "cert=$2 key=$3 mounts $m into the jail" ;;
 		esac
 	done <"$root/mounts"
@@ -157,7 +154,7 @@ warned "$tls/cert.pem" && bad "a warning about a plain certificate"
 start 0 "$ssl/r.crt" "$ssl/r.key"
 mounted "$ssl/r.crt"
 mounted "$ssl/r.key"
-grep "^chown" "$log" | grep -qv "/luci-rs-plugins$" && bad "a pair outside TLS_DIR was re-owned"
+grep "^chown" "$log" | grep -v " $root/run/" | grep -q . && bad "a pair outside TLS_DIR was re-owned"
 start 0 "$ssl/link.crt" "$tls/key.pem"
 mounted "$ssl/link.crt"
 start 0 "$tls/sub/s.crt" "$tls/key.pem"
@@ -244,8 +241,6 @@ clean() { # cert key; no temporary file is left beside them
 }
 new_pair="new cert
 new key"
-px5g_pair="px5g cert
-px5g key"
 old_pair() { echo "old cert" >"$tls/cert.pem"; echo "old key" >"$tls/key.pem"; }
 kept() { # what
 	eq "$1" "$(cat "$tls/cert.pem" "$tls/key.pem")" "old cert
@@ -286,18 +281,74 @@ ln -s "$ssl/r.key" "$tls/link.pem"
 regen 1 "$tls/cert.pem" "$tls/link.pem"
 eq "target of a link named as key" "$(cat "$ssl/r.key")" "key"
 rm -f "$tls/link.pem"
-# The gateway cannot make one (MIPS): px5g, and without it the old pair stays.
-: >"$PROG-fails"
+: >"$root/breaks"
+regen 1 "$tls/cert.pem" "$tls/key.pem"
+kept "a generator that fails halfway"
+rm "$root/breaks"
+mv "$root/px5g" "$root/px5g.off"
 regen 1 "$tls/cert.pem" "$tls/key.pem"
 kept "no generator"
+grep -q "daemon.err no way to create" "$log" || bad "nothing is said about a missing generator"
+
+# --- init script: the names in the certificate ---
+asked() { # what want; the names in the order in which they were asked for
+	eq "$1" "$(sed -n '$p' "$root/asked" | grep -o 'subjectAltName=[^ ]*' | cut -d= -f2 | tr '\n' ' ')" "$2"
+	grep -qF -e "-days 824 " "$root/asked" || bad "$1: not valid for 824 days"
+}
+T_HOSTS="r.example [2001:db8::7] 192.0.2.1 a:b bad_*" T_ADDRESSES="192.0.2.1 fd00::1"
+names="DNS:OpenWrt DNS:r.example IP:2001:db8::7 IP:192.0.2.1 IP:fd00::1 DNS:localhost IP:127.0.0.1 IP:::1 "
+# openssl takes one list. A second subjectAltName is an error for it.
+cp "$root/px5g.off" "$root/openssl"
+regen 0 "$tls/cert.pem" "$tls/key.pem"
+asked "names for openssl" "$(echo $names | tr ' ' ',') "
+grep -q "^openssl req -x509 " "$root/asked" || bad "openssl was not asked for a certificate"
+# px5g comes first and takes one name at a time.
 mv "$root/px5g.off" "$root/px5g"
 regen 0 "$tls/cert.pem" "$tls/key.pem"
-eq "pair made by px5g" "$(cat "$tls/cert.pem" "$tls/key.pem")" "$px5g_pair"
+asked "names for px5g" "$names"
+sed -n '$p' "$root/asked" | grep -q "^px5g selfsigned " || bad "px5g was not asked for a certificate"
+# What only looks like an address costs the other names, not the certificate.
+T_HOSTS="r.example 300.1.1.1"
 old_pair
-: >"$root/px5g-fails"
-regen 1 "$tls/cert.pem" "$tls/key.pem"
-kept "px5g that fails halfway"
-rm -f "$PROG-fails" "$root/px5g-fails"
+regen 0 "$tls/cert.pem" "$tls/key.pem"
+eq "pair with a bad address" "$(cat "$tls/cert.pem" "$tls/key.pem")" "$new_pair"
+asked "names after a bad address" "DNS:OpenWrt DNS:localhost IP:127.0.0.1 IP:::1 "
+T_HOSTS="$(for i in $(seq 100); do echo "h$i.example"; done)"
+regen 0 "$tls/cert.pem" "$tls/key.pem"
+eq "number of names" "$(sed -n '$p' "$root/asked" | grep -o subjectAltName= | grep -c .)" 32
+T_HOSTS="" T_ADDRESSES=""
+
+# --- init script: the pair for when the configured one cannot be used ---
+rm -rf "$root/run"
+watch_mkdir
+start 0 "$tls/cert.pem" "$tls/key.pem"
+unset -f mkdir
+mounted "$fallback"
+grep -qxF "mkdir drwx------ $fallback" "$log" || bad "the fallback directory is open at first"
+eq "fallback: mode of the directory" "$(mode_of "$fallback")" "drwxr-x---"
+eq "fallback: mode of the key" "$(mode_of "$fallback/key.pem")" "-rw-r-----"
+eq "fallback: pair" "$(cat "$fallback/cert.pem" "$fallback/key.pem")" "$new_pair"
+grep -qF -- "--fallback-cert $fallback/cert.pem --fallback-key $fallback/key.pem" "$log" || bad "the gateway does not learn of the fallback pair"
+# The next start keeps it: the fingerprint stays, and so does the command line.
+echo "same cert" >"$fallback/cert.pem"
+start 0 "$tls/cert.pem" "$tls/key.pem"
+eq "fallback: second start" "$(cat "$fallback/cert.pem")" "same cert"
+: >"$fallback/key.pem"
+start 0 "$tls/cert.pem" "$tls/key.pem"
+eq "fallback: half a pair is replaced" "$(cat "$fallback/cert.pem" "$fallback/key.pem")" "$new_pair"
+no_fallback() { # what
+	start 0 "$tls/cert.pem" "$tls/key.pem"
+	grep -qxF "$fallback" "$root/mounts" && bad "$1: the fallback directory is in the jail"
+	grep -q -e "--fallback" "$log" && bad "$1: the gateway is told of a fallback pair"
+}
+rm -rf "$fallback"
+: >"$root/breaks"
+no_fallback "a generator that fails"
+rm -rf "$root/breaks" "$fallback"
+ln -s "$root/elsewhere" "$fallback"
+no_fallback "a link"
+eq "fallback: target of a link" "$(ls -A "$root/elsewhere")" ""
+rm "$fallback"
 # What a power cut left goes, a directory that may still be in use stays.
 mkdir "$tls/.new.stale" "$tls/.new.busy"
 touch -t 202001010000 "$tls/.new.stale"

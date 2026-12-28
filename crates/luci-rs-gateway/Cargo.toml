@@ -13,8 +13,11 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-default = ["tls-ring"]
-tls-ring = ["rustls/ring", "dep:rcgen"]
+default = ["tls-ring", "ephemeral-cert"]
+tls-ring = ["rustls/ring"]
+# Certificates made by the gateway itself. The OpenWrt package does without:
+# its init script has px5g for that.
+ephemeral-cert = ["tls-ring", "dep:rcgen"]
 tls-rustcrypto = ["dep:rustls-rustcrypto"]
 
 [dependencies]

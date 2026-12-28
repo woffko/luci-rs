@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_rustls::TlsConnector;
 
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 mod generated {
     use luci_rs_broker::tls_pair::{check_pair, PairCheck};
     use rcgen::{
@@ -97,6 +97,16 @@ impl Files {
     fn start(&self) -> Result<TlsManager, String> {
         TlsManager::load_or_generate(&self.dir.join("cert"), &self.dir.join("key"))
             .map_err(|e| e.to_string())
+    }
+
+    fn start_with(&self, fallback: &Files) -> Result<TlsManager, String> {
+        let (cert, key) = (fallback.dir.join("cert"), fallback.dir.join("key"));
+        TlsManager::load(
+            &self.dir.join("cert"),
+            &self.dir.join("key"),
+            Some((&cert, &key)),
+        )
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -239,7 +249,7 @@ async fn a_pair_that_cannot_work_is_refused_at_the_start_and_on_reload() {
         // The gateway starts with a certificate that it makes for itself, if
         // it can make one.
         let started = files.start().map(|g| g.meta().self_signed).ok();
-        let expected = cfg!(feature = "tls-ring").then_some(true);
+        let expected = cfg!(feature = "ephemeral-cert").then_some(true);
         assert_eq!(started, expected, "{what}");
         assert!(gateway.reload().is_err(), "{what}");
         assert_eq!(gateway.meta().sha256_fingerprint, sha256_hex(&ec), "{what}");
@@ -294,19 +304,23 @@ impl ServerCertVerifier for AnyCertificate {
 }
 
 /// `openssl x509 -req` wrote version 1 for a long time, and a certificate may
-/// have an extension that nobody here knows. The build that cannot make a
-/// certificate served them before and must not end over them: there would be no
-/// page left on which to install another one.
+/// have an extension that nobody here knows. The build for MIPS served them
+/// before and must not end over them: there would be no page left on which to
+/// install another one.
 #[tokio::test]
 async fn a_certificate_that_only_a_browser_can_judge_is_served_where_it_can_be() {
     let files = Files::new("odd");
+    let fallback = Files::new("odd-fallback");
+    fallback.write(&der(RSA_CERT), &der(RSA_KEY_PKCS1));
     for (what, cert) in [
         ("version 1", der(V1_CERT)),
         ("an unknown critical extension", der(CRITICAL_CERT)),
     ] {
         files.write(&pem("CERTIFICATE", &cert), &der(EC_KEY_SEC1));
-        let gateway = files.start().unwrap_or_else(|e| panic!("{what}: {e}"));
-        // ring refuses it, and such a build makes a certificate of its own.
+        let gateway = files
+            .start_with(&fallback)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        // ring refuses it: such a build has to serve the other certificate.
         let own = cfg!(feature = "tls-ring");
         assert_eq!(gateway.meta().self_signed, own, "{what}");
         let config = ClientConfig::builder_with_provider(Arc::new(provider()))
@@ -327,20 +341,55 @@ async fn a_certificate_that_only_a_browser_can_judge_is_served_where_it_can_be()
     }
 }
 
+/// The init script makes the pair that is served while the configured one is
+/// missing or broken. Without it a build that cannot make a certificate would
+/// not start, and there would be no page on which to install another one.
+#[tokio::test]
+async fn the_fallback_pair_is_served_until_the_configured_one_is_good() {
+    let (ec, rsa) = (der(EC_CERT), der(RSA_CERT));
+    let (files, fallback) = (Files::new("own"), Files::new("fallback"));
+    fallback.write(&rsa, &der(RSA_KEY_PKCS1));
+
+    let gateway = files.start_with(&fallback).unwrap();
+    assert!(gateway.meta().self_signed, "no pair at all");
+    assert!(connects(&gateway, &rsa).await);
+    // A reload without a pair is nothing special: that is the normal state.
+    assert!(gateway.reload().unwrap().self_signed);
+
+    files.write(&ec, &der(OTHER_EC_KEY));
+    let gateway = files.start_with(&fallback).unwrap();
+    assert!(gateway.meta().self_signed, "another key");
+    assert_eq!(gateway.meta().sha256_fingerprint, sha256_hex(&rsa));
+    assert!(gateway.reload().is_err());
+    assert!(connects(&gateway, &rsa).await);
+
+    files.write(&ec, &der(EC_KEY_SEC1));
+    assert!(!gateway.reload().unwrap().self_signed, "repaired");
+    assert!(connects(&gateway, &ec).await);
+    let gateway = files.start_with(&fallback).unwrap();
+    assert!(!gateway.meta().self_signed, "a good pair comes first");
+    assert_eq!(gateway.meta().sha256_fingerprint, sha256_hex(&ec));
+}
+
 /// A build that cannot make a certificate says what is wrong with the files,
-/// not that it cannot make one.
-#[cfg(not(feature = "tls-ring"))]
+/// not that it cannot make one, nor what is wrong with the fallback.
+#[cfg(not(feature = "ephemeral-cert"))]
 #[test]
 fn a_start_without_a_usable_pair_says_why() {
-    let files = Files::new("why");
-    let missing = files.start().unwrap_err();
-    assert!(
-        missing.contains("missing") && missing.contains("/cert"),
-        "{missing}"
-    );
+    let (files, fallback) = (Files::new("why"), Files::new("why-fallback"));
+    fallback.write(b"", b"");
+    for start in [files.start(), files.start_with(&fallback)] {
+        let missing = start.unwrap_err();
+        assert!(
+            missing.contains("missing") && missing.contains("/cert"),
+            "{missing}"
+        );
+    }
     files.write(&der(EC_CERT), &der(OTHER_EC_KEY));
-    let mismatch = files.start().unwrap_err();
-    assert!(mismatch.contains("does not belong"), "{mismatch}");
+    for start in [files.start(), files.start_with(&fallback)] {
+        let mismatch = start.unwrap_err();
+        assert!(mismatch.contains("does not belong"), "{mismatch}");
+    }
 }
 
 // Made with openssl for these tests, for a name that is reserved for examples.

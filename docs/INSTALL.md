@@ -10,7 +10,7 @@ Runtime dependencies declared by `openwrt/luci-rs/Makefile`:
 - `luci-base` (provides unmodified `luci.js`, `form.js`, `ui.js`, `rpc.js`, `uci.js`, `fs.js`, `network.js`, and icons)
 - `rpcd`, `rpcd-mod-file`, `rpcd-mod-ucode`, `rpcd-mod-luci`
 - `procd-ujail` (mount and capability jail for the unprivileged gateway)
-- `px5g-mbedtls` (automatically added on MIPS/MIPSEL where `tls-rustcrypto` is used instead of `ring`)
+- `px5g-mbedtls` (makes the self-signed TLS certificate; the init script takes `openssl` if there is no `px5g`)
 
 `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, `lua`, and `luci-compat` are **not** required by `luci-rs`.
 
@@ -64,10 +64,12 @@ The resulting package is written to:
 
 `openwrt/luci-rs/Makefile` automatically chooses the appropriate TLS backend per architecture:
 
-| Target Family | Cargo Features | Self-Signed Cert Generation |
+| Target Family | Cargo Features | TLS Provider |
 |---|---|---|
-| `x86_64`, `aarch64`, `arm`, `riscv64` | `--features tls-ring` | Built-in (`rcgen` / `ring`, ECDSA P-256, 824-day span) |
-| `mips`, `mipsel`, `mips64`, `mips64el` | `--no-default-features --features tls-rustcrypto` | External fallback (`px5g-mbedtls` / `openssl` in `luci-rs.init`) |
+| `x86_64`, `aarch64`, `arm`, `riscv64` | `--no-default-features --features tls-ring` | `ring` |
+| `mips`, `mipsel`, `mips64`, `mips64el` | `--no-default-features --features tls-rustcrypto` | `rustls-rustcrypto`, pure Rust |
+
+The feature `ephemeral-cert`, which is on by default for a plain `cargo build`, lets the gateway make a certificate itself (`--generate-cert`, or a temporary one at every start without a certificate). The package does without it: that code is only needed where neither `px5g` nor `openssl` is at hand, such as in the container of `docker/`.
 
 ---
 
@@ -84,7 +86,7 @@ What happens on install:
 1. Creates the unprivileged `luci-rs:luci-rs` system user and group.
 2. Uses an existing `luci.main.accent` color choice (if `luci-color-patch` was used). No setting of LuCI is changed.
 3. Reloads `rpcd` to pick up `/usr/share/rpcd/acl.d/luci-rs.json`.
-4. Generates a persistent self-signed ECDSA P-256 TLS certificate in `/etc/luci-rs/cert.pem` (`0644`) and `/etc/luci-rs/key.pem` (`0640 root:luci-rs`) covering the router hostname, `allowed_host` entries, and global IPs.
+4. Generates a persistent self-signed ECDSA P-256 TLS certificate in `/etc/luci-rs/cert.pem` (`0644`) and `/etc/luci-rs/key.pem` (`0640 root:luci-rs`) covering the router hostname, `allowed_host` entries, and global IPs. It is made with `px5g` and valid for 824 days; Apple platforms refuse a longer time.
 5. Starts `luci-rs-broker` (`root:root`) and `luci-rs` (jailed `luci-rs:luci-rs`) on **`https://<router-ip>:8443/`**. In Safari and on iOS, use an IPv4 address or a name without an underscore: the browser cannot load LuCI pages from an IPv6 address.
 6. Leaves your existing `uHTTPd` on ports `80` / `443` untouched.
 

@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio_rustls::TlsAcceptor;
-use tracing::info;
+use tracing::{error, info, warn};
 
 #[derive(Debug, Error)]
 pub enum TlsError {
@@ -65,7 +65,12 @@ pub struct TlsManager {
 }
 
 impl TlsManager {
-    /// Loads the pair on disk, or makes a temporary certificate when there
+    /// [`Self::load`] without a fallback pair.
+    pub fn load_or_generate(cert_path: &Path, key_path: &Path) -> Result<Self, TlsError> {
+        Self::load(cert_path, key_path, None)
+    }
+
+    /// Loads the pair on disk, or takes a temporary certificate when there
     /// is none.
     ///
     /// A pair that is there but cannot be used (cut short, a key that belongs
@@ -75,11 +80,19 @@ impl TlsManager {
     /// pair back; with the classic interface switched off it would leave
     /// none. The pair on disk is loaded at the next reload once it is good.
     ///
-    /// A build without the `tls-ring` feature cannot make a certificate and
-    /// reports what is wrong with the pair on disk.
-    pub fn load_or_generate(cert_path: &Path, key_path: &Path) -> Result<Self, TlsError> {
-        let state = load_tls_state(cert_path, key_path)
-            .or_else(|e| temporary_tls_state(cert_path, key_path, e))?;
+    /// The temporary certificate is the `fallback` pair, which the init script
+    /// makes. Without one that can be used, a build with the `ephemeral-cert`
+    /// feature makes a certificate itself; any other reports what is wrong
+    /// with the pair on disk.
+    pub fn load(
+        cert_path: &Path,
+        key_path: &Path,
+        fallback: Option<(&Path, &Path)>,
+    ) -> Result<Self, TlsError> {
+        let state = match load_tls_state(cert_path, key_path) {
+            Ok(state) => state,
+            Err(why) => temporary_tls_state(cert_path, key_path, fallback, why)?,
+        };
         Ok(Self {
             inner: Arc::new(RwLock::new(state)),
             cert_path: cert_path.to_path_buf(),
@@ -157,32 +170,40 @@ fn load_tls_state(cert_path: &Path, key_path: &Path) -> Result<TlsState, TlsErro
 }
 
 /// What to serve when the pair on disk cannot be loaded because of `why`.
-#[cfg(feature = "tls-ring")]
 fn temporary_tls_state(
     cert_path: &Path,
     key_path: &Path,
+    fallback: Option<(&Path, &Path)>,
     why: TlsError,
 ) -> Result<TlsState, TlsError> {
+    let prepared = fallback.and_then(|(cert, key)| {
+        load_cert_key_pair(cert, key)
+            .and_then(|(certs, key)| tls_state_from_pair(certs, key, true))
+            .map_err(|e| warn!(cert = %cert.display(), "the fallback certificate is no help: {e}"))
+            .ok()
+    });
+    #[cfg(feature = "ephemeral-cert")]
+    let prepared = match prepared {
+        None => {
+            let (certs, key) = generate_ephemeral_self_signed()?;
+            Some(tls_state_from_pair(certs, key, true)?)
+        }
+        prepared => prepared,
+    };
+    let Some(state) = prepared else {
+        return Err(why);
+    };
     let (cert, key) = (cert_path.display(), key_path.display());
     if matches!(why, TlsError::Missing(_)) {
-        tracing::warn!(
-            %cert, %key,
-            "TLS cert/key not found; generating ephemeral self-signed certificate"
-        );
+        warn!(%cert, %key, "TLS cert/key not found; serving a temporary self-signed certificate");
     } else {
-        tracing::error!(
+        error!(
             %cert, %key,
             "the TLS certificate and key on disk cannot be used ({why}); \
              serving a temporary self-signed certificate until they are replaced"
         );
     }
-    let (certs, key) = generate_ephemeral_self_signed()?;
-    tls_state_from_pair(certs, key, true)
-}
-
-#[cfg(not(feature = "tls-ring"))]
-fn temporary_tls_state(_: &Path, _: &Path, why: TlsError) -> Result<TlsState, TlsError> {
-    Err(why)
+    Ok(state)
 }
 
 fn tls_state_from_pair(
@@ -310,20 +331,20 @@ fn load_cert_key_pair(
 }
 
 /// Names every generated certificate carries.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 const DEFAULT_CERT_NAMES: &[&str] = &["localhost", "127.0.0.1", "::1"];
 /// Upper bound for the names of one certificate.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 const MAX_CERT_NAMES: usize = 32;
 /// Validity of a generated certificate. Apple platforms refuse a server
 /// certificate that is valid for more than 825 days, even one the user
 /// trusted by hand. Since `not_before` starts yesterday (`today - 1`),
 /// `not_after = today + (CERT_VALIDITY_DAYS - 1)` gives a strict 824-day span.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 const CERT_VALIDITY_DAYS: i64 = 824;
 
 /// Calendar date (year, month, day) of a day number counted from 1970-01-01.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 fn civil_from_days(days: i64) -> (i32, u8, u8) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -338,7 +359,7 @@ fn civil_from_days(days: i64) -> (i32, u8, u8) {
 }
 
 /// A DNS name or an IP address literal that may go into a certificate.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 fn is_valid_cert_name(name: &str) -> bool {
     if name.parse::<std::net::IpAddr>().is_ok() {
         return true;
@@ -357,7 +378,7 @@ fn is_valid_cert_name(name: &str) -> bool {
 }
 
 /// The given names (invalid ones dropped) plus the defaults, without duplicates.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 fn certificate_names(names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in names
@@ -375,7 +396,7 @@ fn certificate_names(names: &[String]) -> Vec<String> {
     out
 }
 
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 fn self_signed(names: &[String]) -> Result<(rcgen::Certificate, rcgen::KeyPair), TlsError> {
     let names = certificate_names(names);
     let common_name = names.first().cloned().unwrap_or_else(|| "OpenWrt".into());
@@ -405,7 +426,7 @@ fn self_signed(names: &[String]) -> Result<(rcgen::Certificate, rcgen::KeyPair),
     Ok((cert, key))
 }
 
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 fn generate_ephemeral_self_signed(
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
     let (cert, key) = self_signed(&[])?;
@@ -416,7 +437,7 @@ fn generate_ephemeral_self_signed(
 /// Writes `data` to `path` through a new file with `mode`, then renames it
 /// into place, so a reader never sees a partial file and the key never exists
 /// with wider permissions.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 fn write_new_file(path: &Path, data: &[u8], mode: u32) -> Result<(), TlsError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -443,11 +464,11 @@ fn write_new_file(path: &Path, data: &[u8], mode: u32) -> Result<(), TlsError> {
 /// Creates a self-signed certificate for `names` and stores it with its key
 /// (PEM; key mode 0600, certificate mode 0644).
 ///
-/// The init script runs this once, as root, before the first start; the
-/// gateway itself has no write access to its configuration directory. A
-/// stored certificate keeps its fingerprint across restarts, so the operator
+/// For an installation that has neither `px5g` nor `openssl`, which the init
+/// script of the OpenWrt package runs before the first start. A stored
+/// certificate keeps its fingerprint across restarts, so the operator
 /// can pin it or import it instead of accepting a new warning every time.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 pub fn generate_persistent(
     cert_path: &Path,
     key_path: &Path,
@@ -462,21 +483,8 @@ pub fn generate_persistent(
     Ok(load_tls_state(cert_path, key_path)?.meta)
 }
 
-/// Builds without the `tls-ring` feature cannot create certificates; the init
-/// script then falls back to `px5g` or `openssl`.
-#[cfg(not(feature = "tls-ring"))]
-pub fn generate_persistent(
-    _cert_path: &Path,
-    _key_path: &Path,
-    _names: &[String],
-) -> Result<CertMeta, TlsError> {
-    Err(TlsError::CertGen(
-        "this build cannot create certificates; use px5g or openssl".into(),
-    ))
-}
-
-// What a build with the other provider has as well is in `tests/tls_pair.rs`.
-#[cfg(all(test, feature = "tls-ring"))]
+// What the other builds have as well is in `tests/tls_pair.rs`.
+#[cfg(all(test, feature = "ephemeral-cert"))]
 mod tests {
     use super::*;
 

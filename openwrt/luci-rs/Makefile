@@ -42,11 +42,12 @@ include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
 
 # Select pure-Rust rustls-rustcrypto on MIPS/MIPSEL (where ring has no assembly backend),
-# and audited ring on x86_64, aarch64, arm, and riscv64.
+# and audited ring on x86_64, aarch64, arm, and riscv64. The feature ephemeral-cert
+# stays off everywhere: the init script makes certificates with px5g.
 ifneq ($(filter mips mipsel mips64 mips64el,$(ARCH)),)
   LUCI_RS_GW_CARGO_FLAGS:=--no-default-features --features tls-rustcrypto
 else
-  LUCI_RS_GW_CARGO_FLAGS:=--features tls-ring
+  LUCI_RS_GW_CARGO_FLAGS:=--no-default-features --features tls-ring
 endif
 
 # panic=unwind comes from the workspace Cargo.toml, so an unexpected panic in
@@ -61,7 +62,7 @@ define Package/luci-rs
   TITLE:=Privilege-separated Rust WebUI gateway and LuCI sandbox
   URL:=https://github.com/woffko/luci-rs
   USERID:=luci-rs:luci-rs
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +luci-base +rpcd +rpcd-mod-file +rpcd-mod-ucode +rpcd-mod-luci +procd-ujail +(mips||mipsel||mips64||mips64el):px5g-mbedtls
+  DEPENDS:=$(RUST_ARCH_DEPENDS) +luci-base +rpcd +rpcd-mod-file +rpcd-mod-ucode +rpcd-mod-luci +procd-ujail +px5g-mbedtls
 endef
 
 define Package/luci-rs/description

@@ -35,6 +35,7 @@ async fn main() {
         }
     };
 
+    #[cfg(feature = "ephemeral-cert")]
     if cfg.generate_cert {
         match luci_rs_gateway::tls::generate_persistent(
             &cfg.tls_cert,
@@ -57,7 +58,7 @@ async fn main() {
     }
 
     let tls_mgr = if cfg.listen_https.is_some() {
-        match TlsManager::load_or_generate(&cfg.tls_cert, &cfg.tls_key) {
+        match TlsManager::load(&cfg.tls_cert, &cfg.tls_key, cfg.fallback_pair()) {
             Ok(mgr) => Some(mgr),
             Err(e) => {
                 error!("failed to initialize TLS: {e}");

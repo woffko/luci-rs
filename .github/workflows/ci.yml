@@ -66,8 +66,10 @@ jobs:
       - name: Cross-check x86_64 musl (ring)
         run: CC_x86_64_unknown_linux_musl=musl-gcc cargo check --workspace --locked --target x86_64-unknown-linux-musl
 
-  # The TLS provider for MIPS, and the targets that need no C compiler with it.
-  tls-rustcrypto:
+  # What the OpenWrt package has: no certificates made by the gateway, and the TLS
+  # provider for MIPS instead of ring there. With that one the other targets need
+  # no C compiler.
+  package-features:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -80,9 +82,15 @@ jobs:
           components: clippy
           targets: aarch64-unknown-linux-musl, armv7-unknown-linux-musleabihf, riscv64gc-unknown-linux-musl
       - name: Clippy (-D warnings)
-        run: cargo clippy -p luci-rs-gateway --no-default-features --features tls-rustcrypto --all-targets --locked -- -D warnings
+        run: |
+          for tls in tls-ring tls-rustcrypto; do
+            cargo clippy -p luci-rs-gateway --no-default-features --features "$tls" --all-targets --locked -- -D warnings
+          done
       - name: Gateway tests
-        run: cargo test -p luci-rs-gateway --no-default-features --features tls-rustcrypto --locked
+        run: |
+          for tls in tls-ring tls-rustcrypto; do
+            cargo test -p luci-rs-gateway --no-default-features --features "$tls" --locked
+          done
       - name: Cross-check ARM64, ARM (32 bit) and RISC-V musl
         run: |
           for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do
@@ -111,4 +119,6 @@ jobs:
         run: |
           rustc --version
           cargo check --workspace --all-targets --locked
-          cargo check -p luci-rs-gateway --no-default-features --features tls-rustcrypto --all-targets --locked
+          for tls in tls-ring tls-rustcrypto; do
+            cargo check -p luci-rs-gateway --no-default-features --features "$tls" --all-targets --locked
+          done

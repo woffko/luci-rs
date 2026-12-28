@@ -2,7 +2,7 @@
 
 use luci_rs_plugin_sdk::PluginRoots;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_BROKER_SOCK: &str = "/var/run/luci-rs-broker/broker.sock";
@@ -40,10 +40,15 @@ pub struct GatewayConfig {
     pub secure_cookies: bool,
     /// Redirect HTTP requests to HTTPS when both listeners are active.
     pub redirect_http_to_https: bool,
+    /// The pair to serve as long as the other one cannot be used.
+    pub fallback_cert: Option<PathBuf>,
+    pub fallback_key: Option<PathBuf>,
     /// `--generate-cert`: write a self-signed certificate and key to
     /// `tls_cert` / `tls_key` and exit (run by the init script as root).
+    #[cfg(feature = "ephemeral-cert")]
     pub generate_cert: bool,
     /// `--cert-name`: host names and addresses for the generated certificate.
+    #[cfg(feature = "ephemeral-cert")]
     pub cert_names: Vec<String>,
     /// A proxied WebSocket session without payload in either direction for
     /// this long is closed. Not a command-line option.
@@ -77,7 +82,11 @@ impl Default for GatewayConfig {
             allowed_hosts: Vec::new(),
             secure_cookies: true,
             redirect_http_to_https: true,
+            fallback_cert: None,
+            fallback_key: None,
+            #[cfg(feature = "ephemeral-cert")]
             generate_cert: false,
+            #[cfg(feature = "ephemeral-cert")]
             cert_names: Vec::new(),
             ws_idle_timeout: Duration::from_secs(30 * 60),
             ws_session_check_interval: Duration::from_secs(30),
@@ -94,6 +103,14 @@ impl GatewayConfig {
             sockets: self.plugin_socket_root.clone(),
             ..PluginRoots::default()
         }
+    }
+
+    /// The pair to serve while the configured one cannot be used.
+    pub fn fallback_pair(&self) -> Option<(&Path, &Path)> {
+        Some((
+            self.fallback_cert.as_deref()?,
+            self.fallback_key.as_deref()?,
+        ))
     }
 
     /// Parses CLI flags and environment overrides.
@@ -169,6 +186,14 @@ impl GatewayConfig {
                 "--tls-key" => {
                     cfg.tls_key = PathBuf::from(it.next().ok_or("--tls-key requires a path")?);
                 }
+                "--fallback-cert" => {
+                    let path = it.next().ok_or("--fallback-cert requires a path")?;
+                    cfg.fallback_cert = Some(PathBuf::from(path));
+                }
+                "--fallback-key" => {
+                    let path = it.next().ok_or("--fallback-key requires a path")?;
+                    cfg.fallback_key = Some(PathBuf::from(path));
+                }
                 "--ttyd-upstream" => {
                     cfg.ttyd_upstream = it.next().ok_or("--ttyd-upstream requires a ws:// URL")?;
                 }
@@ -176,9 +201,11 @@ impl GatewayConfig {
                     let h = it.next().ok_or("--allow-host requires a hostname or IP")?;
                     cfg.allowed_hosts.push(h.to_ascii_lowercase());
                 }
+                #[cfg(feature = "ephemeral-cert")]
                 "--generate-cert" => {
                     cfg.generate_cert = true;
                 }
+                #[cfg(feature = "ephemeral-cert")]
                 "--cert-name" => {
                     let n = it
                         .next()
@@ -212,9 +239,13 @@ impl GatewayConfig {
             "  --acl-dir PATH             acl.d directory (default /usr/share/rpcd/acl.d)",
             "  --lmo-dir PATH             .lmo translations directory (default /usr/lib/lua/luci/i18n)",
             "  --plugins-dir PATH         Native plugin manifests directory (default /usr/share/luci-rs/apps)",
-            "  --tls-cert PATH            TLS certificate, PEM or DER (temporary one if missing)",
-            "  --tls-key PATH             TLS private key, PEM or DER (temporary one if missing)",
+            "  --tls-cert PATH            TLS certificate, PEM or DER",
+            "  --tls-key PATH             TLS private key, PEM or DER",
+            "  --fallback-cert PATH       Certificate to serve while the other one is missing or unusable",
+            "  --fallback-key PATH        Private key of the fallback certificate",
+            #[cfg(feature = "ephemeral-cert")]
             "  --generate-cert            Write a self-signed certificate and key to the two paths, then exit",
+            #[cfg(feature = "ephemeral-cert")]
             "  --cert-name NAME           Host name or address for --generate-cert (repeatable)",
             "  --ttyd-upstream URL        Local ttyd WebSocket URL (default ws://127.0.0.1:7681/ws)",
             "  --allow-host HOST          Restrict Host header allowlist (repeatable)",

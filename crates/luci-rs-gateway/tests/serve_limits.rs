@@ -284,7 +284,7 @@ async fn round3_one_host_cannot_fill_the_listener() {
 
 /// Round 3 (G1): the same over TLS, where the peers that hold the listener
 /// have not even begun their handshake.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 #[tokio::test]
 async fn round3_tls_peers_are_served_although_silent_ones_fill_the_listener() {
     let none = std::path::Path::new("/nonexistent/luci-rs-test.pem");
@@ -324,7 +324,7 @@ async fn round3_tls_peers_are_served_although_silent_ones_fill_the_listener() {
 }
 
 /// A TLS client connection to a listener with a self-signed certificate.
-#[cfg(feature = "tls-ring")]
+#[cfg(feature = "ephemeral-cert")]
 async fn tls_connect(
     addr: SocketAddr,
     protocol: &[u8],

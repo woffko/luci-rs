@@ -13,6 +13,7 @@ PROG=/usr/bin/luci-rs
 BROKER_SOCK=/var/run/luci-rs-broker/broker.sock
 # The only directory in which this script creates, replaces or re-owns files.
 TLS_DIR=/etc/luci-rs
+FALLBACK_DIR=/var/run/luci-rs-tls
 
 is_valid_cert_name() {
 	case "$1" in
@@ -90,11 +91,49 @@ collect_cert_name() {
 	fi
 }
 
+# Makes a certificate with px5g or openssl for the given names and addresses, up
+# to 32 of them. px5g wants one per -addext, openssl all of them in one.
+run_cert_generator() {
+	local gen="$1" cert="$2" key="$3" host="$4" names="$5" name list=""
+	set --
+	# The names passed the character check: no blank and no glob character.
+	for name in $names; do
+		if is_valid_ip_literal "$name"; then
+			name="IP:$name"
+		else
+			case "$name" in
+				*:*) continue ;;
+			esac
+			name="DNS:$name"
+		fi
+		case ",$list," in
+			*",$name,"*) continue ;;
+		esac
+		list="${list:+$list,}$name"
+		set -- "$@" -addext "subjectAltName=$name"
+		[ $# -lt 64 ] || break
+	done
+	case "$gen" in
+		*/openssl) set -- req -x509 -sha256 -nodes -addext "subjectAltName=$list" ;;
+		*) set -- selfsigned "$@" ;;
+	esac
+	rm -f "$cert" "$key"
+	# Apple platforms refuse a certificate that is valid for more than 825 days.
+	( umask 077
+	"$gen" "$@" -days 824 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -keyout "$key" -out "$cert" \
+		-subj "/O=luci-rs/CN=$host" -addext extendedKeyUsage=serverAuth ) >/dev/null 2>&1
+}
+
 # Writes a new self-signed certificate and key to the two given paths, where
 # nothing exists yet. Needs the luci-rs config loaded (names for the
 # certificate).
 generate_certificate() {
-	local cert="$1" key="$2" host addr name px5g=/usr/sbin/px5g openssl=/usr/bin/openssl gen=""
+	local cert="$1" key="$2" host addr gen=/usr/sbin/px5g
+	[ -x "$gen" ] || gen=/usr/bin/openssl
+	if [ ! -x "$gen" ]; then
+		logger -t luci-rs -p daemon.err "no way to create a TLS certificate; install px5g-mbedtls or put a certificate and key in $TLS_DIR"
+		return 1
+	fi
 	host="$(uci -q get system.@system[0].hostname)"
 	case "$host" in
 		""|-*|*..*|*[!A-Za-z0-9_.-]*) host="OpenWrt" ;;
@@ -107,37 +146,11 @@ generate_certificate() {
 		collect_cert_name "$addr"
 	done
 
-	# Build positional arguments safely with globbing disabled so untrusted
-	# UCI values can never split words, expand wildcards, or inject flags.
-	set -f
-	set -- --generate-cert --tls-cert "$cert" --tls-key "$key"
-	local old_ifs="$IFS"
-	IFS='
-'
-	for name in $CERT_NAME_LIST; do
-		[ -n "$name" ] && set -- "$@" --cert-name "$name"
-	done
-	IFS="$old_ifs"
-	set +f
-
-	if "$PROG" "$@" 2>/dev/null; then
-		:
-	else
-		# Builds without the ring provider (MIPS) cannot create certificates.
-		[ -x "$openssl" ] && gen="$openssl req -x509 -sha256 -outform der -nodes"
-		[ -x "$px5g" ] && gen="$px5g selfsigned -der"
-		if [ -z "$gen" ]; then
-			logger -t luci-rs -p daemon.err "no way to create a TLS certificate; install px5g-mbedtls or put a certificate and key in $TLS_DIR"
-			return 1
-		fi
+	# An address that is none, 300.1.1.1 in allowed_host for one, ends the
+	# generator. A certificate with fewer names is better than none.
+	run_cert_generator "$gen" "$cert" "$key" "$host" "$CERT_NAME_LIST localhost 127.0.0.1 ::1" ||
+		run_cert_generator "$gen" "$cert" "$key" "$host" "$host localhost 127.0.0.1 ::1" ||
 		rm -f "$cert" "$key"
-		( umask 077
-		$gen -days 397 -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
-			-keyout "$key" -out "$cert" \
-			-subj "/O=luci-rs/CN=$host" \
-			-addext extendedKeyUsage=serverAuth -addext "subjectAltName=DNS:$host" ) >/dev/null 2>&1 ||
-			rm -f "$cert" "$key"
-	fi
 	if [ ! -s "$cert" ] || [ ! -s "$key" ]; then
 		logger -t luci-rs -p daemon.err "creating a TLS certificate failed"
 		return 1
@@ -220,7 +233,7 @@ ensure_certificate() {
 # directory enters the jail; the gateway sees a replaced file after a restart.
 # ujail mounts whatever the path names, a directory with everything in it, so
 # the type is tested right here once more. A file that does not get into the
-# jail does not stop the gateway: it serves a temporary certificate.
+# jail does not stop the gateway: it serves the fallback certificate.
 add_tls_jail_mount() {
 	local dir real
 	case "$1" in
@@ -238,6 +251,19 @@ add_tls_jail_mount() {
 	esac
 }
 
+# The pair that the gateway serves while the configured one cannot be used, for
+# one because the key belongs to another certificate: without a certificate it
+# would not start, and there would be no page on which to install a good one.
+# It lasts until the next boot.
+prepare_fallback_certificate() {
+	[ ! -L "$FALLBACK_DIR" ] &&
+		( umask 077; mkdir -p "$FALLBACK_DIR" ) &&
+		chown root:luci-rs "$FALLBACK_DIR" &&
+		chmod 0750 "$FALLBACK_DIR" || return 1
+	is_tls_file "$FALLBACK_DIR/cert.pem" && is_tls_file "$FALLBACK_DIR/key.pem" ||
+		generate_certificate "$FALLBACK_DIR/cert.pem" "$FALLBACK_DIR/key.pem"
+}
+
 # The sockets of plugins. A plugin may start after the gateway, at every boot
 # for one, and what is not there now does not get into the jail later. A link in
 # its place would have another directory re-owned and mounted. The umask closes a
@@ -253,7 +279,7 @@ prepare_plugin_dir() {
 
 start_service() {
 	local enabled coexist https_port http_port redirect_https tls_cert tls_key ttyd_upstream listen_addr
-	local name
+	local name fallback=0
 	config_load luci-rs
 	config_get_bool enabled main enabled 1
 	[ "$enabled" -eq 1 ] || return 0
@@ -313,6 +339,11 @@ start_service() {
 		[ "$redirect_https" -eq 0 ] && procd_append_param command --no-redirect
 	fi
 
+	if prepare_fallback_certificate; then
+		fallback=1
+		procd_append_param command --fallback-cert "$FALLBACK_DIR/cert.pem" --fallback-key "$FALLBACK_DIR/key.pem"
+	fi
+
 	# The names passed the character check: no blank and no glob character.
 	for name in $ALLOWED_HOST_LIST; do
 		procd_append_param command --allow-host "$name"
@@ -332,6 +363,7 @@ start_service() {
 	[ -d "$TLS_DIR" ] && procd_add_jail_mount "$TLS_DIR"
 	add_tls_jail_mount "$tls_cert"
 	add_tls_jail_mount "$tls_key"
+	[ "$fallback" -eq 1 ] && procd_add_jail_mount "$FALLBACK_DIR"
 	procd_add_jail_mount_rw /var/run/luci-rs-broker
 	# Never the keys that the broker shares with plugins
 	# (/var/run/luci-rs-broker-keys): a gateway that knew one could sign its
