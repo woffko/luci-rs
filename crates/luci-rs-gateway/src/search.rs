@@ -96,11 +96,11 @@ impl SearchIndex {
                             gate: Some(node.route.clone()),
                             app_id: node.app_id.clone(),
                             title: node.title.clone(),
-                            title_lc: node.title.to_lowercase(),
+                            title_lc: folded(&node.title),
                             trail: trail_parts.clone(),
-                            trail_lc: trail.to_lowercase(),
-                            route_lc: node.route.to_lowercase(),
-                            app_id_lc: node.app_id.to_lowercase(),
+                            trail_lc: folded(&trail),
+                            route_lc: folded(&node.route),
+                            app_id_lc: folded(&node.app_id),
                             labels,
                             identifiers_lc,
                         });
@@ -140,7 +140,7 @@ impl SearchIndex {
         let tokens: Vec<String> = trimmed
             .split_whitespace()
             .take(8)
-            .map(str::to_lowercase)
+            .map(folded)
             .filter(|t| !t.is_empty())
             .collect();
         if tokens.is_empty() {
@@ -166,8 +166,8 @@ impl SearchIndex {
                     .join(" / "),
                 None => doc.trail.join(" / "),
             };
-            let title_lc = title.to_lowercase();
-            let trail_lc = trail.to_lowercase();
+            let title_lc = folded(title);
+            let trail_lc = folded(&trail);
             // The page shows one spelling even when the operator searched in English.
             let labels: Vec<_> = doc
                 .labels
@@ -175,7 +175,7 @@ impl SearchIndex {
                 .map(|(original, lower)| {
                     let shown = catalog.map_or(original.as_str(), |c| c.translate(original, None));
                     let shown = without_markup(shown);
-                    let localized = (shown != original.as_str()).then(|| shown.to_lowercase());
+                    let localized = (shown != original.as_str()).then(|| folded(&shown));
                     (shown, lower, localized)
                 })
                 .collect();
@@ -264,7 +264,7 @@ impl SearchIndex {
             let mut snippets = Vec::new();
             let mut seen_snip = HashSet::new();
             for (_, s) in matched_snippets {
-                if seen_snip.insert(s.to_lowercase()) {
+                if seen_snip.insert(folded(&s)) {
                     snippets.push(s);
                     if snippets.len() >= 3 {
                         break;
@@ -288,6 +288,18 @@ impl SearchIndex {
         results.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.trail.cmp(&b.trail)));
         results.truncate(max_hits);
         results
+    }
+}
+
+/// Lower case, for comparing. Turkish has two letters i: the capital `İ`
+/// becomes an `i` with a combining dot, and `ı` has the capital `I`. All of
+/// them count as one letter here.
+fn folded(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if lower.contains(['\u{307}', 'ı']) {
+        lower.replace('\u{307}', "").replace('ı', "i")
+    } else {
+        lower
     }
 }
 
@@ -350,16 +362,16 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             gate: gate.map(str::to_owned),
             app_id: app_id.to_owned(),
             title: title.to_owned(),
-            title_lc: title.to_lowercase(),
+            title_lc: folded(title),
             trail: trail.iter().map(|s| s.to_string()).collect(),
-            trail_lc: trail.join(" / ").to_lowercase(),
-            route_lc: target.to_lowercase(),
-            app_id_lc: app_id.to_lowercase(),
+            trail_lc: folded(&trail.join(" / ")),
+            route_lc: folded(target),
+            app_id_lc: folded(app_id),
             labels: labels
                 .iter()
-                .map(|s| ((*s).to_owned(), s.to_lowercase()))
+                .map(|s| ((*s).to_owned(), folded(s)))
                 .collect(),
-            identifiers_lc: idents.iter().map(|s| s.to_lowercase()).collect(),
+            identifiers_lc: idents.iter().map(|s| folded(s)).collect(),
         }
     };
 
@@ -553,7 +565,7 @@ pub fn extract_terms_from_luci_js(source: &str) -> (Vec<(String, String)>, Vec<S
                         && !clean.starts_with("https://")
                         && labels.len() < MAX_LABELS_PER_DOC
                     {
-                        let lc = without_markup(&clean).to_lowercase();
+                        let lc = folded(&without_markup(&clean));
                         if seen_labels.insert(lc.clone()) {
                             labels.push((clean, lc));
                         }
@@ -593,7 +605,7 @@ fn push_ident(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
-        let lc = trimmed.to_lowercase();
+        let lc = folded(trimmed);
         if seen.insert(lc.clone()) {
             out.push(lc);
         }
@@ -811,6 +823,26 @@ mod tests {
             let hits = idx.query("time in utc", catalog, &HashSet::new(), 10);
             assert_eq!(hits[0].highlight.as_deref(), Some("Time in UTC"));
             assert!(idx.query("abbr", catalog, &HashSet::new(), 10).is_empty());
+        }
+
+        // Turkish: the capital of `i` is `İ`, and that of `ı` is `I`.
+        let turkish = [(
+            canon_hash("General Settings", None, None),
+            "Yayılım İstatistikleri".to_owned(),
+        )];
+        let mut catalog = Catalog::new("tr");
+        catalog.merge(LmoArchive::parse(&LmoArchive::encode(&turkish.into())).unwrap());
+        let score = |query: &str| {
+            let hits = idx.query(query, Some(&catalog), &HashSet::new(), 10);
+            assert_eq!(hits[0].title, "Yayılım İstatistikleri", "{query}");
+            hits[0].score
+        };
+        for query in [
+            "yayılım istatistik",
+            "YAYILIM İSTATİSTİK",
+            "yayilim ISTATISTIK",
+        ] {
+            assert_eq!(score(query), score("Yayılım İstatistik"));
         }
 
         let port_hits = idx.query("port 443", None, &HashSet::new(), 10);
