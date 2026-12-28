@@ -147,13 +147,13 @@
  * is always dark, and needs 3. On a dark surface the tint of a nearly white
  * accent is a little darker, so that the text on it can be read. So is a bar
  * with the text of the page over it, or lighter on a light surface. */
-@supports (color: oklab(from white l a b)) {
+@supports (color: light-dark(oklab(from white l a b), white)) {
   :root {
     --accent-y: 0.12;
     --accent-l: 0.725;
     --sidebar-accent-l: 0.553;
     --bar-l: 0.55;
-    --bar-y: 0.2;
+    --bar-y: 0.25;
     --accent-text: light-dark(
       color(from var(--primary-color-high) xyz-d65
         calc(x * min(1, var(--accent-y) / max(y, 0.0001)))
@@ -466,6 +466,40 @@
 :root:is([data-surface="tokyo-night"], [data-surface="catppuccin-mocha"], [data-surface="catppuccin-latte"], [data-surface="nord"], [data-surface="gruvbox"], [data-surface="solarized"], [data-surface="everforest"], [data-surface="rose-pine"], [data-surface="atom-one"]) {
   --bar-l: 0.75;
   --bar-y: 0.14;
+}
+:root:is([data-surface="nord"], [data-surface="solarized"]) {
+  --bar-l: 0.65;
+  --bar-y: 0.2;
+}
+:root:is([data-surface="gruvbox"], [data-surface="atom-one"]) {
+  --bar-l: 0.69;
+  --bar-y: 0.17;
+}
+:root:is([data-surface="rose-pine"]) {
+  --bar-y: 0.2;
+}
+
+/* A browser without light-dark() (Chrome before 123, Firefox before 120, Safari
+ * before 17.5) would leave the three colours out. */
+@supports not (color: light-dark(white, black)) {
+  :root {
+    --ok-color: #0b6a2e;
+    --warn-color: #8e4c02;
+    --danger-color: #b01c1c;
+  }
+  :root:is([data-theme="dark"], [data-surface="tokyo-night"], [data-surface="catppuccin-mocha"], [data-surface="dracula"], [data-surface="midnight"]) {
+    --ok-color: #4ade80;
+    --warn-color: #f7ab45;
+    --danger-color: #f87575;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]),
+    :root[data-theme="auto"] {
+      --ok-color: #4ade80;
+      --warn-color: #f7ab45;
+      --danger-color: #f87575;
+    }
+  }
 }
 
 /* Canonical 6 luci-color-patch presets + 4 extended router accents */

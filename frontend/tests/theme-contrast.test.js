@@ -65,6 +65,8 @@ function weak(pairs, least, accents) {
 const readable = (pairs, { least = TEXT, accents } = {}) => assert.deepEqual(weak(pairs, least, accents), []);
 
 const BLUE = PRESETS.filter((p) => p.name === "blue");
+/** Their tracks are not light enough for a bar that is both dark and readable. */
+const PALE = ["everforest", "rose-pine", "catppuccin-latte"];
 
 test("the test sees all surfaces and accents", () => {
   assert.equal(SURFACES.length, 15);
@@ -133,6 +135,41 @@ test("the text over a progress bar can be read, wherever the bar ends", () => {
     ["--text-primary", ["color-mix(in srgb, var(--accent-bar) 70%, transparent)"], ["--bg-subtle"]],
     ["--text-primary", [], ["--bg-subtle"]],
   ]);
+});
+
+test("a progress bar can be told from its track", () => {
+  const bar = "color-mix(in srgb, var(--accent-bar) 70%, transparent)";
+  readable([[bar, [], ["--bg-subtle"]]], { least: (surface) => (PALE.includes(surface) ? 1.4 : 1.6), accents: BLUE });
+});
+
+test("the knob of a switch can be seen", () => {
+  const knob = /:root\[data-surface="contrast"\][^{]*:not\(:checked\)::after \{\n {2}background: (var\([\w-]+\));/.exec(SHEETS.page);
+  assert.ok(knob, "the high contrast palette has its own");
+  for (const { surface, mode, look } of looks(BLUE)) {
+    if (surface !== "contrast") continue;
+    const track = over(look.color("var(--border-strong)"), look.color("var(--bg-surface)"));
+    assert.ok(ratio(look.color(knob[1]), track) >= 3, mode);
+  }
+});
+
+test("a browser that does not know light-dark() shows links, bars and the status", () => {
+  for (const system of ["light", "dark"]) {
+    const always = ["tokyo-night", "catppuccin-mocha", "dracula", "midnight"].map((name) => ({ "data-theme": "light", "data-surface": name }));
+    for (const attributes of [{}, { "data-theme": "auto" }, { "data-theme": "light" }, { "data-theme": "dark" }, ...always]) {
+      const mode = attributes["data-surface"] ? "dark" : attributes["data-theme"] ?? "auto";
+      const dark = (mode === "auto" ? system : mode) === "dark";
+      const { value, color } = tokens.look(attributes, { system, old: true });
+      const where = JSON.stringify([system, attributes]);
+      for (const name of ["--ok-color", "--warn-color", "--danger-color", "--accent-text", "--accent-tint", "--accent-bar", "--accent-fill"]) {
+        assert.doesNotMatch(value(name), /light-dark|from var/, `${name} ${where}`);
+      }
+      for (const name of ["--ok-color", "--warn-color", "--danger-color"]) {
+        const page = color("var(--bg-surface)");
+        assert.equal(luminance(page) < 0.2, dark, where);
+        assert.ok(ratio(color(`var(${name})`), page) >= 4.5, `${name} ${where}`);
+      }
+    }
+  }
 });
 
 test("the menu shows which page is open, with every accent", () => {

@@ -164,11 +164,12 @@ function styleSheet(text) {
   const names = new Set(rules.flatMap((rule) => rule.set.map(([name]) => name)).filter((name) => name.startsWith("--")));
 
   /** The root element with these attributes. `system`: the scheme that the
-   * browser prefers; `inline`: what a script has set on the element. */
-  const look = (attributes, { system = "light", inline = {} } = {}) => {
+   * browser prefers; `inline`: what a script has set on the element; `old`: a
+   * browser that knows none of the features the sheet asks for. */
+  const look = (attributes, { system = "light", inline = {}, old = false } = {}) => {
     const found = {};
     for (const { conditions, selectors, set } of rules) {
-      const holds = conditions.every((c) => (c.startsWith("@supports") ? true : c === "@media (prefers-color-scheme: dark)" && system === "dark"));
+      const holds = conditions.every((c) => (c.startsWith("@supports") ? c.startsWith("@supports not") === old : c === "@media (prefers-color-scheme: dark)" && system === "dark"));
       const specificity = holds && Math.max(...selectors.map((one) => matchRoot(one, attributes)));
       if (!specificity) continue;
       for (const [name, value] of set) if (!(found[name] && found[name].specificity > specificity)) found[name] = { value, specificity };
