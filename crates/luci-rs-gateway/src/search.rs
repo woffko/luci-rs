@@ -43,7 +43,7 @@ struct SearchDoc {
     app_id: String,
     title: String,
     title_lc: String,
-    trail: String,
+    trail: Vec<String>, // A title can itself contain " / ", e.g. Backup / Flash Firmware.
     trail_lc: String,
     route_lc: String,
     app_id_lc: String,
@@ -96,7 +96,7 @@ impl SearchIndex {
                             app_id: node.app_id.clone(),
                             title: node.title.clone(),
                             title_lc: node.title.to_lowercase(),
-                            trail: trail.clone(),
+                            trail: trail_parts.clone(),
                             trail_lc: trail.to_lowercase(),
                             route_lc: node.route.to_lowercase(),
                             app_id_lc: node.app_id.to_lowercase(),
@@ -159,11 +159,11 @@ impl SearchIndex {
             let trail = match catalog {
                 Some(c) => doc
                     .trail
-                    .split(" / ")
+                    .iter()
                     .map(|part| c.translate(part, None))
                     .collect::<Vec<_>>()
                     .join(" / "),
-                None => doc.trail.clone(),
+                None => doc.trail.join(" / "),
             };
             let title_lc = title.to_lowercase();
             let trail_lc = trail.to_lowercase();
@@ -313,7 +313,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
                 gate: Option<&str>,
                 app_id: &str,
                 title: &str,
-                trail: &str,
+                trail: &[&str],
                 labels: &[&str],
                 idents: &[&str]| {
         SearchDoc {
@@ -323,8 +323,8 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             app_id: app_id.to_owned(),
             title: title.to_owned(),
             title_lc: title.to_lowercase(),
-            trail: trail.to_owned(),
-            trail_lc: trail.to_lowercase(),
+            trail: trail.iter().map(|s| s.to_string()).collect(),
+            trail_lc: trail.join(" / ").to_lowercase(),
             route_lc: target.to_lowercase(),
             app_id_lc: app_id.to_lowercase(),
             labels: labels
@@ -342,7 +342,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             Some("admin/status/overview"),
             "luci-mod-status-index",
             "Dashboard Overview", // i18n
-            "Dashboard / Overview",
+            &["Dashboard", "Overview"],
             &[
                 "System Overview", // i18n
                 "Hostname", // i18n
@@ -363,7 +363,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             Some("admin/services/luci-rs"),
             "luci-rs",
             "Web Server (luci-rs) — Port 443 & ACME TLS", // i18n
-            "Services / Web Server (luci-rs)",
+            &["Services", "Web Server (luci-rs)"],
             &[
                 "Replace LuCI on port 443", // i18n
                 "Restore LuCI coexistence (port 8443)", // i18n
@@ -385,7 +385,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             None,
             "luci-rs",
             "Appearance & Color Accent", // i18n
-            "luci-rs / Appearance & Theme",
+            &["luci-rs", "Appearance & Theme"],
             &[
                 "Dark / Light / Auto mode", // i18n
                 "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate", // i18n
@@ -401,7 +401,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             None,
             "luci-rs",
             "Pending UCI Changes", // i18n
-            "luci-rs / Pending UCI Changes",
+            &["luci-rs", "Pending UCI Changes"],
             &[
                 "Review uncommitted UCI changes", // i18n
                 "Apply changes with 90s rollback", // i18n
@@ -716,7 +716,7 @@ mod tests {
             "luci-app-firewall",
             r#"{
                 "admin/network": { "title": "Network", "order": 30 },
-                "admin/network/firewall": { "title": "Firewall", "order": 40 },
+                "admin/network/firewall": { "title": "Firewall / Rules", "order": 40 },
                 "admin/network/firewall/zones": {
                     "title": "General Settings",
                     "action": { "type": "view", "path": "firewall/zones" }
@@ -740,7 +740,7 @@ mod tests {
         use luci_rs_lmo::{canon_hash, LmoArchive};
         let translations = [
             ("Network", "Section"),
-            ("Firewall", "Parent"),
+            ("Firewall / Rules", "Parent"),
             ("General Settings", "Options"),
             ("Enable SYN-flood protection", "Local label"),
         ]
