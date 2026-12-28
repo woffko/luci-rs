@@ -14,7 +14,7 @@ use crate::cutover::{
 };
 use crate::fs_safe::{
     commit_staged_file, create_staging_file, inspect_backup_tar_gz, is_replaceable,
-    open_regular_nofollow, read_regular_chunk_locked, resolve_parent_realpath,
+    open_regular_nofollow, outlives_the_broker, read_regular_chunk_locked, resolve_parent_realpath,
     resolve_write_target, run_session_command, sha256_hex, SafeFsError, WriteTarget,
     DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED,
 };
@@ -48,7 +48,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tracing::{debug, error, info, warn};
 
 mod plugin_ws;
@@ -60,6 +60,7 @@ const MAX_INFLIGHT_CONNS: usize = 32;
 /// take every place and keep others from logging in.
 const MAX_RUNNING_COMMANDS: usize = 8;
 const TOO_MANY_COMMANDS: &str = "too many commands are running; try again when one has finished";
+const PACKAGE_MANAGER_BUSY: &str = "the package manager is busy; try again when it has finished";
 /// Time rpcd waits for `uci confirm` before it restores the configuration
 /// (the default of LuCI's `luci.apply.rollback`).
 const UCI_ROLLBACK_SECS: u64 = 90;
@@ -685,6 +686,9 @@ pub struct BrokerEngine<T: UbusTransport> {
     cutover_timings: CutoverTimings,
     gateway_gid: Option<u32>,
     command_slots: Arc<Semaphore>,
+    /// For the package manager, which goes on when its caller has left: such
+    /// commands would wait for each other's lock and take all other places.
+    package_slot: Arc<Semaphore>,
 }
 
 impl<T: UbusTransport> BrokerEngine<T> {
@@ -711,6 +715,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             cutover_timings: CutoverTimings::default(),
             gateway_gid: None,
             command_slots: Arc::new(Semaphore::new(MAX_RUNNING_COMMANDS)),
+            package_slot: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -3300,6 +3305,21 @@ impl<T: UbusTransport> BrokerEngine<T> {
         })
     }
 
+    /// The place of a command among those that run, or the refusal.
+    fn command_place(
+        &self,
+        program: &str,
+        args: &[String],
+    ) -> Result<OwnedSemaphorePermit, Box<BrokerResponse>> {
+        let (places, full) = if outlives_the_broker(program, args) {
+            (&self.package_slot, PACKAGE_MANAGER_BUSY)
+        } else {
+            (&self.command_slots, TOO_MANY_COMMANDS)
+        };
+        let place = Arc::clone(places).try_acquire_owned();
+        place.map_err(|_| Box::new(BrokerResponse::err(503, full)))
+    }
+
     async fn handle_cgi_exec(
         &self,
         cookie: &str,
@@ -3323,8 +3343,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
 
         let timeout =
             Duration::from_secs(timeout_secs.unwrap_or(30).clamp(1, MAX_EXEC_TIMEOUT_SECS));
-        let Ok(place) = Arc::clone(&self.command_slots).try_acquire_owned() else {
-            return BrokerResponse::err(503, TOO_MANY_COMMANDS);
+        let place = match self.command_place(&exec.resolved, args) {
+            Ok(place) => place,
+            Err(resp) => return *resp,
         };
         match run_session_command(&exec.resolved, args, timeout, place).await {
             Ok(out) => {
@@ -4257,8 +4278,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
 
         let program = argv.remove(0);
-        let Ok(place) = Arc::clone(&self.command_slots).try_acquire_owned() else {
-            return BrokerResponse::err(503, TOO_MANY_COMMANDS);
+        let place = match self.command_place(&program, &argv) {
+            Ok(place) => place,
+            Err(resp) => return *resp,
         };
         match run_session_command(&program, &argv, Duration::from_secs(30), place).await {
             Ok(out) => {
@@ -4748,6 +4770,35 @@ mod tests {
             .await;
         assert!(approve.ok, "{approve:?}");
         id
+    }
+
+    /// apk goes on without its caller, so whoever starts it again and again
+    /// must neither pile it up nor take the places of other commands.
+    #[test]
+    fn the_package_manager_runs_once_and_beside_the_other_commands() {
+        let menu = MenuIndex::default();
+        let fw = CapabilityFirewall::new(AclSet::default(), &menu, PolicyMode::Enforcing);
+        let log = CallLog::default();
+        let eng = BrokerEngine::new(FakeUbus { log }, fw, "/nonexistent/staging", None);
+        let ask = |program: &str, action: &str| {
+            eng.command_place(program, &[action.to_owned()])
+                .map_err(|refusal| (refusal.status, refusal.error.unwrap_or_default()))
+        };
+        let helper = "/usr/libexec/package-manager-call";
+        let apk = ask(helper, "update").expect("free");
+        for action in ["install", "remove", "update"] {
+            let refusal = ask(helper, action).expect_err("one at a time");
+            assert_eq!(refusal, (503, PACKAGE_MANAGER_BUSY.to_owned()));
+        }
+        // The lists of the Software page only read.
+        let mut others = vec![ask(helper, "list-installed").expect("free")];
+        for _ in 1..MAX_RUNNING_COMMANDS {
+            others.push(ask("/bin/ping", "localhost").expect("free"));
+        }
+        let refusal = ask("/bin/ping", "localhost").expect_err("full");
+        assert_eq!(refusal, (503, TOO_MANY_COMMANDS.to_owned()));
+        drop(apk);
+        assert!(ask(helper, "install").is_ok());
     }
 
     #[tokio::test]

@@ -172,7 +172,7 @@ msgstr "监听回环地址后，此浏览器将无法访问界面。"
 msgid "A sandboxed app requested a high-risk router operation."
 msgstr "沙箱中的应用请求在路由器上执行高风险操作。"
 
-#: tools/i18n/messages.json:42
+#: tools/i18n/messages.json:43
 msgid "ACL verification unavailable"
 msgstr "无法检查 ACL"
 
@@ -555,7 +555,7 @@ msgstr "由 uHTTPd 处理"
 msgid "Hostname"
 msgstr "主机名"
 
-#: tools/i18n/messages.json:10
+#: tools/i18n/messages.json:11
 msgid "IPv6 is not available on this device; use 0.0.0.0"
 msgstr "此设备不支持 IPv6，请使用 0.0.0.0"
 
@@ -1163,7 +1163,7 @@ msgstr "新终端不会停止 ttyd 服务。请在安装之前在 ttyd 设置中
 msgid "The password is wrong. Please try again."
 msgstr "密码错误。请重试。"
 
-#: tools/i18n/messages.json:33
+#: tools/i18n/messages.json:34
 msgid "The self-signed certificate is in use, but the ACME setting could not be removed. The next renewal of the ACME certificate will replace it."
 msgstr "正在使用自签名证书，但无法删除 ACME 设置。下次续期时，ACME 证书将替换该证书。"
 
@@ -1255,7 +1255,7 @@ msgstr "重试"
 msgid "Type to search settings, options, or pages…"
 msgstr "输入关键词搜索设置、选项或页面…"
 
-#: tools/i18n/messages.json:75
+#: tools/i18n/messages.json:76
 msgid "UCI section is not a custom command"
 msgstr "此 UCI 节并非自定义命令"
 
@@ -1331,11 +1331,11 @@ msgstr "写入此文件需要确认。"
 msgid "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
 msgstr "您正在通过 luci-rs 管理此路由器。uHTTPd 设置仅适用于传统 LuCI Web 服务器，不会更改 luci-rs 的端口、TLS 证书或 ACME 集成。"
 
-#: tools/i18n/messages.json:11
+#: tools/i18n/messages.json:12
 msgid "a link-local IPv6 address cannot be used as listen_addr"
 msgstr "listen_addr 不能使用 IPv6 链路本地地址"
 
-#: tools/i18n/messages.json:133
+#: tools/i18n/messages.json:134
 msgid "amber"
 msgstr "琥珀色"
 
@@ -1343,11 +1343,11 @@ msgstr "琥珀色"
 msgid "an apply is already in progress"
 msgstr "正在应用更改"
 
-#: tools/i18n/messages.json:9
+#: tools/i18n/messages.json:10
 msgid "another change of the server settings is in progress; try again in a few seconds"
 msgstr "正在更改服务器设置，请稍后几秒再试"
 
-#: tools/i18n/messages.json:17
+#: tools/i18n/messages.json:18
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "已应用的更改仍在等待确认，请在一两分钟后重试"
 
@@ -1356,51 +1356,51 @@ msgstr "已应用的更改仍在等待确认，请在一两分钟后重试"
 msgid "apply failed"
 msgstr "应用失败"
 
-#: tools/i18n/messages.json:50
+#: tools/i18n/messages.json:51
 msgid "argument contains NUL"
 msgstr "参数包含 NUL"
 
-#: tools/i18n/messages.json:21
+#: tools/i18n/messages.json:22
 msgid "at most 32 allowed_host entries are supported"
 msgstr "最多支持 32 条 allowed_host 记录"
 
-#: tools/i18n/messages.json:36
+#: tools/i18n/messages.json:37
 msgid "authentication backend unavailable"
 msgstr "身份验证服务不可用"
 
-#: tools/i18n/messages.json:143
+#: tools/i18n/messages.json:144
 msgid "azure"
 msgstr "蔚蓝色"
 
-#: tools/i18n/messages.json:51
+#: tools/i18n/messages.json:52
 msgid "backup path outside broker staging directory"
 msgstr "备份路径不在 luci-rs-broker 的暂存目录中"
 
-#: tools/i18n/messages.json:164
+#: tools/i18n/messages.json:165
 msgid "black"
 msgstr "黑色"
 
-#: tools/i18n/messages.json:47
+#: tools/i18n/messages.json:48
 msgid "blocked by Capability Firewall"
 msgstr "已被权限防火墙阻止"
 
-#: tools/i18n/messages.json:116
+#: tools/i18n/messages.json:117
 msgid "blocked by Per-App Capability Firewall (not declared in app's acl.d)"
 msgstr "已被应用权限防火墙阻止（未在应用的 acl.d 中声明）"
 
-#: tools/i18n/messages.json:117
+#: tools/i18n/messages.json:118
 msgid "blue"
 msgstr "蓝色"
 
-#: tools/i18n/messages.json:92
+#: tools/i18n/messages.json:93
 msgid "broker stream interrupted"
 msgstr "luci-rs-broker 数据流中断"
 
-#: tools/i18n/messages.json:154
+#: tools/i18n/messages.json:155
 msgid "brown"
 msgstr "棕色"
 
-#: tools/i18n/messages.json:16
+#: tools/i18n/messages.json:17
 msgid "cannot read the current server settings; nothing was changed"
 msgstr "无法读取当前服务器设置，未做任何更改"
 
@@ -1412,107 +1412,107 @@ msgstr "确认应用更改期间无法撤销"
 msgid "changed by %s"
 msgstr "已由 %s 更改"
 
-#: tools/i18n/messages.json:23
+#: tools/i18n/messages.json:24
 msgid "changing luci-rs listener or security policy settings requires confirmation in the main shell"
 msgstr "更改 luci-rs 监听设置或安全策略需要在主界面中确认"
 
-#: tools/i18n/messages.json:24
+#: tools/i18n/messages.json:25
 msgid "changing the WebUI listening port requires confirmation in the main shell"
 msgstr "更改 Web 界面监听端口需要在主界面中确认"
 
-#: tools/i18n/messages.json:163
+#: tools/i18n/messages.json:164
 msgid "charcoal"
 msgstr "炭灰色"
 
-#: tools/i18n/messages.json:63
+#: tools/i18n/messages.json:64
 msgid "chunk exceeds maximum size"
 msgstr "数据块超过大小上限"
 
-#: tools/i18n/messages.json:81
+#: tools/i18n/messages.json:82
 msgid "client left; its command was stopped"
 msgstr "客户端已断开，其命令已停止"
 
-#: tools/i18n/messages.json:144
+#: tools/i18n/messages.json:145
 msgid "cobalt"
 msgstr "钴蓝色"
 
-#: tools/i18n/messages.json:78
+#: tools/i18n/messages.json:79
 msgid "command definition contains NUL"
 msgstr "命令定义包含 NUL"
 
-#: tools/i18n/messages.json:76
+#: tools/i18n/messages.json:77
 msgid "command definition is empty"
 msgstr "命令定义为空"
 
-#: tools/i18n/messages.json:7
+#: tools/i18n/messages.json:8
 msgid "command must be a program name or a clean absolute path"
 msgstr "命令必须为程序名或规范的绝对路径"
 
-#: tools/i18n/messages.json:6
+#: tools/i18n/messages.json:7
 msgid "command not found"
 msgstr "找不到命令"
 
-#: tools/i18n/messages.json:49
+#: tools/i18n/messages.json:50
 msgid "command not permitted"
 msgstr "命令被禁止"
 
-#: tools/i18n/messages.json:74
+#: tools/i18n/messages.json:75
 msgid "command section not found"
 msgstr "找不到命令配置节"
 
-#: tools/i18n/messages.json:12
+#: tools/i18n/messages.json:13
 msgid "confirmation does not match this request"
 msgstr "确认与此请求不符"
 
-#: tools/i18n/messages.json:13
+#: tools/i18n/messages.json:14
 msgid "confirmation not found or expired"
 msgstr "确认不存在或已过期"
 
-#: tools/i18n/messages.json:131
+#: tools/i18n/messages.json:132
 msgid "coral"
 msgstr "珊瑚色"
 
-#: tools/i18n/messages.json:156
+#: tools/i18n/messages.json:157
 msgid "cream"
 msgstr "奶油色"
 
-#: tools/i18n/messages.json:32
+#: tools/i18n/messages.json:33
 msgid "creating a new self-signed certificate failed; the previous certificate is still in use (see the system log)"
 msgstr "无法创建新的自签名证书，仍在使用原证书（请查看系统日志）"
 
-#: tools/i18n/messages.json:128
+#: tools/i18n/messages.json:129
 msgid "crimson"
 msgstr "绯红色"
 
-#: tools/i18n/messages.json:88
+#: tools/i18n/messages.json:89
 msgid "cross-origin request blocked"
 msgstr "跨源请求已被阻止"
 
-#: tools/i18n/messages.json:77
+#: tools/i18n/messages.json:78
 msgid "custom arguments are disabled for this command"
 msgstr "此命令已禁用自定义参数"
 
-#: tools/i18n/messages.json:141
+#: tools/i18n/messages.json:142
 msgid "cyan"
 msgstr "青蓝色"
 
-#: tools/i18n/messages.json:5
+#: tools/i18n/messages.json:6
 msgid "disallowed environment variable in file.exec"
 msgstr "file.exec 中包含不允许的环境变量"
 
-#: tools/i18n/messages.json:93
+#: tools/i18n/messages.json:94
 msgid "download chunk denied"
 msgstr "禁止下载此数据块"
 
-#: tools/i18n/messages.json:91
+#: tools/i18n/messages.json:92
 msgid "download ticket expired, invalid, or already consumed"
 msgstr "下载凭证已过期、无效或已使用"
 
-#: tools/i18n/messages.json:138
+#: tools/i18n/messages.json:139
 msgid "emerald"
 msgstr "祖母绿"
 
-#: tools/i18n/messages.json:98
+#: tools/i18n/messages.json:99
 msgid "exactly one `filedata` part is allowed"
 msgstr "必须且只能有一个 `filedata` 部分"
 
@@ -1520,59 +1520,59 @@ msgstr "必须且只能有一个 `filedata` 部分"
 msgid "exec failed"
 msgstr "执行失败"
 
-#: tools/i18n/messages.json:80
+#: tools/i18n/messages.json:81
 msgid "executing a custom router command requires confirmation in the main shell"
 msgstr "在路由器上执行自定义命令需要在主界面中确认"
 
-#: tools/i18n/messages.json:57
+#: tools/i18n/messages.json:58
 msgid "file changed during download"
 msgstr "文件在下载过程中发生更改"
 
-#: tools/i18n/messages.json:54
+#: tools/i18n/messages.json:55
 msgid "file not found"
 msgstr "找不到文件"
 
-#: tools/i18n/messages.json:4
+#: tools/i18n/messages.json:5
 msgid "file.exec env must be an object"
 msgstr "file.exec 的 env 必须是对象"
 
-#: tools/i18n/messages.json:137
+#: tools/i18n/messages.json:138
 msgid "forest"
 msgstr "森林绿"
 
-#: tools/i18n/messages.json:152
+#: tools/i18n/messages.json:153
 msgid "fuchsia"
 msgstr "紫红色"
 
-#: tools/i18n/messages.json:134
+#: tools/i18n/messages.json:135
 msgid "gold"
 msgstr "金色"
 
-#: tools/i18n/messages.json:162
+#: tools/i18n/messages.json:163
 msgid "gray"
 msgstr "灰色"
 
-#: tools/i18n/messages.json:119
+#: tools/i18n/messages.json:120
 msgid "green"
 msgstr "绿色"
 
-#: tools/i18n/messages.json:111
+#: tools/i18n/messages.json:112
 msgid "http_port must be 80 or in the range 1024-65535"
 msgstr "http_port 必须为 80 或在 1024–65535 范围内"
 
-#: tools/i18n/messages.json:112
+#: tools/i18n/messages.json:113
 msgid "https_port and http_port must differ"
 msgstr "https_port 和 http_port 必须不同"
 
-#: tools/i18n/messages.json:110
+#: tools/i18n/messages.json:111
 msgid "https_port must be 443 or in the range 1024-65535"
 msgstr "https_port 必须为 443 或在 1024–65535 范围内"
 
-#: tools/i18n/messages.json:146
+#: tools/i18n/messages.json:147
 msgid "indigo"
 msgstr "靛蓝色"
 
-#: tools/i18n/messages.json:30
+#: tools/i18n/messages.json:31
 msgid "installing an ACME TLS certificate requires confirmation in the main shell"
 msgstr "安装 ACME TLS 证书需要在主界面中确认"
 
@@ -1580,59 +1580,59 @@ msgstr "安装 ACME TLS 证书需要在主界面中确认"
 msgid "instance_name (a-z, 0-9, _-)"
 msgstr "实例名称 (a-z, 0-9, _-)"
 
-#: tools/i18n/messages.json:39
+#: tools/i18n/messages.json:40
 msgid "invalid CSRF token"
 msgstr "CSRF 令牌无效"
 
-#: tools/i18n/messages.json:68
+#: tools/i18n/messages.json:69
 msgid "invalid accent (must be a supported preset or #RRGGBB hex)"
 msgstr "强调色无效。请使用支持的预设或十六进制值 #RRGGBB"
 
-#: tools/i18n/messages.json:62
+#: tools/i18n/messages.json:63
 msgid "invalid base64 chunk"
 msgstr "base64 数据块无效"
 
-#: tools/i18n/messages.json:72
+#: tools/i18n/messages.json:73
 msgid "invalid characters in command arguments"
 msgstr "命令参数包含无效字符"
 
-#: tools/i18n/messages.json:71
+#: tools/i18n/messages.json:72
 msgid "invalid command section_id"
 msgstr "命令的 section_id 无效"
 
-#: tools/i18n/messages.json:53
+#: tools/i18n/messages.json:54
 msgid "invalid download path"
 msgstr "下载路径无效"
 
-#: tools/i18n/messages.json:48
+#: tools/i18n/messages.json:49
 msgid "invalid file path"
 msgstr "文件路径无效"
 
-#: tools/i18n/messages.json:69
+#: tools/i18n/messages.json:70
 msgid "invalid menu layout (sidebar or classic)"
 msgstr "菜单布局无效 (sidebar / classic)"
 
-#: tools/i18n/messages.json:44
+#: tools/i18n/messages.json:45
 msgid "invalid password"
 msgstr "密码错误"
 
-#: tools/i18n/messages.json:58
+#: tools/i18n/messages.json:59
 msgid "invalid upload destination path"
 msgstr "上传目标路径无效"
 
-#: tools/i18n/messages.json:35
+#: tools/i18n/messages.json:36
 msgid "invalid username or password"
 msgstr "用户名或密码错误"
 
-#: tools/i18n/messages.json:150
+#: tools/i18n/messages.json:151
 msgid "lavender"
 msgstr "薰衣草色"
 
-#: tools/i18n/messages.json:135
+#: tools/i18n/messages.json:136
 msgid "lime"
 msgstr "青柠色"
 
-#: tools/i18n/messages.json:18
+#: tools/i18n/messages.json:19
 msgid "listen_addr must be a valid IPv4 or IPv6 address (e.g. 0.0.0.0, ::, 192.168.1.1)"
 msgstr "listen_addr 必须为有效的 IPv4 或 IPv6 地址 (0.0.0.0, ::, 192.168.1.1)"
 
@@ -1644,23 +1644,23 @@ msgstr "luci-rs 正与 uHTTPd 同时运行。要将 luci-rs 切换到端口 443�
 msgid "luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically."
 msgstr "luci-rs 将返回 HTTPS :8443，uhttpd 将在 :80/:443 上重新启用，浏览器将自动重定向。"
 
-#: tools/i18n/messages.json:27
+#: tools/i18n/messages.json:28
 msgid "managed TLS installation requires tls_cert and tls_key to be plain file names directly inside /etc/luci-rs/"
 msgstr "托管 TLS 安装要求 tls_cert 和 tls_key 为直接位于 /etc/luci-rs/ 下的简单文件名"
 
-#: tools/i18n/messages.json:127
+#: tools/i18n/messages.json:128
 msgid "maroon"
 msgstr "栗红色"
 
-#: tools/i18n/messages.json:149
+#: tools/i18n/messages.json:150
 msgid "mauve"
 msgstr "淡紫色"
 
-#: tools/i18n/messages.json:139
+#: tools/i18n/messages.json:140
 msgid "mint"
 msgstr "薄荷绿"
 
-#: tools/i18n/messages.json:85
+#: tools/i18n/messages.json:86
 msgid "missing CSRF token"
 msgstr "缺少 CSRF 令牌"
 
@@ -1668,31 +1668,31 @@ msgstr "缺少 CSRF 令牌"
 msgid "missing filedata"
 msgstr "缺少 filedata"
 
-#: tools/i18n/messages.json:87
+#: tools/i18n/messages.json:88
 msgid "missing session or CSRF token"
 msgstr "缺少会话或 CSRF 令牌"
 
-#: tools/i18n/messages.json:83
+#: tools/i18n/messages.json:84
 msgid "module not found"
 msgstr "找不到模块"
 
-#: tools/i18n/messages.json:84
+#: tools/i18n/messages.json:85
 msgid "module too large"
 msgstr "模块过大"
 
-#: tools/i18n/messages.json:99
+#: tools/i18n/messages.json:100
 msgid "multipart form must provide `filename`/`path` before `filedata`"
 msgstr "multipart 表单必须在 `filedata` 之前提供 `filename`/`path`"
 
-#: tools/i18n/messages.json:145
+#: tools/i18n/messages.json:146
 msgid "navy"
 msgstr "海军蓝"
 
-#: tools/i18n/messages.json:94
+#: tools/i18n/messages.json:95
 msgid "no `filedata` field received"
 msgstr "未收到 `filedata` 字段"
 
-#: tools/i18n/messages.json:90
+#: tools/i18n/messages.json:91
 msgid "no answer in time; it may still take effect"
 msgstr "未及时收到响应，更改仍可能生效"
 
@@ -1705,111 +1705,111 @@ msgstr "无响应"
 msgid "no response"
 msgstr "无响应"
 
-#: tools/i18n/messages.json:41
+#: tools/i18n/messages.json:42
 msgid "not allowed to revoke another account's session"
 msgstr "不允许注销其他账户的会话"
 
-#: tools/i18n/messages.json:86
+#: tools/i18n/messages.json:87
 msgid "not authenticated"
 msgstr "未通过身份验证"
 
-#: tools/i18n/messages.json:115
+#: tools/i18n/messages.json:116
 msgid "not declared in app's acl.d (allowed in learning mode)"
 msgstr "未在应用的 acl.d 中声明（学习模式允许）"
 
-#: tools/i18n/messages.json:3
+#: tools/i18n/messages.json:4
 msgid "not found"
 msgstr "未找到"
 
-#: tools/i18n/messages.json:89
+#: tools/i18n/messages.json:90
 msgid "not sent: the calls before it took too long"
 msgstr "之前的调用耗时过长，未发送"
 
-#: tools/i18n/messages.json:142
+#: tools/i18n/messages.json:143
 msgid "ocean"
 msgstr "海洋蓝"
 
-#: tools/i18n/messages.json:136
+#: tools/i18n/messages.json:137
 msgid "olive"
 msgstr "橄榄色"
 
-#: tools/i18n/messages.json:122
+#: tools/i18n/messages.json:123
 msgid "orange"
 msgstr "橙色"
 
-#: tools/i18n/messages.json:151
+#: tools/i18n/messages.json:152
 msgid "orchid"
 msgstr "兰花紫"
 
-#: tools/i18n/messages.json:60
+#: tools/i18n/messages.json:61
 msgid "overwriting this sensitive file requires confirmation in the main shell"
 msgstr "覆盖此敏感文件需要在主界面中确认"
 
-#: tools/i18n/messages.json:82
+#: tools/i18n/messages.json:83
 msgid "page address is too long"
 msgstr "页面地址过长"
 
-#: tools/i18n/messages.json:147
+#: tools/i18n/messages.json:148
 msgid "periwinkle"
 msgstr "长春花蓝"
 
-#: tools/i18n/messages.json:140
+#: tools/i18n/messages.json:141
 msgid "petrol"
 msgstr "孔雀蓝"
 
-#: tools/i18n/messages.json:130
+#: tools/i18n/messages.json:131
 msgid "pink"
 msgstr "粉色"
 
-#: tools/i18n/messages.json:100
+#: tools/i18n/messages.json:101
 msgid "plugin not found"
 msgstr "找不到插件"
 
-#: tools/i18n/messages.json:101
+#: tools/i18n/messages.json:102
 msgid "plugin response exceeded 2 MiB limit"
 msgstr "插件响应超过 2 MiB 限制"
 
-#: tools/i18n/messages.json:102
+#: tools/i18n/messages.json:103
 msgid "plugin timed out"
 msgstr "插件响应超时"
 
-#: tools/i18n/messages.json:153
+#: tools/i18n/messages.json:154
 msgid "plum"
 msgstr "梅红色"
 
-#: tools/i18n/messages.json:19
+#: tools/i18n/messages.json:20
 msgid "policy_mode must be 'enforcing', 'learning', or 'admin-unrestricted'"
 msgstr "policy_mode 的允许值：'enforcing', 'learning', 'admin-unrestricted'"
 
-#: tools/i18n/messages.json:113
+#: tools/i18n/messages.json:114
 msgid "port 443 is reserved for uhttpd in coexistence mode"
 msgstr "共存模式下端口 443 保留给 uhttpd"
 
-#: tools/i18n/messages.json:123
+#: tools/i18n/messages.json:124
 msgid "purple"
 msgstr "紫色"
 
-#: tools/i18n/messages.json:120
+#: tools/i18n/messages.json:121
 msgid "red"
 msgstr "红色"
 
-#: tools/i18n/messages.json:31
+#: tools/i18n/messages.json:32
 msgid "regenerating a self-signed TLS certificate requires confirmation in the main shell"
 msgstr "重新生成自签名 TLS 证书需要在主界面中确认"
 
-#: tools/i18n/messages.json:105
+#: tools/i18n/messages.json:106
 msgid "request body could not be read"
 msgstr "无法读取请求正文"
 
-#: tools/i18n/messages.json:108
+#: tools/i18n/messages.json:109
 msgid "request body has too many elements"
 msgstr "请求正文中的元素过多"
 
-#: tools/i18n/messages.json:106
+#: tools/i18n/messages.json:107
 msgid "request body not received in time"
 msgstr "未及时收到请求正文"
 
-#: tools/i18n/messages.json:104
+#: tools/i18n/messages.json:105
 msgid "request body too large"
 msgstr "请求正文过大"
 
@@ -1817,83 +1817,83 @@ msgstr "请求正文过大"
 msgid "revert failed"
 msgstr "撤销失败"
 
-#: tools/i18n/messages.json:125
+#: tools/i18n/messages.json:126
 msgid "rose"
 msgstr "玫瑰色"
 
-#: tools/i18n/messages.json:14
+#: tools/i18n/messages.json:15
 msgid "rpcd authorization check failed"
 msgstr "rpcd 授权检查失败"
 
-#: tools/i18n/messages.json:52
+#: tools/i18n/messages.json:53
 msgid "rpcd denied backup upload inspection"
 msgstr "rpcd 拒绝检查上传的备份"
 
-#: tools/i18n/messages.json:73
+#: tools/i18n/messages.json:74
 msgid "rpcd denied custom command execution"
 msgstr "rpcd 拒绝执行自定义命令"
 
-#: tools/i18n/messages.json:55
+#: tools/i18n/messages.json:56
 msgid "rpcd denied file read"
 msgstr "rpcd 拒绝读取文件"
 
-#: tools/i18n/messages.json:56
+#: tools/i18n/messages.json:57
 msgid "rpcd denied resolved file read"
 msgstr "rpcd 拒绝读取解析路径后的文件"
 
-#: tools/i18n/messages.json:70
+#: tools/i18n/messages.json:71
 msgid "rpcd denied theme write"
 msgstr "rpcd 拒绝写入主题设置"
 
-#: tools/i18n/messages.json:25
+#: tools/i18n/messages.json:26
 msgid "rpcd denied uci:luci-rs:read"
 msgstr "rpcd 拒绝uci:luci-rs:read"
 
-#: tools/i18n/messages.json:15
+#: tools/i18n/messages.json:16
 msgid "rpcd did not answer with the settings"
 msgstr "rpcd 未返回设置"
 
-#: tools/i18n/messages.json:157
+#: tools/i18n/messages.json:158
 msgid "sand"
 msgstr "沙色"
 
-#: tools/i18n/messages.json:129
+#: tools/i18n/messages.json:130
 msgid "scarlet"
 msgstr "猩红色"
 
-#: tools/i18n/messages.json:37
+#: tools/i18n/messages.json:38
 msgid "session allocation failed"
 msgstr "无法创建会话"
 
-#: tools/i18n/messages.json:38
+#: tools/i18n/messages.json:39
 msgid "session expired or invalid"
 msgstr "会话已过期或无效"
 
-#: tools/i18n/messages.json:114
+#: tools/i18n/messages.json:115
 msgid "session management methods are forbidden from sandboxed apps"
 msgstr "沙箱应用禁止使用会话管理方法"
 
-#: tools/i18n/messages.json:40
+#: tools/i18n/messages.json:41
 msgid "session not found"
 msgstr "找不到会话"
 
-#: tools/i18n/messages.json:161
+#: tools/i18n/messages.json:162
 msgid "silver"
 msgstr "银色"
 
-#: tools/i18n/messages.json:118
+#: tools/i18n/messages.json:119
 msgid "sky"
 msgstr "天蓝色"
 
-#: tools/i18n/messages.json:126
+#: tools/i18n/messages.json:127
 msgid "slate"
 msgstr "石板灰"
 
-#: tools/i18n/messages.json:26
+#: tools/i18n/messages.json:27
 msgid "source must be 'acme', 'self-signed', or 'reload'"
 msgstr "source 的允许值：'acme', 'self-signed', 'reload'"
 
-#: tools/i18n/messages.json:158
+#: tools/i18n/messages.json:159
 msgid "stone"
 msgstr "石色"
 
@@ -1901,19 +1901,19 @@ msgstr "石色"
 msgid "storage limit"
 msgstr "存储上限"
 
-#: tools/i18n/messages.json:155
+#: tools/i18n/messages.json:156
 msgid "tan"
 msgstr "棕褐色"
 
-#: tools/i18n/messages.json:132
+#: tools/i18n/messages.json:133
 msgid "tangerine"
 msgstr "橘色"
 
-#: tools/i18n/messages.json:124
+#: tools/i18n/messages.json:125
 msgid "teal"
 msgstr "青色"
 
-#: tools/i18n/messages.json:8
+#: tools/i18n/messages.json:9
 msgid "the destination is a link or not a regular file"
 msgstr "目标是链接或非常规文件"
 
@@ -1921,19 +1921,23 @@ msgstr "目标是链接或非常规文件"
 msgid "the device did not answer"
 msgstr "设备未响应"
 
-#: tools/i18n/messages.json:103
+#: tools/i18n/messages.json:3
+msgid "the package manager is busy; try again when it has finished"
+msgstr "软件包管理器正忙，请等待其完成后重试"
+
+#: tools/i18n/messages.json:104
 msgid "the session could not be checked in time"
 msgstr "未能及时验证会话"
 
-#: tools/i18n/messages.json:45
+#: tools/i18n/messages.json:46
 msgid "this privileged action requires confirmation in the main shell"
 msgstr "此特权操作需要在主界面中确认"
 
-#: tools/i18n/messages.json:28
+#: tools/i18n/messages.json:29
 msgid "tls_cert and tls_key must be two different files; nothing was changed"
 msgstr "tls_cert 和 tls_key 必须是不同的文件，未做任何更改"
 
-#: tools/i18n/messages.json:79
+#: tools/i18n/messages.json:80
 msgid "too many command arguments"
 msgstr "命令参数过多"
 
@@ -1941,23 +1945,23 @@ msgstr "命令参数过多"
 msgid "too many commands are running; try again when one has finished"
 msgstr "运行中的命令过多，请等待其中一个完成后重试"
 
-#: tools/i18n/messages.json:61
+#: tools/i18n/messages.json:62
 msgid "too many concurrent uploads"
 msgstr "并发上传过多"
 
-#: tools/i18n/messages.json:109
+#: tools/i18n/messages.json:110
 msgid "too many log-in requests on this connection"
 msgstr "此连接的登录请求过多"
 
-#: tools/i18n/messages.json:34
+#: tools/i18n/messages.json:35
 msgid "too many login attempts"
 msgstr "登录尝试次数过多"
 
-#: tools/i18n/messages.json:107
+#: tools/i18n/messages.json:108
 msgid "too many requests in progress; try again"
 msgstr "正在处理的请求过多，请重试"
 
-#: tools/i18n/messages.json:43
+#: tools/i18n/messages.json:44
 msgid "too many verification attempts"
 msgstr "验证尝试次数过多"
 
@@ -1965,11 +1969,11 @@ msgstr "验证尝试次数过多"
 msgid "ttyd WebSocket upstream"
 msgstr "ttyd WebSocket 上游服务器"
 
-#: tools/i18n/messages.json:20
+#: tools/i18n/messages.json:21
 msgid "ttyd_upstream must be a valid ws:// or wss:// URL without whitespace"
 msgstr "ttyd_upstream 必须为有效的 ws:// 或 wss:// 网址，不能包含空白字符"
 
-#: tools/i18n/messages.json:22
+#: tools/i18n/messages.json:23
 msgid "ttyd_upstream must be a ws:// URL on 127.0.0.1, [::1] or localhost"
 msgstr "ttyd_upstream 必须为以下主机之一的 ws:// 网址：127.0.0.1, [::1], localhost"
 
@@ -1977,7 +1981,7 @@ msgstr "ttyd_upstream 必须为以下主机之一的 ws:// 网址：127.0.0.1, [
 msgid "uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs)."
 msgstr "由于 luci-rs 是端口 443 上的主 Web 界面，uHTTPd 已停止并禁用。要管理端口、ACME TLS 证书和安全策略，请打开“服务 › Web 服务器 (luci-rs)”。"
 
-#: tools/i18n/messages.json:46
+#: tools/i18n/messages.json:47
 msgid "ubus call timed out"
 msgstr "ubus 调用超时"
 
@@ -1985,11 +1989,11 @@ msgstr "ubus 调用超时"
 msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
 msgstr "将停止并禁用 uhttpd。luci-rs 将接管 HTTPS :443 并将 HTTP :80 重定向到 :443。浏览器将自动重定向。如果无法绑定端口 443，luci-rs 将回退到 :8443。"
 
-#: tools/i18n/messages.json:65
+#: tools/i18n/messages.json:66
 msgid "upload belongs to another session"
 msgstr "上传属于另一个会话"
 
-#: tools/i18n/messages.json:66
+#: tools/i18n/messages.json:67
 msgid "upload exceeded maximum allowed size"
 msgstr "上传超过大小上限"
 
@@ -1998,46 +2002,46 @@ msgstr "上传超过大小上限"
 msgid "upload failed"
 msgstr "上传失败"
 
-#: tools/i18n/messages.json:96
+#: tools/i18n/messages.json:97
 msgid "upload form field is not UTF-8"
 msgstr "上传表单字段不是 UTF-8 编码"
 
-#: tools/i18n/messages.json:95
+#: tools/i18n/messages.json:96
 msgid "upload form field is too long"
 msgstr "上传表单字段过长"
 
-#: tools/i18n/messages.json:97
+#: tools/i18n/messages.json:98
 msgid "upload form fields must precede `filedata`"
 msgstr "上传表单字段必须位于 `filedata` 之前"
 
-#: tools/i18n/messages.json:59
+#: tools/i18n/messages.json:60
 msgid "upload parent directory does not exist"
 msgstr "上传目标的父目录不存在"
 
-#: tools/i18n/messages.json:64
+#: tools/i18n/messages.json:65
 msgid "upload session not found or expired"
 msgstr "上传会话不存在或已过期"
 
-#: tools/i18n/messages.json:67
+#: tools/i18n/messages.json:68
 msgid "upload session not found"
 msgstr "找不到上传会话"
 
-#: tools/i18n/messages.json:29
+#: tools/i18n/messages.json:30
 msgid "valid acme_domain is required"
 msgstr "需要有效的 acme_domain"
 
-#: tools/i18n/messages.json:148
+#: tools/i18n/messages.json:149
 msgid "violet"
 msgstr "紫罗兰色"
 
-#: tools/i18n/messages.json:160
+#: tools/i18n/messages.json:161
 msgid "white"
 msgstr "白色"
 
-#: tools/i18n/messages.json:121
+#: tools/i18n/messages.json:122
 msgid "yellow"
 msgstr "黄色"
 
-#: tools/i18n/messages.json:159
+#: tools/i18n/messages.json:160
 msgid "zinc"
 msgstr "锌灰色"

@@ -1,5 +1,6 @@
 [
   "too many commands are running; try again when one has finished",
+  "the package manager is busy; try again when it has finished",
   "not found",
   "file.exec env must be an object",
   "disallowed environment variable in file.exec",

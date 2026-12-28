@@ -174,7 +174,7 @@ msgstr "Bei einer Loopback-Adresse wäre die Oberfläche von diesem Browser aus 
 msgid "A sandboxed app requested a high-risk router operation."
 msgstr "Eine isolierte App fordert einen riskanten Eingriff am Router an."
 
-#: tools/i18n/messages.json:42
+#: tools/i18n/messages.json:43
 msgid "ACL verification unavailable"
 msgstr "ACL-Prüfung nicht verfügbar"
 
@@ -558,7 +558,7 @@ msgstr "Über uHTTPd"
 msgid "Hostname"
 msgstr "Hostname"
 
-#: tools/i18n/messages.json:10
+#: tools/i18n/messages.json:11
 msgid "IPv6 is not available on this device; use 0.0.0.0"
 msgstr "IPv6 nicht verfügbar. Verwenden Sie 0.0.0.0"
 
@@ -1168,7 +1168,7 @@ msgstr "Das neue Terminal beendet den Dienst ttyd nicht. Schalten Sie ttyd vor d
 msgid "The password is wrong. Please try again."
 msgstr "Das Passwort ist falsch. Bitte erneut versuchen."
 
-#: tools/i18n/messages.json:33
+#: tools/i18n/messages.json:34
 msgid "The self-signed certificate is in use, but the ACME setting could not be removed. The next renewal of the ACME certificate will replace it."
 msgstr "Das selbstsignierte Zertifikat wird verwendet, aber die ACME-Einstellung konnte nicht entfernt werden. Bei der nächsten Erneuerung ersetzt das ACME-Zertifikat es."
 
@@ -1260,7 +1260,7 @@ msgstr "Erneut versuchen"
 msgid "Type to search settings, options, or pages…"
 msgstr "Einstellungen, Optionen oder Seiten suchen…"
 
-#: tools/i18n/messages.json:75
+#: tools/i18n/messages.json:76
 msgid "UCI section is not a custom command"
 msgstr "UCI-Abschnitt ist kein eigener Befehl"
 
@@ -1336,11 +1336,11 @@ msgstr "Schreiben in diese Datei erfordert eine Bestätigung."
 msgid "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
 msgstr "Sie verwalten diesen Router über luci-rs. uHTTPd-Einstellungen gelten nur für den bisherigen LuCI-Webserver und ändern weder Ports noch TLS-Zertifikate oder ACME-Integration von luci-rs."
 
-#: tools/i18n/messages.json:11
+#: tools/i18n/messages.json:12
 msgid "a link-local IPv6 address cannot be used as listen_addr"
 msgstr "Keine linklokale IPv6-Adresse für listen_addr zulässig"
 
-#: tools/i18n/messages.json:133
+#: tools/i18n/messages.json:134
 msgid "amber"
 msgstr "Bernstein"
 
@@ -1348,11 +1348,11 @@ msgstr "Bernstein"
 msgid "an apply is already in progress"
 msgstr "Änderungen werden bereits angewendet"
 
-#: tools/i18n/messages.json:9
+#: tools/i18n/messages.json:10
 msgid "another change of the server settings is in progress; try again in a few seconds"
 msgstr "Servereinstellungen werden gerade geändert. In wenigen Sekunden erneut versuchen"
 
-#: tools/i18n/messages.json:17
+#: tools/i18n/messages.json:18
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "Angewendete Änderungen warten auf Bestätigung. In ein bis zwei Minuten erneut versuchen"
 
@@ -1361,51 +1361,51 @@ msgstr "Angewendete Änderungen warten auf Bestätigung. In ein bis zwei Minuten
 msgid "apply failed"
 msgstr "Anwenden fehlgeschlagen"
 
-#: tools/i18n/messages.json:50
+#: tools/i18n/messages.json:51
 msgid "argument contains NUL"
 msgstr "Argument enthält NUL"
 
-#: tools/i18n/messages.json:21
+#: tools/i18n/messages.json:22
 msgid "at most 32 allowed_host entries are supported"
 msgstr "Maximal 32 allowed_host-Einträge zulässig"
 
-#: tools/i18n/messages.json:36
+#: tools/i18n/messages.json:37
 msgid "authentication backend unavailable"
 msgstr "Authentifizierungsdienst nicht verfügbar"
 
-#: tools/i18n/messages.json:143
+#: tools/i18n/messages.json:144
 msgid "azure"
 msgstr "Azurblau"
 
-#: tools/i18n/messages.json:51
+#: tools/i18n/messages.json:52
 msgid "backup path outside broker staging directory"
 msgstr "Sicherungspfad außerhalb des Arbeitsverzeichnisses des Brokers"
 
-#: tools/i18n/messages.json:164
+#: tools/i18n/messages.json:165
 msgid "black"
 msgstr "Schwarz"
 
-#: tools/i18n/messages.json:47
+#: tools/i18n/messages.json:48
 msgid "blocked by Capability Firewall"
 msgstr "Von der Rechteprüfung blockiert"
 
-#: tools/i18n/messages.json:116
+#: tools/i18n/messages.json:117
 msgid "blocked by Per-App Capability Firewall (not declared in app's acl.d)"
 msgstr "Von der Rechteprüfung der Anwendung blockiert (nicht in acl.d der Anwendung deklariert)"
 
-#: tools/i18n/messages.json:117
+#: tools/i18n/messages.json:118
 msgid "blue"
 msgstr "Blau"
 
-#: tools/i18n/messages.json:92
+#: tools/i18n/messages.json:93
 msgid "broker stream interrupted"
 msgstr "Datenstrom des Brokers unterbrochen"
 
-#: tools/i18n/messages.json:154
+#: tools/i18n/messages.json:155
 msgid "brown"
 msgstr "Braun"
 
-#: tools/i18n/messages.json:16
+#: tools/i18n/messages.json:17
 msgid "cannot read the current server settings; nothing was changed"
 msgstr "Aktuelle Servereinstellungen nicht lesbar. Nichts geändert"
 
@@ -1417,107 +1417,107 @@ msgstr "Verwerfen während der Bestätigung nicht möglich"
 msgid "changed by %s"
 msgstr "Geändert von %s"
 
-#: tools/i18n/messages.json:23
+#: tools/i18n/messages.json:24
 msgid "changing luci-rs listener or security policy settings requires confirmation in the main shell"
 msgstr "Ändern der Listener-Einstellungen oder der Sicherheitsrichtlinie von luci-rs erfordert eine Bestätigung in der Hauptoberfläche"
 
-#: tools/i18n/messages.json:24
+#: tools/i18n/messages.json:25
 msgid "changing the WebUI listening port requires confirmation in the main shell"
 msgstr "Ändern des Ports der Weboberfläche erfordert eine Bestätigung in der Hauptoberfläche"
 
-#: tools/i18n/messages.json:163
+#: tools/i18n/messages.json:164
 msgid "charcoal"
 msgstr "Anthrazit"
 
-#: tools/i18n/messages.json:63
+#: tools/i18n/messages.json:64
 msgid "chunk exceeds maximum size"
 msgstr "Datenblock zu groß"
 
-#: tools/i18n/messages.json:81
+#: tools/i18n/messages.json:82
 msgid "client left; its command was stopped"
 msgstr "Client getrennt, sein Befehl wurde gestoppt"
 
-#: tools/i18n/messages.json:144
+#: tools/i18n/messages.json:145
 msgid "cobalt"
 msgstr "Kobaltblau"
 
-#: tools/i18n/messages.json:78
+#: tools/i18n/messages.json:79
 msgid "command definition contains NUL"
 msgstr "Befehlsdefinition enthält NUL"
 
-#: tools/i18n/messages.json:76
+#: tools/i18n/messages.json:77
 msgid "command definition is empty"
 msgstr "Leere Befehlsdefinition"
 
-#: tools/i18n/messages.json:7
+#: tools/i18n/messages.json:8
 msgid "command must be a program name or a clean absolute path"
 msgstr "Programmname oder bereinigter absoluter Pfad erforderlich"
 
-#: tools/i18n/messages.json:6
+#: tools/i18n/messages.json:7
 msgid "command not found"
 msgstr "Befehl nicht gefunden"
 
-#: tools/i18n/messages.json:49
+#: tools/i18n/messages.json:50
 msgid "command not permitted"
 msgstr "Befehl nicht zulässig"
 
-#: tools/i18n/messages.json:74
+#: tools/i18n/messages.json:75
 msgid "command section not found"
 msgstr "Befehlsabschnitt nicht gefunden"
 
-#: tools/i18n/messages.json:12
+#: tools/i18n/messages.json:13
 msgid "confirmation does not match this request"
 msgstr "Bestätigung passt nicht zur Anfrage"
 
-#: tools/i18n/messages.json:13
+#: tools/i18n/messages.json:14
 msgid "confirmation not found or expired"
 msgstr "Bestätigung fehlt oder ist abgelaufen"
 
-#: tools/i18n/messages.json:131
+#: tools/i18n/messages.json:132
 msgid "coral"
 msgstr "Koralle"
 
-#: tools/i18n/messages.json:156
+#: tools/i18n/messages.json:157
 msgid "cream"
 msgstr "Creme"
 
-#: tools/i18n/messages.json:32
+#: tools/i18n/messages.json:33
 msgid "creating a new self-signed certificate failed; the previous certificate is still in use (see the system log)"
 msgstr "Neues selbstsigniertes Zertifikat konnte nicht erstellt werden. Das bisherige bleibt aktiv (siehe Systemprotokoll)"
 
-#: tools/i18n/messages.json:128
+#: tools/i18n/messages.json:129
 msgid "crimson"
 msgstr "Karmesinrot"
 
-#: tools/i18n/messages.json:88
+#: tools/i18n/messages.json:89
 msgid "cross-origin request blocked"
 msgstr "Ursprungsübergreifende Anfrage blockiert"
 
-#: tools/i18n/messages.json:77
+#: tools/i18n/messages.json:78
 msgid "custom arguments are disabled for this command"
 msgstr "Eigene Argumente für diesen Befehl deaktiviert"
 
-#: tools/i18n/messages.json:141
+#: tools/i18n/messages.json:142
 msgid "cyan"
 msgstr "Cyan"
 
-#: tools/i18n/messages.json:5
+#: tools/i18n/messages.json:6
 msgid "disallowed environment variable in file.exec"
 msgstr "Unzulässige Umgebungsvariable in file.exec"
 
-#: tools/i18n/messages.json:93
+#: tools/i18n/messages.json:94
 msgid "download chunk denied"
 msgstr "Blockdownload verweigert"
 
-#: tools/i18n/messages.json:91
+#: tools/i18n/messages.json:92
 msgid "download ticket expired, invalid, or already consumed"
 msgstr "Download-Ticket abgelaufen, ungültig oder bereits verwendet"
 
-#: tools/i18n/messages.json:138
+#: tools/i18n/messages.json:139
 msgid "emerald"
 msgstr "Smaragdgrün"
 
-#: tools/i18n/messages.json:98
+#: tools/i18n/messages.json:99
 msgid "exactly one `filedata` part is allowed"
 msgstr "Genau ein Teil `filedata` zulässig"
 
@@ -1525,59 +1525,59 @@ msgstr "Genau ein Teil `filedata` zulässig"
 msgid "exec failed"
 msgstr "Ausführung fehlgeschlagen"
 
-#: tools/i18n/messages.json:80
+#: tools/i18n/messages.json:81
 msgid "executing a custom router command requires confirmation in the main shell"
 msgstr "Ausführen eines eigenen Routerbefehls erfordert eine Bestätigung in der Hauptoberfläche"
 
-#: tools/i18n/messages.json:57
+#: tools/i18n/messages.json:58
 msgid "file changed during download"
 msgstr "Datei während des Downloads geändert"
 
-#: tools/i18n/messages.json:54
+#: tools/i18n/messages.json:55
 msgid "file not found"
 msgstr "Datei nicht gefunden"
 
-#: tools/i18n/messages.json:4
+#: tools/i18n/messages.json:5
 msgid "file.exec env must be an object"
 msgstr "env in file.exec muss ein Objekt sein"
 
-#: tools/i18n/messages.json:137
+#: tools/i18n/messages.json:138
 msgid "forest"
 msgstr "Waldgrün"
 
-#: tools/i18n/messages.json:152
+#: tools/i18n/messages.json:153
 msgid "fuchsia"
 msgstr "Fuchsia"
 
-#: tools/i18n/messages.json:134
+#: tools/i18n/messages.json:135
 msgid "gold"
 msgstr "Gold"
 
-#: tools/i18n/messages.json:162
+#: tools/i18n/messages.json:163
 msgid "gray"
 msgstr "Grau"
 
-#: tools/i18n/messages.json:119
+#: tools/i18n/messages.json:120
 msgid "green"
 msgstr "Grün"
 
-#: tools/i18n/messages.json:111
+#: tools/i18n/messages.json:112
 msgid "http_port must be 80 or in the range 1024-65535"
 msgstr "Für http_port ist 80 oder 1024–65535 zulässig"
 
-#: tools/i18n/messages.json:112
+#: tools/i18n/messages.json:113
 msgid "https_port and http_port must differ"
 msgstr "https_port und http_port müssen verschieden sein"
 
-#: tools/i18n/messages.json:110
+#: tools/i18n/messages.json:111
 msgid "https_port must be 443 or in the range 1024-65535"
 msgstr "Für https_port ist 443 oder 1024–65535 zulässig"
 
-#: tools/i18n/messages.json:146
+#: tools/i18n/messages.json:147
 msgid "indigo"
 msgstr "Indigo"
 
-#: tools/i18n/messages.json:30
+#: tools/i18n/messages.json:31
 msgid "installing an ACME TLS certificate requires confirmation in the main shell"
 msgstr "Installieren eines ACME-TLS-Zertifikats erfordert eine Bestätigung in der Hauptoberfläche"
 
@@ -1585,59 +1585,59 @@ msgstr "Installieren eines ACME-TLS-Zertifikats erfordert eine Bestätigung in d
 msgid "instance_name (a-z, 0-9, _-)"
 msgstr "Instanzname (a-z, 0-9, _-)"
 
-#: tools/i18n/messages.json:39
+#: tools/i18n/messages.json:40
 msgid "invalid CSRF token"
 msgstr "Ungültiges CSRF-Token"
 
-#: tools/i18n/messages.json:68
+#: tools/i18n/messages.json:69
 msgid "invalid accent (must be a supported preset or #RRGGBB hex)"
 msgstr "Ungültiger Akzent. Vorgabe oder Hexwert #RRGGBB wählen"
 
-#: tools/i18n/messages.json:62
+#: tools/i18n/messages.json:63
 msgid "invalid base64 chunk"
 msgstr "Ungültiger base64-Block"
 
-#: tools/i18n/messages.json:72
+#: tools/i18n/messages.json:73
 msgid "invalid characters in command arguments"
 msgstr "Ungültige Zeichen in Befehlsargumenten"
 
-#: tools/i18n/messages.json:71
+#: tools/i18n/messages.json:72
 msgid "invalid command section_id"
 msgstr "Ungültige section_id des Befehls"
 
-#: tools/i18n/messages.json:53
+#: tools/i18n/messages.json:54
 msgid "invalid download path"
 msgstr "Ungültiger Downloadpfad"
 
-#: tools/i18n/messages.json:48
+#: tools/i18n/messages.json:49
 msgid "invalid file path"
 msgstr "Ungültiger Dateipfad"
 
-#: tools/i18n/messages.json:69
+#: tools/i18n/messages.json:70
 msgid "invalid menu layout (sidebar or classic)"
 msgstr "Ungültiges Menülayout (sidebar / classic)"
 
-#: tools/i18n/messages.json:44
+#: tools/i18n/messages.json:45
 msgid "invalid password"
 msgstr "Falsches Passwort"
 
-#: tools/i18n/messages.json:58
+#: tools/i18n/messages.json:59
 msgid "invalid upload destination path"
 msgstr "Ungültiger Zielpfad für Upload"
 
-#: tools/i18n/messages.json:35
+#: tools/i18n/messages.json:36
 msgid "invalid username or password"
 msgstr "Benutzername oder Passwort falsch"
 
-#: tools/i18n/messages.json:150
+#: tools/i18n/messages.json:151
 msgid "lavender"
 msgstr "Lavendel"
 
-#: tools/i18n/messages.json:135
+#: tools/i18n/messages.json:136
 msgid "lime"
 msgstr "Limette"
 
-#: tools/i18n/messages.json:18
+#: tools/i18n/messages.json:19
 msgid "listen_addr must be a valid IPv4 or IPv6 address (e.g. 0.0.0.0, ::, 192.168.1.1)"
 msgstr "listen_addr muss eine gültige IPv4- oder IPv6-Adresse sein (0.0.0.0, ::, 192.168.1.1)"
 
@@ -1649,23 +1649,23 @@ msgstr "luci-rs läuft parallel zu uHTTPd. Für den Wechsel auf Port 443, die In
 msgid "luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically."
 msgstr "luci-rs kehrt zu HTTPS :8443 zurück, uhttpd wird auf :80/:443 wieder aktiviert und der Browser automatisch weitergeleitet."
 
-#: tools/i18n/messages.json:27
+#: tools/i18n/messages.json:28
 msgid "managed TLS installation requires tls_cert and tls_key to be plain file names directly inside /etc/luci-rs/"
 msgstr "Für die verwaltete TLS-Installation müssen tls_cert und tls_key einfache Dateinamen direkt in /etc/luci-rs/ sein"
 
-#: tools/i18n/messages.json:127
+#: tools/i18n/messages.json:128
 msgid "maroon"
 msgstr "Kastanienbraun"
 
-#: tools/i18n/messages.json:149
+#: tools/i18n/messages.json:150
 msgid "mauve"
 msgstr "Malve"
 
-#: tools/i18n/messages.json:139
+#: tools/i18n/messages.json:140
 msgid "mint"
 msgstr "Minze"
 
-#: tools/i18n/messages.json:85
+#: tools/i18n/messages.json:86
 msgid "missing CSRF token"
 msgstr "CSRF-Token fehlt"
 
@@ -1673,31 +1673,31 @@ msgstr "CSRF-Token fehlt"
 msgid "missing filedata"
 msgstr "filedata fehlt"
 
-#: tools/i18n/messages.json:87
+#: tools/i18n/messages.json:88
 msgid "missing session or CSRF token"
 msgstr "Sitzung oder CSRF-Token fehlt"
 
-#: tools/i18n/messages.json:83
+#: tools/i18n/messages.json:84
 msgid "module not found"
 msgstr "Modul nicht gefunden"
 
-#: tools/i18n/messages.json:84
+#: tools/i18n/messages.json:85
 msgid "module too large"
 msgstr "Modul zu groß"
 
-#: tools/i18n/messages.json:99
+#: tools/i18n/messages.json:100
 msgid "multipart form must provide `filename`/`path` before `filedata`"
 msgstr "Im Multipart-Formular muss `filename`/`path` vor `filedata` stehen"
 
-#: tools/i18n/messages.json:145
+#: tools/i18n/messages.json:146
 msgid "navy"
 msgstr "Marineblau"
 
-#: tools/i18n/messages.json:94
+#: tools/i18n/messages.json:95
 msgid "no `filedata` field received"
 msgstr "Feld `filedata` nicht empfangen"
 
-#: tools/i18n/messages.json:90
+#: tools/i18n/messages.json:91
 msgid "no answer in time; it may still take effect"
 msgstr "Keine rechtzeitige Antwort. Die Änderung kann noch wirksam werden"
 
@@ -1710,111 +1710,111 @@ msgstr "Keine Antwort"
 msgid "no response"
 msgstr "Keine Antwort"
 
-#: tools/i18n/messages.json:41
+#: tools/i18n/messages.json:42
 msgid "not allowed to revoke another account's session"
 msgstr "Sitzung eines anderen Kontos darf nicht beendet werden"
 
-#: tools/i18n/messages.json:86
+#: tools/i18n/messages.json:87
 msgid "not authenticated"
 msgstr "Nicht angemeldet"
 
-#: tools/i18n/messages.json:115
+#: tools/i18n/messages.json:116
 msgid "not declared in app's acl.d (allowed in learning mode)"
 msgstr "Nicht in acl.d der Anwendung deklariert (im Lernmodus erlaubt)"
 
-#: tools/i18n/messages.json:3
+#: tools/i18n/messages.json:4
 msgid "not found"
 msgstr "Nicht gefunden"
 
-#: tools/i18n/messages.json:89
+#: tools/i18n/messages.json:90
 msgid "not sent: the calls before it took too long"
 msgstr "Nicht gesendet. Vorherige Aufrufe dauerten zu lange"
 
-#: tools/i18n/messages.json:142
+#: tools/i18n/messages.json:143
 msgid "ocean"
 msgstr "Ozeanblau"
 
-#: tools/i18n/messages.json:136
+#: tools/i18n/messages.json:137
 msgid "olive"
 msgstr "Oliv"
 
-#: tools/i18n/messages.json:122
+#: tools/i18n/messages.json:123
 msgid "orange"
 msgstr "Orange"
 
-#: tools/i18n/messages.json:151
+#: tools/i18n/messages.json:152
 msgid "orchid"
 msgstr "Orchidee"
 
-#: tools/i18n/messages.json:60
+#: tools/i18n/messages.json:61
 msgid "overwriting this sensitive file requires confirmation in the main shell"
 msgstr "Überschreiben dieser sensiblen Datei erfordert eine Bestätigung in der Hauptoberfläche"
 
-#: tools/i18n/messages.json:82
+#: tools/i18n/messages.json:83
 msgid "page address is too long"
 msgstr "Seitenadresse zu lang"
 
-#: tools/i18n/messages.json:147
+#: tools/i18n/messages.json:148
 msgid "periwinkle"
 msgstr "Immergrün"
 
-#: tools/i18n/messages.json:140
+#: tools/i18n/messages.json:141
 msgid "petrol"
 msgstr "Petrol"
 
-#: tools/i18n/messages.json:130
+#: tools/i18n/messages.json:131
 msgid "pink"
 msgstr "Pink"
 
-#: tools/i18n/messages.json:100
+#: tools/i18n/messages.json:101
 msgid "plugin not found"
 msgstr "Plugin nicht gefunden"
 
-#: tools/i18n/messages.json:101
+#: tools/i18n/messages.json:102
 msgid "plugin response exceeded 2 MiB limit"
 msgstr "Plugin-Antwort überschreitet 2 MiB"
 
-#: tools/i18n/messages.json:102
+#: tools/i18n/messages.json:103
 msgid "plugin timed out"
 msgstr "Zeitüberschreitung beim Plugin"
 
-#: tools/i18n/messages.json:153
+#: tools/i18n/messages.json:154
 msgid "plum"
 msgstr "Pflaume"
 
-#: tools/i18n/messages.json:19
+#: tools/i18n/messages.json:20
 msgid "policy_mode must be 'enforcing', 'learning', or 'admin-unrestricted'"
 msgstr "Zulässige Werte für policy_mode: 'enforcing', 'learning', 'admin-unrestricted'"
 
-#: tools/i18n/messages.json:113
+#: tools/i18n/messages.json:114
 msgid "port 443 is reserved for uhttpd in coexistence mode"
 msgstr "Im Parallelbetrieb ist Port 443 für uhttpd reserviert"
 
-#: tools/i18n/messages.json:123
+#: tools/i18n/messages.json:124
 msgid "purple"
 msgstr "Violett"
 
-#: tools/i18n/messages.json:120
+#: tools/i18n/messages.json:121
 msgid "red"
 msgstr "Rot"
 
-#: tools/i18n/messages.json:31
+#: tools/i18n/messages.json:32
 msgid "regenerating a self-signed TLS certificate requires confirmation in the main shell"
 msgstr "Neuerstellen eines selbstsignierten TLS-Zertifikats erfordert eine Bestätigung in der Hauptoberfläche"
 
-#: tools/i18n/messages.json:105
+#: tools/i18n/messages.json:106
 msgid "request body could not be read"
 msgstr "Anfrageinhalt nicht lesbar"
 
-#: tools/i18n/messages.json:108
+#: tools/i18n/messages.json:109
 msgid "request body has too many elements"
 msgstr "Zu viele Elemente im Anfrageinhalt"
 
-#: tools/i18n/messages.json:106
+#: tools/i18n/messages.json:107
 msgid "request body not received in time"
 msgstr "Anfrageinhalt nicht rechtzeitig empfangen"
 
-#: tools/i18n/messages.json:104
+#: tools/i18n/messages.json:105
 msgid "request body too large"
 msgstr "Anfrageinhalt zu groß"
 
@@ -1822,83 +1822,83 @@ msgstr "Anfrageinhalt zu groß"
 msgid "revert failed"
 msgstr "Verwerfen fehlgeschlagen"
 
-#: tools/i18n/messages.json:125
+#: tools/i18n/messages.json:126
 msgid "rose"
 msgstr "Rosa"
 
-#: tools/i18n/messages.json:14
+#: tools/i18n/messages.json:15
 msgid "rpcd authorization check failed"
 msgstr "Rechteprüfung durch rpcd fehlgeschlagen"
 
-#: tools/i18n/messages.json:52
+#: tools/i18n/messages.json:53
 msgid "rpcd denied backup upload inspection"
 msgstr "rpcd verweigert Prüfung der hochgeladenen Sicherung"
 
-#: tools/i18n/messages.json:73
+#: tools/i18n/messages.json:74
 msgid "rpcd denied custom command execution"
 msgstr "rpcd verweigert Ausführung des eigenen Befehls"
 
-#: tools/i18n/messages.json:55
+#: tools/i18n/messages.json:56
 msgid "rpcd denied file read"
 msgstr "rpcd verweigert Lesen der Datei"
 
-#: tools/i18n/messages.json:56
+#: tools/i18n/messages.json:57
 msgid "rpcd denied resolved file read"
 msgstr "rpcd verweigert Lesen der aufgelösten Datei"
 
-#: tools/i18n/messages.json:70
+#: tools/i18n/messages.json:71
 msgid "rpcd denied theme write"
 msgstr "rpcd verweigert Speichern des Designs"
 
-#: tools/i18n/messages.json:25
+#: tools/i18n/messages.json:26
 msgid "rpcd denied uci:luci-rs:read"
 msgstr "rpcd verweigert uci:luci-rs:read"
 
-#: tools/i18n/messages.json:15
+#: tools/i18n/messages.json:16
 msgid "rpcd did not answer with the settings"
 msgstr "rpcd hat keine Einstellungen geliefert"
 
-#: tools/i18n/messages.json:157
+#: tools/i18n/messages.json:158
 msgid "sand"
 msgstr "Sand"
 
-#: tools/i18n/messages.json:129
+#: tools/i18n/messages.json:130
 msgid "scarlet"
 msgstr "Scharlachrot"
 
-#: tools/i18n/messages.json:37
+#: tools/i18n/messages.json:38
 msgid "session allocation failed"
 msgstr "Sitzung konnte nicht angelegt werden"
 
-#: tools/i18n/messages.json:38
+#: tools/i18n/messages.json:39
 msgid "session expired or invalid"
 msgstr "Sitzung abgelaufen oder ungültig"
 
-#: tools/i18n/messages.json:114
+#: tools/i18n/messages.json:115
 msgid "session management methods are forbidden from sandboxed apps"
 msgstr "Isolierte Anwendungen dürfen keine Sitzungen verwalten"
 
-#: tools/i18n/messages.json:40
+#: tools/i18n/messages.json:41
 msgid "session not found"
 msgstr "Sitzung nicht gefunden"
 
-#: tools/i18n/messages.json:161
+#: tools/i18n/messages.json:162
 msgid "silver"
 msgstr "Silber"
 
-#: tools/i18n/messages.json:118
+#: tools/i18n/messages.json:119
 msgid "sky"
 msgstr "Himmelblau"
 
-#: tools/i18n/messages.json:126
+#: tools/i18n/messages.json:127
 msgid "slate"
 msgstr "Schiefergrau"
 
-#: tools/i18n/messages.json:26
+#: tools/i18n/messages.json:27
 msgid "source must be 'acme', 'self-signed', or 'reload'"
 msgstr "Zulässige Werte für source: 'acme', 'self-signed', 'reload'"
 
-#: tools/i18n/messages.json:158
+#: tools/i18n/messages.json:159
 msgid "stone"
 msgstr "Steingrau"
 
@@ -1906,19 +1906,19 @@ msgstr "Steingrau"
 msgid "storage limit"
 msgstr "Speichergrenze"
 
-#: tools/i18n/messages.json:155
+#: tools/i18n/messages.json:156
 msgid "tan"
 msgstr "Hellbraun"
 
-#: tools/i18n/messages.json:132
+#: tools/i18n/messages.json:133
 msgid "tangerine"
 msgstr "Mandarine"
 
-#: tools/i18n/messages.json:124
+#: tools/i18n/messages.json:125
 msgid "teal"
 msgstr "Türkis"
 
-#: tools/i18n/messages.json:8
+#: tools/i18n/messages.json:9
 msgid "the destination is a link or not a regular file"
 msgstr "Ziel ist ein Link oder keine reguläre Datei"
 
@@ -1926,19 +1926,23 @@ msgstr "Ziel ist ein Link oder keine reguläre Datei"
 msgid "the device did not answer"
 msgstr "Das Gerät hat nicht geantwortet"
 
-#: tools/i18n/messages.json:103
+#: tools/i18n/messages.json:3
+msgid "the package manager is busy; try again when it has finished"
+msgstr "Die Paketverwaltung ist beschäftigt. Nach Abschluss erneut versuchen"
+
+#: tools/i18n/messages.json:104
 msgid "the session could not be checked in time"
 msgstr "Sitzung konnte nicht rechtzeitig geprüft werden"
 
-#: tools/i18n/messages.json:45
+#: tools/i18n/messages.json:46
 msgid "this privileged action requires confirmation in the main shell"
 msgstr "Diese privilegierte Aktion erfordert eine Bestätigung in der Hauptoberfläche"
 
-#: tools/i18n/messages.json:28
+#: tools/i18n/messages.json:29
 msgid "tls_cert and tls_key must be two different files; nothing was changed"
 msgstr "tls_cert und tls_key müssen verschiedene Dateien sein. Nichts geändert"
 
-#: tools/i18n/messages.json:79
+#: tools/i18n/messages.json:80
 msgid "too many command arguments"
 msgstr "Zu viele Befehlsargumente"
 
@@ -1946,23 +1950,23 @@ msgstr "Zu viele Befehlsargumente"
 msgid "too many commands are running; try again when one has finished"
 msgstr "Zu viele Befehle aktiv. Nach Abschluss eines Befehls erneut versuchen"
 
-#: tools/i18n/messages.json:61
+#: tools/i18n/messages.json:62
 msgid "too many concurrent uploads"
 msgstr "Zu viele gleichzeitige Uploads"
 
-#: tools/i18n/messages.json:109
+#: tools/i18n/messages.json:110
 msgid "too many log-in requests on this connection"
 msgstr "Zu viele Anmeldeanfragen auf dieser Verbindung"
 
-#: tools/i18n/messages.json:34
+#: tools/i18n/messages.json:35
 msgid "too many login attempts"
 msgstr "Zu viele Anmeldeversuche"
 
-#: tools/i18n/messages.json:107
+#: tools/i18n/messages.json:108
 msgid "too many requests in progress; try again"
 msgstr "Zu viele laufende Anfragen. Erneut versuchen"
 
-#: tools/i18n/messages.json:43
+#: tools/i18n/messages.json:44
 msgid "too many verification attempts"
 msgstr "Zu viele Prüfversuche"
 
@@ -1970,11 +1974,11 @@ msgstr "Zu viele Prüfversuche"
 msgid "ttyd WebSocket upstream"
 msgstr "WebSocket-Upstream für ttyd"
 
-#: tools/i18n/messages.json:20
+#: tools/i18n/messages.json:21
 msgid "ttyd_upstream must be a valid ws:// or wss:// URL without whitespace"
 msgstr "ttyd_upstream muss eine gültige ws://- oder wss://-URL ohne Leerraum sein"
 
-#: tools/i18n/messages.json:22
+#: tools/i18n/messages.json:23
 msgid "ttyd_upstream must be a ws:// URL on 127.0.0.1, [::1] or localhost"
 msgstr "ttyd_upstream erfordert eine ws://-URL auf einem dieser Hosts: 127.0.0.1, [::1], localhost"
 
@@ -1982,7 +1986,7 @@ msgstr "ttyd_upstream erfordert eine ws://-URL auf einem dieser Hosts: 127.0.0.1
 msgid "uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs)."
 msgstr "uHTTPd wurde gestoppt und deaktiviert, weil luci-rs die primäre Weboberfläche auf Port 443 ist. Ports, ACME-TLS-Zertifikate und Sicherheitsrichtlinien verwalten Sie unter Dienste › Webserver (luci-rs)."
 
-#: tools/i18n/messages.json:46
+#: tools/i18n/messages.json:47
 msgid "ubus call timed out"
 msgstr "Zeitüberschreitung beim ubus-Aufruf"
 
@@ -1990,11 +1994,11 @@ msgstr "Zeitüberschreitung beim ubus-Aufruf"
 msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
 msgstr "uhttpd wird gestoppt und deaktiviert. luci-rs übernimmt HTTPS :443 und leitet HTTP :80 auf :443 um. Der Browser wird automatisch weitergeleitet. Kann Port 443 nicht gebunden werden, kehrt luci-rs zu :8443 zurück."
 
-#: tools/i18n/messages.json:65
+#: tools/i18n/messages.json:66
 msgid "upload belongs to another session"
 msgstr "Upload gehört zu einer anderen Sitzung"
 
-#: tools/i18n/messages.json:66
+#: tools/i18n/messages.json:67
 msgid "upload exceeded maximum allowed size"
 msgstr "Maximale Uploadgröße überschritten"
 
@@ -2003,46 +2007,46 @@ msgstr "Maximale Uploadgröße überschritten"
 msgid "upload failed"
 msgstr "Upload fehlgeschlagen"
 
-#: tools/i18n/messages.json:96
+#: tools/i18n/messages.json:97
 msgid "upload form field is not UTF-8"
 msgstr "Feld im Uploadformular nicht in UTF-8"
 
-#: tools/i18n/messages.json:95
+#: tools/i18n/messages.json:96
 msgid "upload form field is too long"
 msgstr "Feld im Uploadformular zu lang"
 
-#: tools/i18n/messages.json:97
+#: tools/i18n/messages.json:98
 msgid "upload form fields must precede `filedata`"
 msgstr "Uploadformularfelder müssen vor `filedata` stehen"
 
-#: tools/i18n/messages.json:59
+#: tools/i18n/messages.json:60
 msgid "upload parent directory does not exist"
 msgstr "Übergeordnetes Uploadverzeichnis fehlt"
 
-#: tools/i18n/messages.json:64
+#: tools/i18n/messages.json:65
 msgid "upload session not found or expired"
 msgstr "Upload-Sitzung fehlt oder ist abgelaufen"
 
-#: tools/i18n/messages.json:67
+#: tools/i18n/messages.json:68
 msgid "upload session not found"
 msgstr "Upload-Sitzung nicht gefunden"
 
-#: tools/i18n/messages.json:29
+#: tools/i18n/messages.json:30
 msgid "valid acme_domain is required"
 msgstr "Gültiger Wert für acme_domain erforderlich"
 
-#: tools/i18n/messages.json:148
+#: tools/i18n/messages.json:149
 msgid "violet"
 msgstr "Veilchenblau"
 
-#: tools/i18n/messages.json:160
+#: tools/i18n/messages.json:161
 msgid "white"
 msgstr "Weiß"
 
-#: tools/i18n/messages.json:121
+#: tools/i18n/messages.json:122
 msgid "yellow"
 msgstr "Gelb"
 
-#: tools/i18n/messages.json:159
+#: tools/i18n/messages.json:160
 msgid "zinc"
 msgstr "Zinkgrau"

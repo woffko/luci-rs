@@ -313,7 +313,7 @@ const ROOT_CGROUP: &str = "/sys/fs/cgroup/cgroup.procs";
 /// end nevertheless, or neither luci-rs nor uhttpd is started again. An apk
 /// that takes too long is left alone as well, as with stock LuCI: killed, it
 /// leaves a package half installed.
-fn outlives_the_broker(program: &str, args: &[String]) -> bool {
+pub(crate) fn outlives_the_broker(program: &str, args: &[String]) -> bool {
     program == "/usr/libexec/package-manager-call"
         && !args.first().is_some_and(|a| a.starts_with("list-"))
 }
