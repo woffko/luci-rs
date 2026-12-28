@@ -301,10 +301,22 @@ impl Catalog {
             }
         }
         paths.sort();
+        // The packages of one language do not all count the plural forms in the
+        // same way, and there is one rule for all texts. Most texts with a
+        // number are in LuCI's base.
+        let mut rule = None;
         for path in paths {
-            if let Some(archive) = read_archive(&path) {
-                catalog.merge(archive);
+            let Some(archive) = read_archive(&path) else {
+                continue;
+            };
+            let name = path.file_name().unwrap_or_default();
+            if name.as_encoded_bytes().starts_with(b"base.") {
+                rule = archive.get(0).map(str::to_owned).or(rule);
             }
+            catalog.merge(archive);
+        }
+        if let Some(rule) = rule {
+            catalog.entries.insert(0, rule);
         }
         Ok(catalog)
     }
@@ -350,12 +362,13 @@ impl Catalog {
             .and_then(|hdr| plural::eval_plural_header(hdr, n))
             .unwrap_or_else(|| plural::cldr_plural(&self.lang, n));
 
+        // A package that counts fewer forms than the rule has a lower one.
         if let Ok(pid_u8) = u8::try_from(pid) {
-            let id = canon_hash(singular, ctx, Some(pid_u8));
-            if id != 0 {
-                if let Some(found) = self.entries.get(&id) {
-                    return found.as_str();
-                }
+            let mut forms = (0..=pid_u8.min(9)).rev();
+            if let Some(found) =
+                forms.find_map(|form| self.text(canon_hash(singular, ctx, Some(form))))
+            {
+                return found;
             }
         }
         if n == 1 {
@@ -418,6 +431,36 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(installed, ["pt-br"]);
         assert_eq!(catalog.translate("Example", None), "fixture");
+    }
+
+    /// Turkish: the base has one form, other packages have a rule for two.
+    #[test]
+    fn the_plural_rule_is_the_one_of_the_base_catalog() {
+        let dir = std::env::temp_dir().join(format!("lmo-rule-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let hours = canon_hash("%d hour", None, Some(0));
+        let own = canon_hash("Own", None, None);
+        for (name, rule, id, text) in [
+            ("acme", "nplurals=2; plural=n != 1;", own, "acme"),
+            ("base", "nplurals=1; plural=0;", hours, "%d saat"),
+            ("wol", "nplurals=2; plural=n != 1;", own, "wol"),
+        ] {
+            let bytes = LmoArchive::encode(&BTreeMap::from([(0, rule.into()), (id, text.into())]));
+            fs::write(dir.join(format!("{name}.tr.lmo")), bytes).unwrap();
+        }
+        let load = || Catalog::load_dir(&dir, "tr").unwrap();
+        let catalog = load();
+        fs::remove_file(dir.join("base.tr.lmo")).unwrap();
+        let without_base = load();
+        fs::remove_dir_all(&dir).unwrap();
+        for n in [0, 1, 5] {
+            let text = catalog.translate_plural(n, "%d hour", "%d hours", None);
+            assert_eq!(text, "%d saat", "{n}");
+        }
+        assert_eq!(catalog.translate("Own", None), "wol");
+        let rule = without_base.entries.get(&0).map(String::as_str);
+        assert_eq!(rule, Some("nplurals=2; plural=n != 1;"));
     }
 
     #[test]

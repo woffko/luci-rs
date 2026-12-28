@@ -164,8 +164,13 @@
     const fallback = count === 1 ? singular : plural;
     if (!selectForm || !Number.isSafeInteger(count)) return fallback;
     try {
-      const form = selectForm(count);
-      return form == null ? fallback : lookup(hash(singular, context, form), fallback);
+      // One rule serves all packages. A package that counts fewer forms than
+      // the rule has a lower one.
+      for (let form = selectForm(count) ?? -1; form >= 0; form--) {
+        const text = lookup(hash(singular, context, form), null);
+        if (text) return text;
+      }
+      return fallback;
     } catch {
       return fallback;
     }

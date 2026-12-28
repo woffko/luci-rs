@@ -88,6 +88,13 @@ test("integer arithmetic, precedence, short circuit and right-associative ternar
   assert.equal(N_(3, "1 flag", "%d flags"), "F1");
 });
 
+test("a text with fewer forms than the rule has its highest one", () => {
+  const map = { "00000000": "nplurals=2; plural=n != 1;", [hash("%d hour", null, 0)]: "%d saat" };
+  setCatalog("tr", map);
+  assert.deepEqual([0, 1, 5].map(n => N_(n, "%d hour", "%d hours")), ["%d saat", "%d saat", "%d saat"]);
+  assert.equal(N_(5, "%d day", "%d days"), "%d days");
+});
+
 test("bad formulas and invalid forms never leak the header, run code or throw", () => {
   for (const header of [
     undefined, null, {}, "", "plural=n;", "nplurals=3; plural=n/0;",
