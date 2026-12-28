@@ -11,6 +11,16 @@ msgctxt "button"
 msgid "Apply"
 msgstr "Aplicar"
 
+#: frontend/shell/shell.js:2123
+msgctxt "certificate"
+msgid "Active"
+msgstr "Activo"
+
+#: frontend/shell/shell.js:2123
+msgctxt "certificate"
+msgid "Ready"
+msgstr "Listo"
+
 #: frontend/shell/shell.js:993
 msgctxt "command button"
 msgid "Run"
@@ -73,6 +83,11 @@ msgctxt "theme mode"
 msgid "Light"
 msgstr "Claro"
 
+#: frontend/shell/index.html:117
+msgctxt "theme mode"
+msgid "Mode"
+msgstr "Modo"
+
 #: frontend/shell/index.html:132
 msgctxt "theme palette"
 msgid "Surface"
@@ -84,11 +99,11 @@ msgid_plural "%d min left"
 msgstr[0] "Queda %d min"
 msgstr[1] "Quedan %d min"
 
-#: frontend/shell/shell.js:3851
+#: frontend/shell/shell.js:3867
 msgid "%s Trying again…"
 msgstr "%s Reintentando…"
 
-#: frontend/shell/shell.js:3426
+#: frontend/shell/shell.js:3440
 msgid "%s could not be downloaded: %s"
 msgstr "No se pudo descargar %s: %s"
 
@@ -120,7 +135,7 @@ msgstr "Una aplicación aislada solicitó una operación de alto riesgo en el ro
 msgid "ACL verification unavailable"
 msgstr "Verificación de ACL no disponible"
 
-#: crates/luci-rs-gateway/src/search.rs:433
+#: crates/luci-rs-gateway/src/search.rs:473
 msgid "ACME TLS Certificate"
 msgstr "Certificado TLS de ACME"
 
@@ -140,7 +155,7 @@ msgstr "Acceso denegado"
 msgid "Account"
 msgstr "Cuenta"
 
-#: crates/luci-rs-gateway/src/search.rs:356
+#: crates/luci-rs-gateway/src/search.rs:396
 msgid "Active DHCP Leases"
 msgstr "Asignaciones DHCP activas"
 
@@ -148,7 +163,7 @@ msgstr "Asignaciones DHCP activas"
 msgid "Active HTTPS port"
 msgstr "Puerto HTTPS activo"
 
-#: crates/luci-rs-gateway/src/search.rs:442
+#: crates/luci-rs-gateway/src/search.rs:482
 msgid "Active Sessions"
 msgstr "Sesiones activas"
 
@@ -156,13 +171,9 @@ msgstr "Sesiones activas"
 msgid "Active WebUI Sessions"
 msgstr "Sesiones web activas"
 
-#: crates/luci-rs-gateway/src/search.rs:375
+#: crates/luci-rs-gateway/src/search.rs:415
 msgid "Active WebUI sessions"
 msgstr "Sesiones web activas"
-
-#: frontend/shell/shell.js:2123
-msgid "Active"
-msgstr "Activo"
 
 #: frontend/shell/shell.js:2263
 msgid "Admin Unrestricted — operator rpcd ACL only"
@@ -172,7 +183,7 @@ msgstr "Administrador sin restricciones — solo ACL de rpcd del operador"
 msgid "Allowed Host headers (optional)"
 msgstr "Cabeceras Host permitidas (opcional)"
 
-#: frontend/shell/shell.js:3147
+#: frontend/shell/shell.js:3161
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "Una acción de %s requería confirmación. La página se cerró o recargó antes. La acción no se ejecutó."
 
@@ -180,9 +191,9 @@ msgstr "Una acción de %s requería confirmación. La página se cerró o recarg
 msgid "App '%s' mounted (%s)."
 msgstr "Aplicación «%s» cargada (%s)."
 
-#: frontend/shell/shell.js:3705
+#: frontend/shell/shell.js:3719
 #: frontend/shell/index.html:114
-#: crates/luci-rs-gateway/src/search.rs:387
+#: crates/luci-rs-gateway/src/search.rs:427
 msgid "Appearance & Color Accent"
 msgstr "Aspecto y color de acento"
 
@@ -190,7 +201,7 @@ msgstr "Aspecto y color de acento"
 msgid "Appearance & Color Accent…"
 msgstr "Aspecto y color de acento…"
 
-#: frontend/shell/shell.js:3706
+#: frontend/shell/shell.js:3720
 msgid "Appearance & Theme"
 msgstr "Aspecto y tema"
 
@@ -200,17 +211,17 @@ msgstr "Aspecto de luci-rs…"
 
 #: frontend/shell/shell.js:2374
 msgid "Applies immediately on broker reload without dropping active sessions."
-msgstr "Se aplica al recargar el intermediario sin interrumpir las sesiones."
+msgstr "Se aplica al recargar el broker sin interrumpir las sesiones."
 
-#: crates/luci-rs-gateway/src/search.rs:407
+#: crates/luci-rs-gateway/src/search.rs:447
 msgid "Apply changes with 90s rollback"
 msgstr "Aplicar con reversión a los 90 s"
 
-#: frontend/shell/shell.js:2775
+#: frontend/shell/shell.js:2789
 msgid "Apply failed: %s"
 msgstr "Error al aplicar: %s"
 
-#: frontend/shell/shell.js:2678
+#: frontend/shell/shell.js:2691
 msgid "Applying configuration changes… %ds"
 msgstr "Aplicando cambios de configuración… %ds"
 
@@ -218,7 +229,7 @@ msgstr "Aplicando cambios de configuración… %ds"
 msgid "Arguments..."
 msgstr "Argumentos..."
 
-#: frontend/shell/shell.js:3940
+#: frontend/shell/shell.js:3956
 msgid "Authentication failed"
 msgstr "Error de autenticación"
 
@@ -226,22 +237,22 @@ msgstr "Error de autenticación"
 msgid "Cancel"
 msgstr "Cancelar"
 
-#: frontend/shell/shell.js:3163
-#: frontend/shell/shell.js:3275
-#: frontend/shell/shell.js:3395
+#: frontend/shell/shell.js:3177
+#: frontend/shell/shell.js:3289
+#: frontend/shell/shell.js:3409
 msgid "Cancelled by operator"
 msgstr "Cancelado por el operador"
 
-#: crates/luci-rs-gateway/src/search.rs:435
+#: crates/luci-rs-gateway/src/search.rs:475
 msgid "Capability Firewall Policy Mode"
 msgstr "Modo de control de permisos"
 
-#: frontend/shell/shell.js:3138
+#: frontend/shell/shell.js:3152
 msgid "Capability Firewall blocked %s: %s"
 msgstr "El control de permisos bloqueó %s: %s"
 
 #: frontend/shell/shell.js:2372
-#: crates/luci-rs-gateway/src/search.rs:374
+#: crates/luci-rs-gateway/src/search.rs:414
 msgid "Capability Firewall policy mode"
 msgstr "Modo de control de permisos"
 
@@ -277,11 +288,11 @@ msgstr "IP del cliente"
 msgid "Coexistence (:%d)"
 msgstr "Coexistencia (:%d)"
 
-#: frontend/shell/shell.js:3699
+#: frontend/shell/shell.js:3713
 msgid "Coexistence port 8443"
 msgstr "Coexistencia en el puerto 8443"
 
-#: crates/luci-rs-gateway/src/search.rs:392
+#: crates/luci-rs-gateway/src/search.rs:432
 msgid "Color accent presets (blue, sky, green, red, yellow, orange, purple, teal, rose, slate)"
 msgstr "Colores de acento (azul, celeste, verde, rojo, amarillo, naranja, morado, turquesa, rosa, pizarra)"
 
@@ -297,11 +308,11 @@ msgstr "Error al ejecutar el comando"
 msgid "Config: %s"
 msgstr "Configuración: %s"
 
-#: frontend/shell/shell.js:2783
+#: frontend/shell/shell.js:2797
 msgid "Configuration changes applied (without rollback)."
 msgstr "Cambios aplicados sin reversión."
 
-#: frontend/shell/shell.js:2709
+#: frontend/shell/shell.js:2722
 msgid "Configuration changes applied."
 msgstr "Se aplicaron los cambios de configuración."
 
@@ -309,7 +320,7 @@ msgstr "Se aplicaron los cambios de configuración."
 msgid "Configure in Services › ACME"
 msgstr "Configurar en Servicios › ACME"
 
-#: frontend/shell/shell.js:3247
+#: frontend/shell/shell.js:3261
 msgid "Confirm %s action (%d)"
 msgid_plural "Confirm %s actions (%d)"
 msgstr[0] "Confirmar acción de %s (%d)"
@@ -332,7 +343,7 @@ msgstr "Confirmar acción privilegiada"
 msgid "Confirm file upload (luci-app-openvpn)"
 msgstr "Confirmar subida del archivo (luci-app-openvpn)"
 
-#: frontend/shell/shell.js:3389
+#: frontend/shell/shell.js:3403
 msgid "Confirm sensitive file upload (%s)"
 msgstr "Confirmar subida de archivo sensible (%s)"
 
@@ -353,7 +364,7 @@ msgid "Create from Recipe"
 msgstr "Crear desde plantilla"
 
 #: frontend/shell/shell.js:934
-#: crates/luci-rs-gateway/src/search.rs:419
+#: crates/luci-rs-gateway/src/search.rs:459
 msgid "Custom Commands"
 msgstr "Comandos personalizados"
 
@@ -365,19 +376,19 @@ msgstr "PEM personalizado"
 msgid "Custom accent color"
 msgstr "Color de acento personalizado"
 
-#: crates/luci-rs-gateway/src/search.rs:393
+#: crates/luci-rs-gateway/src/search.rs:433
 msgid "Custom hex accent (luci.main.accent)"
 msgstr "Color hexadecimal (luci.main.accent)"
 
-#: crates/luci-rs-gateway/src/search.rs:390
+#: crates/luci-rs-gateway/src/search.rs:430
 msgid "Dark / Light / Auto mode"
 msgstr "Oscuro / Claro / Auto"
 
-#: frontend/shell/shell.js:3707
+#: frontend/shell/shell.js:3721
 msgid "Dark / Light"
 msgstr "Oscuro / Claro"
 
-#: crates/luci-rs-gateway/src/search.rs:344
+#: crates/luci-rs-gateway/src/search.rs:384
 msgid "Dashboard Overview"
 msgstr "Resumen del panel"
 
@@ -450,12 +461,12 @@ msgstr "No se pudieron guardar los ajustes"
 msgid "Failed to switch server port"
 msgstr "No se pudo cambiar el puerto del servidor"
 
-#: frontend/shell/shell.js:3461
 #: frontend/shell/shell.js:3475
+#: frontend/shell/shell.js:3489
 msgid "File too large to read into a page"
 msgstr "Archivo demasiado grande para la página"
 
-#: crates/luci-rs-gateway/src/search.rs:349
+#: crates/luci-rs-gateway/src/search.rs:389
 msgid "Firmware Version"
 msgstr "Versión del firmware"
 
@@ -467,7 +478,7 @@ msgstr "Búsqueda de texto completo en ajustes"
 msgid "HTTP redirect"
 msgstr "Redirección HTTP"
 
-#: crates/luci-rs-gateway/src/search.rs:372
+#: crates/luci-rs-gateway/src/search.rs:412
 msgid "HTTPS port 443 & HTTP port 80 redirect"
 msgstr "HTTPS en el puerto 443 y redirección HTTP del puerto 80"
 
@@ -475,7 +486,7 @@ msgstr "HTTPS en el puerto 443 y redirección HTTP del puerto 80"
 msgid "Handled by uHTTPd"
 msgstr "Gestionado por uHTTPd"
 
-#: crates/luci-rs-gateway/src/search.rs:348
+#: crates/luci-rs-gateway/src/search.rs:388
 msgid "Hostname"
 msgstr "Nombre de host"
 
@@ -487,7 +498,7 @@ msgstr "IPv6 no está disponible. Use 0.0.0.0"
 msgid "Install ACME Certificate"
 msgstr "Instalar certificado ACME"
 
-#: crates/luci-rs-gateway/src/search.rs:370
+#: crates/luci-rs-gateway/src/search.rs:410
 msgid "Install ACME TLS certificate"
 msgstr "Instalar certificado TLS de ACME"
 
@@ -507,11 +518,11 @@ msgstr "Instalado"
 msgid "Invalid Request"
 msgstr "Solicitud no válida"
 
-#: frontend/shell/shell.js:2761
+#: frontend/shell/shell.js:2775
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "No se sabe si se aplicaron los cambios: %s. Los que siguen en la lista no están activos. Vuelva a aplicarlos o reviértalos."
 
-#: crates/luci-rs-gateway/src/search.rs:350
+#: crates/luci-rs-gateway/src/search.rs:390
 msgid "Kernel Version"
 msgstr "Versión del núcleo"
 
@@ -527,11 +538,11 @@ msgstr "LuCI clásico (uHTTPd)"
 msgid "Legacy LuCI Web Server (uHTTPd)"
 msgstr "Servidor web de LuCI clásico (uHTTPd)"
 
-#: crates/luci-rs-gateway/src/search.rs:439
+#: crates/luci-rs-gateway/src/search.rs:479
 msgid "Listen Address & Allowed Hosts"
 msgstr "Dirección de escucha y hosts permitidos"
 
-#: crates/luci-rs-gateway/src/search.rs:373
+#: crates/luci-rs-gateway/src/search.rs:413
 msgid "Listen address & allowed hosts"
 msgstr "Dirección de escucha y hosts permitidos"
 
@@ -543,7 +554,7 @@ msgstr "Dirección de escucha"
 msgid "Listener, Security Policy & Terminal"
 msgstr "Escucha, política de seguridad y terminal"
 
-#: crates/luci-rs-gateway/src/search.rs:352
+#: crates/luci-rs-gateway/src/search.rs:392
 msgid "Load Average"
 msgstr "Carga media"
 
@@ -571,7 +582,7 @@ msgstr "Cerrar sesión"
 msgid "Main navigation"
 msgstr "Navegación principal"
 
-#: crates/luci-rs-gateway/src/search.rs:353
+#: crates/luci-rs-gateway/src/search.rs:393
 msgid "Memory Usage"
 msgstr "Uso de memoria"
 
@@ -588,10 +599,6 @@ msgstr "Barra superior con menús desplegables, como en LuCI"
 msgid "Menu"
 msgstr "Menú"
 
-#: frontend/shell/index.html:117
-msgid "Mode"
-msgstr "Modo"
-
 #: frontend/sandbox/shim.js:832
 msgid "Module '%s' did not call __luci_rs_define"
 msgstr "El módulo «%s» no llamó a __luci_rs_define"
@@ -604,7 +611,7 @@ msgstr "Módulo «%s» no definido"
 msgid "Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed)."
 msgstr "Devuelve luci-rs a HTTPS :8443 y reactiva uHTTPd en :80/:443 si está instalado."
 
-#: crates/luci-rs-gateway/src/search.rs:355
+#: crates/luci-rs-gateway/src/search.rs:395
 msgid "Network Interfaces"
 msgstr "Interfaces de red"
 
@@ -620,7 +627,7 @@ msgstr "No hay instancias de OpenVPN configuradas."
 msgid "No active sessions reported."
 msgstr "No se informaron sesiones activas."
 
-#: frontend/shell/shell.js:2678
+#: frontend/shell/shell.js:2691
 msgid "No answer yet, checking whether the changes were applied… %ds"
 msgstr "Sin respuesta. Comprobando si se aplicaron los cambios… %d s"
 
@@ -632,7 +639,7 @@ msgstr "No hay comandos personalizados en UCI (`luci.@command[*]`)."
 msgid "No pending changes."
 msgstr "No hay cambios pendientes."
 
-#: frontend/shell/shell.js:3656
+#: frontend/shell/shell.js:3670
 msgid "No settings found for \"%s\""
 msgstr "No se encontraron ajustes para «%s»"
 
@@ -681,7 +688,7 @@ msgstr "Abrir nueva dirección ahora"
 msgid "OpenVPN Instances (Native luci-rs — zero Lua)"
 msgstr "Instancias OpenVPN (Nativo de luci-rs, sin Lua)"
 
-#: crates/luci-rs-gateway/src/search.rs:458
+#: crates/luci-rs-gateway/src/search.rs:498
 msgid "OpenVPN Instances"
 msgstr "Instancias OpenVPN"
 
@@ -702,7 +709,7 @@ msgstr "Paquete OpenWrt ACME"
 msgid "Overview"
 msgstr "Vista general"
 
-#: frontend/shell/shell.js:3390
+#: frontend/shell/shell.js:3404
 msgid "Overwriting this file requires confirmation."
 msgstr "Confirme la sobrescritura de este archivo."
 
@@ -720,13 +727,13 @@ msgstr "Contraseña"
 
 #: frontend/shell/index.html:158
 #: frontend/shell/index.html:160
-#: crates/luci-rs-gateway/src/search.rs:403
+#: crates/luci-rs-gateway/src/search.rs:443
 msgid "Pending UCI Changes"
 msgstr "Cambios de UCI pendientes"
 
-#: frontend/shell/shell.js:2809
+#: frontend/shell/shell.js:2823
 msgid "Pending changes were reverted."
-msgstr "Se descartaron los cambios pendientes."
+msgstr "Se revirtieron los cambios pendientes."
 
 #: frontend/shell/shell.js:1999
 msgid "Port %d → HTTPS %d"
@@ -740,11 +747,11 @@ msgstr "Principal (:%d)"
 msgid "Provide a valid instance name and .ovpn file."
 msgstr "Indique un nombre de instancia válido y un archivo .ovpn."
 
-#: frontend/shell/shell.js:3222
+#: frontend/shell/shell.js:3236
 msgid "RPC batch failed"
 msgstr "Error del lote RPC"
 
-#: frontend/shell/shell.js:3174
+#: frontend/shell/shell.js:3188
 #: frontend/sandbox/shim.js:905
 msgid "RPC error"
 msgstr "Error de RPC"
@@ -753,17 +760,13 @@ msgstr "Error de RPC"
 msgid "RPC failed"
 msgstr "Falló la llamada RPC"
 
-#: frontend/shell/shell.js:3448
+#: frontend/shell/shell.js:3462
 msgid "Read denied"
 msgstr "Lectura denegada"
 
-#: frontend/shell/shell.js:3457
+#: frontend/shell/shell.js:3471
 msgid "Read failed"
 msgstr "Error de lectura"
-
-#: frontend/shell/shell.js:2123
-msgid "Ready"
-msgstr "Listo"
 
 #: frontend/shell/shell.js:2219
 msgid "Reload TLS from Disk"
@@ -774,8 +777,8 @@ msgid "Reload the TLS certificate?"
 msgstr "¿Recargar el certificado TLS?"
 
 #: frontend/shell/shell.js:1974
-#: frontend/shell/shell.js:3699
-#: crates/luci-rs-gateway/src/search.rs:368
+#: frontend/shell/shell.js:3713
+#: crates/luci-rs-gateway/src/search.rs:408
 msgid "Replace LuCI on port 443"
 msgstr "Reemplazar LuCI en el puerto 443"
 
@@ -787,7 +790,7 @@ msgstr "¿Reemplazar LuCI en el puerto 443?"
 msgid "Replacing LuCI on port 443…"
 msgstr "Reemplazando LuCI en el puerto 443…"
 
-#: frontend/shell/shell.js:3239
+#: frontend/shell/shell.js:3253
 msgid "Requires confirmation"
 msgstr "Requiere confirmación"
 
@@ -800,7 +803,7 @@ msgid "Restart Service"
 msgstr "Reiniciar servicio"
 
 #: frontend/shell/shell.js:1974
-#: crates/luci-rs-gateway/src/search.rs:369
+#: crates/luci-rs-gateway/src/search.rs:409
 msgid "Restore LuCI coexistence (port 8443)"
 msgstr "Restaurar coexistencia con LuCI (puerto 8443)"
 
@@ -818,15 +821,15 @@ msgstr "Limita los valores de Host/:authority aceptados y los añade a los SAN d
 
 #: frontend/shell/index.html:166
 msgid "Revert All"
-msgstr "Descartar todo"
+msgstr "Revertir todo"
 
-#: crates/luci-rs-gateway/src/search.rs:408
+#: crates/luci-rs-gateway/src/search.rs:448
 msgid "Revert all pending changes"
-msgstr "Descartar todos los cambios pendientes"
+msgstr "Revertir todos los cambios pendientes"
 
-#: frontend/shell/shell.js:2811
+#: frontend/shell/shell.js:2825
 msgid "Revert failed: %s"
-msgstr "No se pudieron descartar los cambios: %s"
+msgstr "No se pudieron revertir los cambios: %s"
 
 #: frontend/shell/shell.js:2237
 msgid "Revert to Self-Signed"
@@ -836,27 +839,31 @@ msgstr "Volver al autofirmado"
 msgid "Revert to self-signed TLS certificate?"
 msgstr "¿Volver al certificado TLS autofirmado?"
 
-#: frontend/shell/shell.js:3248
+#: frontend/shell/shell.js:3262
 msgid "Review the %d privileged action before confirming:"
 msgid_plural "Review all %d privileged actions before confirming:"
 msgstr[0] "Revise %d acción privilegiada antes de confirmar:"
 msgstr[1] "Revise las %d acciones privilegiadas antes de confirmar:"
 
-#: crates/luci-rs-gateway/src/search.rs:406
+#: crates/luci-rs-gateway/src/search.rs:446
 msgid "Review uncommitted UCI changes"
-msgstr "Revisar cambios de UCI sin confirmar"
+msgstr "Revisar cambios de UCI sin aplicar"
 
 #: frontend/shell/shell.js:2432
 msgid "Revoke session"
-msgstr "Cerrar sesión"
+msgstr "Revocar sesión"
 
 #: frontend/shell/shell.js:968
 msgid "Run Custom Command: %s"
 msgstr "Ejecutar comando personalizado: %s"
 
-#: crates/luci-rs-gateway/src/search.rs:421
+#: crates/luci-rs-gateway/src/search.rs:461
 msgid "Run router shell command"
 msgstr "Ejecutar comando en la consola del router"
+
+#: frontend/shell/shell.js:2519
+msgid "Running (Coexistence)"
+msgstr "En ejecución (coexistencia)"
 
 #: frontend/shell/shell.js:2008
 msgid "Running"
@@ -908,7 +915,7 @@ msgstr "Certificado autofirmado regenerado y recargado."
 msgid "Self-signed"
 msgstr "Autofirmado"
 
-#: frontend/shell/shell.js:2704
+#: frontend/shell/shell.js:2717
 msgid "Session expired during apply confirmation. Please sign in again."
 msgstr "La sesión caducó al confirmar la aplicación de los cambios. Vuelva a iniciar sesión."
 
@@ -946,15 +953,15 @@ msgstr[1] "Sesión de %s · %d rutas de LuCI instaladas."
 msgid "Stage Changes"
 msgstr "Preparar cambios"
 
-#: crates/luci-rs-gateway/src/search.rs:460
+#: crates/luci-rs-gateway/src/search.rs:500
 msgid "Start / Stop OpenVPN tunnel"
 msgstr "Iniciar o detener túnel OpenVPN"
 
-#: frontend/shell/shell.js:2736
+#: frontend/shell/shell.js:2749
 msgid "Starting configuration apply…"
 msgstr "Iniciando aplicar configuración…"
 
-#: crates/luci-rs-gateway/src/search.rs:371
+#: crates/luci-rs-gateway/src/search.rs:411
 msgid "Stop and disable uhttpd"
 msgstr "Detener y desactivar uhttpd"
 
@@ -970,7 +977,7 @@ msgstr "Detenido"
 msgid "Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound."
 msgstr "Detiene y desactiva uHTTPd, cambia luci-rs a HTTPS :443 con redirección desde HTTP :80 y redirige el navegador automáticamente. Si no puede vincular el puerto 443, luci-rs vuelve a :8443."
 
-#: crates/luci-rs-gateway/src/search.rs:354
+#: crates/luci-rs-gateway/src/search.rs:394
 msgid "Storage"
 msgstr "Almacenamiento"
 
@@ -983,7 +990,7 @@ msgid "Switching WebUI Port…"
 msgstr "Cambiando el puerto de la interfaz web…"
 
 #: frontend/shell/shell.js:859
-#: crates/luci-rs-gateway/src/search.rs:347
+#: crates/luci-rs-gateway/src/search.rs:387
 msgid "System Overview"
 msgstr "Resumen del sistema"
 
@@ -1012,13 +1019,13 @@ msgstr "No se pudieron leer las instancias de OpenVPN: %s"
 msgid "The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."
 msgstr "Los hosts permitidos deben incluir el nombre usado para abrir esta página (%s). De lo contrario, la puerta de enlace rechazará la próxima petición del navegador."
 
-#: frontend/shell/shell.js:2916
+#: frontend/shell/shell.js:2930
 msgid "The change was not saved: %s."
 msgstr "No se guardó el cambio: %s."
 
-#: frontend/shell/shell.js:3353
+#: frontend/shell/shell.js:3367
 msgid "The configuration backup could not be created: %s"
-msgstr "No se pudo crear la copia de seguridad de la configuración: %s"
+msgstr "No se pudo crear el respaldo de la configuración: %s"
 
 #: frontend/shell/shell.js:1656
 msgid "The confirmation expired before it was used. %s"
@@ -1028,19 +1035,19 @@ msgstr "La confirmación caducó antes de usarse. %s"
 msgid "The custom commands could not be read: %s"
 msgstr "No se pudieron leer los comandos personalizados: %s"
 
-#: frontend/shell/shell.js:2721
+#: frontend/shell/shell.js:2734
 msgid "The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert."
-msgstr "El dispositivo no respondió a tiempo tras aplicar los cambios y se restauró la configuración anterior. Los cambios siguen pendientes. Edítelos, vuelva a aplicarlos o descártelos."
+msgstr "El dispositivo no respondió a tiempo tras aplicar los cambios y se restauró la configuración anterior. Los cambios siguen pendientes. Edítelos, vuelva a aplicarlos o reviértalos."
 
 #: frontend/shell/shell.js:228
 msgid "The device did not answer. Check the connection and try again."
 msgstr "El dispositivo no respondió. Compruebe la conexión e inténtelo de nuevo."
 
-#: frontend/shell/shell.js:3849
+#: frontend/shell/shell.js:3865
 msgid "The device did not answer."
 msgstr "El dispositivo no respondió."
 
-#: frontend/shell/shell.js:3848
+#: frontend/shell/shell.js:3864
 msgid "The interface could not start: %s."
 msgstr "No se pudo iniciar la interfaz: %s."
 
@@ -1048,7 +1055,11 @@ msgstr "No se pudo iniciar la interfaz: %s."
 msgid "The interface was updated. Reload this browser tab."
 msgstr "Interfaz actualizada. Recargue esta pestaña del navegador."
 
-#: frontend/shell/shell.js:3955
+#: frontend/shell/shell.js:2672
+msgid "The language was changed. Reload this browser tab to see it."
+msgstr "Se cambió el idioma. Recargue esta pestaña del navegador para aplicarlo."
+
+#: frontend/shell/shell.js:3971
 msgid "The log-out was not confirmed (%s). The session may still be open: log out again."
 msgstr "Cierre de sesión sin confirmar (%s). La sesión podría seguir abierta. Vuelva a cerrarla."
 
@@ -1089,7 +1100,7 @@ msgstr "Tema y acento"
 msgid "Theme"
 msgstr "Tema"
 
-#: frontend/shell/shell.js:2778
+#: frontend/shell/shell.js:2792
 msgid "There are no changes to apply."
 msgstr "No hay cambios que aplicar."
 
@@ -1118,16 +1129,16 @@ msgid "This privileged action requires confirmation."
 msgstr "Esta acción privilegiada requiere confirmación."
 
 #: frontend/shell/index.html:152
-#: crates/luci-rs-gateway/src/search.rs:394
+#: crates/luci-rs-gateway/src/search.rs:434
 msgid "Tint header by HA cluster role"
 msgstr "Colorear la cabecera según el rol en el clúster HA"
 
-#: frontend/shell/shell.js:3707
+#: frontend/shell/shell.js:3721
 #: frontend/shell/index.html:136
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
 
-#: crates/luci-rs-gateway/src/search.rs:391
+#: crates/luci-rs-gateway/src/search.rs:431
 msgid "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate"
 msgstr "Tokyo Night, Catppuccin Mocha, Arena cálida, Pizarra neutra"
 
@@ -1135,7 +1146,7 @@ msgstr "Tokyo Night, Catppuccin Mocha, Arena cálida, Pizarra neutra"
 msgid "Try again"
 msgstr "Reintentar"
 
-#: frontend/shell/shell.js:3656
+#: frontend/shell/shell.js:3670
 msgid "Type to search settings, options, or pages…"
 msgstr "Buscar ajustes, opciones o páginas…"
 
@@ -1159,7 +1170,7 @@ msgstr "Subir configuración .ovpn"
 msgid "Upload of %s"
 msgstr "Subida de %s"
 
-#: crates/luci-rs-gateway/src/search.rs:351
+#: crates/luci-rs-gateway/src/search.rs:391
 msgid "Uptime"
 msgstr "Tiempo de actividad"
 
@@ -1175,11 +1186,11 @@ msgstr "Esperando a luci-rs en %s para redirigir automáticamente sin cerrar la 
 msgid "Warm Sand"
 msgstr "Arena cálida"
 
-#: crates/luci-rs-gateway/src/search.rs:430
+#: crates/luci-rs-gateway/src/search.rs:470
 msgid "Web Server & Port 443 Takeover"
 msgstr "Servidor web y toma de control del puerto 443"
 
-#: frontend/shell/shell.js:3697
+#: frontend/shell/shell.js:3711
 msgid "Web Server & Port 443"
 msgstr "Servidor web y puerto 443"
 
@@ -1187,11 +1198,11 @@ msgstr "Servidor web y puerto 443"
 msgid "Web Server & Port Mode"
 msgstr "Servidor web y modo de puerto"
 
-#: frontend/shell/shell.js:3698
+#: frontend/shell/shell.js:3712
 msgid "Web Server (Port 443)"
 msgstr "Servidor web (Puerto 443)"
 
-#: crates/luci-rs-gateway/src/search.rs:365
+#: crates/luci-rs-gateway/src/search.rs:405
 msgid "Web Server (luci-rs) — Port 443 & ACME TLS"
 msgstr "Servidor web (luci-rs) — Puerto 443 y ACME TLS"
 
@@ -1215,7 +1226,7 @@ msgstr "Administra este router mediante luci-rs. Los ajustes de uHTTPd solo afec
 msgid "a link-local IPv6 address cannot be used as listen_addr"
 msgstr "No se admite una dirección IPv6 de enlace local en listen_addr"
 
-#: frontend/shell/shell.js:2734
+#: frontend/shell/shell.js:2747
 msgid "an apply is already in progress"
 msgstr "Ya se están aplicando los cambios"
 
@@ -1227,7 +1238,7 @@ msgstr "Ya se están cambiando los ajustes del servidor. Vuelva a intentarlo en 
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "Los cambios aplicados esperan confirmación. Inténtelo en uno o dos minutos"
 
-#: frontend/shell/shell.js:3599
+#: frontend/shell/shell.js:3613
 #: frontend/sandbox/shim.js:417
 msgid "apply failed"
 msgstr "Error al aplicar"
@@ -1246,7 +1257,7 @@ msgstr "Servicio de autenticación no disponible"
 
 #: tools/i18n/messages.json:51
 msgid "backup path outside broker staging directory"
-msgstr "Ruta de copia fuera del directorio temporal del intermediario"
+msgstr "Ruta del respaldo fuera del directorio temporal del broker"
 
 #: tools/i18n/messages.json:47
 msgid "blocked by Capability Firewall"
@@ -1262,15 +1273,15 @@ msgstr "azul"
 
 #: tools/i18n/messages.json:92
 msgid "broker stream interrupted"
-msgstr "Flujo del intermediario interrumpido"
+msgstr "Flujo del broker interrumpido"
 
 #: tools/i18n/messages.json:16
 msgid "cannot read the current server settings; nothing was changed"
 msgstr "No se pudieron leer los ajustes actuales del servidor. No hubo cambios"
 
-#: frontend/shell/shell.js:2796
+#: frontend/shell/shell.js:2810
 msgid "cannot revert while an apply is being confirmed"
-msgstr "No se pueden descartar cambios durante la confirmación"
+msgstr "No se pueden revertir los cambios durante la confirmación"
 
 #: frontend/shell/shell.js:2590
 msgid "changed by %s"
@@ -1352,7 +1363,7 @@ msgstr "El vale de descarga caducó, no es válido o ya se usó"
 msgid "exactly one `filedata` part is allowed"
 msgstr "Se exige exactamente una parte `filedata`"
 
-#: frontend/shell/shell.js:3326
+#: frontend/shell/shell.js:3340
 msgid "exec failed"
 msgstr "Error de ejecución"
 
@@ -1480,10 +1491,6 @@ msgstr "Módulo demasiado grande"
 msgid "multipart form must provide `filename`/`path` before `filedata`"
 msgstr "El formulario multipart debe incluir `filename`/`path` antes de `filedata`"
 
-#: frontend/shell/shell.js:1145
-msgid "new_instance"
-msgstr "Nueva instancia"
-
 #: tools/i18n/messages.json:94
 msgid "no `filedata` field received"
 msgstr "No se recibió el campo `filedata`"
@@ -1581,9 +1588,9 @@ msgstr "El cuerpo de la solicitud no se recibió a tiempo"
 msgid "request body too large"
 msgstr "Cuerpo de solicitud demasiado grande"
 
-#: frontend/shell/shell.js:3610
+#: frontend/shell/shell.js:3624
 msgid "revert failed"
-msgstr "No se pudieron descartar los cambios"
+msgstr "No se pudieron revertir los cambios"
 
 #: tools/i18n/messages.json:125
 msgid "rose"
@@ -1595,7 +1602,7 @@ msgstr "Falló la comprobación de permisos de rpcd"
 
 #: tools/i18n/messages.json:52
 msgid "rpcd denied backup upload inspection"
-msgstr "rpcd denegó la inspección de la copia de seguridad subida"
+msgstr "rpcd denegó la inspección del respaldo subido"
 
 #: tools/i18n/messages.json:73
 msgid "rpcd denied custom command execution"
@@ -1649,7 +1656,7 @@ msgstr "pizarra"
 msgid "source must be 'acme', 'self-signed', or 'reload'"
 msgstr "Valores permitidos de source: 'acme', 'self-signed', 'reload'"
 
-#: frontend/shell/shell.js:3553
+#: frontend/shell/shell.js:3567
 msgid "storage limit"
 msgstr "Límite de almacenamiento"
 
@@ -1737,7 +1744,7 @@ msgstr "La subida pertenece a otra sesión"
 msgid "upload exceeded maximum allowed size"
 msgstr "Se superó el tamaño máximo de subida"
 
-#: frontend/shell/shell.js:3403
+#: frontend/shell/shell.js:3417
 #: frontend/sandbox/shim.js:526
 msgid "upload failed"
 msgstr "Error de subida"

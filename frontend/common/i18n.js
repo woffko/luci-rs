@@ -151,8 +151,10 @@
     return typeof value === "string" && value ? value : fallback;
   }
 
+  // Without a translation the argument itself comes back, as from cbi.js: a
+  // view that wants no heading calls _() and passes the result on.
   function _(text, context) {
-    return lookup(hash(text, context), String(text));
+    return lookup(hash(text, context), text);
   }
 
   function N_(n, singular, plural, context) {

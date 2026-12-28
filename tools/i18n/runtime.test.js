@@ -107,6 +107,11 @@ test("bad formulas and invalid forms never leak the header, run code or throw", 
   }
 });
 
+test("an argument without a translation comes back as it is", () => {
+  setCatalog("test", keys);
+  for (const value of [undefined, null, 7, "No such text"]) assert.equal(_(value), value);
+});
+
 test("format substitutes once, supports literal percent and numbered arguments", () => {
   assert.equal(format("%s: %d%%", "%d", "50"), "%d: 50%");
   assert.equal(format("%2$s / %1$d", 3, "item"), "item / 3");

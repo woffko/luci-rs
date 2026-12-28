@@ -11,6 +11,16 @@ msgctxt "button"
 msgid "Apply"
 msgstr "Застосувати"
 
+#: frontend/shell/shell.js:2123
+msgctxt "certificate"
+msgid "Active"
+msgstr "Активний"
+
+#: frontend/shell/shell.js:2123
+msgctxt "certificate"
+msgid "Ready"
+msgstr "Готовий"
+
 #: frontend/shell/shell.js:993
 msgctxt "command button"
 msgid "Run"
@@ -74,6 +84,11 @@ msgctxt "theme mode"
 msgid "Light"
 msgstr "Світла"
 
+#: frontend/shell/index.html:117
+msgctxt "theme mode"
+msgid "Mode"
+msgstr "Тема"
+
 #: frontend/shell/index.html:132
 msgctxt "theme palette"
 msgid "Surface"
@@ -86,17 +101,17 @@ msgstr[0] "Залишилася %d хв"
 msgstr[1] "Залишилося %d хв"
 msgstr[2] "Залишилося %d хв"
 
-#: frontend/shell/shell.js:3851
+#: frontend/shell/shell.js:3867
 msgid "%s Trying again…"
 msgstr "%s Повторна спроба…"
 
-#: frontend/shell/shell.js:3426
+#: frontend/shell/shell.js:3440
 msgid "%s could not be downloaded: %s"
 msgstr "Не вдалося завантажити %s: %s"
 
 #: frontend/shell/shell.js:1126
 msgid "%s is uploaded, but its instance was not created"
-msgstr "Файл %s передано, але екземпляр не створено"
+msgstr "Файл %s вивантажено, але екземпляр не створено"
 
 #: frontend/shell/shell.js:901
 msgid "%s: %s"
@@ -122,7 +137,7 @@ msgstr "Ізольована програма запитала операцію 
 msgid "ACL verification unavailable"
 msgstr "Перевірка ACL недоступна"
 
-#: crates/luci-rs-gateway/src/search.rs:433
+#: crates/luci-rs-gateway/src/search.rs:473
 msgid "ACME TLS Certificate"
 msgstr "Сертифікат TLS від ACME"
 
@@ -142,7 +157,7 @@ msgstr "Доступ заборонено"
 msgid "Account"
 msgstr "Обліковий запис"
 
-#: crates/luci-rs-gateway/src/search.rs:356
+#: crates/luci-rs-gateway/src/search.rs:396
 msgid "Active DHCP Leases"
 msgstr "Активні оренди DHCP"
 
@@ -150,7 +165,7 @@ msgstr "Активні оренди DHCP"
 msgid "Active HTTPS port"
 msgstr "Активний порт HTTPS"
 
-#: crates/luci-rs-gateway/src/search.rs:442
+#: crates/luci-rs-gateway/src/search.rs:482
 msgid "Active Sessions"
 msgstr "Активні сеанси"
 
@@ -158,13 +173,9 @@ msgstr "Активні сеанси"
 msgid "Active WebUI Sessions"
 msgstr "Активні сеанси вебінтерфейсу"
 
-#: crates/luci-rs-gateway/src/search.rs:375
+#: crates/luci-rs-gateway/src/search.rs:415
 msgid "Active WebUI sessions"
 msgstr "Активні сеанси вебінтерфейсу"
-
-#: frontend/shell/shell.js:2123
-msgid "Active"
-msgstr "Активний"
 
 #: frontend/shell/shell.js:2263
 msgid "Admin Unrestricted — operator rpcd ACL only"
@@ -174,7 +185,7 @@ msgstr "Адміністратор без обмежень — лише ACL оп
 msgid "Allowed Host headers (optional)"
 msgstr "Дозволені заголовки Host (необов’язково)"
 
-#: frontend/shell/shell.js:3147
+#: frontend/shell/shell.js:3161
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "Дія %s потребувала підтвердження. Сторінку закрили або перезавантажили раніше, тому дію не виконано."
 
@@ -182,9 +193,9 @@ msgstr "Дія %s потребувала підтвердження. Сторі�
 msgid "App '%s' mounted (%s)."
 msgstr "Програму «%s» підключено (%s)."
 
-#: frontend/shell/shell.js:3705
+#: frontend/shell/shell.js:3719
 #: frontend/shell/index.html:114
-#: crates/luci-rs-gateway/src/search.rs:387
+#: crates/luci-rs-gateway/src/search.rs:427
 msgid "Appearance & Color Accent"
 msgstr "Вигляд і колір акценту"
 
@@ -192,7 +203,7 @@ msgstr "Вигляд і колір акценту"
 msgid "Appearance & Color Accent…"
 msgstr "Вигляд і колір акценту…"
 
-#: frontend/shell/shell.js:3706
+#: frontend/shell/shell.js:3720
 msgid "Appearance & Theme"
 msgstr "Вигляд і тема"
 
@@ -204,15 +215,15 @@ msgstr "Вигляд luci-rs…"
 msgid "Applies immediately on broker reload without dropping active sessions."
 msgstr "Діє одразу після перечитування налаштувань брокера без розриву сеансів."
 
-#: crates/luci-rs-gateway/src/search.rs:407
+#: crates/luci-rs-gateway/src/search.rs:447
 msgid "Apply changes with 90s rollback"
 msgstr "Застосувати з відкатом через 90 с"
 
-#: frontend/shell/shell.js:2775
+#: frontend/shell/shell.js:2789
 msgid "Apply failed: %s"
 msgstr "Не вдалося застосувати: %s"
 
-#: frontend/shell/shell.js:2678
+#: frontend/shell/shell.js:2691
 msgid "Applying configuration changes… %ds"
 msgstr "Очікування на застосування конфігурації… %d c"
 
@@ -220,7 +231,7 @@ msgstr "Очікування на застосування конфігурац�
 msgid "Arguments..."
 msgstr "Аргументи..."
 
-#: frontend/shell/shell.js:3940
+#: frontend/shell/shell.js:3956
 msgid "Authentication failed"
 msgstr "Помилка автентифікації"
 
@@ -228,22 +239,22 @@ msgstr "Помилка автентифікації"
 msgid "Cancel"
 msgstr "Скасувати"
 
-#: frontend/shell/shell.js:3163
-#: frontend/shell/shell.js:3275
-#: frontend/shell/shell.js:3395
+#: frontend/shell/shell.js:3177
+#: frontend/shell/shell.js:3289
+#: frontend/shell/shell.js:3409
 msgid "Cancelled by operator"
 msgstr "Скасовано оператором"
 
-#: crates/luci-rs-gateway/src/search.rs:435
+#: crates/luci-rs-gateway/src/search.rs:475
 msgid "Capability Firewall Policy Mode"
 msgstr "Режим контролю повноважень"
 
-#: frontend/shell/shell.js:3138
+#: frontend/shell/shell.js:3152
 msgid "Capability Firewall blocked %s: %s"
 msgstr "Контроль повноважень заблокував %s: %s"
 
 #: frontend/shell/shell.js:2372
-#: crates/luci-rs-gateway/src/search.rs:374
+#: crates/luci-rs-gateway/src/search.rs:414
 msgid "Capability Firewall policy mode"
 msgstr "Режим контролю повноважень"
 
@@ -279,11 +290,11 @@ msgstr "IP клієнта"
 msgid "Coexistence (:%d)"
 msgstr "Спільний режим (:%d)"
 
-#: frontend/shell/shell.js:3699
+#: frontend/shell/shell.js:3713
 msgid "Coexistence port 8443"
 msgstr "Спільний режим, порт 8443"
 
-#: crates/luci-rs-gateway/src/search.rs:392
+#: crates/luci-rs-gateway/src/search.rs:432
 msgid "Color accent presets (blue, sky, green, red, yellow, orange, purple, teal, rose, slate)"
 msgstr "Кольори акценту (синій, блакитний, зелений, червоний, жовтий, помаранчевий, фіолетовий, бірюзовий, рожевий, сіро-синій)"
 
@@ -299,11 +310,11 @@ msgstr "Не вдалося виконати команду"
 msgid "Config: %s"
 msgstr "Конфігурація: %s"
 
-#: frontend/shell/shell.js:2783
+#: frontend/shell/shell.js:2797
 msgid "Configuration changes applied (without rollback)."
 msgstr "Зміни застосовано без відкату."
 
-#: frontend/shell/shell.js:2709
+#: frontend/shell/shell.js:2722
 msgid "Configuration changes applied."
 msgstr "Зміни конфігурації застосовано."
 
@@ -311,10 +322,10 @@ msgstr "Зміни конфігурації застосовано."
 msgid "Configure in Services › ACME"
 msgstr "Налаштувати в розділі «Служби › ACME»"
 
-#: frontend/shell/shell.js:3247
+#: frontend/shell/shell.js:3261
 msgid "Confirm %s action (%d)"
 msgid_plural "Confirm %s actions (%d)"
-msgstr[0] "Підтвердьте дію %s (%d)"
+msgstr[0] "Підтвердьте дії %s (%d)"
 msgstr[1] "Підтвердьте дії %s (%d)"
 msgstr[2] "Підтвердьте дії %s (%d)"
 
@@ -333,11 +344,11 @@ msgstr "Підтвердження дії з підвищеними правам
 
 #: frontend/shell/shell.js:1118
 msgid "Confirm file upload (luci-app-openvpn)"
-msgstr "Підтвердьте передавання файлу (luci-app-openvpn)"
+msgstr "Підтвердьте вивантаження файлу (luci-app-openvpn)"
 
-#: frontend/shell/shell.js:3389
+#: frontend/shell/shell.js:3403
 msgid "Confirm sensitive file upload (%s)"
-msgstr "Підтвердьте передавання важливого файлу (%s)"
+msgstr "Підтвердьте вивантаження важливого файлу (%s)"
 
 #: frontend/shell/shell.js:2140
 msgid "Copy the issued ACME certificate for %s into /etc/luci-rs and hot-reload luci-rs TLS (auto-renewals will sync via /etc/hotplug.d/acme/99-luci-rs)."
@@ -356,7 +367,7 @@ msgid "Create from Recipe"
 msgstr "Створити за шаблоном"
 
 #: frontend/shell/shell.js:934
-#: crates/luci-rs-gateway/src/search.rs:419
+#: crates/luci-rs-gateway/src/search.rs:459
 msgid "Custom Commands"
 msgstr "Користувацькі команди"
 
@@ -368,19 +379,19 @@ msgstr "Власний PEM"
 msgid "Custom accent color"
 msgstr "Власний колір акценту"
 
-#: crates/luci-rs-gateway/src/search.rs:393
+#: crates/luci-rs-gateway/src/search.rs:433
 msgid "Custom hex accent (luci.main.accent)"
 msgstr "Власний колір у HEX (luci.main.accent)"
 
-#: crates/luci-rs-gateway/src/search.rs:390
+#: crates/luci-rs-gateway/src/search.rs:430
 msgid "Dark / Light / Auto mode"
 msgstr "Темна / Світла / Авто"
 
-#: frontend/shell/shell.js:3707
+#: frontend/shell/shell.js:3721
 msgid "Dark / Light"
 msgstr "Темна / Світла"
 
-#: crates/luci-rs-gateway/src/search.rs:344
+#: crates/luci-rs-gateway/src/search.rs:384
 msgid "Dashboard Overview"
 msgstr "Огляд панелі керування"
 
@@ -453,12 +464,12 @@ msgstr "Не вдалося зберегти налаштування"
 msgid "Failed to switch server port"
 msgstr "Не вдалося змінити порт сервера"
 
-#: frontend/shell/shell.js:3461
 #: frontend/shell/shell.js:3475
+#: frontend/shell/shell.js:3489
 msgid "File too large to read into a page"
 msgstr "Файл завеликий для читання на сторінці"
 
-#: crates/luci-rs-gateway/src/search.rs:349
+#: crates/luci-rs-gateway/src/search.rs:389
 msgid "Firmware Version"
 msgstr "Версія прошивки"
 
@@ -470,7 +481,7 @@ msgstr "Повнотекстовий пошук налаштувань"
 msgid "HTTP redirect"
 msgstr "Перенаправлення HTTP"
 
-#: crates/luci-rs-gateway/src/search.rs:372
+#: crates/luci-rs-gateway/src/search.rs:412
 msgid "HTTPS port 443 & HTTP port 80 redirect"
 msgstr "HTTPS на порту 443 та перенаправлення HTTP з порту 80"
 
@@ -478,7 +489,7 @@ msgstr "HTTPS на порту 443 та перенаправлення HTTP з п
 msgid "Handled by uHTTPd"
 msgstr "Обробляє uHTTPd"
 
-#: crates/luci-rs-gateway/src/search.rs:348
+#: crates/luci-rs-gateway/src/search.rs:388
 msgid "Hostname"
 msgstr "Імʼя вузла"
 
@@ -490,7 +501,7 @@ msgstr "IPv6 недоступний на пристрої. Використов�
 msgid "Install ACME Certificate"
 msgstr "Встановити сертифікат ACME"
 
-#: crates/luci-rs-gateway/src/search.rs:370
+#: crates/luci-rs-gateway/src/search.rs:410
 msgid "Install ACME TLS certificate"
 msgstr "Встановити сертифікат TLS від ACME"
 
@@ -510,11 +521,11 @@ msgstr "Встановлено"
 msgid "Invalid Request"
 msgstr "Хибний запит"
 
-#: frontend/shell/shell.js:2761
+#: frontend/shell/shell.js:2775
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "Невідомо, чи застосовано зміни: %s. Зміни, що лишилися у списку, не діють. Застосуйте їх ще раз або скасуйте."
 
-#: crates/luci-rs-gateway/src/search.rs:350
+#: crates/luci-rs-gateway/src/search.rs:390
 msgid "Kernel Version"
 msgstr "Версія ядра"
 
@@ -530,11 +541,11 @@ msgstr "Класичний LuCI (uHTTPd)"
 msgid "Legacy LuCI Web Server (uHTTPd)"
 msgstr "Вебсервер класичного LuCI (uHTTPd)"
 
-#: crates/luci-rs-gateway/src/search.rs:439
+#: crates/luci-rs-gateway/src/search.rs:479
 msgid "Listen Address & Allowed Hosts"
 msgstr "Адреса прослуховування й дозволені хости"
 
-#: crates/luci-rs-gateway/src/search.rs:373
+#: crates/luci-rs-gateway/src/search.rs:413
 msgid "Listen address & allowed hosts"
 msgstr "Адреса прослуховування й дозволені хости"
 
@@ -546,7 +557,7 @@ msgstr "Адреса прослуховування"
 msgid "Listener, Security Policy & Terminal"
 msgstr "Прослуховування, політика безпеки та термінал"
 
-#: crates/luci-rs-gateway/src/search.rs:352
+#: crates/luci-rs-gateway/src/search.rs:392
 msgid "Load Average"
 msgstr "Середнє навантаження"
 
@@ -574,7 +585,7 @@ msgstr "Вийти"
 msgid "Main navigation"
 msgstr "Головна навігація"
 
-#: crates/luci-rs-gateway/src/search.rs:353
+#: crates/luci-rs-gateway/src/search.rs:393
 msgid "Memory Usage"
 msgstr "Використання пам’яті"
 
@@ -591,10 +602,6 @@ msgstr "Верхнє меню з розкривними списками, як �
 msgid "Menu"
 msgstr "Меню"
 
-#: frontend/shell/index.html:117
-msgid "Mode"
-msgstr "Режим"
-
 #: frontend/sandbox/shim.js:832
 msgid "Module '%s' did not call __luci_rs_define"
 msgstr "Модуль «%s» не викликав __luci_rs_define"
@@ -607,7 +614,7 @@ msgstr "Модуль «%s» не визначено"
 msgid "Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed)."
 msgstr "Повертає luci-rs на HTTPS :8443 і знову вмикає uHTTPd на :80/:443, якщо він встановлений."
 
-#: crates/luci-rs-gateway/src/search.rs:355
+#: crates/luci-rs-gateway/src/search.rs:395
 msgid "Network Interfaces"
 msgstr "Мережеві інтерфейси"
 
@@ -623,7 +630,7 @@ msgstr "Екземпляри OpenVPN ще не налаштовано."
 msgid "No active sessions reported."
 msgstr "Немає активних сеансів."
 
-#: frontend/shell/shell.js:2678
+#: frontend/shell/shell.js:2691
 msgid "No answer yet, checking whether the changes were applied… %ds"
 msgstr "Відповіді ще немає. Перевірка застосування змін… %d с"
 
@@ -633,9 +640,9 @@ msgstr "В UCI не налаштовано користувацьких кома
 
 #: frontend/shell/shell.js:2578
 msgid "No pending changes."
-msgstr "Немає очікуваних змін."
+msgstr "Немає незастосованих змін."
 
-#: frontend/shell/shell.js:3656
+#: frontend/shell/shell.js:3670
 msgid "No settings found for \"%s\""
 msgstr "За запитом «%s» налаштувань не знайдено"
 
@@ -684,7 +691,7 @@ msgstr "Відкрити нову адресу зараз"
 msgid "OpenVPN Instances (Native luci-rs — zero Lua)"
 msgstr "Екземпляри OpenVPN (Вбудовано в luci-rs, без Lua)"
 
-#: crates/luci-rs-gateway/src/search.rs:458
+#: crates/luci-rs-gateway/src/search.rs:498
 msgid "OpenVPN Instances"
 msgstr "Екземпляри OpenVPN"
 
@@ -705,7 +712,7 @@ msgstr "Пакунок OpenWrt ACME"
 msgid "Overview"
 msgstr "Огляд"
 
-#: frontend/shell/shell.js:3390
+#: frontend/shell/shell.js:3404
 msgid "Overwriting this file requires confirmation."
 msgstr "Підтвердьте перезапис файлу."
 
@@ -723,11 +730,11 @@ msgstr "Пароль"
 
 #: frontend/shell/index.html:158
 #: frontend/shell/index.html:160
-#: crates/luci-rs-gateway/src/search.rs:403
+#: crates/luci-rs-gateway/src/search.rs:443
 msgid "Pending UCI Changes"
 msgstr "Незастосовані зміни UCI"
 
-#: frontend/shell/shell.js:2809
+#: frontend/shell/shell.js:2823
 msgid "Pending changes were reverted."
 msgstr "Незастосовані зміни скасовано."
 
@@ -743,11 +750,11 @@ msgstr "Основний (:%d)"
 msgid "Provide a valid instance name and .ovpn file."
 msgstr "Укажіть коректну назву екземпляра й файл .ovpn."
 
-#: frontend/shell/shell.js:3222
+#: frontend/shell/shell.js:3236
 msgid "RPC batch failed"
 msgstr "Не вдалося виконати пакет запитів RPC"
 
-#: frontend/shell/shell.js:3174
+#: frontend/shell/shell.js:3188
 #: frontend/sandbox/shim.js:905
 msgid "RPC error"
 msgstr "Помилка RPC"
@@ -756,17 +763,13 @@ msgstr "Помилка RPC"
 msgid "RPC failed"
 msgstr "Збій виклику RPC"
 
-#: frontend/shell/shell.js:3448
+#: frontend/shell/shell.js:3462
 msgid "Read denied"
 msgstr "Читання заборонено"
 
-#: frontend/shell/shell.js:3457
+#: frontend/shell/shell.js:3471
 msgid "Read failed"
 msgstr "Помилка читання"
-
-#: frontend/shell/shell.js:2123
-msgid "Ready"
-msgstr "Готово"
 
 #: frontend/shell/shell.js:2219
 msgid "Reload TLS from Disk"
@@ -777,8 +780,8 @@ msgid "Reload the TLS certificate?"
 msgstr "Перечитати сертифікат TLS?"
 
 #: frontend/shell/shell.js:1974
-#: frontend/shell/shell.js:3699
-#: crates/luci-rs-gateway/src/search.rs:368
+#: frontend/shell/shell.js:3713
+#: crates/luci-rs-gateway/src/search.rs:408
 msgid "Replace LuCI on port 443"
 msgstr "Замінити LuCI на порту 443"
 
@@ -790,7 +793,7 @@ msgstr "Замінити LuCI на порту 443?"
 msgid "Replacing LuCI on port 443…"
 msgstr "Заміна LuCI на порту 443…"
 
-#: frontend/shell/shell.js:3239
+#: frontend/shell/shell.js:3253
 msgid "Requires confirmation"
 msgstr "Потрібне підтвердження"
 
@@ -803,7 +806,7 @@ msgid "Restart Service"
 msgstr "Перезапустити службу"
 
 #: frontend/shell/shell.js:1974
-#: crates/luci-rs-gateway/src/search.rs:369
+#: crates/luci-rs-gateway/src/search.rs:409
 msgid "Restore LuCI coexistence (port 8443)"
 msgstr "Повернути спільний режим із LuCI (порт 8443)"
 
@@ -821,13 +824,13 @@ msgstr "Обмежує допустимі значення Host/:authority і д
 
 #: frontend/shell/index.html:166
 msgid "Revert All"
-msgstr "Скасувати все"
+msgstr "Скасувати зміни"
 
-#: crates/luci-rs-gateway/src/search.rs:408
+#: crates/luci-rs-gateway/src/search.rs:448
 msgid "Revert all pending changes"
 msgstr "Скасувати всі незастосовані зміни"
 
-#: frontend/shell/shell.js:2811
+#: frontend/shell/shell.js:2825
 msgid "Revert failed: %s"
 msgstr "Не вдалося скасувати зміни: %s"
 
@@ -839,16 +842,16 @@ msgstr "Повернути самопідписаний"
 msgid "Revert to self-signed TLS certificate?"
 msgstr "Повернутися до самопідписаного сертифіката TLS?"
 
-#: frontend/shell/shell.js:3248
+#: frontend/shell/shell.js:3262
 msgid "Review the %d privileged action before confirming:"
 msgid_plural "Review all %d privileged actions before confirming:"
-msgstr[0] "Перед підтвердженням перевірте %d дію з підвищеними правами:"
+msgstr[0] "Перед підтвердженням перевірте всі %d дію з підвищеними правами:"
 msgstr[1] "Перед підтвердженням перевірте всі %d дії з підвищеними правами:"
 msgstr[2] "Перед підтвердженням перевірте всі %d дій з підвищеними правами:"
 
-#: crates/luci-rs-gateway/src/search.rs:406
+#: crates/luci-rs-gateway/src/search.rs:446
 msgid "Review uncommitted UCI changes"
-msgstr "Переглянути незакріплені зміни UCI"
+msgstr "Переглянути незастосовані зміни UCI"
 
 #: frontend/shell/shell.js:2432
 msgid "Revoke session"
@@ -856,11 +859,15 @@ msgstr "Завершити сеанс"
 
 #: frontend/shell/shell.js:968
 msgid "Run Custom Command: %s"
-msgstr "Виконати власну команду: %s"
+msgstr "Виконати користувацьку команду: %s"
 
-#: crates/luci-rs-gateway/src/search.rs:421
+#: crates/luci-rs-gateway/src/search.rs:461
 msgid "Run router shell command"
 msgstr "Виконати команду в оболонці маршрутизатора"
+
+#: frontend/shell/shell.js:2519
+msgid "Running (Coexistence)"
+msgstr "Працює (Спільний режим)"
 
 #: frontend/shell/shell.js:2008
 msgid "Running"
@@ -912,7 +919,7 @@ msgstr "Самопідписаний сертифікат створено за�
 msgid "Self-signed"
 msgstr "Самопідписаний"
 
-#: frontend/shell/shell.js:2704
+#: frontend/shell/shell.js:2717
 msgid "Session expired during apply confirmation. Please sign in again."
 msgstr "Сеанс завершився під час підтвердження змін. Увійдіть знову."
 
@@ -951,15 +958,15 @@ msgstr[2] "Ви ввійшли як %s · Встановлено %d маршру
 msgid "Stage Changes"
 msgstr "Підготувати зміни"
 
-#: crates/luci-rs-gateway/src/search.rs:460
+#: crates/luci-rs-gateway/src/search.rs:500
 msgid "Start / Stop OpenVPN tunnel"
 msgstr "Запустити або зупинити тунель OpenVPN"
 
-#: frontend/shell/shell.js:2736
+#: frontend/shell/shell.js:2749
 msgid "Starting configuration apply…"
 msgstr "Розпочато застосування конфігурації…"
 
-#: crates/luci-rs-gateway/src/search.rs:371
+#: crates/luci-rs-gateway/src/search.rs:411
 msgid "Stop and disable uhttpd"
 msgstr "Зупинити й вимкнути uhttpd"
 
@@ -975,7 +982,7 @@ msgstr "Зупинено"
 msgid "Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound."
 msgstr "Зупиняє й вимикає uHTTPd, переводить luci-rs на HTTPS :443 із перенаправленням з HTTP :80 та автоматично перенаправляє браузер. Якщо не вдасться зайняти порт 443, luci-rs повернеться на :8443."
 
-#: crates/luci-rs-gateway/src/search.rs:354
+#: crates/luci-rs-gateway/src/search.rs:394
 msgid "Storage"
 msgstr "Зберігання"
 
@@ -988,7 +995,7 @@ msgid "Switching WebUI Port…"
 msgstr "Зміна порту вебінтерфейсу…"
 
 #: frontend/shell/shell.js:859
-#: crates/luci-rs-gateway/src/search.rs:347
+#: crates/luci-rs-gateway/src/search.rs:387
 msgid "System Overview"
 msgstr "Огляд системи"
 
@@ -1017,11 +1024,11 @@ msgstr "Не вдалося прочитати список екземплярі
 msgid "The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."
 msgstr "До дозволених хостів треба додати ім’я, за яким відкрито цю сторінку (%s). Інакше шлюз відхилить наступний запит браузера."
 
-#: frontend/shell/shell.js:2916
+#: frontend/shell/shell.js:2930
 msgid "The change was not saved: %s."
 msgstr "Зміну не збережено: %s."
 
-#: frontend/shell/shell.js:3353
+#: frontend/shell/shell.js:3367
 msgid "The configuration backup could not be created: %s"
 msgstr "Не вдалося створити резервну копію конфігурації: %s"
 
@@ -1031,9 +1038,9 @@ msgstr "Строк дії підтвердження минув до викор�
 
 #: frontend/shell/shell.js:939
 msgid "The custom commands could not be read: %s"
-msgstr "Не вдалося прочитати власні команди: %s"
+msgstr "Не вдалося прочитати користувацькі команди: %s"
 
-#: frontend/shell/shell.js:2721
+#: frontend/shell/shell.js:2734
 msgid "The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert."
 msgstr "Після застосування змін пристрій не відповів вчасно, тому попередню конфігурацію відновлено. Зміни залишилися в списку. Відредагуйте їх, застосуйте знову або скасуйте."
 
@@ -1041,11 +1048,11 @@ msgstr "Після застосування змін пристрій не ві�
 msgid "The device did not answer. Check the connection and try again."
 msgstr "Пристрій не відповів. Перевірте з’єднання та повторіть спробу."
 
-#: frontend/shell/shell.js:3849
+#: frontend/shell/shell.js:3865
 msgid "The device did not answer."
 msgstr "Пристрій не відповів."
 
-#: frontend/shell/shell.js:3848
+#: frontend/shell/shell.js:3864
 msgid "The interface could not start: %s."
 msgstr "Не вдалося запустити інтерфейс: %s."
 
@@ -1053,7 +1060,11 @@ msgstr "Не вдалося запустити інтерфейс: %s."
 msgid "The interface was updated. Reload this browser tab."
 msgstr "Інтерфейс оновлено. Перезавантажте цю вкладку браузера."
 
-#: frontend/shell/shell.js:3955
+#: frontend/shell/shell.js:2672
+msgid "The language was changed. Reload this browser tab to see it."
+msgstr "Мову змінено. Оновіть цю вкладку браузера, щоб перейти на неї."
+
+#: frontend/shell/shell.js:3971
 msgid "The log-out was not confirmed (%s). The session may still be open: log out again."
 msgstr "Вихід не підтверджено (%s). Сеанс може бути активним. Вийдіть ще раз."
 
@@ -1094,7 +1105,7 @@ msgstr "Тема й акцент"
 msgid "Theme"
 msgstr "Тема"
 
-#: frontend/shell/shell.js:2778
+#: frontend/shell/shell.js:2792
 msgid "There are no changes to apply."
 msgstr "Немає змін для застосування."
 
@@ -1123,16 +1134,16 @@ msgid "This privileged action requires confirmation."
 msgstr "Дія з підвищеними правами потребує підтвердження."
 
 #: frontend/shell/index.html:152
-#: crates/luci-rs-gateway/src/search.rs:394
+#: crates/luci-rs-gateway/src/search.rs:434
 msgid "Tint header by HA cluster role"
 msgstr "Колір заголовка за роллю в кластері HA"
 
-#: frontend/shell/shell.js:3707
+#: frontend/shell/shell.js:3721
 #: frontend/shell/index.html:136
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
 
-#: crates/luci-rs-gateway/src/search.rs:391
+#: crates/luci-rs-gateway/src/search.rs:431
 msgid "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate"
 msgstr "Tokyo Night, Catppuccin Mocha, Теплий пісок, Сірий сланець"
 
@@ -1140,13 +1151,13 @@ msgstr "Tokyo Night, Catppuccin Mocha, Теплий пісок, Сірий сл�
 msgid "Try again"
 msgstr "Спробувати знову"
 
-#: frontend/shell/shell.js:3656
+#: frontend/shell/shell.js:3670
 msgid "Type to search settings, options, or pages…"
 msgstr "Пошук налаштувань, параметрів і сторінок…"
 
 #: tools/i18n/messages.json:75
 msgid "UCI section is not a custom command"
-msgstr "Секція UCI не містить власної команди"
+msgstr "Секція UCI не містить користувацької команди"
 
 #: frontend/shell/shell.js:2330
 msgid "Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway."
@@ -1154,17 +1165,17 @@ msgstr "Оновлює /etc/config/luci-rs. Зміна адреси прослу
 
 #: frontend/shell/shell.js:1135
 msgid "Upload & Create Instance"
-msgstr "Завантажити й створити екземпляр"
+msgstr "Вивантажити й створити екземпляр"
 
 #: frontend/shell/shell.js:1091
 msgid "Upload .ovpn Configuration"
-msgstr "Завантажити конфігурацію .ovpn"
+msgstr "Вивантажити конфігурацію .ovpn"
 
 #: frontend/shell/shell.js:1125
 msgid "Upload of %s"
-msgstr "Завантаження %s"
+msgstr "Вивантаження %s"
 
-#: crates/luci-rs-gateway/src/search.rs:351
+#: crates/luci-rs-gateway/src/search.rs:391
 msgid "Uptime"
 msgstr "Час безперервної роботи"
 
@@ -1180,11 +1191,11 @@ msgstr "Очікування luci-rs за адресою %s. Браузер пе
 msgid "Warm Sand"
 msgstr "Теплий пісок"
 
-#: crates/luci-rs-gateway/src/search.rs:430
+#: crates/luci-rs-gateway/src/search.rs:470
 msgid "Web Server & Port 443 Takeover"
 msgstr "Вебсервер і перехід на порт 443"
 
-#: frontend/shell/shell.js:3697
+#: frontend/shell/shell.js:3711
 msgid "Web Server & Port 443"
 msgstr "Вебсервер і порт 443"
 
@@ -1192,11 +1203,11 @@ msgstr "Вебсервер і порт 443"
 msgid "Web Server & Port Mode"
 msgstr "Вебсервер і режим порту"
 
-#: frontend/shell/shell.js:3698
+#: frontend/shell/shell.js:3712
 msgid "Web Server (Port 443)"
 msgstr "Вебсервер (Порт 443)"
 
-#: crates/luci-rs-gateway/src/search.rs:365
+#: crates/luci-rs-gateway/src/search.rs:405
 msgid "Web Server (luci-rs) — Port 443 & ACME TLS"
 msgstr "Вебсервер (luci-rs) — Порт 443 і ACME TLS"
 
@@ -1214,13 +1225,13 @@ msgstr "Підтвердьте запис у цей файл."
 
 #: frontend/shell/shell.js:2525
 msgid "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
-msgstr "Ви керуєте маршрутизатором через luci-rs. Налаштування uHTTPd діють лише на попередній вебсервер LuCI й не змінюють порти, сертифікати TLS та інтеграцію з ACME в luci-rs."
+msgstr "Ви керуєте маршрутизатором через luci-rs. Налаштування uHTTPd діють лише на вебсервер класичного LuCI й не змінюють порти, сертифікати TLS та інтеграцію з ACME в luci-rs."
 
 #: tools/i18n/messages.json:11
 msgid "a link-local IPv6 address cannot be used as listen_addr"
 msgstr "Для listen_addr не можна використовувати локальну адресу каналу IPv6"
 
-#: frontend/shell/shell.js:2734
+#: frontend/shell/shell.js:2747
 msgid "an apply is already in progress"
 msgstr "Зміни вже застосовуються"
 
@@ -1232,7 +1243,7 @@ msgstr "Налаштування сервера вже змінюються. П�
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "Застосовані зміни очікують підтвердження. Повторіть спробу за хвилину чи дві"
 
-#: frontend/shell/shell.js:3599
+#: frontend/shell/shell.js:3613
 #: frontend/sandbox/shim.js:417
 msgid "apply failed"
 msgstr "Не вдалося застосувати"
@@ -1271,15 +1282,15 @@ msgstr "Потік даних брокера перервано"
 
 #: tools/i18n/messages.json:16
 msgid "cannot read the current server settings; nothing was changed"
-msgstr "Не вдалося прочитати поточні налаштування сервера. Змін немає"
+msgstr "Не вдалося прочитати поточні налаштування сервера. Нічого не змінено"
 
-#: frontend/shell/shell.js:2796
+#: frontend/shell/shell.js:2810
 msgid "cannot revert while an apply is being confirmed"
 msgstr "Не можна скасувати зміни під час підтвердження"
 
 #: frontend/shell/shell.js:2590
 msgid "changed by %s"
-msgstr "Змінено користувачем %s"
+msgstr "змінено через %s"
 
 #: tools/i18n/messages.json:23
 msgid "changing luci-rs listener or security policy settings requires confirmation in the main shell"
@@ -1339,7 +1350,7 @@ msgstr "Запит з іншого джерела заблоковано"
 
 #: tools/i18n/messages.json:77
 msgid "custom arguments are disabled for this command"
-msgstr "Для цієї команди вимкнено власні аргументи"
+msgstr "Для цієї команди вимкнено користувацькі аргументи"
 
 #: tools/i18n/messages.json:5
 msgid "disallowed environment variable in file.exec"
@@ -1357,13 +1368,13 @@ msgstr "Дозвіл на завантаження прострочений, н�
 msgid "exactly one `filedata` part is allowed"
 msgstr "Дозволено рівно одну частину `filedata`"
 
-#: frontend/shell/shell.js:3326
+#: frontend/shell/shell.js:3340
 msgid "exec failed"
 msgstr "Помилка виконання"
 
 #: tools/i18n/messages.json:80
 msgid "executing a custom router command requires confirmation in the main shell"
-msgstr "Виконання власної команди на маршрутизаторі потребує підтвердження в основній оболонці"
+msgstr "Виконання користувацької команди на маршрутизаторі потребує підтвердження в основній оболонці"
 
 #: tools/i18n/messages.json:57
 msgid "file changed during download"
@@ -1485,10 +1496,6 @@ msgstr "Модуль завеликий"
 msgid "multipart form must provide `filename`/`path` before `filedata`"
 msgstr "У складеній формі `filename`/`path` мають іти перед `filedata`"
 
-#: frontend/shell/shell.js:1145
-msgid "new_instance"
-msgstr "Новий екземпляр"
-
 #: tools/i18n/messages.json:94
 msgid "no `filedata` field received"
 msgstr "Не отримано поле `filedata`"
@@ -1532,7 +1539,7 @@ msgstr "помаранчевий"
 
 #: tools/i18n/messages.json:60
 msgid "overwriting this sensitive file requires confirmation in the main shell"
-msgstr "Перезапис цього захищеного файлу потребує підтвердження в основній оболонці"
+msgstr "Перезапис цього важливого файлу потребує підтвердження в основній оболонці"
 
 #: tools/i18n/messages.json:82
 msgid "page address is too long"
@@ -1540,15 +1547,15 @@ msgstr "Задовга адреса сторінки"
 
 #: tools/i18n/messages.json:100
 msgid "plugin not found"
-msgstr "Модуль розширення не знайдено"
+msgstr "Плагін не знайдено"
 
 #: tools/i18n/messages.json:101
 msgid "plugin response exceeded 2 MiB limit"
-msgstr "Відповідь модуля розширення перевищує 2 МіБ"
+msgstr "Відповідь плагіна перевищує 2 МіБ"
 
 #: tools/i18n/messages.json:102
 msgid "plugin timed out"
-msgstr "Минув час очікування модуля розширення"
+msgstr "Минув час очікування плагіна"
 
 #: tools/i18n/messages.json:19
 msgid "policy_mode must be 'enforcing', 'learning', or 'admin-unrestricted'"
@@ -1586,7 +1593,7 @@ msgstr "Тіло запиту не отримано вчасно"
 msgid "request body too large"
 msgstr "Завелике тіло запиту"
 
-#: frontend/shell/shell.js:3610
+#: frontend/shell/shell.js:3624
 msgid "revert failed"
 msgstr "Не вдалося скасувати зміни"
 
@@ -1600,11 +1607,11 @@ msgstr "Не вдалося перевірити права через rpcd"
 
 #: tools/i18n/messages.json:52
 msgid "rpcd denied backup upload inspection"
-msgstr "rpcd заборонив перевірку завантажуваної резервної копії"
+msgstr "rpcd заборонив перевірку вивантажуваної резервної копії"
 
 #: tools/i18n/messages.json:73
 msgid "rpcd denied custom command execution"
-msgstr "rpcd заборонив виконання власної команди"
+msgstr "rpcd заборонив виконання користувацької команди"
 
 #: tools/i18n/messages.json:55
 msgid "rpcd denied file read"
@@ -1654,7 +1661,7 @@ msgstr "сіро-синій"
 msgid "source must be 'acme', 'self-signed', or 'reload'"
 msgstr "Допустимі значення source: 'acme', 'self-signed', 'reload'"
 
-#: frontend/shell/shell.js:3553
+#: frontend/shell/shell.js:3567
 msgid "storage limit"
 msgstr "Ліміт сховища"
 
@@ -1680,7 +1687,7 @@ msgstr "Ця дія з підвищеними правами потребує п
 
 #: tools/i18n/messages.json:28
 msgid "tls_cert and tls_key must be two different files; nothing was changed"
-msgstr "tls_cert і tls_key мають указувати на різні файли. Змін немає"
+msgstr "tls_cert і tls_key мають указувати на різні файли. Нічого не змінено"
 
 #: tools/i18n/messages.json:79
 msgid "too many command arguments"
@@ -1692,7 +1699,7 @@ msgstr "Виконується забагато команд. Повторіть
 
 #: tools/i18n/messages.json:61
 msgid "too many concurrent uploads"
-msgstr "Забагато одночасних завантажень"
+msgstr "Забагато одночасних вивантажень"
 
 #: tools/i18n/messages.json:109
 msgid "too many log-in requests on this connection"
@@ -1736,40 +1743,40 @@ msgstr "Службу uhttpd буде зупинено й вимкнено. luci-
 
 #: tools/i18n/messages.json:65
 msgid "upload belongs to another session"
-msgstr "Завантаження належить іншому сеансу"
+msgstr "Вивантаження належить іншому сеансу"
 
 #: tools/i18n/messages.json:66
 msgid "upload exceeded maximum allowed size"
-msgstr "Перевищено допустимий розмір завантаження"
+msgstr "Перевищено допустимий розмір вивантаження"
 
-#: frontend/shell/shell.js:3403
+#: frontend/shell/shell.js:3417
 #: frontend/sandbox/shim.js:526
 msgid "upload failed"
-msgstr "Помилка завантаження"
+msgstr "Помилка вивантаження"
 
 #: tools/i18n/messages.json:96
 msgid "upload form field is not UTF-8"
-msgstr "Поле форми завантаження не в кодуванні UTF-8"
+msgstr "Поле форми вивантаження не в кодуванні UTF-8"
 
 #: tools/i18n/messages.json:95
 msgid "upload form field is too long"
-msgstr "Задовге поле форми завантаження"
+msgstr "Задовге поле форми вивантаження"
 
 #: tools/i18n/messages.json:97
 msgid "upload form fields must precede `filedata`"
-msgstr "Поля форми завантаження мають іти перед `filedata`"
+msgstr "Поля форми вивантаження мають іти перед `filedata`"
 
 #: tools/i18n/messages.json:59
 msgid "upload parent directory does not exist"
-msgstr "Батьківського каталогу для завантаження немає"
+msgstr "Батьківського каталогу для вивантаження немає"
 
 #: tools/i18n/messages.json:64
 msgid "upload session not found or expired"
-msgstr "Сеанс завантаження не знайдено або він завершився"
+msgstr "Сеанс вивантаження не знайдено або він завершився"
 
 #: tools/i18n/messages.json:67
 msgid "upload session not found"
-msgstr "Сеанс завантаження не знайдено"
+msgstr "Сеанс вивантаження не знайдено"
 
 #: tools/i18n/messages.json:29
 msgid "valid acme_domain is required"
