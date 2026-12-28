@@ -84,7 +84,7 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
      - Browser receives `Set-Cookie: luci_rs_sid=<cookie_token>; HttpOnly; Secure; SameSite=Strict; Path=/`.
      - Every mutating request verifies idle timeout (30 min), absolute timeout (12 h), constant-time CSRF (`X-CSRF-Token`), and **unconditionally injects `ubus_rpc_session = rpcd_sid`** into every `ubus` call while scrubbing `ubus_rpc_session` from all responses.
      - Background renewer refreshes `rpcd_sid` every 60 s, distinguishing `Phase::Lookup` (`rpcd` restart — keep session) from `Phase::Invoke` (`STATUS_NOT_FOUND` — evict session).
-     - Logout, session revocation, and password changes immediately invoke `session.destroy`.
+     - Logout, session revocation, and password changes immediately invoke `session.destroy`, unless the `rpcd` session is still in use. While an apply waits for its confirmation, `rpcd` answers every log-in of the account with the session that applied; the last web session that has it takes it along, and one of stock LuCI is never destroyed.
      - Login uses a fail-closed decoy probe against passwordless `rpcd` and a concurrency-safe rate limiter (applied to both login and password verification). It counts wrong passwords and attempts in flight per client address (5 and 2), wrong passwords and attempts in flight together per IPv6 `/64` (20 a minute) and wrong passwords in total (40 a minute). An address that logged in within the last 7 days is exempt from the limit of its `/64` and from the total of the strangers, so nobody can lock the administrator out by guessing; known addresses share a total of their own (40 a minute).
 
 ### 3.2. Browser Per-App Sandbox
@@ -201,7 +201,7 @@ A socket plugin can bring its own pages and hold sessions over a WebSocket. [PLU
 - **The gateway carries** (`plugin_ws.rs`). It has neither the key nor a way to it: `/var/run/luci-rs-broker-keys` is not mounted into its jail. It lets only the frames through that a browser may send, writes control messages anew so that no key occurs twice, and ends the connection when the web session is gone.
 - **The daemon checks for itself**, with the signature of the broker.
 - **The shell asks the operator** (`openPluginPage` in `shell.js`). The password goes from the shell to the broker, not through the page of the plugin.
-- **The end of a web session** is told to the daemon by the broker with a signed notice, whatever ended it: sign-out, revocation, a changed password, expiry.
+- **The end of a web session** is told to the daemon by the broker with a signed notice, whatever ended it: sign-out, revocation, a changed password, expiry. Only the plugins that the session got a ticket for are told.
 - `/ws/app/<id>` belongs to a loaded plugin with `ws_socket`; every other id goes the way to `ttyd` as before (3.4).
 
 ---
