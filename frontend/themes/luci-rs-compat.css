@@ -37,6 +37,7 @@ body.modal-overlay-active {
 }
 
 #maincontent,
+#tabmenu,
 #view,
 .cbi-map {
   max-width: 1360px;
@@ -69,7 +70,7 @@ body.modal-overlay-active {
 }
 
 a {
-  color: var(--primary-color-high);
+  color: var(--accent-text);
   text-decoration: none;
 }
 a:hover { text-decoration: underline; }
@@ -105,7 +106,7 @@ code, kbd {
   border-radius: var(--radius-xs);
   background: var(--bg-subtle);
 }
-var { font-style: normal; color: var(--primary-color-high); }
+var { font-style: normal; color: var(--accent-text); }
 pre {
   margin: 0 0 12px;
   padding: 12px 14px;
@@ -618,6 +619,15 @@ input[type="radio"] {
 .cbi-dropdown[multiple][empty] > ul:not(.dropdown) {
   padding: 0;
 }
+/* The chosen entries of a closed list wrap. In one line they would share the
+ * width and each lose its last letters. */
+.cbi-dropdown[multiple]:not([open]) > ul:not(.dropdown) {
+  flex-wrap: wrap;
+}
+.cbi-dropdown[multiple] > ul:not(.dropdown) > li[display] {
+  max-width: 100%;
+  min-width: 0;
+}
 .cbi-dropdown[multiple] > ul:not(.dropdown) > li[display] {
   flex: 0 1 auto;
   min-height: 24px;
@@ -931,7 +941,7 @@ input[type="radio"] {
 /* ui.FileUpload */
 .cbi-filebrowser {
   display: none;
-  width: min(100%, 520px);
+  width: min(100%, 720px);
   margin-top: 8px;
   padding: 10px 12px;
   border: 1px solid var(--border-strong);
@@ -952,11 +962,15 @@ input[type="radio"] {
   gap: 10px;
   padding: 3px 0;
 }
+/* The whole name, on as many lines as it takes: the files of a directory
+ * often differ only at the end of their names. */
 .cbi-filebrowser > ul > li > div:first-child {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+}
+.cbi-filebrowser > ul > li > div:not(:first-child) {
+  flex: none;
   white-space: nowrap;
 }
 .cbi-filebrowser .upload {
@@ -1099,6 +1113,31 @@ input[type="radio"] {
 .col-8 { width: 48%; }
 .col-9 { width: 54%; }
 .col-10 { width: 60%; }
+/* A wide column holds free text (System -> Software: package descriptions).
+ * A long address in it may break anywhere: otherwise it sets the least width
+ * of the whole table, and the last column leaves the card. */
+.td.col-7, .td.col-8, .td.col-9, .td.col-10 { overflow-wrap: anywhere; }
+/* A cell that holds a long unbreakable value (an IPv6 address, a path, a
+ * key; the frame script marks it) may break that value, down to a least
+ * width. Unmarked, the value sets the least width of the whole table. Short
+ * values stay whole: a MAC address in <code> used to come out in three lines. */
+:is(.td, td)[data-luci-rs-long] { overflow-wrap: anywhere; min-width: 21ch; }
+:is(.td, td)[data-luci-rs-long] :is(var, code) { overflow-wrap: anywhere; }
+
+/* A table of nine or more columns is set tighter. The page is narrower here
+ * than in stock LuCI (the side menu and the card take their share), and such
+ * a table would leave its card, or scroll in it, where stock shows it whole. */
+@media (min-width: 721px) {
+  .table:has(.tr > :nth-child(9)) > .tr > :is(.th, .td),
+  .table:has(.tr > :nth-child(9)) > * > .tr > :is(.th, .td) {
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+  .table:has(.tr > :nth-child(9)) > .tr > .td,
+  .table:has(.tr > :nth-child(9)) > * > .tr > .td { font-size: 12.5px; }
+  .table:has(.tr > :nth-child(9)) .tr > :first-child { padding-left: 12px; }
+  .table:has(.tr > :nth-child(9)) .tr > :last-child { padding-right: 12px; }
+}
 
 /* Controls inside table cells are compact and take the cell's width,
  * EXCEPT ComboButtons (.cbi-dropdown.btn / .cbi-dropdown.cbi-button), which
@@ -1136,6 +1175,30 @@ input[type="radio"] {
   line-height: 1.4;
 }
 .td .cbi-value-description { margin-top: 3px; }
+/* A select with buttons after it in the same cell (a pick with Save and Clear)
+ * keeps a width on which two small buttons fit side by side below it. */
+.td > select:has(~ .btn, ~ .cbi-button, ~ button) { min-width: 150px; }
+
+/* A read-only value shown with <output> (a topic, a path) breaks where it
+ * must instead of widening its section. */
+.cbi-value-field output { overflow-wrap: anywhere; }
+
+/* The filter row of a table section (System -> System -> "Table Filters").
+ * A text field is about twenty characters wide by itself; left alone, the
+ * fields set the width of every column and the table leaves its card. Here
+ * a field takes the width of its column instead. */
+.tr.cbi-section-table-filter > .th { padding-top: 6px; padding-bottom: 6px; }
+.th input.cbi-section-filter {
+  width: 100%;
+  min-width: 44px;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  text-overflow: ellipsis;
+}
 
 .cbi-section-table-row[draggable="true"] > .td:first-child,
 .drag-handle { cursor: grab; }
@@ -1211,6 +1274,17 @@ button:focus-visible {
   outline: none;
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
+/* A check box with its text looks like a button too. The text may be a whole
+ * warning, as in the dialog before flashing. */
+label.btn {
+  display: inline-block;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-md);
+  line-height: 1.5;
+  text-align: start;
+  white-space: normal;
+}
 .btn[disabled],
 .cbi-button[disabled],
 button[disabled] {
@@ -1247,7 +1321,7 @@ button[disabled] {
 .td .cbi-button-action:not(.important) {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--primary-color-high) 35%, transparent);
-  color: var(--primary-color-high);
+  color: var(--accent-text);
 }
 .td .cbi-button-action:not(.important):hover {
   background: var(--accent-soft-strong);
@@ -1359,12 +1433,15 @@ select + :is(.btn, .cbi-button),
 
 /* -------------------------------------------------------------- feedback */
 
+/* As in LuCI, a bare alert is a warning, `notice` is neutral and `info` is a
+   quiet hint. None of them takes the accent colour as its background: with a
+   red accent a hint would read as an error. */
 .alert-message {
   padding: 13px 18px;
   margin: 0 0 14px;
   border-radius: var(--radius-md);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  border: 1px solid color-mix(in srgb, var(--warn-color) 35%, transparent);
+  background: var(--warn-soft);
   overflow-wrap: anywhere;
 }
 .alert-message > :last-child { margin-bottom: 0; }
@@ -1407,7 +1484,7 @@ select + :is(.btn, .cbi-button),
 .label.notice {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--primary-color-high) 30%, transparent);
-  color: var(--primary-color-high);
+  color: var(--accent-text);
 }
 .label.success {
   background: var(--ok-soft);
@@ -1608,10 +1685,15 @@ body.modal-overlay-active #modal_overlay {
 .ifacebox > .ifacebox-body > * { margin: 2px; }
 .ifacebox > .ifacebox-body img { margin: 1px; }
 
+/* As in LuCI a badge may wrap: the firewall status page puts whole rule
+   matches into badges, and a badge that cannot wrap makes its table as wide
+   as the longest rule. */
 .ifacebadge {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 0 5px;
+  max-width: 100%;
   margin: 1px;
   padding: 2px 8px;
   vertical-align: middle;
@@ -1622,7 +1704,7 @@ body.modal-overlay-active #modal_overlay {
   font-size: 12px;
   font-weight: 500;
   line-height: 1.5;
-  white-space: nowrap;
+  white-space: normal;
   cursor: default;
 }
 .ifacebadge > img { width: 16px; height: 16px; flex-shrink: 0; }
@@ -1639,6 +1721,46 @@ body.modal-overlay-active #modal_overlay {
   border-color: var(--primary-color-high);
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
+
+/* System > System > Interface Color: the swatches luci-color-patch adds.
+   Their look comes with the patched bootstrap theme, which is not loaded. */
+.luci-color-palette-wrap { max-width: 430px; }
+.luci-color-palette {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 30px);
+  gap: 6px;
+}
+.luci-color-palette .luci-color-swatch {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: linear-gradient(135deg, var(--swatch-high) 0 50%, var(--swatch-medium) 50% 100%);
+  cursor: pointer;
+}
+.luci-color-palette .luci-color-swatch:is(:hover, :focus-visible) { border-color: var(--text-primary); }
+.luci-color-palette .luci-color-swatch.selected {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
+.luci-color-palette .luci-color-swatch.selected::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  top: 6px;
+  width: 7px;
+  height: 13px;
+  border: solid var(--swatch-text);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.luci-color-palette .luci-color-swatch:disabled { cursor: default; opacity: .55; }
+
+.luci-rs-design-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 
 .zonebadge {
   display: inline-flex;
@@ -1694,7 +1816,13 @@ body.modal-overlay-active #modal_overlay {
   gap: 12px;
 }
 .network-status-table > .ifacebox {
-  flex: 1 1 300px;
+  flex: 1 1 220px;
+  /* A box is at least as wide as its longest line (the lines do not wrap),
+   * but never wider than the card. "auto" brings back the least width that a
+   * flex item takes from its content; the 96 px of a plain box would let the
+   * line run out of it. */
+  min-width: auto;
+  max-width: 100%;
   margin: 0;
   text-align: left;
 }
@@ -1754,24 +1882,172 @@ svg { max-width: 100%; }
   .cbi-dropdown,
   .cbi-dynlist { width: 100%; }
 
-  /* Tables become stacked records; data-title carries the column name. */
-  .table,
-  .table > tbody,
-  .tr,
-  .td { display: block; width: auto; }
-  .tr.table-titles,
-  .tr.cbi-section-table-titles,
-  .tr.cbi-section-table-descr { display: none; }
-  .tr { padding: 8px 0; border-bottom: 1px solid var(--border-subtle); }
-  .td { border-bottom: none; padding: 4px 6px; }
-  .td[data-title]::before {
+  /* Tables become stacked records: one line per field, the column name
+   * (data-title) to the left of its value. A table of two columns without
+   * column names is a list of names and values (the cards of the Dashboard):
+   * it stays a table, as in stock LuCI. */
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])),
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) > tbody,
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr,
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td { display: block; width: auto; }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.table-titles,
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.cbi-section-table-titles,
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.cbi-section-table-descr { display: none; }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr { padding: 7px 0; border-bottom: 1px solid var(--border-subtle); }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td {
+    --record-label: clamp(92px, 31vw, 170px);
+    min-width: 0;
+    border-bottom: none;
+    padding: 3px 6px;
+  }
+  /* The name floats in the left padding of the cell, so the value keeps its
+   * own flow (text, badges, a control) and never runs under the name. */
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title] { padding-left: calc(var(--record-label) + 16px); }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::before {
     content: attr(data-title);
     display: block;
+    float: left;
+    width: var(--record-label);
+    margin-left: calc(-1 * var(--record-label) - 10px);
+    padding-top: 2px;
     font-size: 11.5px;
     font-weight: 700;
+    line-height: 1.5;
     color: var(--text-muted);
+    /* A cell may be set right (a number column): its name still starts left. */
+    text-align: left;
+    overflow-wrap: break-word;
   }
-  .td.cbi-section-actions { width: auto; text-align: left; white-space: normal; }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::after { content: ""; display: block; clear: both; }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]:empty { display: none; }
+  .table:not(:is(:has(.tr > :nth-child(3)), :has([data-title]))) .td { padding-left: 6px; padding-right: 6px; }
+  /* Such a table is never wider than its box: the last column gives way and
+   * may break a long value. The first column keeps its words whole. */
+  .table:not(:is(:has(.tr > :nth-child(3)), :has([data-title]))) { width: 100%; }
+  .table:not(:is(:has(.tr > :nth-child(3)), :has([data-title]))) .tr > :is(.td, .th):last-child:not(:first-child) { overflow-wrap: anywhere; }
+  /* The least widths that keep a column of a wide table readable are too much
+   * here: two columns of long values, or one cell with a select in it, may be
+   * narrower than that. */
+  :is(.td, td)[data-luci-rs-long],
+  .td > select:has(~ .btn, ~ .cbi-button, ~ button) { min-width: 0; }
+  /* The filter row is hidden with the column names, as in stock LuCI. It comes
+   * back while a filter is set, for example before the phone was turned
+   * upright: rows that are missing need a visible reason, and a way back. */
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.cbi-section-table-filter:has(input:is(:not(:placeholder-shown), :focus)) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .table:is(:has(.tr > :nth-child(3)), :has([data-title])) .tr.cbi-section-table-filter > .th {
+    flex: 1 1 40%;
+    display: block;
+    /* Over the widths that LuCI measured in the wider window. */
+    width: auto !important;
+    min-width: 0 !important;
+    padding: 0;
+    background: none;
+    border-bottom: none;
+  }
+  /* A section that an application lays out as columns side by side (an
+   * inline "display: flex") puts them below each other here. */
+  .cbi-section[style*="display: flex"],
+  .cbi-section[style*="display:flex"] { flex-wrap: wrap; }
+  .cbi-section[style*="display: flex"] > .cbi-section-node,
+  .cbi-section[style*="display:flex"] > .cbi-section-node { flex: 1 1 100% !important; min-width: 0; }
+  /* LuCI sets the width of the action column in pixels on each cell, from the
+   * widest row. Measured in a wider window (a phone turned upright
+   * afterwards), that width does not fit; here the cell takes the row. */
+  .td.cbi-section-actions { width: auto !important; min-width: 0 !important; text-align: left; white-space: normal; }
   .td.cbi-section-actions > div,
   .td.cbi-section-actions > * > div { flex-wrap: wrap; justify-content: flex-start; }
+
+  /* Firewall zones: the forwards go below their zone when the two do not fit
+   * beside each other. */
+  .zone-forwards { flex-wrap: wrap; }
+
+  /* A line that LuCI keeps whole (class "nowrap": a name with its value) may
+   * be longer than the screen here: an IPv6 address with its prefix. On a
+   * phone it wraps, first after the name, then inside the value. */
+  :is(.td, td).nowrap,
+  :is(.td, td) :is(.nowrap, .label),
+  .ifacebox .nowrap { white-space: normal; overflow-wrap: anywhere; }
+  /* MultiWAN status: the head line of an interface (name, state, tracking,
+   * score) goes on to a second line instead of running out of its frame. */
+  .mwan3-detail-header,
+  .mwan3-iface-header { flex-wrap: wrap; row-gap: 2px; }
+  /* The boxes of the Network card are never wider than the card. */
+  .network-status-table > .ifacebox,
+  .network-status-table > .ifacebox > .ifacebox-body > * { min-width: 0; }
+  .network-status-table > .ifacebox > .ifacebox-body { overflow-wrap: anywhere; }
+
+  /* Lease lists (the Dashboard, the pages of Kea): a lease is two short lines,
+   * not one line per field. Host name, interface and the button come first;
+   * the addresses and the time left follow. The frame script knows the columns
+   * in every language and marks their cells (data-luci-rs-lease). The values
+   * of these explain themselves, so their names are left out; another column
+   * (DUID, IAID) keeps its name, small, in front of the value. Without a
+   * marked host name the fields follow each other in the order of the table,
+   * and the button closes the last line. */
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:not(.table-titles):not(.placeholder) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 12px;
+    padding: 8px 6px;
+  }
+  /* The first line ends here. */
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:not(.table-titles):not(.placeholder):has(> [data-luci-rs-lease="host"])::after {
+    content: "";
+    order: -1;
+    flex: 0 0 100%;
+    height: 0;
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title] {
+    padding: 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::before {
+    display: inline;
+    float: none;
+    width: auto;
+    margin: 0 5px 0 0;
+    padding: 0;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-title]::after { content: none; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-luci-rs-lease], .cbi-section-actions)::before { content: none; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-luci-rs-lease="host"] {
+    order: -4;
+    flex: 1 1 0;
+    /* A long name wraps beside the button; it is not squeezed to a few letters. */
+    min-width: min(7.5em, 28vw);
+    font-size: 14px;
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-luci-rs-lease="interface"] { flex: 0 0 auto; font-size: 12px; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td.cbi-section-actions { flex: 0 1 auto; width: auto; margin-left: auto; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:has(> [data-luci-rs-lease="host"]) > .td[data-luci-rs-lease="interface"] { order: -3; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .tr:has(> [data-luci-rs-lease="host"]) > .td.cbi-section-actions {
+    order: -2;
+    flex-shrink: 0;
+    /* What the host name (its least width) and a short interface name leave.
+     * The label of the button wraps before the button leaves the line. */
+    max-width: calc(100% - min(105px, 28vw) - 59px);
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td.cbi-section-actions :is(.btn, .cbi-button) {
+    min-height: 26px;
+    padding: 3px 10px;
+    font-size: 12px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td:is([data-luci-rs-lease="ipv4"], [data-luci-rs-lease="ipv6"]) { color: var(--text-primary); }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-luci-rs-lease="ipv6"] { flex: 1 1 100%; }
+  .table:is(.leases, .leases6, .kea-active-leases):is(:has(.tr > :nth-child(3)), :has([data-title])) .td[data-luci-rs-lease="time"] { margin-left: auto; }
 }

@@ -1,8 +1,8 @@
 //! Server-side session table (broker-owned: `rpcd_sid` never leaves broker)
-//! and concurrency-safe login/verify rate limiter with IPv6 `/64` bucketing.
+//! and concurrency-safe login/verify rate limiter.
 
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
@@ -18,10 +18,22 @@ const RETENTION_DURATION: Duration = Duration::from_secs(15 * 60);
 const MAX_INFLIGHT_PER_IP: u32 = 2;
 const MAX_TRACKED_IPS: usize = 1024;
 /// Wrong-password attempts accepted from all clients together within
-/// [`GLOBAL_FAILURE_WINDOW`]; beyond that every attempt is refused until the
-/// window has moved on. Bounds guessing spread over many source addresses.
+/// [`FAILURE_WINDOW`]; beyond that every attempt is refused until the window
+/// has moved on. Bounds guessing spread over many source addresses.
 const GLOBAL_MAX_FAILURES: usize = 40;
-const GLOBAL_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// The same for the addresses of one IPv6 `/64`. One host has as many of them
+/// as it likes, but so do its neighbours: a limit as low as that of a single
+/// address would let any host of the LAN keep the others out.
+const NETWORK_MAX_FAILURES: usize = 20;
+const FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// How long a client address counts as known after a successful log-in, and
+/// how many are remembered. A known address is not refused because of the
+/// wrong passwords of strangers: without this, anyone who can reach the log-in
+/// page could keep the administrator out by guessing at a steady rate from
+/// several addresses.
+const KNOWN_CLIENT_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Room for the address of every live session.
+const MAX_KNOWN_CLIENTS: usize = MAX_SESSIONS;
 
 /// Non-secret session summary safe to display in `System -> Access`.
 #[derive(Debug, Clone, Serialize)]
@@ -221,6 +233,15 @@ impl SessionStore {
         self.sessions.contains_key(cookie)
     }
 
+    /// Limiter keys of the clients that hold a live session.
+    pub fn live_client_keys(&self, now: Instant) -> HashSet<String> {
+        self.sessions
+            .values()
+            .filter(|s| !s.is_expired(now, self.idle, self.absolute))
+            .map(|s| normalize_client_key(&s.client_ip))
+            .collect()
+    }
+
     pub fn sweep_expired(&mut self, now: Instant) -> Vec<String> {
         let expired_keys: Vec<String> = self
             .sessions
@@ -291,8 +312,18 @@ pub fn random_hex_256() -> std::io::Result<String> {
 struct Bucket {
     failures: u32,
     inflight: u32,
+    /// How many of `inflight` were accepted while the address was not known.
+    /// It may become known before they end.
+    inflight_unknown: u32,
     locked_until: Option<Instant>,
     last_activity: Instant,
+}
+
+/// The attempts of the unknown addresses of one IPv6 `/64`.
+#[derive(Debug, Default)]
+struct Network {
+    failures: VecDeque<Instant>,
+    inflight: usize,
 }
 
 /// Result of an authentication attempt, as far as the limiter is concerned.
@@ -308,16 +339,26 @@ pub enum AttemptOutcome {
 }
 
 /// Login & password-verify rate limiter:
-/// - Tracks in-flight concurrent attempts per key (prevents parallel burst bypass).
-/// - Buckets IPv6 addresses to `/64` (prevents SLAAC `/128` rotation bypass).
+/// - Counts wrong passwords and attempts in flight per client address. The
+///   latter stop a burst of parallel attempts, whose outcome is not known yet.
+/// - Counts both per IPv6 `/64` as well, with a higher limit, because one host
+///   can change its address at will.
+/// - Caps wrong passwords over all addresses together.
+/// - An address that logged in before (see [`KNOWN_CLIENT_RETENTION`]) is
+///   exempt from the two shared limits. Its own limit applies, and known
+///   addresses have a total of their own: whoever has an account must not get
+///   an unlimited number of guesses at another one from many addresses.
 /// - Strictly caps tracked keys (`MAX_TRACKED_IPS`) to prevent memory exhaustion;
 ///   a locked-out key is never dropped to make room.
-/// - Caps wrong-password attempts over all keys together.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
     buckets: HashMap<String, Bucket>,
-    /// Times of recent wrong-password attempts from any key.
-    recent_failures: VecDeque<Instant>,
+    networks: HashMap<String, Network>,
+    /// Times of recent wrong passwords from unknown and from known addresses.
+    unknown_failures: VecDeque<Instant>,
+    known_failures: VecDeque<Instant>,
+    /// Addresses with a successful log-in, and when it was.
+    known_clients: HashMap<String, Instant>,
 }
 
 impl RateLimiter {
@@ -325,7 +366,21 @@ impl RateLimiter {
         let key = normalize_client_key(raw_ip);
         self.prune(now);
 
-        if self.recent_failures.len() >= GLOBAL_MAX_FAILURES {
+        let known = self.known_clients.contains_key(&key);
+        let total = if known {
+            &self.known_failures
+        } else {
+            &self.unknown_failures
+        };
+        if total.len() >= GLOBAL_MAX_FAILURES {
+            return false;
+        }
+        let network = if known { None } else { client_network(raw_ip) };
+        if network
+            .as_ref()
+            .and_then(|n| self.networks.get(n))
+            .is_some_and(|n| n.failures.len() + n.inflight >= NETWORK_MAX_FAILURES)
+        {
             return false;
         }
 
@@ -340,12 +395,7 @@ impl RateLimiter {
             if b.inflight >= MAX_INFLIGHT_PER_IP {
                 return false;
             }
-            b.inflight += 1;
-            b.last_activity = now;
-            return true;
-        }
-
-        if self.buckets.len() >= MAX_TRACKED_IPS {
+        } else if self.buckets.len() >= MAX_TRACKED_IPS {
             // Make room by forgetting an idle key that is not locked out,
             // preferring the one with the fewest failures, then the oldest.
             // A locked-out key is never forgotten: that would lift its lockout.
@@ -363,65 +413,116 @@ impl RateLimiter {
                 None => return false,
             }
         }
-        self.buckets.insert(
-            key,
-            Bucket {
-                failures: 0,
-                inflight: 1,
-                locked_until: None,
-                last_activity: now,
-            },
-        );
+        let b = self.buckets.entry(key).or_insert(Bucket {
+            failures: 0,
+            inflight: 0,
+            inflight_unknown: 0,
+            locked_until: None,
+            last_activity: now,
+        });
+        b.inflight += 1;
+        b.inflight_unknown += u32::from(!known);
+        b.last_activity = now;
+        if let Some(n) = network {
+            self.networks.entry(n).or_default().inflight += 1;
+        }
         true
     }
 
     pub fn release(&mut self, raw_ip: &str, outcome: AttemptOutcome, now: Instant) {
         let key = normalize_client_key(raw_ip);
-        if outcome == AttemptOutcome::BadCredentials {
-            self.recent_failures.push_back(now);
-            while self.recent_failures.len() > GLOBAL_MAX_FAILURES {
-                self.recent_failures.pop_front();
+        // An attempt in flight keeps its bucket.
+        let Some(b) = self.buckets.get_mut(&key) else {
+            return;
+        };
+        let unknown = b.inflight_unknown > 0;
+        b.inflight_unknown -= u32::from(unknown);
+        b.inflight = b.inflight.saturating_sub(1);
+        b.last_activity = now;
+        match outcome {
+            AttemptOutcome::Success => {
+                b.failures = 0;
+                b.locked_until = None;
+            }
+            AttemptOutcome::BadCredentials => {
+                b.failures = b.failures.saturating_add(1);
+                if b.failures >= MAX_FAILURES_PER_WINDOW {
+                    b.locked_until = Some(now + LOCKOUT_DURATION);
+                }
+            }
+            AttemptOutcome::BackendError => {}
+        }
+        if b.inflight == 0 && b.failures == 0 && b.locked_until.is_none() {
+            self.buckets.remove(&key);
+        }
+
+        let failed = outcome == AttemptOutcome::BadCredentials;
+        if failed {
+            let total = if unknown {
+                &mut self.unknown_failures
+            } else {
+                &mut self.known_failures
+            };
+            total.push_back(now);
+            while total.len() > GLOBAL_MAX_FAILURES {
+                total.pop_front();
             }
         }
-        if let Some(b) = self.buckets.get_mut(&key) {
-            b.inflight = b.inflight.saturating_sub(1);
-            b.last_activity = now;
-            match outcome {
-                AttemptOutcome::Success => {
-                    b.failures = 0;
-                    b.locked_until = None;
-                    if b.inflight == 0 {
-                        self.buckets.remove(&key);
-                    }
+        if let Some(name) = client_network(raw_ip).filter(|_| unknown) {
+            if let Some(n) = self.networks.get_mut(&name) {
+                n.inflight = n.inflight.saturating_sub(1);
+                if failed {
+                    n.failures.push_back(now);
                 }
-                AttemptOutcome::BadCredentials => {
-                    b.failures = b.failures.saturating_add(1);
-                    if b.failures >= MAX_FAILURES_PER_WINDOW {
-                        b.locked_until = Some(now + LOCKOUT_DURATION);
-                    }
-                }
-                AttemptOutcome::BackendError => {
-                    if b.inflight == 0 && b.failures == 0 && b.locked_until.is_none() {
-                        self.buckets.remove(&key);
-                    }
+                if n.inflight == 0 && n.failures.is_empty() {
+                    self.networks.remove(&name);
                 }
             }
         }
     }
 
+    /// Remembers an address after a successful log-in. `live` are the keys of
+    /// the clients with a live session ([`SessionStore::live_client_keys`]).
+    /// When there is no room, the oldest address without one is forgotten: the
+    /// administrator who logged in this morning is not pushed out by a script
+    /// that logs in every minute.
+    pub fn remember_client(&mut self, raw_ip: &str, live: &HashSet<String>, now: Instant) {
+        let key = normalize_client_key(raw_ip);
+        if self.known_clients.len() >= MAX_KNOWN_CLIENTS && !self.known_clients.contains_key(&key) {
+            let victim = self
+                .known_clients
+                .iter()
+                .min_by_key(|(k, at)| (live.contains(*k), **at))
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                self.known_clients.remove(&k);
+            }
+        }
+        self.known_clients.insert(key, now);
+    }
+
     fn prune(&mut self, now: Instant) {
+        let forget_old = |failures: &mut VecDeque<Instant>| {
+            while failures
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= FAILURE_WINDOW)
+            {
+                failures.pop_front();
+            }
+        };
         self.buckets.retain(|_, b| {
             b.inflight > 0
                 || b.locked_until.is_some_and(|until| now < until)
                 || now.saturating_duration_since(b.last_activity) < RETENTION_DURATION
         });
-        while self
-            .recent_failures
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= GLOBAL_FAILURE_WINDOW)
-        {
-            self.recent_failures.pop_front();
-        }
+        self.networks.retain(|_, n| {
+            forget_old(&mut n.failures);
+            n.inflight > 0 || !n.failures.is_empty()
+        });
+        forget_old(&mut self.unknown_failures);
+        forget_old(&mut self.known_failures);
+        self.known_clients
+            .retain(|_, at| now.saturating_duration_since(*at) < KNOWN_CLIENT_RETENTION);
     }
 
     #[cfg(test)]
@@ -430,22 +531,27 @@ impl RateLimiter {
     }
 }
 
-/// Buckets IPv6 addresses to `/64` prefix; leaves IPv4 as exact address.
+fn client_address(raw_ip: &str) -> Option<IpAddr> {
+    let ip: IpAddr = raw_ip.trim().trim_matches(['[', ']']).parse().ok()?;
+    Some(ip.to_canonical())
+}
+
+/// The limiter key of a client: its address, an IPv4-mapped one as IPv4.
 pub fn normalize_client_key(raw_ip: &str) -> String {
-    let trimmed = raw_ip.trim().trim_matches(['[', ']']);
-    match trimmed.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.to_string(),
-        Ok(IpAddr::V6(v6)) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.to_string();
-            }
+    client_address(raw_ip).map_or_else(|| "unknown".to_owned(), |ip| ip.to_string())
+}
+
+/// The IPv6 `/64` that `raw_ip` belongs to.
+fn client_network(raw_ip: &str) -> Option<String> {
+    match client_address(raw_ip)? {
+        IpAddr::V4(_) => None,
+        IpAddr::V6(v6) => {
             let segs = v6.segments();
-            format!(
+            Some(format!(
                 "{:x}:{:x}:{:x}:{:x}::/64",
                 segs[0], segs[1], segs[2], segs[3]
-            )
+            ))
         }
-        Err(_) => "unknown".to_owned(),
     }
 }
 
@@ -453,29 +559,153 @@ pub fn normalize_client_key(raw_ip: &str) -> String {
 mod tests {
     use super::*;
 
+    fn try_and_fail(rl: &mut RateLimiter, ip: &str, now: Instant) -> bool {
+        let accepted = rl.try_acquire(ip, now);
+        if accepted {
+            rl.release(ip, AttemptOutcome::BadCredentials, now);
+        }
+        accepted
+    }
+
+    /// A log-in that leaves no live session behind.
+    fn log_in(rl: &mut RateLimiter, ip: &str, now: Instant) {
+        assert!(rl.try_acquire(ip, now), "{ip}");
+        rl.release(ip, AttemptOutcome::Success, now);
+        rl.remember_client(ip, &HashSet::new(), now);
+    }
+
     #[test]
-    fn rate_limiter_blocks_parallel_bursts_and_buckets_ipv6_64() {
+    fn wrong_passwords_lock_out_the_address_and_not_its_neighbours() {
         let mut rl = RateLimiter::default();
         let now = Instant::now();
-        // Two different hosts in the same IPv6 /64 share one bucket
-        assert!(rl.try_acquire("2001:db8:1:2::1", now));
-        assert!(rl.try_acquire("2001:db8:1:2::2", now));
-        // 3rd parallel in-flight attempt is blocked immediately (anti-burst)
-        assert!(!rl.try_acquire("2001:db8:1:2::3", now));
-
-        rl.release("2001:db8:1:2::1", AttemptOutcome::BadCredentials, now);
-        rl.release("2001:db8:1:2::2", AttemptOutcome::BadCredentials, now);
-        for _ in 0..3 {
-            assert!(rl.try_acquire("2001:db8:1:2::9", now));
-            rl.release("2001:db8:1:2::9", AttemptOutcome::BadCredentials, now);
+        for (host, neighbour) in [
+            ("2001:db8:1:2::1", "2001:db8:1:2::2"),
+            ("192.0.2.1", "::ffff:192.0.2.2"),
+        ] {
+            // A third attempt in parallel is refused at once: the outcome of
+            // the first two is not known yet.
+            assert!(rl.try_acquire(host, now));
+            assert!(rl.try_acquire(host, now));
+            assert!(!rl.try_acquire(host, now));
+            rl.release(host, AttemptOutcome::BadCredentials, now);
+            rl.release(host, AttemptOutcome::BadCredentials, now);
+            for _ in 0..3 {
+                assert!(try_and_fail(&mut rl, host, now));
+            }
+            assert!(!rl.try_acquire(host, now), "five wrong passwords");
+            assert!(rl.try_acquire(neighbour, now), "{neighbour}");
+            rl.release(neighbour, AttemptOutcome::BackendError, now);
+            let later = now + LOCKOUT_DURATION + Duration::from_secs(1);
+            assert!(rl.try_acquire(host, later));
+            rl.release(host, AttemptOutcome::BackendError, later);
         }
-        // Locked out after 5 failures
-        assert!(!rl.try_acquire("2001:db8:1:2::99", now));
-        // Unlocks after lockout window
-        assert!(rl.try_acquire(
-            "2001:db8:1:2::99",
-            now + LOCKOUT_DURATION + Duration::from_secs(1)
-        ));
+    }
+
+    /// One host can take any address of its `/64`, for a guess each or for
+    /// many at the same time.
+    #[test]
+    fn a_host_that_changes_its_address_reaches_the_limit_of_its_64() {
+        let now = Instant::now();
+        let ip = |n: usize| format!("2001:db8:1:2::{n:x}");
+
+        let mut rl = RateLimiter::default();
+        let accepted = (1..=200)
+            .filter(|n| try_and_fail(&mut rl, &ip(*n), now))
+            .count();
+        assert_eq!(accepted, NETWORK_MAX_FAILURES);
+        assert!(rl.try_acquire("2001:db8:1:3::1", now), "another network");
+        let later = now + FAILURE_WINDOW + Duration::from_secs(1);
+        assert!(rl.try_acquire(&ip(201), later));
+
+        let mut rl = RateLimiter::default();
+        let accepted = (1..=200).filter(|n| rl.try_acquire(&ip(*n), now)).count();
+        assert_eq!(accepted, NETWORK_MAX_FAILURES, "in parallel");
+        // Attempts that end without a verdict leave nothing behind.
+        for n in 1..=accepted {
+            rl.release(&ip(n), AttemptOutcome::BackendError, now);
+        }
+        assert!(rl.networks.is_empty() && rl.buckets.is_empty());
+    }
+
+    #[test]
+    fn a_known_client_is_not_refused_for_the_failures_of_its_64() {
+        let mut rl = RateLimiter::default();
+        let now = Instant::now();
+        let admin = "2001:db8:1:2::10";
+        // The second of two attempts ends after the first made the address
+        // known; it was counted for the network and is taken off again.
+        assert!(rl.try_acquire(admin, now));
+        log_in(&mut rl, admin, now);
+        rl.release(admin, AttemptOutcome::BackendError, now);
+        assert!(rl.networks.is_empty());
+
+        for n in 0..200 {
+            try_and_fail(&mut rl, &format!("2001:db8:1:2::1:{n:x}"), now);
+        }
+        assert!(!rl.try_acquire("2001:db8:1:2::11", now), "a stranger");
+        for _ in 0..MAX_FAILURES_PER_WINDOW {
+            assert!(try_and_fail(&mut rl, admin, now));
+        }
+        assert!(!rl.try_acquire(admin, now), "its own limit holds");
+    }
+
+    /// Somebody with an account must not use it to guess the password of
+    /// another one from many addresses.
+    #[test]
+    fn known_clients_have_a_failure_budget_of_their_own() {
+        let mut rl = RateLimiter::default();
+        let now = Instant::now();
+        let ip = |n: usize| format!("2001:db8:1:2::{n:x}");
+        for n in 0..MAX_KNOWN_CLIENTS {
+            log_in(&mut rl, &ip(n), now);
+        }
+        let accepted = (0..MAX_KNOWN_CLIENTS * 5)
+            .filter(|n| try_and_fail(&mut rl, &ip(n % MAX_KNOWN_CLIENTS), now))
+            .count();
+        assert_eq!(accepted, GLOBAL_MAX_FAILURES);
+        assert!(rl.try_acquire("192.0.2.1", now), "not used up by them");
+    }
+
+    /// R3-B9: other log-ins do not push out a client that is still logged in.
+    #[test]
+    fn a_client_with_a_live_session_stays_known() {
+        let t0 = Instant::now();
+        let at = |secs: usize| t0 + Duration::from_secs(secs as u64);
+        let mut store = SessionStore::default();
+        let mut rl = RateLimiter::default();
+        let log_in = |store: &mut SessionStore, rl: &mut RateLimiter, ip: &str, now: Instant| {
+            assert!(rl.try_acquire(ip, now));
+            rl.release(ip, AttemptOutcome::Success, now);
+            let (cookie, ..) = store
+                .create("s".into(), "root".into(), ip.into(), "UA".into(), now)
+                .unwrap();
+            rl.remember_client(ip, &store.live_client_keys(now), now);
+            cookie
+        };
+        let admin = log_in(&mut store, &mut rl, "[2001:db8:1:2::10]", at(0));
+        let mut others = Vec::new();
+        for n in 1..=MAX_KNOWN_CLIENTS * 2 {
+            let ip = format!("10.0.{}.{}", n / 256, n % 256);
+            others.push(log_in(&mut store, &mut rl, &ip, at(n)));
+            // These log out again.
+            if others.len() > 4 {
+                store.destroy(&others.remove(0));
+            }
+        }
+        assert_eq!(rl.known_clients.len(), MAX_KNOWN_CLIENTS);
+        assert!(rl.known_clients.contains_key("2001:db8:1:2::10"));
+
+        // Without the session the address is the oldest one and goes first.
+        store.destroy(&admin);
+        let now = at(MAX_KNOWN_CLIENTS * 2 + 1);
+        rl.remember_client("192.0.2.1", &store.live_client_keys(now), now);
+        assert!(!rl.known_clients.contains_key("2001:db8:1:2::10"));
+        assert_eq!(rl.known_clients.len(), MAX_KNOWN_CLIENTS);
+
+        // An expired session does not count as a live one.
+        let expired = now + ABSOLUTE_TIMEOUT + Duration::from_secs(1);
+        assert!(!store.live_client_keys(now).is_empty());
+        assert!(store.live_client_keys(expired).is_empty());
     }
 
     #[test]
@@ -556,9 +786,9 @@ mod tests {
         }
         // The budget is used up: a client that never failed is refused too.
         assert!(!rl.try_acquire("203.0.113.1", now));
-        assert!(!rl.try_acquire("203.0.113.1", now + GLOBAL_FAILURE_WINDOW / 2));
+        assert!(!rl.try_acquire("203.0.113.1", now + FAILURE_WINDOW / 2));
         // Once the window has moved on, attempts are accepted again.
-        let later = now + GLOBAL_FAILURE_WINDOW + Duration::from_secs(1);
+        let later = now + FAILURE_WINDOW + Duration::from_secs(1);
         assert!(rl.try_acquire("203.0.113.1", later));
         rl.release("203.0.113.1", AttemptOutcome::Success, later);
 
@@ -575,6 +805,54 @@ mod tests {
             rl.release(&ip, outcome, now);
         }
         assert!(rl.try_acquire("203.0.113.2", now));
+    }
+
+    /// Wrong passwords of other clients do not keep out a client that logged
+    /// in before; its own wrong passwords still lock it out.
+    #[test]
+    fn a_known_client_is_not_refused_for_the_failures_of_others() {
+        let mut rl = RateLimiter::default();
+        let now = Instant::now();
+        let admin = "192.0.2.10";
+        log_in(&mut rl, admin, now);
+
+        let flood = |rl: &mut RateLimiter, at: Instant| {
+            for n in 0..GLOBAL_MAX_FAILURES {
+                let ip = format!("198.51.100.{n}");
+                if rl.try_acquire(&ip, at) {
+                    rl.release(&ip, AttemptOutcome::BadCredentials, at);
+                }
+            }
+        };
+        let later = now + Duration::from_secs(3600);
+        flood(&mut rl, later);
+        assert!(
+            !rl.try_acquire("203.0.113.1", later),
+            "a stranger is refused"
+        );
+        assert!(rl.try_acquire(admin, later), "the known client is not");
+        rl.release(admin, AttemptOutcome::Success, later);
+
+        // Its own limit still holds.
+        for _ in 0..MAX_FAILURES_PER_WINDOW {
+            assert!(rl.try_acquire(admin, later));
+            rl.release(admin, AttemptOutcome::BadCredentials, later);
+        }
+        assert!(!rl.try_acquire(admin, later));
+
+        // The memory of a successful log-in ends, and it is bounded.
+        let much_later = later + KNOWN_CLIENT_RETENTION + Duration::from_secs(1);
+        flood(&mut rl, much_later);
+        assert!(!rl.try_acquire(admin, much_later));
+        let mut rl = RateLimiter::default();
+        for n in 0..(MAX_KNOWN_CLIENTS + 8) {
+            let ip = format!("192.0.2.{n}");
+            let at = now + Duration::from_secs(n as u64);
+            log_in(&mut rl, &ip, at);
+        }
+        assert_eq!(rl.known_clients.len(), MAX_KNOWN_CLIENTS);
+        assert!(!rl.known_clients.contains_key("192.0.2.7"));
+        assert!(rl.known_clients.contains_key("192.0.2.8"));
     }
 
     #[test]

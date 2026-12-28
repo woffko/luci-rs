@@ -171,6 +171,8 @@ pub struct SocketPluginRequest {
     /// reading only. A plugin must refuse state-changing actions then.
     #[serde(default)]
     pub readonly: bool,
+    /// Passed on from the page as it is. The gateway takes at most 512 KiB
+    /// for the whole action request.
     #[serde(default)]
     pub payload: Value,
 }

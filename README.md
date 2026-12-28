@@ -64,14 +64,14 @@
 - **Two-process privilege separation:**
   - `luci-rs` (**unprivileged gateway**, `luci-rs:luci-rs`, `procd` `ujail`, `#![forbid(unsafe_code)]`, only `CAP_NET_BIND_SERVICE`) handles TLS 1.2/1.3, HTTP/2, static assets, JS module wrapping, and UI serving—with **zero access to `/var/run/ubus`**.
   - `luci-rs-broker` (**privileged broker**, `root:root`, `SO_PEERCRED` peer authentication) is the sole holder of `ubus_rpc_session` tokens, enforcing ACLs and safe file/exec operations. Real `rpcd` session IDs **never reach the browser or gateway memory**.
-- **Per-app `null`-origin browser sandbox:** Every `luci-app-*` runs inside `<iframe sandbox="allow-scripts allow-forms allow-downloads">` (without `allow-same-origin`) over a `postMessage` bridge bound to an ephemeral per-mount 256-bit nonce and `event.source`.
+- **Per-app `null`-origin browser sandbox:** Every `luci-app-*` runs inside `<iframe sandbox="allow-scripts allow-forms allow-downloads allow-modals">` (without `allow-same-origin`) over a `MessagePort` that the shell hands to that page only.
 - **Zero `'unsafe-eval'`:** Server-side LuCI JS module wrapping (`/sandbox/mod/*.js` → `__luci_rs_define`) runs unmodified OpenWrt `luci-base` (`luci.js`, `form.js`, `ui.js`, `rpc.js`, `uci.js`, `fs.js`, `network.js`) under strict `script-src 'self'`.
 - **Per-App Capability Firewall:** Every RPC is authorized against the intersection $\text{OperatorACL}(\text{rpcd}) \cap \text{AppPolicy}(\text{app\_id})$, with `enforcing` (default), `learning` (logs minimal `acl.d` diffs), and `admin-unrestricted` modes, plus **broker-held out-of-iframe confirmations (`HTTP 428`)** for critical mutations (reboot, sysupgrade, password change, SSH keys, init scripts, TLS/server changes).
 - **Hardened native `cgi-io` replacement:** Streaming chunked uploads/downloads with `O_NOFOLLOW`, single-use 30 s download tickets, gzip-bomb/symlink-safe backup archive inspection, and bounded `process_group(0)` subprocess execution with automatic kill-on-drop.
 
 ### Modern UX, Theming & Operations
 - **Dual navigation layouts:** Switch live between the **OPNsense-inspired Sidebar Rail** (with persisted collapsed section state) and a **Classic Top Menu Bar**.
-- **Orthogonal theming (`luci-color-patch` compatible):** `Auto` / `Light` / `Dark` modes × 4 surfaces (`Neutral`, `Sand`, `Tokyo Night`, `Catppuccin Mocha`) × 10 accent presets (syncing bidirectionally with `luci.main.accent`) + validated custom `#RRGGBB` hex colors with WCAG contrast + optional HA cluster role tinting.
+- **Orthogonal theming (`luci-color-patch` compatible):** `Auto` / `Light` / `Dark` modes × 4 surfaces (`Neutral`, `Sand`, `Tokyo Night`, `Catppuccin Mocha`) × one accent color shared with stock LuCI (`luci.main.accent`: the 48 names of `luci-color-patch`) + validated custom `#RRGGBB` hex colors with WCAG contrast + optional HA cluster role tinting.
 - **Full-text settings search (`Ctrl+K`):** Indexes menu titles, descriptions, and view option labels across installed packages, filtered per session ACL, with direct jump & highlight inside tabs.
 - **Safe coexistence & one-click Port 443 takeover:** Installs cleanly on **`:8443`** alongside existing `uHTTPd` (`:443`) by default. Switch to primary mode (`:443` + HTTP `:80` redirect) from **`Services › Web Server (luci-rs)`** with pre-flight port checks and automatic rollback if `:443` cannot be bound.
 - **OpenWrt ACME TLS integration:** Discovers certificates issued by OpenWrt `acme` (`/etc/ssl/acme/`, `/etc/acme/<domain>{,_ecc}/`), installs them atomically into `/etc/luci-rs/{cert,key}.pem`, and hot-reloads TLS on `SIGHUP` automatically via `/etc/hotplug.d/acme/99-luci-rs` without dropping active connections.
@@ -149,8 +149,8 @@ See [docs/INSTALL.md](docs/INSTALL.md) for the complete UCI configuration refere
 | `main.acme_domain` | *(unset)* | OpenWrt ACME domain automatically synced on `issued`/`renewed` hotplug events |
 | `ui.mode` | `auto` | Theme mode: `auto`, `light`, or `dark` |
 | `ui.surface` | `neutral` | Surface palette: `neutral`, `sand`, `tokyo-night`, or `catppuccin-mocha` |
-| `ui.accent` | `blue` | Accent preset (`blue`, `sky`, `green`, `red`, `yellow`, `orange`, `purple`, `teal`, `rose`, `slate`) or `#RRGGBB` (synced with `luci.main.accent`) |
-| `ui.menu_layout` | `sidebar` | Navigation layout: `sidebar` or `classic` |
+| `ui.accent` | `blue` | Used only while `luci.main.accent` is not set; the accent color is shared with stock LuCI |
+| `ui.menu` | `sidebar` | Navigation layout: `sidebar` or `classic` |
 | `ui.ha_role_accent` | `0` | Tint accent automatically by `ha-cluster` node role (`1` to enable) |
 
 ---

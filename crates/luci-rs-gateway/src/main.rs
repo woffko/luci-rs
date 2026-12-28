@@ -7,6 +7,7 @@ use luci_rs_gateway::config::GatewayConfig;
 use luci_rs_gateway::routes::{build_redirect_router, build_router, AppState};
 use luci_rs_gateway::serve::{serve_listener, ConnLimits};
 use luci_rs_gateway::tls::TlsManager;
+use luci_rs_gateway::ws_proxy::loopback_ws_addrs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -69,6 +70,15 @@ async fn main() {
     } else {
         None
     };
+
+    // Not a reason to refuse the start: an upgrade over a configuration with
+    // an old value would leave the device without a web interface.
+    if loopback_ws_addrs(&cfg.ttyd_upstream).is_none() {
+        warn!(
+            ttyd_upstream = %cfg.ttyd_upstream,
+            "not a ws:// URL on 127.0.0.1, [::1] or localhost; terminal sessions will be refused"
+        );
+    }
 
     let broker = UnixBrokerClient::new(&cfg.broker_sock);
     let cert_meta = tls_mgr.as_ref().map(TlsManager::meta);

@@ -10,11 +10,15 @@
 
 pub mod assets;
 pub mod broker_client;
+pub mod budget;
 pub mod config;
+pub mod gate;
 pub mod js_wrap;
 pub mod routes;
 pub mod search;
 pub mod security;
 pub mod serve;
+pub mod shared_buf;
+pub mod slots;
 pub mod tls;
 pub mod ws_proxy;

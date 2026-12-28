@@ -111,24 +111,18 @@ where
             let sections = sections_of(config);
             match spec {
                 Value::Bool(true) => sections.is_some_and(|s| !s.is_empty()),
-                Value::Bool(false) => sections.is_none_or(|s| s.is_empty()),
+                // As in stock LuCI (`check_uci_depends` of dispatcher.uc):
+                // `false` for a config asks for nothing, and `false` for a
+                // section asks only that the section exists.
                 Value::Object(wanted) => wanted.iter().all(|(section, opts)| {
                     let Some(sections) = sections else {
-                        return matches!(opts, Value::Bool(false));
+                        return false;
                     };
                     if let Some(stype) = section.strip_prefix('@') {
-                        if matches!(opts, Value::Bool(false)) {
-                            !sections
-                                .values()
-                                .any(|s| s.get(".type").and_then(Value::as_str) == Some(stype))
-                        } else {
-                            sections.values().any(|s| {
-                                s.get(".type").and_then(Value::as_str) == Some(stype)
-                                    && uci_section_matches(s, opts)
-                            })
-                        }
-                    } else if matches!(opts, Value::Bool(false)) {
-                        !sections.contains_key(section)
+                        sections.values().any(|s| {
+                            s.get(".type").and_then(Value::as_str) == Some(stype)
+                                && uci_section_matches(s, opts)
+                        })
                     } else {
                         sections
                             .get(section)
@@ -148,7 +142,6 @@ fn uci_section_matches(section: &Value, opts: &Value) -> bool {
     match opts {
         Value::String(stype) => sec.get(".type").and_then(Value::as_str) == Some(stype),
         Value::Bool(true) => sec.keys().any(|k| !k.starts_with('.')),
-        Value::Bool(false) => !sec.keys().any(|k| !k.starts_with('.')),
         Value::Object(wanted) => wanted.iter().all(|(option, value)| match sec.get(option) {
             Some(Value::Array(list)) => {
                 if matches!(value, Value::Bool(false)) {
@@ -417,7 +410,7 @@ impl MenuIndex {
                 self.insert(MenuEntry {
                     route: "admin/services/luci-rs".into(),
                     app_id: "luci-rs-admin".into(),
-                    title: "Web Server (luci-rs)".into(),
+                    title: "Web Server (luci-rs)".into(), // i18n
                     order: 5,
                     action: Some(MenuAction::Native {
                         plugin_id: "builtin-luci-rs".into(),
@@ -494,6 +487,16 @@ impl MenuIndex {
             });
         }
         Some(entry)
+    }
+
+    /// `true` when the menu entry `route` belongs to `app_id` and opens the
+    /// LuCI view `view`. Asks the entry itself, not the native module that may
+    /// replace it: the uHTTPd notice opens the page it stands in for.
+    pub fn is_app_view(&self, app_id: &str, route: &str, view: &str) -> bool {
+        self.entries.get(route.trim_matches('/')).is_some_and(|e| {
+            e.app_id == app_id
+                && matches!(&e.action, Some(MenuAction::View { path }) if path == view)
+        })
     }
 
     /// Builds a sorted navigation tree under `root_prefix` (typically `"admin"`).
@@ -608,10 +611,22 @@ impl MenuIndex {
             children: self
                 .sorted_children(&entry.route, excluded_routes)
                 .into_iter()
-                .filter(|c| !c.title.is_empty())
+                .filter(|c| !c.title.is_empty() || self.is_hidden_page(c))
                 .map(|c| self.build_subtree(c, excluded_routes))
                 .collect(),
         }
+    }
+
+    /// An entry no menu lists (it has no title) that still is a page: other
+    /// pages link to it, usually with an argument after its route
+    /// (`admin/services/unbound/zone-details/<section>`). The client needs to
+    /// know it to follow such a link. It carries its empty title.
+    fn is_hidden_page(&self, entry: &MenuEntry) -> bool {
+        entry.title.is_empty()
+            && matches!(
+                self.effective_action(entry),
+                Some(MenuAction::View { .. } | MenuAction::Alias { .. })
+            )
     }
 }
 
@@ -820,6 +835,8 @@ mod tests {
             "admin/status/realtime/bandwidth": { "title": "Bandwidth", "order": 2,
                 "action": { "type": "view", "path": "status/bandwidth" } },
             "admin/status/hidden": { "action": { "type": "view", "path": "status/hidden" } },
+            "admin/status/hidden/*": { "action": { "type": "function", "module": "x" } },
+            "admin/status/nopage": { "action": { "type": "firstchild" } },
             "admin/status/zz": { "title": "Unordered Z", "action": { "type": "view", "path": "z" } },
             "admin/status/aa": { "title": "Unordered A", "action": { "type": "view", "path": "a" } }
         }"#;
@@ -834,7 +851,8 @@ mod tests {
         // The section opens its first renderable child: the template page is skipped.
         assert_eq!(status.target.as_deref(), Some("admin/status/routes"));
         let titles: Vec<&str> = status.children.iter().map(|c| c.title.as_str()).collect();
-        // Untitled entries are not listed; entries without `order` sort last, by segment.
+        // Entries without `order` sort last, by segment. The untitled page is
+        // carried without a title, so no menu lists it, and a link can open it.
         assert_eq!(
             titles,
             [
@@ -842,9 +860,13 @@ mod tests {
                 "Routing",
                 "Realtime Graphs",
                 "Unordered A",
+                "",
                 "Unordered Z"
             ]
         );
+        let hidden = &status.children[4];
+        assert_eq!(hidden.route, "admin/status/hidden");
+        assert_eq!(hidden.target.as_deref(), Some("admin/status/hidden"));
         assert_eq!(status.children[0].target, None);
         let realtime = &status.children[2];
         assert_eq!(
@@ -878,6 +900,59 @@ mod tests {
         let titles: Vec<&str> = app.children.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(titles, ["Overview", "Incidents", "No Order"]);
         assert_eq!(app.target.as_deref(), Some("admin/services/app/overview"));
+    }
+
+    #[test]
+    fn is_app_view_asks_the_entry_itself() {
+        let mut idx = MenuIndex::default();
+        for (app_id, raw) in [
+            (
+                "luci-app-uhttpd",
+                r#"{ "admin/services/uhttpd": { "title": "uHTTPd",
+                       "action": { "type": "view", "path": "uhttpd/uhttpd" } } }"#,
+            ),
+            (
+                "luci-app-demo",
+                r#"{ "admin/services/demo": { "title": "Demo", "action": { "type": "firstchild" } },
+                     "admin/services/demo/overview": { "title": "Overview",
+                       "action": { "type": "view", "path": "demo/overview" } },
+                     "admin/services/demo/old": { "title": "Old",
+                       "action": { "type": "alias", "path": "admin/services/demo/overview" } },
+                     "admin/services/demo/index": { "title": "Index",
+                       "action": { "type": "template", "path": "demo/overview" } } }"#,
+            ),
+        ] {
+            for e in MenuIndex::parse_str(app_id, raw).expect("parse") {
+                idx.insert(e);
+            }
+        }
+        let demo = |route: &str, view: &str| idx.is_app_view("luci-app-demo", route, view);
+        assert!(demo("admin/services/demo/overview", "demo/overview"));
+        assert!(demo("/admin/services/demo/overview/", "demo/overview"));
+        assert!(!demo("admin/services/demo/overview", "demo/other"));
+        assert!(!demo("admin/services/demo/overview", ""));
+        assert!(!demo("admin/services/demo/missing", "demo/overview"));
+        assert!(!idx.is_app_view(
+            "luci-app-other",
+            "admin/services/demo/overview",
+            "demo/overview"
+        ));
+        // Entries that lead to a view are not that view.
+        for route in ["demo", "demo/old", "demo/index"] {
+            assert!(!demo(&format!("admin/services/{route}"), "demo/overview"));
+        }
+
+        // A native page in place of a view does not hide the view.
+        let uhttpd = |idx: &MenuIndex| {
+            idx.is_app_view("luci-app-uhttpd", "admin/services/uhttpd", "uhttpd/uhttpd")
+        };
+        assert!(uhttpd(&idx));
+        idx.register_builtin_native_modules(&crate::AclSet::default());
+        assert!(matches!(
+            idx.resolve("admin/services/uhttpd").and_then(|e| e.action),
+            Some(MenuAction::Native { .. })
+        ));
+        assert!(uhttpd(&idx));
     }
 
     #[test]
@@ -960,6 +1035,29 @@ mod tests {
             &dep(r#"{ "uci": [ { "missing": true }, { "wireless": true } ] }"#),
             lookup
         ));
+        // `false` as stock LuCI reads it: nothing is asked of a config, and
+        // a section only has to exist.
+        for (json, want) in [
+            (r#"{ "uci": { "wireless": false } }"#, true),
+            (r#"{ "uci": { "missing": false } }"#, true),
+            (
+                r#"{ "uci": { "wireless": { "@wifi-device": false } } }"#,
+                true,
+            ),
+            (
+                r#"{ "uci": { "wireless": { "@wifi-vlan": false } } }"#,
+                false,
+            ),
+            (r#"{ "uci": { "wireless": { "radio0": false } } }"#, true),
+            (r#"{ "uci": { "wireless": { "radio9": false } } }"#, false),
+            (r#"{ "uci": { "missing": { "@any": false } } }"#, false),
+        ] {
+            assert_eq!(
+                uci_alternatives_satisfied(&dep(json), lookup),
+                want,
+                "{json}"
+            );
+        }
     }
 
     #[test]

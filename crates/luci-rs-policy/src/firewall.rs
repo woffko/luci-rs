@@ -4,7 +4,7 @@
 use crate::acl::{canonical_clean_path, glob_match, AclGroup, AclSet, FilePerm, ScopeGrants};
 use crate::menu::MenuIndex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Policy enforcement mode per app or globally.
@@ -139,6 +139,20 @@ pub struct CapabilityFirewall {
 /// ACL groups of the stock `luci-base` package that every LuCI page assumes.
 const BASE_GROUPS: [&str; 3] = ["unauthenticated", "luci-base", "luci-base-network-status"];
 
+/// The directory of LuCI's file upload field (`form.FileUpload`).
+const UPLOAD_DIR: &str = "/etc/luci-uploads/";
+
+/// The command `cgi-backup` of stock LuCI runs to produce the configuration
+/// backup. No ACL names it: the `cgi-io: backup` grant stands for it.
+pub const BACKUP_COMMAND_LINE: &str = "/sbin/sysupgrade --create-backup -";
+
+/// Identity of the network pages (interfaces, devices, wireless), whose
+/// interface dialog hosts the protocol handlers of `luci-proto-*` packages.
+pub const NETWORK_APP_ID: &str = "luci-mod-network";
+
+/// ACL groups of protocol handler packages start with this.
+const PROTO_GROUP_PREFIX: &str = "luci-proto-";
+
 /// Identity of the dashboard document (status overview cards).
 pub const DASHBOARD_APP_ID: &str = "luci-mod-status-index";
 
@@ -188,6 +202,20 @@ impl CapabilityFirewall {
                 .extend(groups.iter().cloned());
         }
 
+        // 3. The interface dialog of the network pages runs the protocol
+        // handlers (`protocol/<name>.js`) that `luci-proto-*` packages
+        // install. A handler uses what the ACL group of its own package
+        // grants (WireGuard derives the public key of an interface through
+        // `luci.wireguard`), so these groups belong to the network app too.
+        if let Some(network) = app_groups.get_mut(NETWORK_APP_ID) {
+            network.extend(
+                acls.groups
+                    .keys()
+                    .filter(|name| name.starts_with(PROTO_GROUP_PREFIX))
+                    .cloned(),
+            );
+        }
+
         Self {
             acls,
             app_groups,
@@ -224,38 +252,6 @@ impl CapabilityFirewall {
             }
         }
         self
-    }
-
-    /// Returns `true` when `app_id` (or its base/status-include grants) holds
-    /// at least one `FilePerm::Exec` grant, used to gate executable path lookup
-    /// before authorization.
-    pub fn may_probe_file_exec(&self, app_id: &str) -> bool {
-        if self.mode_for(app_id) != PolicyMode::Enforcing {
-            return true;
-        }
-        if self.has_any_file_grant(app_id, FilePerm::Exec) {
-            return true;
-        }
-        if BASE_GROUPS
-            .iter()
-            .filter_map(|name| self.acls.group(name))
-            .any(|g| g.read.file.values().any(|p| p.contains(&FilePerm::Exec)))
-        {
-            return true;
-        }
-        if app_id == DASHBOARD_APP_ID
-            && self.status_include_apps.iter().any(|inc| {
-                self.app_groups.get(inc).is_some_and(|groups| {
-                    groups
-                        .iter()
-                        .filter_map(|n| self.acls.group(n))
-                        .any(|g| g.read.file.values().any(|p| p.contains(&FilePerm::Exec)))
-                })
-            })
-        {
-            return true;
-        }
-        false
     }
 
     /// `depends` of every menu entry that declares any, keyed by route.
@@ -331,6 +327,23 @@ impl CapabilityFirewall {
                 _ => None,
             };
             if perm.is_some_and(|perm| self.has_any_file_grant(app_id, perm)) {
+                return Decision::Allow;
+            }
+        }
+
+        // 2e. The configuration backup. Stock LuCI posts a form to
+        // `cgi-backup`, which runs this one command for a session that holds
+        // the `cgi-io: backup` grant. Here the page asks for the same command
+        // through the exec transport, so the same grant decides.
+        if let RpcCheck::File {
+            path,
+            perm: FilePerm::Exec,
+        } = check
+        {
+            let backup = RpcCheck::CgiIo {
+                op: "backup".into(),
+            };
+            if path == BACKUP_COMMAND_LINE && self.matches_app_acls(app_id, &backup) {
                 return Decision::Allow;
             }
         }
@@ -411,7 +424,30 @@ impl CapabilityFirewall {
     /// Only the `read` section of base groups is ever inherited across apps;
     /// staging/applying UCI changes or any `write` grants added to a base group
     /// are never propagated to unrelated sandboxed apps.
+    ///
+    /// One exception, as in LuCI: every view may upload into the directory of
+    /// the file upload field (`form.FileUpload`, `/etc/luci-uploads`) and
+    /// remove a file there, which the stock base group grants in its `write`
+    /// section. Nothing else is taken from that section.
     fn base_groups_allow(&self, check: &RpcCheck) -> bool {
+        let upload_dir = match check {
+            RpcCheck::CgiIo { op } => op == "upload",
+            RpcCheck::File {
+                path,
+                perm: FilePerm::Write | FilePerm::Remove,
+            } => canonical_clean_path(path).is_some_and(|clean| clean.starts_with(UPLOAD_DIR)),
+            _ => false,
+        };
+        if upload_dir {
+            return BASE_GROUPS
+                .iter()
+                .filter_map(|name| self.acls.group(name))
+                .any(|group| match check {
+                    RpcCheck::CgiIo { op } => group.write.cgi_io.contains(op),
+                    RpcCheck::File { path, perm } => scope_allows_file(&group.write, path, *perm),
+                    _ => false,
+                });
+        }
         let allowed_read = match check {
             RpcCheck::Ubus { object, method } => {
                 !(object == "uci" && !matches!(method.as_str(), "changes" | "get" | "configs"))
@@ -432,6 +468,52 @@ impl CapabilityFirewall {
                 RpcCheck::File { path, perm } => scope_allows_file(&group.read, path, *perm),
                 RpcCheck::CgiIo { op } => group.read.cgi_io.contains(op),
             })
+    }
+
+    /// Executables that an `exec` file grant names literally: the text before
+    /// the first space of the pattern, when it is an absolute path without
+    /// glob characters. Only the grants [`Self::evaluate`] goes by for
+    /// `app_id` count: its own ACL groups, the read section of the base groups
+    /// and, for the dashboard, the read sections of the status card packages.
+    /// The grants of other packages say nothing about what this page may run.
+    /// The broker uses the list to recognise a granted program that a page
+    /// names by the target of a symlink; the decision itself is always made by
+    /// [`Self::evaluate`].
+    pub fn exec_grant_executables(&self, app_id: &str) -> Vec<String> {
+        let groups_of = |app: &str| {
+            self.app_groups
+                .get(app)
+                .into_iter()
+                .flatten()
+                .filter_map(|name| self.acls.group(name))
+        };
+        let mut scopes: Vec<&ScopeGrants> = groups_of(app_id)
+            .flat_map(|g| [&g.read, &g.write])
+            .chain(
+                BASE_GROUPS
+                    .iter()
+                    .filter_map(|name| self.acls.group(name))
+                    .map(|g| &g.read),
+            )
+            .collect();
+        if app_id == DASHBOARD_APP_ID {
+            for app in &self.status_include_apps {
+                scopes.extend(groups_of(app).map(|g| &g.read));
+            }
+        }
+        let mut out = BTreeSet::new();
+        for scope in scopes {
+            for (pat, perms) in &scope.file {
+                if !perms.contains(&FilePerm::Exec) {
+                    continue;
+                }
+                let exe = pat.split(' ').next().unwrap_or("");
+                if exe.starts_with('/') && !exe.contains(['*', '?', '[', '\\']) {
+                    out.insert(exe.to_owned());
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// `true` when one of `app_id`'s ACL groups grants `perm` on any file
@@ -490,7 +572,7 @@ pub fn requires_shell_confirm(check: &RpcCheck) -> bool {
         } => CONFIRM_UCI_CONFIGS.contains(&config.as_str()),
         RpcCheck::File {
             path,
-            perm: FilePerm::Write | FilePerm::Remove,
+            perm: perm @ (FilePerm::Write | FilePerm::Remove),
         } => {
             // Unparseable or endlessly aliased paths are treated as sensitive.
             let Some(clean) = canonical_clean_path(path) else {
@@ -500,13 +582,30 @@ pub fn requires_shell_confirm(check: &RpcCheck) -> bool {
                 return true;
             };
             CONFIRM_FILES.contains(&real)
-                || CONFIRM_TREES.iter().any(|tree| {
-                    real.strip_prefix(tree)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-                })
+                || CONFIRM_TREES.iter().any(|tree| is_within(real, tree))
+                // rpcd removes a directory with everything in it.
+                || (*perm == FilePerm::Remove && holds_confirmed_files(real))
         }
         _ => false,
     }
+}
+
+/// `true` when `path` is `dir` or lies below it.
+fn is_within(path: &str, dir: &str) -> bool {
+    dir == "/"
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `true` when a file whose removal needs a confirmation lies in `dir`.
+/// `/overlay` holds the writable copy of the whole root file system.
+fn holds_confirmed_files(dir: &str) -> bool {
+    dir == "/overlay"
+        || CONFIRM_FILES
+            .iter()
+            .chain(CONFIRM_TREES)
+            .any(|entry| is_within(entry, dir))
 }
 
 /// UCI packages whose modification changes authentication or the management plane.
@@ -520,6 +619,25 @@ const CONFIRM_FILES: &[&str] = &[
     "/etc/profile",
     "/etc/sysupgrade.conf",
     "/etc/apk/repositories",
+    // Read or run by root at boot, at a button press or at a network event.
+    "/etc/rc.common",
+    "/etc/inittab",
+    "/etc/preinit",
+    "/etc/diag.sh",
+    "/etc/shinit",
+    "/etc/hotplug.json",
+    "/etc/hotplug-preinit.json",
+    "/etc/udhcpc.user",
+    "/etc/odhcp6c.user",
+    "/etc/sysctl.conf",
+    "/etc/group",
+    "/etc/firewall.user",
+    // Kernel settings that name a program the kernel runs as root.
+    "/proc/sys/kernel/core_pattern",
+    "/proc/sys/kernel/modprobe",
+    "/sys/kernel/uevent_helper",
+    // Restarts the system at once.
+    "/proc/sysrq-trigger",
     "/etc/config/rpcd",
     "/etc/config/dropbear",
     "/etc/config/luci-rs",
@@ -537,11 +655,26 @@ const CONFIRM_TREES: &[&str] = &[
     "/etc/apk/keys",
     "/etc/apk/repositories.d",
     "/etc/luci-rs",
+    "/etc/rc.button",
+    "/etc/udhcpc.user.d",
+    "/etc/odhcp6c.user.d",
+    "/etc/ppp",
+    "/etc/board.d",
+    "/etc/modules.d",
+    "/etc/modules-boot.d",
+    "/etc/sysctl.d",
+    "/etc/capabilities",
+    // Scripts under /www/cgi-bin run as root in uhttpd; the rest is the code
+    // every page of the interface loads.
+    "/www",
+    "/boot",
     "/root/.ssh",
     "/usr",
     "/bin",
     "/sbin",
     "/lib",
+    // Through a disk or flash device every file above can be changed.
+    "/dev",
 ];
 
 /// Maps other names of the root file system onto the plain path, so that
@@ -646,6 +779,16 @@ fn app_compat_overlay(app_id: &str, check: &RpcCheck) -> bool {
         ("luci-app-openvpn", RpcCheck::Ubus { object, method }) => {
             (object == "rc" && method == "init") || (object == "service" && method == "list")
         }
+        // `protocol/dhcp.js` of luci-base offers the system host name as the
+        // DHCP client's default. Stock LuCI reads it through the grant of
+        // luci-mod-system, which every session holds there.
+        (
+            "luci-mod-network",
+            RpcCheck::File {
+                path,
+                perm: FilePerm::Read,
+            },
+        ) => canonical_clean_path(path).as_deref() == Some("/proc/sys/kernel/hostname"),
         ("luci-rs-shell", RpcCheck::Ubus { object, method }) => {
             object == "uci" && matches!(method.as_str(), "apply" | "revert" | "commit" | "confirm")
         }
@@ -658,6 +801,47 @@ fn app_compat_overlay(app_id: &str, check: &RpcCheck) -> bool {
         ) => matches!(config.as_str(), "dhcp" | "attendedsysupgrade" | "firewall"),
         _ => false,
     }
+}
+
+/// `true` for the one write to another package's config that the Dashboard may
+/// make besides its own grants.
+///
+/// The upgrade card of luci-app-attendedsysupgrade asks once whether to look
+/// for new firmware and stages the answer (`uci.set` of
+/// `attendedsysupgrade.client.login_check_for_upgrades`). Without this the
+/// question could never be answered and came back with every visit. The config
+/// also names the server that firmware images come from, so exactly this call
+/// is let through: no other option or section, and no other method. The
+/// operator still applies the change.
+pub fn is_upgrade_question_answer(
+    app_id: &str,
+    object: &str,
+    method: &str,
+    params: &Map<String, Value>,
+) -> bool {
+    let text = |name: &str| params.get(name).and_then(Value::as_str);
+    app_id == DASHBOARD_APP_ID
+        && (object, method) == ("uci", "set")
+        && text("config") == Some("attendedsysupgrade")
+        && text("section") == Some("client")
+        // `type` and `match` would reach other sections.
+        && params.keys().all(|name| {
+            matches!(
+                name.as_str(),
+                "config" | "section" | "values" | "ubus_rpc_session"
+            )
+        })
+        && params
+            .get("values")
+            .and_then(Value::as_object)
+            .is_some_and(|values| {
+                values.len() == 1
+                    && match values.get("login_check_for_upgrades") {
+                        Some(Value::Bool(_)) => true,
+                        Some(Value::String(v)) => v == "0" || v == "1",
+                        _ => false,
+                    }
+            })
 }
 
 fn group_allows(group: &AclGroup, check: &RpcCheck) -> bool {
@@ -768,6 +952,315 @@ fn make_violation(app_id: &str, check: &RpcCheck, reason: &str) -> Violation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// LuCI's file upload field works in every view: the stock base group
+    /// grants the upload itself and the upload directory. Nothing else of
+    /// that group's `write` section is shared.
+    #[test]
+    fn every_view_may_use_the_upload_directory_and_nothing_more() {
+        let mut acls = AclSet::default();
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-base",
+                r#"{ "luci-base": {
+                    "read": { "file": { "/": ["list"], "/*": ["list"] },
+                              "ubus": { "file": ["list"], "uci": ["changes", "get"] } },
+                    "write": { "cgi-io": ["upload"],
+                               "file": { "/etc/luci-uploads/*": ["write"], "/etc/extra/*": ["write"] },
+                               "ubus": { "file": ["remove"], "uci": ["set", "apply"] },
+                               "uci": ["system"] } } }"#,
+            )
+            .expect("acl"),
+        );
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-app-wol",
+                r#"{ "luci-app-wol": { "read": { "uci": ["etherwake"] } } }"#,
+            )
+            .expect("acl"),
+        );
+        let mut menu = MenuIndex::default();
+        for e in MenuIndex::parse_str(
+            "luci-app-wol",
+            r#"{ "admin/services/wol": { "title": "Wake on LAN",
+                "action": { "type": "view", "path": "wol" },
+                "depends": { "acl": ["luci-app-wol"] } } }"#,
+        )
+        .expect("menu")
+        {
+            menu.insert(e);
+        }
+        let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
+        let file = |path: &str, perm| RpcCheck::File {
+            path: path.into(),
+            perm,
+        };
+        let allowed = |check: RpcCheck| fw.evaluate("luci-app-wol", &check).is_allowed();
+
+        assert!(allowed(RpcCheck::CgiIo {
+            op: "upload".into()
+        }));
+        assert!(allowed(file("/etc/luci-uploads/ca.pem", FilePerm::Write)));
+        assert!(allowed(file("/etc/luci-uploads/ca.pem", FilePerm::Remove)));
+
+        // Not the directory: other write grants of the base group, a path
+        // that only starts there, staged UCI changes.
+        assert!(!allowed(file("/etc/extra/x", FilePerm::Write)));
+        assert!(!allowed(file(
+            "/etc/luci-uploads/../shadow",
+            FilePerm::Write
+        )));
+        assert!(!allowed(file("/etc/shadow", FilePerm::Write)));
+        assert!(!allowed(RpcCheck::Uci {
+            config: "system".into(),
+            write: true
+        }));
+        assert!(!allowed(RpcCheck::Ubus {
+            object: "uci".into(),
+            method: "set".into()
+        }));
+    }
+
+    #[test]
+    fn writes_that_plant_root_code_need_a_confirmation() {
+        let write = |path: &str| RpcCheck::File {
+            path: path.into(),
+            perm: FilePerm::Write,
+        };
+        for path in [
+            "/etc/rc.common",
+            "/etc/inittab",
+            "/etc/rc.button/reset",
+            "/etc/ppp/ip-up.d/x",
+            "/etc/udhcpc.user",
+            "/etc/udhcpc.user.d/x",
+            "/etc/modules.d/99-x",
+            "/etc/sysctl.conf",
+            "/etc/group",
+            "/www/cgi-bin/x",
+            "/www/luci-static/resources/ui.js",
+            "/boot/grub/grub.cfg",
+            "/proc/sys/kernel/core_pattern",
+            "/sys/kernel/uevent_helper",
+            "/overlay/upper/etc/rc.common",
+            "/dev/sda",
+            "/dev/mtdblock3",
+            "/proc/sysrq-trigger",
+        ] {
+            assert!(requires_shell_confirm(&write(path)), "{path}");
+        }
+        for path in [
+            "/etc/config/network",
+            "/etc/luci-uploads/ca.pem",
+            "/tmp/x",
+            "/etc/rc.commonx",
+            "/wwwx/y",
+            "/device/x",
+        ] {
+            assert!(!requires_shell_confirm(&write(path)), "{path}");
+        }
+    }
+
+    /// The programs a page may name by another path are its own ones, never
+    /// those of another installed package.
+    #[test]
+    fn exec_grant_executables_lists_the_grants_of_the_app_only() {
+        let mut acls = AclSet::default();
+        for (stem, json) in [
+            (
+                "luci-app-unbound",
+                r#"{ "luci-app-unbound": {
+                    "read": { "file": { "/sbin/logread -e unbound:": ["exec"],
+                        "/usr/lib/unbound/*": ["exec"], "/etc/unbound/x": ["read"] } },
+                    "write": { "file": { "/etc/init.d/unbound restart": ["exec"] } } } }"#,
+            ),
+            (
+                "luci-app-advanced-reboot",
+                r#"{ "luci-app-advanced-reboot": {
+                    "read": { "file": { "/usr/sbin/fw_printenv": ["exec"] } },
+                    "write": { "file": { "/sbin/poweroff": ["exec"] } } } }"#,
+            ),
+            (
+                "luci-base",
+                r#"{ "luci-base": {
+                    "read": { "file": { "/usr/bin/base-read": ["exec"] } },
+                    "write": { "file": { "/usr/bin/base-write": ["exec"] } } } }"#,
+            ),
+            (
+                "luci-mod-status-index",
+                r#"{ "luci-mod-status-index": { "read": { "uci": ["dhcp"] } } }"#,
+            ),
+        ] {
+            acls.merge_file(AclSet::parse_str(stem, json).expect("acl"));
+        }
+        let fw = CapabilityFirewall::new(acls, &MenuIndex::default(), PolicyMode::Enforcing)
+            .with_status_includes(["advanced-reboot".to_owned()]);
+        assert_eq!(
+            fw.exec_grant_executables("luci-app-unbound"),
+            ["/etc/init.d/unbound", "/sbin/logread", "/usr/bin/base-read"]
+        );
+        // A status card brings the read grants of its package.
+        assert_eq!(
+            fw.exec_grant_executables(DASHBOARD_APP_ID),
+            ["/usr/bin/base-read", "/usr/sbin/fw_printenv"]
+        );
+        assert_eq!(
+            fw.exec_grant_executables("luci-app-other"),
+            ["/usr/bin/base-read"]
+        );
+    }
+
+    #[test]
+    fn protocol_handler_groups_belong_to_the_network_app() {
+        let mut acls = AclSet::default();
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-wireguard",
+                r#"{ "luci-proto-wireguard": {
+                    "read": { "ubus": { "luci.wireguard": ["getWgInstances"] } },
+                    "write": { "ubus": { "luci.wireguard": ["generateKeyPair",
+                        "getPublicAndPrivateKeyFromPrivate", "generatePsk"] } } } }"#,
+            )
+            .expect("acl"),
+        );
+        acls.merge_file(
+            AclSet::parse_str(
+                "luci-mod-network",
+                r#"{ "luci-mod-network-config": { "write": { "uci": ["network"] } } }"#,
+            )
+            .expect("acl"),
+        );
+        let mut menu = MenuIndex::default();
+        for (app, json) in [
+            (
+                "luci-mod-network",
+                r#"{ "admin/network/network": { "title": "Interfaces",
+                    "action": { "type": "view", "path": "network/interfaces" },
+                    "depends": { "acl": ["luci-mod-network-config"] } } }"#,
+            ),
+            (
+                "luci-app-wol",
+                r#"{ "admin/services/wol": { "title": "Wake on LAN",
+                    "action": { "type": "view", "path": "wol" },
+                    "depends": { "acl": ["luci-app-wol"] } } }"#,
+            ),
+        ] {
+            for e in MenuIndex::parse_str(app, json).expect("menu") {
+                menu.insert(e);
+            }
+        }
+        let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
+        let derive = RpcCheck::Ubus {
+            object: "luci.wireguard".into(),
+            method: "getPublicAndPrivateKeyFromPrivate".into(),
+        };
+        assert!(matches!(
+            fw.evaluate(NETWORK_APP_ID, &derive),
+            Decision::Allow
+        ));
+        // Only the network pages host protocol handlers.
+        assert!(matches!(
+            fw.evaluate("luci-app-wol", &derive),
+            Decision::Deny(_)
+        ));
+        // A method the protocol group does not name stays blocked.
+        let other = RpcCheck::Ubus {
+            object: "luci.wireguard".into(),
+            method: "somethingElse".into(),
+        };
+        assert!(matches!(
+            fw.evaluate(NETWORK_APP_ID, &other),
+            Decision::Deny(_)
+        ));
+        // The DHCP client handler of luci-base reads the host name.
+        let hostname = |path: &str, perm| RpcCheck::File {
+            path: path.into(),
+            perm,
+        };
+        assert!(matches!(
+            fw.evaluate(
+                NETWORK_APP_ID,
+                &hostname("/proc/sys/kernel/hostname", FilePerm::Read)
+            ),
+            Decision::Allow
+        ));
+        for (app, check) in [
+            (
+                NETWORK_APP_ID,
+                hostname("/proc/sys/kernel/hostname", FilePerm::Write),
+            ),
+            (
+                NETWORK_APP_ID,
+                hostname("/proc/sys/kernel/modprobe", FilePerm::Read),
+            ),
+            (
+                "luci-app-wol",
+                hostname("/proc/sys/kernel/hostname", FilePerm::Read),
+            ),
+        ] {
+            assert!(
+                matches!(fw.evaluate(app, &check), Decision::Deny(_)),
+                "{app} {check:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_backup_grant_stands_for_the_backup_command() {
+        let mut acls = AclSet::default();
+        for (file, json) in [
+            (
+                "luci-mod-system",
+                r#"{ "luci-mod-system-flash": { "read": {
+                    "cgi-io": ["backup", "download", "exec"],
+                    "file": { "/sbin/sysupgrade --list-backup": ["exec"] } } } }"#,
+            ),
+            (
+                "luci-app-wol",
+                r#"{ "luci-app-wol": { "read": {
+                    "cgi-io": ["exec"],
+                    "file": { "/usr/bin/etherwake *": ["exec"] } } } }"#,
+            ),
+        ] {
+            acls.merge_file(AclSet::parse_str(file, json).expect("acl"));
+        }
+        let mut menu = MenuIndex::default();
+        for (app, json) in [
+            (
+                "luci-mod-system",
+                r#"{ "admin/system/flash": { "title": "Backup",
+                    "action": { "type": "view", "path": "system/flash" },
+                    "depends": { "acl": ["luci-mod-system-flash"] } } }"#,
+            ),
+            (
+                "luci-app-wol",
+                r#"{ "admin/services/wol": { "title": "Wake on LAN",
+                    "action": { "type": "view", "path": "wol" },
+                    "depends": { "acl": ["luci-app-wol"] } } }"#,
+            ),
+        ] {
+            for e in MenuIndex::parse_str(app, json).expect("menu") {
+                menu.insert(e);
+            }
+        }
+        let fw = CapabilityFirewall::new(acls, &menu, PolicyMode::Enforcing);
+        let exec = |line: &str| RpcCheck::File {
+            path: line.into(),
+            perm: FilePerm::Exec,
+        };
+        assert!(fw
+            .evaluate("luci-mod-system", &exec(BACKUP_COMMAND_LINE))
+            .is_allowed());
+        // Only this command line, and only with the grant.
+        for (app, line) in [
+            ("luci-app-wol", BACKUP_COMMAND_LINE),
+            ("luci-mod-system", "/sbin/sysupgrade --create-backup /etc/x"),
+            ("luci-mod-system", "/sbin/sysupgrade -n /tmp/firmware.bin"),
+            ("luci-mod-system", "/sbin/sysupgrade --create-backup - -v"),
+        ] {
+            assert!(!fw.evaluate(app, &exec(line)).is_allowed(), "{app}: {line}");
+        }
+    }
 
     fn sample_firewall(mode: PolicyMode) -> CapabilityFirewall {
         let mut acls = AclSet::default();
@@ -997,6 +1490,78 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_may_store_the_answer_of_the_upgrade_question_only() {
+        let fw = CapabilityFirewall::new(
+            AclSet::default(),
+            &MenuIndex::default(),
+            PolicyMode::Enforcing,
+        );
+        let check = |config: &str, write: bool| RpcCheck::Uci {
+            config: config.into(),
+            write,
+        };
+        assert!(fw
+            .evaluate(DASHBOARD_APP_ID, &check("attendedsysupgrade", false))
+            .is_allowed());
+        // The config as a whole is not writable, like any other.
+        for config in [
+            "attendedsysupgrade",
+            "firewall",
+            "network",
+            "system",
+            "luci",
+        ] {
+            assert!(
+                !fw.evaluate(DASHBOARD_APP_ID, &check(config, true))
+                    .is_allowed(),
+                "{config}"
+            );
+        }
+
+        let answer = |app: &str, object: &str, method: &str, params: Value| {
+            is_upgrade_question_answer(app, object, method, params.as_object().unwrap())
+        };
+        let set = |params: Value| answer(DASHBOARD_APP_ID, "uci", "set", params);
+        let with_values = |values: Value| json!({ "config": "attendedsysupgrade", "section": "client", "values": values });
+        // The card sends a boolean, which rpcd stores as "1" or "0".
+        for value in [json!(true), json!(false), json!("0"), json!("1")] {
+            let params = with_values(json!({ "login_check_for_upgrades": value }));
+            assert!(set(params.clone()), "{params}");
+            assert!(!answer("luci-app-demo", "uci", "set", params.clone()));
+            for method in ["add", "delete", "rename", "order", "commit", "revert"] {
+                assert!(
+                    !answer(DASHBOARD_APP_ID, "uci", method, params.clone()),
+                    "{method}"
+                );
+            }
+        }
+        for values in [
+            json!({ "login_check_for_upgrades": "2" }),
+            json!({ "login_check_for_upgrades": ["1"] }),
+            json!({ "login_check_for_upgrades": null }),
+            json!({ "login_check_for_upgrades": 1 }),
+            json!({ "login_check_for_upgrades": true, "url": "https://sysupgrade.example.com" }),
+            json!({ "url": "https://sysupgrade.example.com" }),
+            json!({}),
+            json!("login_check_for_upgrades"),
+        ] {
+            assert!(!set(with_values(values.clone())), "{values}");
+        }
+        let good = json!({ "login_check_for_upgrades": true });
+        for params in [
+            json!({ "config": "attendedsysupgrade", "section": "server", "values": good }),
+            json!({ "config": "system", "section": "client", "values": good }),
+            json!({ "config": "attendedsysupgrade", "values": good }),
+            json!({ "config": "attendedsysupgrade", "section": "client", "values": good,
+                    "type": "server" }),
+            json!({ "config": "attendedsysupgrade", "section": "client", "values": good,
+                    "match": { "url": "x" } }),
+        ] {
+            assert!(!set(params.clone()), "{params}");
+        }
+    }
+
+    #[test]
     fn learning_mode_allows_with_suggested_acl_diff() {
         let fw = sample_firewall(PolicyMode::Learning);
         let verdict = fw.evaluate(
@@ -1142,7 +1707,7 @@ mod tests {
             "/libexec",
             "/usrlocal/x",
             "/root/notes",
-            "/www/index.html",
+            "/srv/index.html",
         ] {
             assert!(
                 !requires_shell_confirm(&file(path, FilePerm::Write)),
@@ -1164,6 +1729,44 @@ mod tests {
             FilePerm::Write
         )));
         assert!(requires_shell_confirm(&file("relative", FilePerm::Write)));
+    }
+
+    /// rpcd's `file.remove` takes a directory with everything in it, so a
+    /// directory above a protected file is as sensitive as the file.
+    #[test]
+    fn removing_a_directory_of_protected_files_needs_a_confirmation() {
+        for path in [
+            "/",
+            "/etc",
+            "/etc/",
+            "/etc/config",
+            "/etc/apk",
+            "/root",
+            "/proc/1/root/etc",
+            "/overlay",
+            "/overlay/upper",
+            "/overlay/upper/etc",
+        ] {
+            assert!(
+                requires_shell_confirm(&file(path, FilePerm::Remove)),
+                "{path}"
+            );
+        }
+        for path in [
+            "/etc/luci-uploads",
+            "/etc/conf",
+            "/etc/config/network",
+            "/root/notes",
+            "/overlayx",
+            "/tmp/x",
+        ] {
+            assert!(
+                !requires_shell_confirm(&file(path, FilePerm::Remove)),
+                "{path}"
+            );
+        }
+        // Writing to a directory fails; it does not take anything away.
+        assert!(!requires_shell_confirm(&file("/etc", FilePerm::Write)));
     }
 
     #[test]

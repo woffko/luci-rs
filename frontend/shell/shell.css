@@ -98,6 +98,8 @@ html, body {
   display: grid;
   grid-template-columns: 268px 1fr;
   height: 100vh;
+  /* Phones: the visible height, without the part under the address bar. */
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -354,9 +356,56 @@ html, body {
   opacity: 0.6;
   transition: transform 0.16s ease;
 }
-.nav-group-btn.collapsed .nav-chevron {
+.nav-section.collapsed .nav-chevron {
   transform: rotate(-90deg);
 }
+.nav-section.collapsed > .nav-children {
+  display: none;
+}
+/* A folded section that holds the open page keeps a mark. */
+.nav-section.collapsed.has-active > .nav-group-btn {
+  color: #f8fafc;
+  box-shadow: inset 3px 0 0 var(--primary-color-high);
+}
+/* The layers of the shell, from the page up. Those of the classic bar (its
+ * lists, its search hits) count inside the bar only.
+ *
+ *    20  top bar
+ *   840  catcher under an open menu
+ *   850  classic menu bar
+ *   860  search hits of the side menu
+ *   870  theme panel; the script never opens it together with a menu
+ *   880  drawer of the pending changes
+ *   900  side menu as a drawer, on a narrow screen
+ *   950  dialogs over everything: search, confirmation, redirect, in the order
+ *        of the document
+ *
+ * The catcher lies under an open menu (the drawer of a narrow screen, a list
+ * of the classic bar) and over the page. The page is a frame of its own:
+ * without this, a pointer that moves onto it, or a tap on it, is never seen
+ * here. */
+.nav-catcher {
+  position: fixed;
+  inset: 0;
+  z-index: 840;
+  background: transparent;
+}
+.nav-catcher.dim { background: rgba(8, 12, 20, 0.42); }
+.nav-search-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 999px;
+  background: var(--sidebar-surface);
+  color: var(--sidebar-secondary);
+  cursor: pointer;
+}
+.nav-search-btn svg { width: 15px; height: 15px; }
+.nav-search-btn:hover { color: #ffffff; background: rgba(255, 255, 255, 0.1); }
 
 .nav-children {
   display: flex;
@@ -460,6 +509,7 @@ html, body {
   flex-direction: column;
   min-width: 0;
   height: 100vh;
+  height: 100dvh;
 }
 .topbar {
   height: 58px;
@@ -549,8 +599,8 @@ html, body {
   color: var(--text-primary);
 }
 .route-tab.active {
-  color: var(--primary-color-high);
-  border-bottom-color: var(--primary-color-high);
+  color: var(--accent-text);
+  border-bottom-color: var(--accent-text);
   font-weight: 600;
 }
 .route-tab-row + .route-tab-row .route-tab {
@@ -656,7 +706,7 @@ html, body {
   text-transform: uppercase;
   letter-spacing: 0.05em;
   background: var(--accent-soft-strong);
-  color: var(--primary-color-high);
+  color: var(--accent-text);
 }
 .swatch-dot {
   width: 11px;
@@ -665,22 +715,6 @@ html, body {
   background: var(--primary-color-high);
   display: inline-block;
   box-shadow: 0 0 0 2px var(--accent-soft-strong);
-}
-.status-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--warn-color);
-  display: inline-block;
-  box-shadow: 0 0 0 3px var(--warn-soft);
-}
-.status-dot.primary {
-  background: var(--ok-color);
-  box-shadow: 0 0 0 3px var(--ok-soft);
-}
-.popover-server {
-  right: 122px;
-  width: 344px;
 }
 .server-meta {
   display: flex;
@@ -722,6 +756,7 @@ a.btn-primary { text-decoration: none; }
 
 /* Floating Popovers */
 .popover {
+  overflow-y: auto;
   position: fixed;
   top: 66px;
   right: 22px;
@@ -731,7 +766,7 @@ a.btn-primary { text-decoration: none; }
   border-radius: 18px;
   padding: 18px;
   box-shadow: var(--shadow-lg);
-  z-index: 800;
+  z-index: 870;
   display: flex;
   flex-direction: column;
   gap: 15px;
@@ -756,6 +791,7 @@ a.btn-primary { text-decoration: none; }
   background: var(--bg-subtle);
   border-radius: 10px;
 }
+.seg-group-2 { grid-template-columns: repeat(2, 1fr); }
 .seg-group button {
   border: none;
   background: transparent;
@@ -798,6 +834,7 @@ a.btn-primary { text-decoration: none; }
   align-items: center;
 }
 .custom-hex-row input[type="color"] {
+  flex: none;
   width: 34px;
   height: 32px;
   padding: 0;
@@ -807,6 +844,7 @@ a.btn-primary { text-decoration: none; }
 }
 .custom-hex-row input[type="text"] {
   flex: 1;
+  min-width: 0;
   height: 32px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
@@ -834,7 +872,7 @@ a.btn-primary { text-decoration: none; }
   background: var(--bg-surface);
   border-left: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-lg);
-  z-index: 850;
+  z-index: 880;
   display: flex;
   flex-direction: column;
 }
@@ -1071,6 +1109,33 @@ a.btn-primary { text-decoration: none; }
   margin: 18px auto 0;
 }
 
+/* The intrinsic width of translated form options and table headings
+ * must not widen the settings page beyond the available grid track. */
+html:not(:lang(en)) .lrs-page {
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+html:not(:lang(en)) .lrs-grid-2 {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+}
+html:not(:lang(en)) .lrs-form {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+html:not(:lang(en)) .lrs-field,
+html:not(:lang(en)) .lrs-card { min-width: 0; }
+html:not(:lang(en)) .lrs-page :is(select, input, button) { max-width: 100%; }
+html:not(:lang(en)) .lrs-kv-row > :last-child {
+  flex-shrink: 0;
+  max-width: 62%;
+}
+html:not(:lang(en)) .confirm-actions { flex-wrap: wrap; }
+html:not(:lang(en)) :is(.sidebar-search-input, .lrs-field select) { text-overflow: ellipsis; }
+@media (max-width: 520px) {
+  html:not(:lang(en)) .lrs-card-head { flex-wrap: wrap; }
+  html:not(:lang(en)) .lrs-table :is(th, td) { padding: 6px 3px; }
+}
+
 /* Modals (Ctrl+K and Shell Confirm) */
 .modal-backdrop {
   position: fixed;
@@ -1124,13 +1189,22 @@ a.btn-primary { text-decoration: none; }
 }
 .cmdk-item:hover { background: var(--accent-soft); }
 
-.confirm-dialog { padding: 24px 26px; }
+/* A long text gives way first; the buttons stay on the screen. */
+.confirm-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  padding: 24px 26px;
+}
 .confirm-dialog h3 { margin: 0 0 8px; font-size: 17px; }
 .confirm-detail {
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: 12px 14px;
+  margin: 0;
+  min-height: 60px;
   max-height: 320px;
   overflow: auto;
   font-family: var(--font-mono);
@@ -1147,14 +1221,268 @@ a.btn-primary { text-decoration: none; }
 
 @media (max-width: 860px) {
   .shell { grid-template-columns: 1fr; }
-  .sidebar {
+  html:not([data-menu="classic"]) .sidebar {
     position: fixed;
     inset: 0 auto 0 0;
     width: 274px;
+    max-width: calc(100vw - 44px);
     z-index: 900;
     transform: translateX(-100%);
     transition: transform 0.2s ease;
   }
-  .sidebar.open { transform: translateX(0); }
-  .btn-icon { display: inline-flex; }
+  html:not([data-menu="classic"]) .sidebar.open { transform: translateX(0); }
+  html:not([data-menu="classic"]) .btn-icon { display: inline-flex; }
+  /* The search hits lie inside the drawer: its transform makes it their frame
+   * of reference, and what is wider is cut off. */
+  html:not([data-menu="classic"]) .sidebar-search-results {
+    right: 12px;
+    width: auto;
+    max-width: none;
+    max-height: min(440px, calc(100dvh - 130px));
+  }
+  html:not([data-menu="classic"]) .sidebar-search-results .search-hit-top {
+    flex-wrap: wrap;
+    gap: 2px 10px;
+  }
+
+  /* Narrow screens: the bar's parts shrink before anything is cut off. */
+  .topbar { padding: 0 12px; gap: 8px; }
+  .topbar-left { min-width: 0; flex: 1 1 auto; }
+  .topbar-right { flex: 0 0 auto; gap: 6px; }
+  .breadcrumb { min-width: 0; font-size: 13.5px; }
+  .breadcrumb > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .breadcrumb > span:last-child { flex: 0 1 auto; min-width: 2.5em; }
+  .breadcrumb > .crumb-muted { flex: 0 10 auto; }
+  .breadcrumb > .crumb-sep { flex: 0 0 auto; overflow: visible; }
+  .topbar-chip { padding: 6px 10px; }
+  .route-tabs { padding: 8px 12px 0; }
+  .popover {
+    left: 8px;
+    right: 8px;
+    width: auto;
+    max-height: calc(100vh - 80px);
+    overflow-y: auto;
+  }
+}
+@media (max-width: 520px) {
+  /* The theme chip keeps its swatch. */
+  #theme-btn > span:not(.swatch-dot) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .topbar-chip { padding: 9px 10px; }
+  .btn-pill { padding: 6px 10px; }
+}
+
+/* ------------------------------------------------------------------------
+ * Classic menu (Themes > Menu > Classic): the rail becomes a bar across the
+ * top, its sections open drop-down lists, as in the stock LuCI themes.
+ * ---------------------------------------------------------------------- */
+html[data-menu="classic"] .shell {
+  display: flex;
+  flex-direction: column;
+}
+html[data-menu="classic"] .workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+html[data-menu="classic"] .sidebar {
+  position: relative;
+  z-index: 850;
+  flex: 0 0 auto;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+  padding: 6px 16px;
+  overflow: visible;
+  border-right: none;
+  border-bottom: 1px solid var(--sidebar-border);
+}
+html[data-menu="classic"] .sidebar-header {
+  padding: 0;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+html[data-menu="classic"] .brand { gap: 8px; }
+html[data-menu="classic"] .brand-sub { display: none; }
+html[data-menu="classic"] .nav-tree {
+  flex: 1 1 auto;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  overflow: visible;
+  padding-right: 0;
+  min-width: 0;
+}
+html[data-menu="classic"] .nav-section {
+  position: relative;
+  margin-top: 0;
+}
+html[data-menu="classic"] .nav-item-top,
+html[data-menu="classic"] .nav-group-btn {
+  width: auto;
+  padding: 8px 10px;
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  white-space: nowrap;
+  color: var(--sidebar-text);
+}
+html[data-menu="classic"] .nav-group-left { gap: 7px; }
+html[data-menu="classic"] .nav-group-btn .nav-chevron { margin-left: 5px; }
+html[data-menu="classic"] .nav-section .nav-chevron,
+html[data-menu="classic"] .nav-section.collapsed .nav-chevron {
+  transform: none;
+}
+html[data-menu="classic"] .nav-section.open > .nav-group-btn,
+html[data-menu="classic"] .nav-section.has-active > .nav-group-btn {
+  color: #ffffff;
+  background: var(--sidebar-hover);
+}
+html[data-menu="classic"] .nav-section.has-active > .nav-group-btn,
+html[data-menu="classic"] .nav-section.collapsed.has-active > .nav-group-btn {
+  box-shadow: inset 0 -2px 0 var(--primary-color-high);
+}
+html[data-menu="classic"] .nav-item-top.active::before { display: none; }
+html[data-menu="classic"] .nav-item-top.active {
+  box-shadow: inset 0 -2px 0 var(--primary-color-high);
+}
+html[data-menu="classic"] .nav-children,
+html[data-menu="classic"] .nav-section.collapsed > .nav-children {
+  display: none;
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 870;
+  min-width: 212px;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--sidebar-border);
+  border-radius: 12px;
+  /* The two shades at the edges show only where the list goes on beyond
+   * the edge: covers that scroll with the entries hide them at its ends. */
+  background:
+    linear-gradient(var(--sidebar-bg) 40%, transparent) top / 100% 26px no-repeat local,
+    linear-gradient(transparent, var(--sidebar-bg) 60%) bottom / 100% 26px no-repeat local,
+    linear-gradient(rgba(255, 255, 255, 0.2), transparent) top / 100% 12px no-repeat scroll,
+    linear-gradient(transparent, rgba(255, 255, 255, 0.2)) bottom / 100% 12px no-repeat scroll,
+    var(--sidebar-bg);
+  box-shadow: var(--shadow-lg);
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+  scrollbar-width: thin;
+}
+html[data-menu="classic"] .nav-children.align-right {
+  left: auto;
+  right: 0;
+}
+html[data-menu="classic"] .nav-section.open > .nav-children {
+  display: flex;
+}
+html[data-menu="classic"] .nav-children .nav-item {
+  padding: 8px 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+  flex: 0 0 auto;
+}
+html[data-menu="classic"]:not(:lang(en)) .nav-children .nav-item {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-menu="classic"] .sidebar-search-wrap {
+  flex: 0 1 220px;
+  width: auto;
+  min-width: 150px;
+}
+html[data-menu="classic"] .sidebar-search-input { height: 32px; }
+html[data-menu="classic"] .sidebar-search-results {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+}
+html[data-menu="classic"] .sidebar-footer {
+  flex: 0 0 auto;
+  gap: 10px;
+  padding: 0;
+  border-top: none;
+}
+html[data-menu="classic"] .topbar { height: 46px; }
+html[data-menu="classic"] #mobile-menu-btn { display: none; }
+
+@media (min-width: 861px) {
+  html[data-menu="classic"]:not(:lang(en)) .sidebar-footer { margin-left: auto; }
+  html[data-menu="classic"]:not(:lang(en)) :is(.nav-item-top, .nav-group-btn) {
+    padding-inline: 6px;
+  }
+}
+@media (max-width: 1180px) {
+  /* The search field gives way to its button; the full search stays one
+   * tap (or Ctrl+K) away. */
+  html[data-menu="classic"] .sidebar-search-wrap { display: none; }
+  html[data-menu="classic"] .nav-search-btn { display: inline-flex; }
+}
+@media (max-width: 860px) {
+  html[data-menu="classic"] .sidebar {
+    padding: 6px 10px 4px;
+    gap: 2px 8px;
+  }
+  /* First line: name on the left, search and log-out on the right. The
+   * menu takes the lines below it and wraps. */
+  html[data-menu="classic"] .sidebar-header { order: 1; flex: 1 1 auto; }
+  html[data-menu="classic"] .sidebar-footer { order: 2; }
+  html[data-menu="classic"] .nav-tree { order: 3; flex: 1 0 100%; }
+  html[data-menu="classic"] .user-chip { display: none; }
+  html[data-menu="classic"] .nav-item-top,
+  html[data-menu="classic"] .nav-group-btn {
+    padding: 7px 8px;
+    font-size: 13px;
+  }
+  html[data-menu="classic"] .nav-item-top .nav-ico,
+  html[data-menu="classic"] .nav-group-btn .nav-ico:not(.nav-chevron) { display: none; }
+  html[data-menu="classic"] .nav-group-btn .nav-chevron { margin-left: 3px; }
+  /* A list spans the screen below the whole bar, whichever line its entry
+   * is on. */
+  html[data-menu="classic"] .nav-section { position: static; }
+  html[data-menu="classic"] .nav-children,
+  html[data-menu="classic"] .nav-section.collapsed > .nav-children,
+  html[data-menu="classic"] .nav-children.align-right {
+    left: 8px;
+    right: 8px;
+    top: calc(100% + 4px);
+    min-width: 0;
+    max-width: none;
+    max-height: min(70vh, calc(100vh - 150px));
+  }
+  html[data-menu="classic"] .nav-children .nav-item { padding: 10px 12px; }
+  /* Where the panel is wide enough, its entries stand in columns. */
+  html[data-menu="classic"] .nav-section.open > .nav-children {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 2px 6px;
+    align-content: start;
+  }
+}
+@media (max-width: 400px) {
+  html[data-menu="classic"] .sidebar { padding: 6px 8px 4px; }
+  html[data-menu="classic"] .nav-item-top,
+  html[data-menu="classic"] .nav-group-btn {
+    padding: 7px 6px;
+    font-size: 12.5px;
+  }
+  html[data-menu="classic"] .nav-group-btn .nav-chevron { margin-left: 2px; }
+}
+@media (max-width: 340px) {
+  /* The smallest phones: without the arrows four entries share a line. */
+  html[data-menu="classic"] .nav-group-btn .nav-chevron { display: none; }
 }

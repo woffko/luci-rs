@@ -203,6 +203,16 @@ fn setup_env(tag: &str, ttyd_upstream: String) -> TestEnv {
     )
     .expect("write menu");
     fs::write(
+        menu_dir.join("luci-app-attendedsysupgrade.json"),
+        r#"{
+            "admin/system/attendedsysupgrade/overview": {
+                "title": "Overview",
+                "action": { "type": "view", "path": "attendedsysupgrade/overview" }
+            }
+        }"#,
+    )
+    .expect("write asu menu");
+    fs::write(
         menu_dir.join("luci-app-tcpdump.json"),
         r#"{
             "admin/services/tcpdump": {
@@ -522,7 +532,7 @@ async fn end_to_end_gateway_security_rpc_sandbox_download_upload_and_themes() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/sandbox/app/luci-app-attendedsysupgrade?route=admin/system/asu&view=asu/overview&nonce=abc")
+                .uri("/sandbox/app/luci-app-attendedsysupgrade?route=admin/system/attendedsysupgrade/overview&view=attendedsysupgrade/overview&nonce=abc")
                 .header(header::HOST, "router.lan")
                 .body(Body::empty())
                 .unwrap(),
@@ -1027,6 +1037,257 @@ async fn authenticated_websocket_proxy_blocks_cswsh_and_proxies_ttyd() {
     ttyd_task.abort();
 }
 
+/// Round 2 (gateway F7): pings are not activity. A terminal session without
+/// payload is closed after the idle time although ttyd and the client keep
+/// exchanging pings.
+#[tokio::test]
+async fn idle_websocket_session_is_closed_although_pings_flow() {
+    // A mock ttyd that pings every 40 ms and never sends payload.
+    let ttyd_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ttyd_addr = ttyd_listener.local_addr().unwrap();
+    let ttyd_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = ttyd_listener.accept().await {
+            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                let mut tick = tokio::time::interval(Duration::from_millis(40));
+                loop {
+                    tokio::select! {
+                        _ = tick.tick() => {
+                            if ws.send(WsMsg::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        msg = ws.next() => {
+                            if !matches!(msg, Some(Ok(_))) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut env = setup_env("ws-idle", format!("ws://{ttyd_addr}/ws"));
+    {
+        let state = Arc::get_mut(&mut env.state).expect("state is not shared yet");
+        state.config.ws_idle_timeout = Duration::from_millis(300);
+        state.config.ws_session_check_interval = Duration::from_millis(60);
+    }
+    let router = build_router(Arc::clone(&env.state)).layer(axum::Extension(
+        luci_rs_gateway::security::RequestScheme::Http,
+    ));
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            gw_listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let login = env
+        .state
+        .broker
+        .send(luci_rs_broker::protocol::BrokerRequest::Login {
+            username: "root".into(),
+            password: "secret123".into(),
+            client_ip: "127.0.0.1".into(),
+            user_agent: "WsIdleTest".into(),
+        })
+        .await
+        .unwrap();
+    let cookie_val = login.result.unwrap()["cookie"].as_str().unwrap().to_owned();
+
+    let mut req = format!("ws://{gw_addr}/ws/app/luci-app-ttyd")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Origin", format!("http://{gw_addr}").parse().unwrap());
+    req.headers_mut().insert(
+        "Cookie",
+        format!("luci_rs_sid={cookie_val}").parse().unwrap(),
+    );
+    let (mut client_ws, _resp) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("ws connect");
+    let started = std::time::Instant::now();
+
+    // Only pings arrive (and are answered) until the proxy ends the session.
+    let mut pings = 0;
+    let ended = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match client_ws.next().await {
+                Some(Ok(WsMsg::Ping(_))) => pings += 1,
+                Some(Ok(WsMsg::Pong(_))) => {}
+                Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(other)) => panic!("unexpected payload: {other:?}"),
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "an idle session must be closed");
+    assert!(pings >= 2, "pings must have reached the client: {pings}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "closed after {:?}",
+        started.elapsed()
+    );
+
+    gw_task.abort();
+    ttyd_task.abort();
+}
+
+/// Serves the gateway of `env`; returns its address and a session cookie.
+async fn start_ws_gateway(env: &TestEnv) -> (SocketAddr, String, tokio::task::JoinHandle<()>) {
+    let router = build_router(Arc::clone(&env.state)).layer(axum::Extension(
+        luci_rs_gateway::security::RequestScheme::Http,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let login = env
+        .state
+        .broker
+        .send(luci_rs_broker::protocol::BrokerRequest::Login {
+            username: "root".into(),
+            password: "secret123".into(),
+            client_ip: "127.0.0.1".into(),
+            user_agent: "WsRound3".into(),
+        })
+        .await
+        .unwrap();
+    let cookie = login.result.unwrap()["cookie"].as_str().unwrap().to_owned();
+    (addr, cookie, task)
+}
+
+type WsClient =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a terminal session; `Err` is the status of a refusal.
+async fn open_terminal(addr: SocketAddr, cookie: &str) -> Result<WsClient, u16> {
+    let mut req = format!("ws://{addr}/ws/app/luci-app-ttyd")
+        .into_client_request()
+        .unwrap();
+    let h = req.headers_mut();
+    h.insert("Origin", format!("http://{addr}").parse().unwrap());
+    h.insert("Cookie", format!("luci_rs_sid={cookie}").parse().unwrap());
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Waits until a session that was refused for want of a place is admitted.
+async fn open_when_free(addr: SocketAddr, cookie: &str) -> WsClient {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match open_terminal(addr, cookie).await {
+            Ok(ws) => return ws,
+            Err(status) => assert_eq!(status, 503),
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the place never came back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Round 3 (G6): the proxy relays keystrokes in clear text, so it connects to
+/// this device only. An older configuration may name another host; the refusal
+/// comes before the upgrade.
+#[tokio::test]
+async fn round3_terminal_proxy_stays_on_this_device() {
+    for upstream in [
+        "ws://192.0.2.1:7681/ws",
+        "ws://router.lan:7681/ws",
+        "wss://127.0.0.1:7681/ws",
+        "ws://127.0.0.1@192.0.2.1:7681/ws",
+    ] {
+        let env = setup_env("ws-r3-remote", upstream.to_owned());
+        let (addr, cookie, gw) = start_ws_gateway(&env).await;
+        let refused = open_terminal(addr, &cookie).await.err();
+        assert_eq!(refused, Some(403), "{upstream}");
+        assert_eq!(env.state.ws_slots.in_use(), 0);
+        gw.abort();
+    }
+}
+
+/// Round 3 (G6): an upgraded connection has left the connection limits of its
+/// listener, so terminal sessions have a limit of their own. What is above the
+/// message limit, in either direction, ends the session without being buffered.
+#[tokio::test]
+async fn round3_terminal_sessions_and_messages_are_bounded() {
+    // A mock ttyd that answers a number with a message of that length.
+    let ttyd = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ttyd_addr = ttyd.local_addr().unwrap();
+    let ttyd_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = ttyd.accept().await {
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let WsMsg::Text(t) = msg {
+                        let n: usize = t.parse().unwrap();
+                        let _ = ws.send(WsMsg::Binary(vec![1u8; n].into())).await;
+                    }
+                }
+            });
+        }
+    });
+    let env = setup_env("ws-r3-cap", format!("ws://{ttyd_addr}/ws"));
+    let (addr, cookie, gw) = start_ws_gateway(&env).await;
+
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        open.push(open_terminal(addr, &cookie).await.expect("session"));
+    }
+    assert_eq!(open_terminal(addr, &cookie).await.err(), Some(503));
+
+    let ended = |next: Result<Option<_>, _>| match next {
+        Ok(None | Some(Err(_)) | Some(Ok(WsMsg::Close(_)))) => true,
+        Ok(Some(Ok(_))) | Err::<_, tokio::time::error::Elapsed>(_) => false,
+    };
+    let wait = Duration::from_secs(3);
+
+    // From ttyd: a message of an allowed size passes, a larger one does not.
+    let mut ws = open.remove(0);
+    ws.send(WsMsg::Text("100000".into())).await.unwrap();
+    assert_eq!(ws.next().await.unwrap().unwrap().len(), 100_000);
+    ws.send(WsMsg::Text("2000000".into())).await.unwrap();
+    assert!(ended(tokio::time::timeout(wait, ws.next()).await), "ttyd");
+    // The session has given its place back, and there is only that one.
+    open.push(open_when_free(addr, &cookie).await);
+    assert_eq!(open_terminal(addr, &cookie).await.err(), Some(503));
+
+    // From the browser: the header of a frame of 2 MB is enough.
+    let mut ws = open.remove(0);
+    let mut head = vec![0x82, 0x80 | 127];
+    head.extend_from_slice(&2_000_000u64.to_be_bytes());
+    head.extend_from_slice(&[0; 4]);
+    tokio::io::AsyncWriteExt::write_all(ws.get_mut(), &head)
+        .await
+        .unwrap();
+    assert!(
+        ended(tokio::time::timeout(wait, ws.next()).await),
+        "browser"
+    );
+    // A browser that just goes away frees its place as well.
+    drop(open.remove(0));
+    for _ in 0..2 {
+        open.push(open_when_free(addr, &cookie).await);
+    }
+    assert_eq!(env.state.ws_slots.in_use(), 4);
+    gw.abort();
+    ttyd_task.abort();
+}
+
 /// Optional real-world JS wrapper verification: set `LUCI_RS_JS_CORPUS_DIRS` to
 /// colon-separated roots containing real OpenWrt `luci-static/resources/**/*.js`
 /// files; wraps every file with `wrap_luci_module` and checks JS syntax via `node`!
@@ -1157,6 +1418,7 @@ fn executes_real_luci_base_under_v8_no_eval_when_env_set() {
     );
 
     let payload = serde_json::to_string(&json!({
+        "i18n": luci_rs_gateway::assets::I18N_JS,
         "shim": luci_rs_gateway::assets::SANDBOX_SHIM_JS,
         "cbi": cbi_js,
         "luci": luci_js,
@@ -1219,7 +1481,22 @@ fn executes_real_luci_base_under_v8_no_eval_when_env_set() {
               body.dataset = { app: "luci-app-kea", route: "admin/services/kea", view: "", nonce: "test-nonce-1" };
               const viewEl = new FakeElement("div");
 
+              // What one end of the page's channel is given arrives at the other.
+              class FakeChannel {
+                constructor() {
+                  const end = () => ({
+                    postMessage(data) {
+                      setTimeout(() => this.other.onmessage && this.other.onmessage({ data }), 0);
+                    },
+                  });
+                  this.port1 = end();
+                  this.port2 = end();
+                  this.port1.other = this.port2;
+                  this.port2.other = this.port1;
+                }
+              }
               const ctxObj = {
+                MessageChannel: FakeChannel,
                 console, setTimeout, clearTimeout, setInterval, clearInterval,
                 Promise, URLSearchParams, TextEncoder, Uint8Array, ArrayBuffer, Blob,
                 Event: FakeEvent, ProgressEvent: FakeEvent, CustomEvent: FakeEvent,
@@ -1250,32 +1527,37 @@ fn executes_real_luci_base_under_v8_no_eval_when_env_set() {
                 addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
                 requestAnimationFrame: (fn) => setTimeout(fn, 0),
                 parent: {
-                  postMessage(msg) {
-                    posted.push(msg);
-                    let reply = { type: "reply", id: msg.id, nonce: msg.nonce, ok: true };
-                    if (msg.type === "sandbox.ready") {
-                      reply.i18n = {};
-                    } else if (msg.type === "rpc.call") {
-                      if (msg.object === "luci.kea" && msg.method === "getStatus") {
-                        reply.result = { running: true, leases: 42 };
-                      } else if (msg.object === "uci" && msg.method === "get") {
-                        reply.result = { values: { main: { ".type": "kea", enabled: "1" } } };
-                      } else {
-                        reply.result = {};
-                      }
-                    } else if (msg.type === "rpc.batch") {
-                      reply.results = msg.calls.map((c) => ({
-                        id: c.id, ok: true, status: 200,
-                        result: c.object === "luci.kea" ? { running: true, leases: 42 } : {},
-                      }));
+                  postMessage(msg, _target, ports) {
+                    // Only the opening message goes to the window.
+                    if (msg.type !== "sandbox.ready" || !ports || msg.nonce !== "test-nonce-1") {
+                      throw new Error("unexpected window message " + msg.type);
                     }
-                    setTimeout(() => {
-                      for (const fn of (listeners.message || [])) {
-                        fn({ source: ctxObj.parent, data: reply });
-                      }
-                    }, 0);
+                    const port = ports[0];
+                    port.onmessage = (ev) => answer(ev.data, port);
+                    answer(msg, port);
                   },
                 },
+              };
+              const answer = (msg, port) => {
+                posted.push(msg);
+                let reply = { type: "reply", id: msg.id, ok: true };
+                if (msg.type === "sandbox.ready") {
+                  reply.i18n = {};
+                } else if (msg.type === "rpc.call") {
+                  if (msg.object === "luci.kea" && msg.method === "getStatus") {
+                    reply.result = { running: true, leases: 42 };
+                  } else if (msg.object === "uci" && msg.method === "get") {
+                    reply.result = { values: { main: { ".type": "kea", enabled: "1" } } };
+                  } else {
+                    reply.result = {};
+                  }
+                } else if (msg.type === "rpc.batch") {
+                  reply.results = msg.calls.map((c) => ({
+                    id: c.id, ok: true, status: 200,
+                    result: c.object === "luci.kea" ? { running: true, leases: 42 } : {},
+                  }));
+                }
+                port.postMessage(reply);
               };
               ctxObj.window = ctxObj;
               ctxObj.self = ctxObj;
@@ -1291,6 +1573,7 @@ fn executes_real_luci_base_under_v8_no_eval_when_env_set() {
               // Load REAL cbi.js + luci.js + our shim.js (ALL with zero eval calls!)
               vm.runInContext(bundle.cbi, ctx, { filename: "cbi.js" });
               vm.runInContext(bundle.luci, ctx, { filename: "luci.js" });
+              vm.runInContext(bundle.i18n, ctx, { filename: "i18n.js" });
               vm.runInContext(bundle.shim, ctx, { filename: "shim.js" });
 
               // Require REAL wrapped rpc.js, uci.js, fs.js, and validation.js via overridden `L.require`!

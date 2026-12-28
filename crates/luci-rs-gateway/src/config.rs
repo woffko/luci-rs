@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub const DEFAULT_BROKER_SOCK: &str = "/var/run/luci-rs-broker/broker.sock";
 pub const DEFAULT_WWW_ROOT: &str = "/www";
@@ -24,6 +25,7 @@ pub struct GatewayConfig {
     pub menu_dir: PathBuf,
     pub acl_dir: PathBuf,
     pub lmo_dir: PathBuf,
+    pub shell_lmo_dir: PathBuf,
     pub plugins_dir: PathBuf,
     /// Directory that the sockets of external plugins must live in.
     pub plugin_socket_root: PathBuf,
@@ -42,6 +44,12 @@ pub struct GatewayConfig {
     pub generate_cert: bool,
     /// `--cert-name`: host names and addresses for the generated certificate.
     pub cert_names: Vec<String>,
+    /// A proxied WebSocket session without payload in either direction for
+    /// this long is closed. Not a command-line option.
+    pub ws_idle_timeout: Duration,
+    /// How often a proxied WebSocket session checks its idle time and whether
+    /// its login session still exists. Not a command-line option.
+    pub ws_session_check_interval: Duration,
 }
 
 impl Default for GatewayConfig {
@@ -55,6 +63,7 @@ impl Default for GatewayConfig {
             menu_dir: PathBuf::from(DEFAULT_MENU_DIR),
             acl_dir: PathBuf::from(DEFAULT_ACL_DIR),
             lmo_dir: PathBuf::from(DEFAULT_LMO_DIR),
+            shell_lmo_dir: PathBuf::from("/usr/share/luci-rs/i18n"),
             plugins_dir: PathBuf::from(DEFAULT_PLUGINS_DIR),
             plugin_socket_root: PathBuf::from(luci_rs_plugin_sdk::PLUGIN_SOCKET_ROOT),
             tls_cert: PathBuf::from(DEFAULT_TLS_CERT),
@@ -65,6 +74,8 @@ impl Default for GatewayConfig {
             redirect_http_to_https: true,
             generate_cert: false,
             cert_names: Vec::new(),
+            ws_idle_timeout: Duration::from_secs(30 * 60),
+            ws_session_check_interval: Duration::from_secs(30),
         }
     }
 }

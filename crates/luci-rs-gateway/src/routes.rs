@@ -6,19 +6,27 @@
 //! - Authenticated WebSocket proxy (`/ws/app/{app_id}`)
 
 use crate::assets::{
-    discover_status_cards, render_sandbox_html, serve_embedded_asset, serve_luci_static, SHELL_HTML,
+    discover_status_cards, render_nav_stub, render_sandbox_html, render_unknown_page,
+    serve_embedded_asset, serve_luci_static, StaticCache, SHELL_DOCUMENT,
 };
 use crate::broker_client::BrokerClient;
+use crate::budget::{BodyBudget, BodyBudgetConfig};
 use crate::config::GatewayConfig;
+use crate::gate::{
+    csrf_of, login_body, note_session, session_body, session_read, session_stream, Gate,
+    SessionProofs,
+};
 use crate::js_wrap::{ModuleWrapper, WrapError};
 use crate::search::SearchIndex;
 use crate::security::{
     build_clear_cookie, build_session_cookie, ct_eq, extract_request_host, extract_session_cookie,
-    is_valid_app_id, sandbox_csp_for_request, shell_csp, validate_host_header,
-    validate_same_origin, DownloadTicketStore, RequestScheme,
+    is_valid_app_id, sandbox_csp_for_request, shell_csp_for_host, sibling_origins,
+    validate_host_header, validate_same_origin, DownloadTicketStore, RequestScheme,
 };
+use crate::shared_buf::{FileStamp, SharedBuffers};
+use crate::slots::ClientSlots;
 use crate::tls::CertMeta;
-use crate::ws_proxy::ws_app_handler;
+use crate::ws_proxy::{ws_app_handler, WS_SESSIONS};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode, Uri};
@@ -31,22 +39,26 @@ use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::stream;
 use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
-use luci_rs_lmo::negotiate::negotiate as negotiate_language;
+use luci_rs_lmo::negotiate::{choose_language, language_setting};
 use luci_rs_lmo::{discover_languages, Catalog};
 use luci_rs_plugin_sdk::{PluginKind, PluginRegistry, SocketPluginRequest, SocketPluginResponse};
+use luci_rs_policy::firewall::DASHBOARD_APP_ID;
 use luci_rs_policy::{AclSet, MenuIndex};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex;
 
 const DOWNLOAD_CHUNK_BYTES: usize = 128 * 1024;
 /// Translation catalogs kept in memory at once. Only installed languages are
 /// ever loaded, so this bounds memory on installs with many language packs.
 pub const MAX_CACHED_CATALOGS: usize = 8;
+/// Upper bound for the serialised catalogs kept in memory. With every LuCI
+/// package installed, one language takes about 1.3 MB.
+const MAX_CACHED_I18N_BYTES: usize = 8 * 1024 * 1024;
 const UPLOAD_CHUNK_BYTES: usize = 128 * 1024;
 const MAX_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -59,8 +71,18 @@ pub struct AppState<B: BrokerClient> {
     pub excluded_routes: RwLock<HashSet<String>>,
     pub plugins: RwLock<PluginRegistry>,
     pub languages: RwLock<Vec<String>>,
+    language_stamp: RwLock<Option<SystemTime>>,
     pub catalogs: RwLock<HashMap<String, Arc<Catalog>>>,
+    /// The `/api/i18n/<lang>` answers, serialised once and shared by all
+    /// requests.
+    pub i18n_json: SharedBuffers<String>,
     pub js_wrapper: ModuleWrapper,
+    pub static_cache: StaticCache,
+    /// Places for proxied WebSocket sessions.
+    pub ws_slots: Arc<ClientSlots>,
+    /// Sessions the broker has confirmed lately. The handlers that log in,
+    /// log out or show the session keep it up to date.
+    pub proofs: SessionProofs,
     pub tickets: Mutex<DownloadTicketStore>,
     pub cert_meta: RwLock<Option<CertMeta>>,
 }
@@ -75,6 +97,7 @@ impl<B: BrokerClient> AppState<B> {
             &config.plugin_socket_root,
         );
         plugins.apply_to_menu(&mut menu);
+        let stamp = language_stamp(&config);
         let languages = discover_languages(&config.lmo_dir);
         let search = SearchIndex::build(&menu, &config.www_root);
         let js_wrapper = ModuleWrapper::new(&config.www_root);
@@ -86,8 +109,13 @@ impl<B: BrokerClient> AppState<B> {
             excluded_routes: RwLock::new(HashSet::new()),
             plugins: RwLock::new(plugins),
             languages: RwLock::new(languages),
+            language_stamp: RwLock::new(stamp),
             catalogs: RwLock::new(HashMap::new()),
+            i18n_json: SharedBuffers::new(MAX_CACHED_CATALOGS, MAX_CACHED_I18N_BYTES),
             js_wrapper,
+            static_cache: StaticCache::default(),
+            ws_slots: ClientSlots::new(WS_SESSIONS),
+            proofs: SessionProofs::default(),
             tickets: Mutex::new(DownloadTicketStore::default()),
             cert_meta: RwLock::new(cert_meta),
         }
@@ -103,29 +131,44 @@ impl<B: BrokerClient> AppState<B> {
             &self.config.plugin_socket_root,
         );
         plugins.apply_to_menu(&mut menu);
-        let langs = discover_languages(&self.config.lmo_dir);
         let search = SearchIndex::build(&menu, &self.config.www_root);
         *self.menu.write().unwrap_or_else(|e| e.into_inner()) = menu;
         *self.search.write().unwrap_or_else(|e| e.into_inner()) = search;
         *self.plugins.write().unwrap_or_else(|e| e.into_inner()) = plugins;
-        *self.languages.write().unwrap_or_else(|e| e.into_inner()) = langs;
-        self.catalogs
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.refresh_languages(true);
         if let Some(meta) = next_cert_meta {
             *self.cert_meta.write().unwrap_or_else(|e| e.into_inner()) = Some(meta);
         }
     }
 
+    fn refresh_languages(&self, force: bool) {
+        let mut stamp = self
+            .language_stamp
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = language_stamp(&self.config);
+        if !force && current == *stamp {
+            return;
+        }
+        *stamp = current;
+        *self.languages.write().unwrap_or_else(|e| e.into_inner()) =
+            discover_languages(&self.config.lmo_dir);
+        self.catalogs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.i18n_json.clear();
+    }
+
     /// `true` for a language whose catalog files exist in the catalog
     /// directory (as found at start-up or at the last reload).
     pub fn is_installed_language(&self, lang: &str) -> bool {
+        let canonical = lang.replace('_', "-");
         self.languages
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|l| l == lang)
+            .any(|l| l == &canonical)
     }
 
     /// Returns the catalog of an installed language, from the cache when
@@ -144,9 +187,15 @@ impl<B: BrokerClient> AppState<B> {
         {
             return hit;
         }
-        let cat = Arc::new(
-            Catalog::load_dir(&self.config.lmo_dir, lang).unwrap_or_else(|_| Catalog::new(lang)),
+        let mut catalog =
+            Catalog::load_dir(&self.config.lmo_dir, lang).unwrap_or_else(|_| Catalog::new(lang));
+        catalog.add_fallback(
+            &self
+                .config
+                .shell_lmo_dir
+                .join(format!("luci-rs.{}.lmo", lang.replace('_', "-"))),
         );
+        let cat = Arc::new(catalog);
         let mut cache = self.catalogs.write().unwrap_or_else(|e| e.into_inner());
         while cache.len() >= MAX_CACHED_CATALOGS {
             let Some(victim) = cache.keys().next().cloned() else {
@@ -157,32 +206,90 @@ impl<B: BrokerClient> AppState<B> {
         cache.insert(lang.to_owned(), Arc::clone(&cat));
         cat
     }
+
+    /// The body of `GET /api/i18n/<lang>` for an installed language (or
+    /// `en`). It is built once per language; later requests share the buffer,
+    /// so requests in flight do not multiply the memory a catalog takes.
+    fn i18n_response_body(&self, lang: &str) -> Bytes {
+        if let Some(hit) = self.i18n_json.get(lang, FileStamp::default()) {
+            return hit;
+        }
+        let map = self.load_catalog(lang).to_client_map();
+        let body = json!({"ok": true, "lang": lang, "entries": map}).to_string();
+        // `en` and languages that are not installed give a tiny document that
+        // is not worth a cache entry; request input never grows the cache.
+        if lang == "en" || !self.is_installed_language(lang) {
+            return Bytes::from(body);
+        }
+        self.i18n_json
+            .insert(lang.to_owned(), FileStamp::default(), body.into_bytes())
+    }
 }
 
 /// Builds the full `luci-rs` Axum router with Host validation middleware.
 pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
-    let upload_route = Router::new()
-        .route("/api/app/{app_id}/upload", post(api_app_upload::<B>))
-        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES));
+    build_router_with_budget(state, BodyBudgetConfig::default())
+}
 
-    Router::new()
-        .route("/", get(shell_index))
+/// [`build_router`] with explicit limits for buffered request bodies.
+pub fn build_router_with_budget<B: BrokerClient>(
+    state: Arc<AppState<B>>,
+    budget: BodyBudgetConfig,
+) -> Router {
+    let gate = Gate {
+        state: Arc::clone(&state),
+        budget: BodyBudget::new(budget),
+    };
+
+    // The routes are grouped by what happens before the handler runs. These
+    // are open to everybody and read no body.
+    let open = Router::new()
+        .route("/", get(shell_index::<B>))
         .route("/favicon.ico", get(favicon_handler))
         .route("/assets/{*path}", get(embedded_asset))
         .route("/luci-static/{*path}", get(luci_static_handler::<B>))
         .route("/sandbox/luci.js", get(sandbox_luci_runtime_handler::<B>))
         .route("/sandbox/app/{app_id}", get(sandbox_app_handler::<B>))
+        // Where a page lands that sends its own frame to another LuCI page.
+        .route("/sandbox/app/{app_id}/{*rest}", get(nav_stub))
+        .route("/cgi-bin/luci", get(nav_stub))
+        .route("/cgi-bin/luci/", get(nav_stub))
+        .route("/cgi-bin/luci/{*path}", get(nav_stub))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
         .route("/api/health", get(api_health::<B>))
-        .route("/api/auth/login", post(api_login::<B>))
-        .route("/api/auth/logout", post(api_logout::<B>))
+        .route("/api/ui/language", get(api_ui_language::<B>))
+        .route("/api/i18n/{lang}", get(api_i18n::<B>))
+        // Works without a session, and looks at the headers only.
+        .route("/api/auth/logout", post(api_logout::<B>));
+
+    // Reading needs a session as well, which each handler checks.
+    let read = Router::new()
         .route("/api/auth/session", get(api_session_info::<B>))
         .route("/api/auth/sessions", get(api_list_sessions::<B>))
-        .route("/api/auth/sessions/revoke", post(api_revoke_session::<B>))
-        .route("/api/auth/verify", post(api_verify_password::<B>))
         .route("/api/bootstrap", get(api_bootstrap::<B>))
         .route("/api/search", get(api_search::<B>))
-        .route("/api/i18n/{lang}", get(api_i18n::<B>))
+        .route("/api/uci/pending", get(api_uci_pending::<B>))
+        .route("/api/plugins", get(api_plugins_list::<B>))
+        .route(
+            "/api/plugins/{plugin_id}/manifest",
+            get(api_plugin_manifest::<B>),
+        )
+        .route("/api/download/{ticket}", get(api_download_stream::<B>))
+        .route("/ws/app/{app_id}", get(ws_app_handler::<B>))
+        .layer(middleware::from_fn(session_read));
+
+    let login = Router::new()
+        .route("/api/auth/login", post(api_login::<B>))
+        .layer(middleware::from_fn_with_state(
+            gate.clone(),
+            login_body::<B>,
+        ));
+
+    // Every route with a JSON body belongs here: the body is read under the
+    // budget, and only for a proven session.
+    let json = Router::new()
+        .route("/api/auth/sessions/revoke", post(api_revoke_session::<B>))
+        .route("/api/auth/verify", post(api_verify_password::<B>))
         .route(
             "/api/theme",
             get(api_get_theme::<B>).post(api_set_theme::<B>),
@@ -196,7 +303,6 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
             get(api_get_tls_status::<B>).post(api_apply_tls_cert::<B>),
         )
         .route("/api/server/config", post(api_set_server_config::<B>))
-        .route("/api/uci/pending", get(api_uci_pending::<B>))
         .route("/api/uci/apply", post(api_uci_apply::<B>))
         .route("/api/uci/confirm", post(api_uci_confirm::<B>))
         .route("/api/uci/revert", post(api_uci_revert::<B>))
@@ -207,11 +313,6 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
         .route(
             "/api/native/commands/run",
             post(api_native_command_run::<B>),
-        )
-        .route("/api/plugins", get(api_plugins_list::<B>))
-        .route(
-            "/api/plugins/{plugin_id}/manifest",
-            get(api_plugin_manifest::<B>),
         )
         .route(
             "/api/plugins/{plugin_id}/action",
@@ -225,9 +326,22 @@ pub fn build_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
             "/api/app/{app_id}/inspect-backup",
             post(api_inspect_backup::<B>),
         )
-        .route("/api/download/{ticket}", get(api_download_stream::<B>))
-        .route("/ws/app/{app_id}", get(ws_app_handler::<B>))
-        .merge(upload_route)
+        .layer(middleware::from_fn_with_state(
+            gate.clone(),
+            session_body::<B>,
+        ));
+
+    // The upload is streamed to the broker chunk by chunk; it has its own
+    // size limit and is not buffered under the budget.
+    let upload = Router::new()
+        .route("/api/app/{app_id}/upload", post(api_app_upload::<B>))
+        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(gate, session_stream::<B>));
+
+    open.merge(read)
+        .merge(login)
+        .merge(json)
+        .merge(upload)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             host_validation_middleware::<B>,
@@ -292,6 +406,7 @@ async fn host_validation_middleware<B: BrokerClient>(
         )
             .into_response();
     }
+    note_session(&state.proofs, &req);
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.entry(header::X_CONTENT_TYPE_OPTIONS)
@@ -301,7 +416,7 @@ async fn host_validation_middleware<B: BrokerClient>(
     resp
 }
 
-fn broker_json_response(resp: BrokerResponse) -> Response {
+pub(crate) fn broker_json_response(resp: BrokerResponse) -> Response {
     let code = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut r = (code, Json(resp)).into_response();
     r.headers_mut()
@@ -309,20 +424,27 @@ fn broker_json_response(resp: BrokerResponse) -> Response {
     r
 }
 
-fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
     let mut r = (status, Json(json!({"ok": false, "error": msg.into()}))).into_response();
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
 }
 
-fn extract_csrf(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_csrf(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-csrf-token")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .map(str::to_owned)
+}
+
+/// The peer of a request, for limits per client. Every listener notes it;
+/// requests without one count as one client.
+pub(crate) fn peer_ip_from_ext(ext: &Extensions) -> IpAddr {
+    ext.get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |ci| ci.0.ip())
 }
 
 fn client_ip_from_ext(ext: &Extensions) -> String {
@@ -335,8 +457,23 @@ fn client_ip_from_ext(ext: &Extensions) -> String {
 // Shell, Assets, and Sandbox routes
 // ---------------------------------------------------------------------------
 
-async fn shell_index() -> Response {
-    let mut resp = (StatusCode::OK, SHELL_HTML).into_response();
+async fn shell_index<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    // The interface never runs inside a frame. A page whose frame went to the
+    // start page (LuCI does that after a restart) gets the stub, which asks
+    // the shell to open it.
+    if headers
+        .get("sec-fetch-dest")
+        .is_some_and(|v| v.as_bytes() == b"iframe")
+    {
+        return render_nav_stub();
+    }
+    let host = extract_request_host(&headers, &uri)
+        .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts));
+    let mut resp = (StatusCode::OK, SHELL_DOCUMENT.as_str()).into_response();
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -344,7 +481,7 @@ async fn shell_index() -> Response {
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    if let Ok(csp) = HeaderValue::from_str(shell_csp()) {
+    if let Ok(csp) = HeaderValue::from_str(&shell_csp_for_host(host.as_deref())) {
         h.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
     resp
@@ -356,6 +493,10 @@ async fn favicon_handler() -> Response {
 
 async fn embedded_asset(Path(path): Path<String>) -> Response {
     serve_embedded_asset(&path)
+}
+
+async fn nav_stub() -> Response {
+    render_nav_stub()
 }
 
 async fn sandbox_luci_runtime_handler<B: BrokerClient>(
@@ -385,9 +526,22 @@ async fn sandbox_luci_runtime_handler<B: BrokerClient>(
 async fn luci_static_handler<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(path): Path<String>,
+    ext: Extensions,
 ) -> Response {
-    serve_luci_static(&state.config.www_root, &path)
+    let client = peer_ip_from_ext(&ext);
+    serve_luci_static(&state.static_cache, client, &state.config.www_root, &path)
 }
+
+/// Bounds for what the page document repeats from its address. The routes and
+/// views of LuCI are far below them; the nonce of the shell has 64 characters.
+const MAX_PAGE_ROUTE_BYTES: usize = 1024;
+const MAX_PAGE_VIEW_BYTES: usize = 256;
+const MAX_PAGE_NONCE_BYTES: usize = 128;
+
+/// What the shell mounts for its Dashboard (`openOverview()` in `shell.js`):
+/// LuCI's own overview view, which stock LuCI reaches through a template.
+const DASHBOARD_ROUTE: &str = "admin/status/overview";
+const DASHBOARD_VIEW: &str = "status/index";
 
 #[derive(Debug, Deserialize)]
 struct SandboxQuery {
@@ -422,8 +576,33 @@ async fn sandbox_app_handler<B: BrokerClient>(
     scheme: RequestScheme,
     Query(q): Query<SandboxQuery>,
 ) -> Response {
+    // Every page the shell mounts has these three. Without them the address is
+    // one a page sent its own frame to ("collectd", "?x=y").
+    if q.nonce.is_empty() && q.view.is_empty() && q.route.is_empty() {
+        return render_nav_stub();
+    }
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
+    }
+    // The address needs no session, and each answer holds a copy of these.
+    if q.route.len() > MAX_PAGE_ROUTE_BYTES
+        || q.view.len() > MAX_PAGE_VIEW_BYTES
+        || q.nonce.len() > MAX_PAGE_NONCE_BYTES
+    {
+        return api_error(StatusCode::BAD_REQUEST, "page address is too long");
+    }
+    // The policy below follows from the app alone, so the app must be the one
+    // the view belongs to: otherwise a page could have its own code run under
+    // the wider policy of another app.
+    let known =
+        (app_id == DASHBOARD_APP_ID && q.route == DASHBOARD_ROUTE && q.view == DASHBOARD_VIEW)
+            || state
+                .menu
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_app_view(&app_id, &q.route, &q.view);
+    if !known {
+        return render_unknown_page();
     }
     let has_luci_base = state
         .config
@@ -499,7 +678,34 @@ async fn sandbox_mod_handler<B: BrokerClient>(
 // Auth & Bootstrap API
 // ---------------------------------------------------------------------------
 
-async fn api_health<B: BrokerClient>(State(state): State<Arc<AppState<B>>>) -> Response {
+async fn api_health<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    // The shell on the other of the two ports of this host may read the
+    // answer: it waits here for the server it has just told to move. The
+    // answer holds nothing a visitor of the log-in page does not get.
+    let sibling = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|origin| {
+            extract_request_host(&headers, &uri)
+                .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts))
+                .is_some_and(|host| sibling_origins(&host).iter().any(|o| o == origin))
+        })
+        .and_then(|origin| HeaderValue::from_str(origin).ok());
+    let mut resp = api_health_body(&state).await;
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Origin"));
+    if let Some(origin) = sibling {
+        resp.headers_mut()
+            .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    resp
+}
+
+async fn api_health_body<B: BrokerClient>(state: &AppState<B>) -> Response {
     let broker_ok = state
         .broker
         .send(BrokerRequest::Ping)
@@ -570,6 +776,10 @@ async fn api_login<B: BrokerClient>(
     let Some(cookie_token) = res.get("cookie").and_then(Value::as_str) else {
         return api_error(StatusCode::BAD_GATEWAY, "missing session handle");
     };
+    if let Some(csrf) = csrf_of(Some(&res)) {
+        state.proofs.learn(cookie_token, csrf);
+    }
+    state.refresh_languages(false);
     let cookie_hdr = build_session_cookie(cookie_token, state.config.secure_cookies);
 
     // Strip raw cookie token from JSON body; browser stores it strictly in HttpOnly cookie.
@@ -627,7 +837,21 @@ async fn api_logout<B: BrokerClient>(
                 }
             }
         }
-        let _ = state.broker.send(BrokerRequest::Logout { cookie }).await;
+        let answer = state
+            .broker
+            .send(BrokerRequest::Logout {
+                cookie: cookie.clone(),
+            })
+            .await;
+        // Whatever the answer is, the next request asks the broker again.
+        state.proofs.forget(&cookie);
+        // Without the broker's word the session may live on. The cookie stays
+        // then, so that the browser can ask again.
+        match answer {
+            Ok(r) if r.ok => {}
+            Ok(r) => return broker_json_response(r),
+            Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+        }
     }
     let mut http_resp = (StatusCode::OK, Json(json!({"ok": true}))).into_response();
     http_resp
@@ -649,12 +873,18 @@ async fn api_session_info<B: BrokerClient>(
     match state
         .broker
         .send(BrokerRequest::SessionInfo {
-            cookie,
+            cookie: cookie.clone(),
             touch: false,
         })
         .await
     {
-        Ok(r) => broker_json_response(r),
+        Ok(r) => {
+            match csrf_of(r.result.as_ref()) {
+                Some(csrf) if r.ok => state.proofs.learn(&cookie, csrf),
+                _ => state.proofs.forget(&cookie),
+            }
+            broker_json_response(r)
+        }
         Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -744,6 +974,61 @@ async fn api_verify_password<B: BrokerClient>(
     }
 }
 
+fn language_stamp(config: &GatewayConfig) -> Option<SystemTime> {
+    std::fs::metadata(&config.lmo_dir)
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+async fn ui_language<B: BrokerClient>(
+    state: &AppState<B>,
+    headers: &HeaderMap,
+) -> (String, String, Vec<String>) {
+    // Limit this optional request even when the broker has no free slot.
+    let response = tokio::time::timeout(
+        Duration::from_millis(250),
+        state.broker.send(BrokerRequest::GetUiLanguage),
+    )
+    .await;
+    let setting = match &response {
+        Ok(Ok(reply)) if reply.ok => reply
+            .result
+            .as_ref()
+            .and_then(|m| m.get("setting"))
+            .and_then(Value::as_str)
+            .map(language_setting)
+            .unwrap_or("auto"),
+        _ => "auto",
+    };
+    state.refresh_languages(false);
+    let installed = state
+        .languages
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let header = headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("en");
+    (
+        choose_language(setting, header, &installed),
+        setting.into(),
+        installed,
+    )
+}
+
+async fn api_ui_language<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let (lang, setting, _) = ui_language(&state, &headers).await;
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({"ok": true, "lang": lang, "setting": setting})),
+    )
+        .into_response()
+}
+
 async fn api_bootstrap<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
@@ -761,13 +1046,14 @@ async fn api_bootstrap<B: BrokerClient>(
         Ok(r) => r,
         Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     };
-    if !theme_resp.ok {
+    // Without a theme the interface still starts, in its usual colours.
+    if !theme_resp.ok && theme_resp.status != 502 {
         return broker_json_response(theme_resp);
     }
 
     // The broker evaluates the menu `depends` (fs, uci, acl). `excluded` holds
-    // for every session and also filters the search index; `denied` is what
-    // this session's ACL groups do not cover.
+    // for every session; `denied` is what this session's ACL groups do not
+    // cover.
     let mut hidden_routes = std::collections::HashSet::new();
     if let Ok(resp) = state
         .broker
@@ -815,16 +1101,7 @@ async fn api_bootstrap<B: BrokerClient>(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .build_tree_excluding("admin", &hidden_routes);
-    let available_langs = state
-        .languages
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let accept_lang = headers
-        .get(header::ACCEPT_LANGUAGE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("en");
-    let lang = negotiate_language(accept_lang, &available_langs).unwrap_or_else(|| "en".to_owned());
+    let (lang, setting, available_langs) = ui_language(&state, &headers).await;
     let i18n = state.load_catalog(&lang).to_client_map();
     let status_cards = discover_status_cards(&state.config.www_root);
 
@@ -837,6 +1114,7 @@ async fn api_bootstrap<B: BrokerClient>(
                 "status_cards": status_cards,
                 "lang": lang,
                 "available_languages": available_langs,
+                "language_setting": setting,
                 "i18n": i18n,
                 "theme": theme_resp.result,
             }
@@ -867,12 +1145,10 @@ async fn api_search<B: BrokerClient>(
         return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
     };
     // Evaluate per-session route visibility so restricted accounts never see
-    // ACL-denied admin routes or setting titles in search results.
-    let mut hidden = state
-        .excluded_routes
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    // ACL-denied admin routes or setting titles in search results. Only this
+    // answer counts: `excluded_routes` is as old as the last page load of any
+    // session, and a page that has become available since was not found.
+    let mut hidden = HashSet::new();
     match state
         .broker
         .send(BrokerRequest::FilterMenuRoutes { cookie })
@@ -946,11 +1222,13 @@ async fn api_i18n<B: BrokerClient>(
     if clean != "en" && !state.is_installed_language(&clean) {
         return api_error(StatusCode::NOT_FOUND, "language is not installed");
     }
-    let map = state.load_catalog(&clean).to_client_map();
     (
         StatusCode::OK,
-        [(header::CACHE_CONTROL, "public, max-age=300")],
-        Json(json!({"ok": true, "lang": clean, "entries": map})),
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        state.i18n_response_body(&clean),
     )
         .into_response()
 }
@@ -1057,6 +1335,8 @@ struct SetThemeBody {
     accent: String,
     #[serde(default)]
     ha_role_accent: bool,
+    #[serde(default)]
+    menu: Option<String>,
 }
 
 async fn api_set_theme<B: BrokerClient>(
@@ -1082,6 +1362,7 @@ async fn api_set_theme<B: BrokerClient>(
             surface: body.surface,
             accent: body.accent,
             ha_role_accent: body.ha_role_accent,
+            menu: body.menu,
         })
         .await
     {
@@ -1191,6 +1472,31 @@ async fn api_set_server_config<B: BrokerClient>(
     else {
         return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
     };
+    // The gateway restarts with the new list and then refuses every request
+    // whose Host is not in it. The name this very request came in under must
+    // stay allowed, or the operator is locked out of the web interface.
+    let new_hosts: Vec<String> = body
+        .allowed_hosts
+        .iter()
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if !new_hosts.is_empty() {
+        let current = extract_request_host(&headers, &uri)
+            .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts));
+        let Some(current) = current else {
+            return api_error(StatusCode::BAD_REQUEST, "invalid or disallowed Host header");
+        };
+        if validate_host_header(&current, &new_hosts).is_none() {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "allowed_hosts must contain {current}, the name you are using now; \
+                     without it the web interface would refuse your next request"
+                ),
+            );
+        }
+    }
     match state
         .broker
         .send(BrokerRequest::SetServerConfig {
@@ -1438,6 +1744,11 @@ async fn api_confirm<B: BrokerClient>(
 
 const MAX_RPC_BATCH_SIZE: usize = 64;
 
+/// Time for all calls of a batch together. Below the 150 s after which the
+/// listener closes a connection on which nothing moves: the page then gets the
+/// answers that are there instead of a network error.
+const RPC_BATCH_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Debug, Deserialize)]
 struct AppRpcBatchItem {
     #[serde(default)]
@@ -1457,8 +1768,10 @@ struct AppRpcBatchBody {
     calls: Vec<AppRpcBatchItem>,
 }
 
-/// Executes a LuCI JSON-RPC batch (`<= 32` calls) with independent Capability
-/// Firewall + `rpcd` enforcement on every item in the batch.
+/// Executes a LuCI JSON-RPC batch (at most [`MAX_RPC_BATCH_SIZE`] calls) with
+/// independent Capability Firewall + `rpcd` enforcement on every item in the
+/// batch. The calls run one after the other; those that find no time left
+/// answer 504.
 async fn api_app_rpc_batch<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     Path(app_id): Path<String>,
@@ -1484,11 +1797,13 @@ async fn api_app_rpc_batch<B: BrokerClient>(
         return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
     };
 
+    let deadline = tokio::time::Instant::now() + RPC_BATCH_TIMEOUT;
     let mut results = Vec::with_capacity(body.calls.len());
     for item in body.calls {
-        let resp = match state
-            .broker
-            .send(BrokerRequest::AppRpc {
+        let resp = if tokio::time::Instant::now() >= deadline {
+            BrokerResponse::err(504, "not sent: the calls before it took too long")
+        } else {
+            let call = state.broker.send(BrokerRequest::AppRpc {
                 cookie: cookie.clone(),
                 csrf: csrf.clone(),
                 app_id: app_id.clone(),
@@ -1496,12 +1811,18 @@ async fn api_app_rpc_batch<B: BrokerClient>(
                 method: item.method,
                 params: item.params,
                 confirm_id: item.confirm_id,
-            })
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => BrokerResponse::err(502, e.to_string()),
+            });
+            match tokio::time::timeout_at(deadline, call).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => BrokerResponse::err(502, e.to_string()),
+                // The broker finishes a call it has begun.
+                Err(_) => BrokerResponse::err(504, "no answer in time; it may still take effect"),
+            }
         };
+        if resp.status == 401 {
+            // The answer to the batch is a 200, so the gate does not see it.
+            state.proofs.forget(&cookie);
+        }
         results.push(json!({
             "id": item.id,
             "ok": resp.ok,
@@ -1815,45 +2136,127 @@ async fn api_app_upload<B: BrokerClient>(
 
     // Everything that can fail while the body is being received goes through
     // `receive_upload`; one place below then either commits the complete file
-    // or aborts the staged upload. A broken or malformed body is never committed.
-    let mut upload_id: Option<String> = None;
-    let received = receive_upload(
-        &state,
-        &app_id,
-        &cookie,
-        &csrf,
-        &mut multipart,
-        &mut upload_id,
-    )
-    .await;
+    // or aborts the staged upload. A broken or malformed body is never
+    // committed. If this handler is dropped half-way, because the client has
+    // left or its stream was cut, the guard in `staged` aborts the upload.
+    let mut staged: Option<StagedUpload<B>> = None;
+    let received =
+        receive_upload(&state, &app_id, &cookie, &csrf, &mut multipart, &mut staged).await;
 
-    let failure = match (received, upload_id.clone()) {
-        (Ok(()), Some(uid)) => {
-            return match state
+    match (received, staged) {
+        (Ok(()), Some(upload)) => {
+            let finished = state
                 .broker
                 .send(BrokerRequest::UploadFinish {
                     cookie,
-                    upload_id: uid,
+                    upload_id: upload.id().to_owned(),
                 })
-                .await
-            {
-                Ok(r) => broker_json_response(r),
+                .await;
+            match finished {
+                Ok(r) => {
+                    upload.settled();
+                    broker_json_response(r)
+                }
                 Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
-            };
+            }
         }
         (Ok(()), None) => api_error(StatusCode::BAD_REQUEST, "no `filedata` field received"),
-        (Err(resp), _) => resp,
-    };
-    if let Some(uid) = upload_id {
-        let _ = state
+        (Err(resp), Some(upload)) => {
+            upload.abort().await;
+            resp
+        }
+        (Err(resp), None) => resp,
+    }
+}
+
+/// An upload that the broker has staged. Unless it was finished or aborted,
+/// dropping this aborts it: the broker has few places for uploads and would
+/// keep this one, with its file, until the upload times out.
+struct StagedUpload<B: BrokerClient> {
+    state: Arc<AppState<B>>,
+    cookie: String,
+    upload_id: Option<String>,
+}
+
+impl<B: BrokerClient> StagedUpload<B> {
+    /// Asks the broker for an upload. The request has a task of its own: if
+    /// the client leaves before the answer is here, the task still receives
+    /// it, and with it the id that the abort needs.
+    async fn begin(
+        state: &Arc<AppState<B>>,
+        cookie: &str,
+        req: BrokerRequest,
+    ) -> Result<Self, Response> {
+        let state = Arc::clone(state);
+        let cookie = cookie.to_owned();
+        let task = tokio::spawn(async move {
+            let begin = match state.broker.send(req).await {
+                Ok(r) => r,
+                Err(e) => return Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())),
+            };
+            if !begin.ok {
+                return Err(broker_json_response(begin));
+            }
+            let upload_id = begin
+                .result
+                .as_ref()
+                .and_then(|v| v.get("upload_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if upload_id.is_none() {
+                return Err(api_error(StatusCode::BAD_GATEWAY, "missing upload_id"));
+            }
+            Ok(Self {
+                state,
+                cookie,
+                upload_id,
+            })
+        });
+        task.await
+            .unwrap_or_else(|e| Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())))
+    }
+
+    fn id(&self) -> &str {
+        self.upload_id.as_deref().unwrap_or_default()
+    }
+
+    /// The broker has answered the request to finish: nothing is left to abort.
+    fn settled(mut self) {
+        self.upload_id = None;
+    }
+
+    async fn abort(mut self) {
+        let _ = self
+            .state
             .broker
             .send(BrokerRequest::UploadAbort {
-                cookie,
-                upload_id: uid,
+                cookie: self.cookie.clone(),
+                upload_id: self.id().to_owned(),
             })
             .await;
+        // Not before the answer: this may be dropped while it waits.
+        self.upload_id = None;
     }
-    failure
+}
+
+impl<B: BrokerClient> Drop for StagedUpload<B> {
+    fn drop(&mut self) {
+        let Some(upload_id) = self.upload_id.take() else {
+            return;
+        };
+        // Without a runtime the process is on its way out.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = Arc::clone(&self.state);
+        let cookie = std::mem::take(&mut self.cookie);
+        runtime.spawn(async move {
+            let _ = state
+                .broker
+                .send(BrokerRequest::UploadAbort { cookie, upload_id })
+                .await;
+        });
+    }
 }
 
 /// Largest accepted text field (`filename`, `mode`, `confirm_id`) of an upload form.
@@ -1895,15 +2298,15 @@ async fn read_upload_text_field(
 }
 
 /// Receives the multipart body of an upload and streams the single file part
-/// to the broker. `upload_id` is set as soon as the broker has staged a file,
+/// to the broker. `staged` is set as soon as the broker has staged a file,
 /// so the caller can abort it whenever this returns an error.
 async fn receive_upload<B: BrokerClient>(
-    state: &AppState<B>,
+    state: &Arc<AppState<B>>,
     app_id: &str,
     cookie: &str,
     csrf: &str,
     multipart: &mut Multipart,
-    upload_id: &mut Option<String>,
+    staged: &mut Option<StagedUpload<B>>,
 ) -> Result<(), Response> {
     let mut dest_path: Option<String> = None;
     let mut mode: Option<u32> = None;
@@ -1918,7 +2321,7 @@ async fn receive_upload<B: BrokerClient>(
         let name = field.name().unwrap_or("").to_owned();
         match name.as_str() {
             "filename" | "path" | "chmod" | "mode" | "confirm_id" => {
-                if upload_id.is_some() {
+                if staged.is_some() {
                     return Err(api_error(
                         StatusCode::BAD_REQUEST,
                         "upload form fields must precede `filedata`",
@@ -1932,7 +2335,7 @@ async fn receive_upload<B: BrokerClient>(
                 }
             }
             "filedata" | "file" => {
-                if upload_id.is_some() {
+                if staged.is_some() {
                     return Err(api_error(
                         StatusCode::BAD_REQUEST,
                         "exactly one `filedata` part is allowed",
@@ -1944,34 +2347,17 @@ async fn receive_upload<B: BrokerClient>(
                         "multipart form must provide `filename`/`path` before `filedata`",
                     ));
                 };
-                let begin = match state
-                    .broker
-                    .send(BrokerRequest::UploadBegin {
-                        cookie: cookie.to_owned(),
-                        csrf: csrf.to_owned(),
-                        app_id: app_id.to_owned(),
-                        dest_path: dest,
-                        mode,
-                        confirm_id: confirm_id.clone(),
-                    })
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(e) => return Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())),
+                let begin = BrokerRequest::UploadBegin {
+                    cookie: cookie.to_owned(),
+                    csrf: csrf.to_owned(),
+                    app_id: app_id.to_owned(),
+                    dest_path: dest,
+                    mode,
+                    confirm_id: confirm_id.clone(),
                 };
-                if !begin.ok {
-                    return Err(broker_json_response(begin));
-                }
-                let Some(uid) = begin
-                    .result
-                    .as_ref()
-                    .and_then(|v| v.get("upload_id"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                else {
-                    return Err(api_error(StatusCode::BAD_GATEWAY, "missing upload_id"));
-                };
-                *upload_id = Some(uid.clone());
+                let upload = StagedUpload::begin(state, cookie, begin).await?;
+                let uid = upload.id().to_owned();
+                *staged = Some(upload);
 
                 // Stream chunks directly to broker without buffering the full file in RAM.
                 let mut buf = Vec::with_capacity(UPLOAD_CHUNK_BYTES);
@@ -2283,7 +2669,7 @@ async fn call_socket_plugin(
             .map_err(|e| format!("invalid plugin response JSON: {e}"))
     };
 
-    tokio::time::timeout(std::time::Duration::from_secs(15), fut)
+    tokio::time::timeout(Duration::from_secs(15), fut)
         .await
         .map_err(|_| "plugin timed out".to_owned())?
 }

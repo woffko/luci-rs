@@ -2,13 +2,57 @@
  * - Auth session (HttpOnly cookie + in-memory CSRF token, zero rpcd_sid in browser)
  * - menu.d navigation + Ctrl+K palette + native `replaces` routing
  * - Theme & luci.main.accent switcher + live theme.sync to sandbox iframe
- * - Pending UCI Changes drawer (diff, apply with 30s rollback, revert)
+ * - Pending UCI Changes drawer (diff, apply with 90 s rollback, revert)
  * - postMessage RPC (single + batch) / cgi-exec / download-ticket / upload / storage broker
  * - Out-of-iframe privileged confirmation modal (HTTP 428)
  * - Built-in native modules: Overview (`status/include/*.js`), Custom Commands, OpenVPN */
 
 (() => {
   "use strict";
+
+  const { _, N_, format, setCatalog } = globalThis.LuciI18n;
+  // Save the English source once. Login and bootstrap can select different
+  // catalogs, and overwriting a label must never overwrite its lookup key.
+  const labels = [];
+  for (const attr of ["", "placeholder", "title", "aria-label"]) {
+    const selector = attr ? "[data-i18n-" + attr + "]" : "[data-i18n]";
+    for (const node of document.querySelectorAll(selector)) {
+      const text = attr ? node.getAttribute(attr) : node.textContent;
+      labels.push({ node, attr, text, context: node.dataset.i18nContext });
+    }
+  }
+
+  function localize(lang, entries) {
+    setCatalog(lang, entries);
+    for (const { node, attr, text, context } of labels) {
+      const value = _(text, context);
+      if (attr) node.setAttribute(attr, value);
+      else node.textContent = value;
+    }
+  }
+
+  // The form is already usable. Never let a late response change the language
+  // of a newly opened session or move focus away from the inputs.
+  async function localizeLogin(start) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 300);
+    try {
+      const opts = { signal: ctrl.signal, cache: "no-store" };
+      const choice = await fetch("/api/ui/language", opts);
+      if (!choice.ok) return;
+      const { ok, lang } = await choice.json();
+      if (!ok || !/^[a-z0-9-]{2,16}$/.test(lang)) return;
+      const response = await fetch("/api/i18n/" + lang, opts);
+      if (!response.ok) return;
+      const map = await response.json();
+      if (ctrl.signal.aborted || startSeq !== start || state.csrf || !map.ok || map.lang !== lang) return;
+      localize(lang, map.entries);
+    } catch {
+      // The English form remains available offline.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
   const PRESET_SWATCHES = [
     ["blue", "#0069d6"],
@@ -46,7 +90,9 @@
     svg.setAttribute("stroke-linecap", "round");
     svg.setAttribute("stroke-linejoin", "round");
     svg.setAttribute("aria-hidden", "true");
-    const paths = NAV_ICON_PATHS[name] || NAV_ICON_PATHS.default;
+    // The name comes from a menu file: "constructor" is no icon.
+    const known = Object.prototype.hasOwnProperty.call(NAV_ICON_PATHS, name);
+    const paths = NAV_ICON_PATHS[known ? name : "default"];
     for (const d of paths) {
       const p = document.createElementNS(SVG_NS, "path");
       p.setAttribute("d", d);
@@ -72,6 +118,7 @@
     username: null,
     navTree: [],
     flatRoutes: [],
+    hiddenPages: new Map(),
     statusCards: [],
     i18n: {},
     lang: "en",
@@ -83,17 +130,22 @@
       palette: null,
       haRoleAccent: false,
       haRole: null,
+      menu: "sidebar",
     },
+    themeKnown: false, // `theme` is what the device has stored
     activeAppId: null,
     activeRoute: null,
-    // Sandbox channel: the nonce handed to the iframe document and the app
-    // identity that document was opened for. Both are set together when a
-    // sandbox document is mounted and cleared when it is unloaded, so a
-    // document can never speak for another app.
+    // Sandbox channel: the app identity, the address and the nonce of the
+    // document the shell put into the page frame, and the message port that
+    // document handed over when it started. The port belongs to that one
+    // document: a page can send its frame to another document, but it cannot
+    // take the port along, so only what the shell mounted speaks for the app.
     channelNonce: null,
     channelAppId: null,
-    channelReady: false,
-    channelWindow: null,
+    channelParams: null,
+    channelPort: null,
+    // When the open page was mounted again, see remountSandbox().
+    channelRemounts: [],
     // route -> { node, trail: [ancestor nodes..., node] }
     routeIndex: new Map(),
     serverMode: {
@@ -142,28 +194,106 @@
     return node;
   }
 
-  async function apiFetch(url, opts = {}) {
-    const headers = Object.assign({}, opts.headers || {});
-    if (state.csrf && opts.method && opts.method !== "GET") {
-      headers["X-CSRF-Token"] = state.csrf;
+  // Whether an answer says that this tab has no session any more. If so, its
+  // page is stopped when this returns, and the log-in form is up or the shell
+  // loads again. `csrf` is the token the request belongs to: a late answer to
+  // a request of an earlier session ends nothing.
+  function endsSession(status, error, csrf) {
+    const renewed = status === 403 && error === "invalid CSRF token";
+    if (status !== 401 && !renewed) return false;
+    if (csrf && csrf === state.csrf) {
+      if (renewed) loadShellAgain();
+      else showLogin(_("Session expired. Please sign in again."));
     }
-    const resp = await fetch(url, {
-      credentials: "same-origin",
-      ...opts,
-      headers,
-    });
-    const text = await resp.text();
+    return true;
+  }
+
+  // Somebody signed out and in again in another tab of this browser: the
+  // cookie belongs to the new session, the token of this tab does not. A
+  // fresh shell gets the token, the menu and the rights of that session. When
+  // that was tried a moment ago it does not help, and the log-in form is up.
+  const LOADED_AGAIN_KEY = "luci-rs:loaded-again";
+  const LOADED_AGAIN_MS = 60000;
+  function loadShellAgain() {
+    const last = Number(pageStore.get(LOADED_AGAIN_KEY));
+    if (Math.abs(Date.now() - last) > LOADED_AGAIN_MS && pageStore.set(LOADED_AGAIN_KEY, String(Date.now()))) {
+      state.csrf = null;
+      leaveView();
+      window.location.reload();
+    } else {
+      showLogin(_("The session of this tab was replaced by another one. Please sign in again."));
+    }
+  }
+
+  const noAnswer = () => _("The device did not answer. Check the connection and try again.");
+  // Why a request failed, for the middle of a sentence.
+  function whyFailed(res) {
+    if (!res.status) return _("the device did not answer");
+    return (res.json && res.json.error && _(res.json.error)) || `HTTP ${res.status}`;
+  }
+
+  // Never rejects: a request without an answer (network down, server
+  // restarting, aborted) has status 0, so that no caller is left half-way.
+  // An answer that ends the session is dealt with here, see endsSession().
+  async function apiFetch(url, opts = {}) {
+    const csrf = state.csrf;
+    const headers = Object.assign({}, opts.headers || {});
+    if (csrf && opts.method && opts.method !== "GET") {
+      headers["X-CSRF-Token"] = csrf;
+    }
+    let resp;
+    let text;
+    try {
+      resp = await fetch(url, {
+        credentials: "same-origin",
+        ...opts,
+        headers,
+      });
+      text = await resp.text();
+    } catch {
+      return { status: 0, ok: false, json: { ok: false, error: noAnswer() } };
+    }
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
-    } catch (_) {
+    } catch {
       json = { ok: false, error: text || resp.statusText };
     }
+    endsSession(resp.status, json && json.error, csrf);
     return { status: resp.status, ok: resp.ok, json };
+  }
+
+  /** The theme as the shell keeps it, from an answer of the broker. */
+  function themeFrom(answer) {
+    const cfg = answer.config || {};
+    return {
+      mode: cfg.mode || "auto",
+      surface: cfg.surface || "neutral",
+      accent: answer.accent_token || "blue",
+      effectiveAccent: answer.effective_accent || "blue",
+      palette: answer.palette || null,
+      haRoleAccent: Boolean(cfg.ha_role_accent),
+      haRole: answer.ha_role || null,
+      menu: cfg.menu === "classic" ? "classic" : "sidebar",
+    };
+  }
+
+  /** "light" or "dark" for an accent that has a contrast below 2 to the
+   * surfaces of that mode, or "": tokens.css then changes it for text. */
+  function accentTone(palette) {
+    const m = /^#(..)(..)(..)$/.exec((palette && palette.high) || "");
+    if (!m) return "";
+    const [r, g, b] = m.slice(1).map((part) => {
+      const c = parseInt(part, 16) / 255;
+      return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    });
+    const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return luminance > 0.475 ? "light" : luminance < 0.072 ? "dark" : "";
   }
 
   function applyThemeToDoc(docEl, theme) {
     docEl.setAttribute("data-theme", theme.mode || "auto");
+    docEl.setAttribute("data-accent-tone", accentTone(theme.palette));
     docEl.setAttribute("data-surface", theme.surface || "neutral");
     const acc = theme.effectiveAccent || theme.accent || "blue";
     if (acc.startsWith("#")) {
@@ -180,28 +310,27 @@
   }
 
   function syncThemeToSandbox() {
-    const frame = $("sandbox-frame");
-    if (
-      !frame ||
-      !state.channelReady ||
-      !state.channelNonce ||
-      !state.channelWindow ||
-      frame.contentWindow !== state.channelWindow
-    ) {
-      return;
-    }
-    state.channelWindow.postMessage(
-      {
-        type: "theme.sync",
-        nonce: state.channelNonce,
-        theme: {
-          mode: state.theme.mode,
-          surface: state.theme.surface,
-          accent: state.theme.effectiveAccent || state.theme.accent,
-          palette: state.theme.palette,
-        },
+    if (!state.channelPort) return;
+    state.channelPort.postMessage({
+      type: "theme.sync",
+      theme: {
+        mode: state.theme.mode,
+        surface: state.theme.surface,
+        accent: state.theme.effectiveAccent || state.theme.accent,
+        palette: state.theme.palette,
+        tone: accentTone(state.theme.palette),
       },
-      "*"
+    });
+  }
+
+  // Characters that a reader does not see, or that turn the direction of the
+  // text around them: a page could name one file and show another. They are
+  // written out where the shell shows what a page or the device said.
+  const HIDDEN_CHARS = /[\u00AD\u061C\u200B-\u200F\u2028-\u202E\u2060-\u206F\uFEFF]/g;
+  function plainText(text) {
+    return String(text).replace(
+      HIDDEN_CHARS,
+      (c) => `\\u${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")}`
     );
   }
 
@@ -212,25 +341,38 @@
       banner.textContent = "";
       return;
     }
-    banner.textContent = msg;
+    banner.textContent = plainText(msg);
     banner.classList.remove("hidden");
   }
 
   function showLogin(errorMsg) {
-    cancelAllShellConfirms();
+    // Without a token no address opens a page behind the form.
+    state.csrf = null;
+    // What the pages of the session that just ended kept in this tab.
+    pageStore.clear("luci-rs:");
+    // Its page too: behind the login form it would keep running and polling.
+    unmountSandbox();
+    // And what lies over the page, outside #app-shell. The list of the pending
+    // changes may show passwords: it goes from the document as well.
+    closeOverlays();
+    $("pending-body").textContent = "";
     $("app-shell").classList.add("hidden");
     $("login-view").classList.remove("hidden");
     const err = $("login-error");
     if (errorMsg) {
-      err.textContent = errorMsg;
+      // Unchanged text stays as it is: a screen reader reads out every change.
+      if (err.textContent !== errorMsg) err.textContent = errorMsg;
       err.classList.remove("hidden");
     } else {
       err.classList.add("hidden");
     }
-    $("login-pass").focus();
+    // Not away from somebody who is typing the name.
+    if (document.activeElement !== $("login-user")) $("login-pass").focus();
   }
 
   function showShell() {
+    // Half typed while the start was tried again.
+    $("login-pass").value = "";
     $("login-view").classList.add("hidden");
     $("app-shell").classList.remove("hidden");
   }
@@ -241,18 +383,47 @@
     );
   }
 
+  // The navigation tree in the shape of LuCI's `admin/menu` document.
+  function luciMenuTree() {
+    const root = { satisfied: true, children: {} };
+    const add = (node) => {
+      const parts = String((node && node.route) || "").split("/").filter(Boolean);
+      if (!parts.length || parts.some((seg) => seg === "__proto__" || seg === "constructor" || seg === "prototype")) return;
+      let cur = root;
+      for (const seg of parts) {
+        if (!cur.children) cur.children = {};
+        if (!Object.prototype.hasOwnProperty.call(cur.children, seg)) cur.children[seg] = { satisfied: true };
+        cur = cur.children[seg];
+      }
+      if (node.title) cur.title = String(node.title);
+      if (Number.isFinite(node.order)) cur.order = node.order;
+      if (node.action && typeof node.action === "object" && node.action.type) {
+        cur.action = { type: String(node.action.type) };
+        if (node.action.path) cur.action.path = String(node.action.path);
+      }
+      for (const child of node.children || []) add(child);
+    };
+    for (const section of state.navTree) add(section);
+    return root;
+  }
+
   function flattenNav(nodes, trail = []) {
     for (const n of nodes) {
       const nodeTrail = [...trail, n];
       state.routeIndex.set(n.route, { node: n, trail: nodeTrail });
+      const page = {
+        route: n.route,
+        appId: n.app_id,
+        title: _(n.title || ""),
+        trail: nodeTrail.map((t) => _(t.title || t.segment)).join(" / "),
+        englishTrail: nodeTrail.map((t) => t.title || t.segment).join(" / "),
+        action: n.action,
+      };
       if (isPage(n)) {
-        state.flatRoutes.push({
-          route: n.route,
-          appId: n.app_id,
-          title: n.title,
-          trail: nodeTrail.map((t) => t.title || t.segment).join(" / "),
-          action: n.action,
-        });
+        state.flatRoutes.push(page);
+      } else if (!n.title && n.action && n.action.type === "view") {
+        // A page no menu lists. Other pages link to it.
+        state.hiddenPages.set(n.route, page);
       }
       if (n.children && n.children.length) {
         flattenNav(n.children, nodeTrail);
@@ -265,8 +436,112 @@
     return ((node && node.children) || []).filter((c) => c.title && c.target);
   }
 
-  // The sidebar lists sections and their direct entries, as the stock LuCI
-  // menu does. Deeper levels are tabs of the opened page (`renderRouteTabs`).
+  // Which sections of the side menu are folded is kept in this browser
+  // (localStorage of the shell's origin): nothing is sent to the device, so
+  // folding a section writes nothing to its flash.
+  const NAV_COLLAPSED_KEY = "luci-rs.nav.collapsed";
+  const NAV_COLLAPSED_MAX = 64;
+
+  function readCollapsedSections() {
+    try {
+      const raw = window.localStorage.getItem(NAV_COLLAPSED_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(list)) return new Set();
+      return new Set(list.filter((v) => typeof v === "string" && v.length <= 128).slice(0, NAV_COLLAPSED_MAX));
+    } catch (_e) {
+      // Storage switched off or unreadable: the menu starts unfolded.
+      return new Set();
+    }
+  }
+
+  function writeCollapsedSections(set) {
+    try {
+      window.localStorage.setItem(NAV_COLLAPSED_KEY, JSON.stringify(Array.from(set).slice(0, NAV_COLLAPSED_MAX)));
+    } catch (_e) {
+      // Without storage the state lasts until the page is loaded again.
+    }
+  }
+
+  function isClassicMenu() {
+    return document.documentElement.getAttribute("data-menu") === "classic";
+  }
+
+  // Drop-down lists of the classic menu bar. One is open at a time.
+  let navCloseTimer = null;
+
+  // On a wide window a list hangs right below its entry and follows the
+  // mouse. On a narrow one it is a panel below the whole bar: the way to it
+  // crosses other entries, so there it opens and closes by click only.
+  function navFollowsMouse() {
+    return window.matchMedia("(min-width: 861px)").matches;
+  }
+
+  function setNavDropdown(section, open) {
+    section.classList.toggle("open", open);
+    const header = section.querySelector(".nav-group-btn");
+    if (header && isClassicMenu()) header.setAttribute("aria-expanded", open ? "true" : "false");
+    const list = section.querySelector(".nav-children");
+    if (!list) return;
+    // Side and height are measured for one opening. Left behind, the height
+    // would also hold for the side menu, where the entries of a list that is
+    // cut off lie over the next section.
+    list.classList.remove("align-right");
+    list.style.maxHeight = "";
+    if (!open) return;
+    closeThemePopover();
+    // Keep the list inside the window: near the right edge it hangs from the
+    // right end of its entry instead of the left.
+    const rect = list.getBoundingClientRect();
+    if (rect.right > document.documentElement.clientWidth - 4) list.classList.add("align-right");
+    // A long list takes the height that is left below it and scrolls.
+    list.style.maxHeight = Math.max(120, Math.floor(window.innerHeight - rect.top - 10)) + "px";
+    list.scrollTop = 0;
+  }
+
+  // Shows the layer under an open menu; see `.nav-catcher` in the style sheet.
+  function syncNavCatcher() {
+    const classic = isClassicMenu();
+    const drawer = !classic && $("sidebar").classList.contains("open");
+    const list = classic && Boolean(document.querySelector("#nav-tree .nav-section.open"));
+    const catcher = $("nav-catcher");
+    catcher.classList.toggle("hidden", !(drawer || list));
+    catcher.classList.toggle("dim", drawer);
+  }
+
+  function closeNavDropdowns(except) {
+    if (navCloseTimer) {
+      clearTimeout(navCloseTimer);
+      navCloseTimer = null;
+    }
+    document.querySelectorAll("#nav-tree .nav-section.open").forEach((sec) => {
+      if (sec !== except) setNavDropdown(sec, false);
+    });
+  }
+
+  // Folded state (side menu) and `aria-expanded` of every section header, for
+  // the layout in use.
+  function syncNavSections() {
+    const classic = isClassicMenu();
+    const collapsed = readCollapsedSections();
+    document.querySelectorAll("#nav-tree .nav-section").forEach((sec) => {
+      const folded = collapsed.has(sec.dataset.section || "");
+      sec.classList.toggle("collapsed", folded);
+      const header = sec.querySelector(".nav-group-btn");
+      if (!header) return;
+      if (classic) {
+        header.setAttribute("aria-haspopup", "true");
+        header.setAttribute("aria-expanded", sec.classList.contains("open") ? "true" : "false");
+      } else {
+        header.removeAttribute("aria-haspopup");
+        header.setAttribute("aria-expanded", folded ? "false" : "true");
+      }
+    });
+  }
+
+  // The menu lists sections and their direct entries, as the stock LuCI menu
+  // does: a rail at the side, or (Themes > Menu > Classic) a bar across the
+  // top with drop-down lists. Deeper levels are tabs of the opened page
+  // (`renderRouteTabs`).
   function renderNavTree() {
     const container = $("nav-tree");
     container.textContent = "";
@@ -276,9 +551,13 @@
       {
         type: "button",
         class: "nav-item nav-item-top" + (state.activeRoute === "overview" ? " active" : ""),
-        onclick: () => openOverview(),
+        onclick: () => {
+          closeNavDropdowns();
+          $("sidebar").classList.remove("open");
+          openOverview();
+        },
       },
-      [makeSvgIcon("overview"), el("span", {}, "Dashboard")]
+      [makeSvgIcon("overview"), el("span", {}, _("Dashboard"))]
     );
     container.appendChild(overviewBtn);
 
@@ -289,20 +568,48 @@
 
       const list = el("div", { class: "nav-children" });
       const iconKey = String(section.segment || section.title || "").toLowerCase();
+      const wrap = el("div", { class: "nav-section", "data-section": section.route || iconKey });
+      // The pointer that pressed the header last: a mouse opens the list by
+      // moving over it, so its click must not close the list again.
+      let pressedBy = "";
       const header = el(
         "button",
         {
           type: "button",
           class: "nav-group-btn",
+          onpointerdown: (ev) => {
+            pressedBy = ev.pointerType || "";
+          },
           onclick: () => {
-            const hidden = list.classList.toggle("hidden");
-            header.classList.toggle("collapsed", hidden);
+            const by = pressedBy;
+            pressedBy = "";
+            if (isClassicMenu()) {
+              const open = wrap.classList.contains("open");
+              if (open && by === "mouse" && navFollowsMouse()) return;
+              closeNavDropdowns(wrap);
+              setNavDropdown(wrap, !open);
+              return;
+            }
+            const collapsed = readCollapsedSections();
+            const key = wrap.dataset.section;
+            if (collapsed.has(key)) collapsed.delete(key);
+            else collapsed.add(key);
+            writeCollapsedSections(collapsed);
+            syncNavSections();
+          },
+          onkeydown: (ev) => {
+            if (!isClassicMenu() || ev.key !== "ArrowDown") return;
+            ev.preventDefault();
+            closeNavDropdowns(wrap);
+            setNavDropdown(wrap, true);
+            const first = list.querySelector(".nav-item");
+            if (first) first.focus();
           },
         },
         [
           el("span", { class: "nav-group-left" }, [
             makeSvgIcon(iconKey),
-            el("span", {}, section.title || section.segment),
+            el("span", {}, _(section.title || section.segment)),
           ]),
           makeSvgIcon("chevron", "nav-chevron"),
         ]
@@ -317,17 +624,48 @@
               "data-route": item.route,
               "data-target": item.target,
               onclick: () => {
+                closeNavDropdowns();
                 $("sidebar").classList.remove("open");
                 openRoute(item.target);
               },
             },
-            item.title
+            _(item.title)
           )
         );
       }
-      container.appendChild(el("div", { class: "nav-section" }, [header, list]));
+      // Classic bar, mouse: the list follows the pointer, as in the stock
+      // themes. Touch and keyboard open it with the header (click above).
+      wrap.addEventListener("pointerenter", (ev) => {
+        if (!isClassicMenu() || ev.pointerType !== "mouse" || !navFollowsMouse()) return;
+        // Passing over the bar does not take the theme panel away; a click does.
+        if (themePopoverOpen()) return;
+        closeNavDropdowns(wrap);
+        setNavDropdown(wrap, true);
+      });
+      wrap.addEventListener("pointerleave", (ev) => {
+        if (!isClassicMenu() || ev.pointerType !== "mouse" || !navFollowsMouse()) return;
+        if (navCloseTimer) clearTimeout(navCloseTimer);
+        navCloseTimer = setTimeout(() => {
+          navCloseTimer = null;
+          setNavDropdown(wrap, false);
+        }, 220);
+      });
+      wrap.appendChild(header);
+      wrap.appendChild(list);
+      container.appendChild(wrap);
     }
+    syncNavSections();
     highlightActiveNav();
+  }
+
+  // Applies the menu layout chosen in Themes to the document.
+  function applyMenuLayout() {
+    const classic = state.theme.menu === "classic";
+    closeNavDropdowns();
+    $("sidebar").classList.remove("open");
+    if (classic) document.documentElement.setAttribute("data-menu", "classic");
+    else document.documentElement.removeAttribute("data-menu");
+    syncNavSections();
   }
 
   function routeWithin(route, base) {
@@ -343,6 +681,11 @@
     if (!hit) hit = items.find((i) => i.dataset.route && routeWithin(active, i.dataset.route));
     if (!hit) hit = items.find((i) => i.dataset.target === active);
     items.forEach((item) => item.classList.toggle("active", item === hit));
+    // The section that holds the open page stays recognisable when its list
+    // is folded (side menu) or closed (classic bar).
+    document.querySelectorAll("#nav-tree .nav-section").forEach((sec) => {
+      sec.classList.toggle("has-active", Boolean(hit && sec.contains(hit)));
+    });
   }
 
   // Tabs for the menu levels below a sidebar entry (admin/<section>/<entry>/...),
@@ -372,7 +715,7 @@
                 "aria-selected": activeTab === tab ? "true" : "false",
                 onclick: () => openRoute(tab.target),
               },
-              tab.title
+              _(tab.title)
             )
           );
         }
@@ -394,35 +737,87 @@
     fresh.className = hidden ? "sandbox-frame hidden" : "sandbox-frame";
     fresh.setAttribute("sandbox", "allow-scripts allow-forms allow-downloads allow-modals");
     fresh.setAttribute("referrerpolicy", "no-referrer");
-    fresh.setAttribute("title", "Sandboxed LuCI Application");
+    fresh.setAttribute("title", _("Sandboxed LuCI Application"));
     if (oldFrame && oldFrame.parentNode) {
       oldFrame.parentNode.replaceChild(fresh, oldFrame);
     }
     return fresh;
   }
 
-  // Loads a sandbox document for `appId` and binds the message channel to it.
-  function mountSandbox(appId, params) {
+  // Counts the views: a page in the frame or a page of the shell itself.
+  let viewSeq = 0;
+  // Ends the reads that the open page has started.
+  let viewAbort = new AbortController();
+
+  // For a page of the shell: a function that says whether that page is still
+  // the open one. It has to ask after every wait before it writes to
+  // #overview-host, which all of these pages share.
+  function viewAlive() {
+    const mine = viewSeq;
+    return () => viewSeq === mine;
+  }
+
+  // Ends the open view: nothing it asked for is answered, asked or approved
+  // from here on. Every change of the view goes through here, because it
+  // goes through mountSandbox() or unmountSandbox().
+  function leaveView() {
+    viewSeq++;
+    viewAbort.abort();
+    viewAbort = new AbortController();
     cancelAllShellConfirms();
+    if (state.channelPort) {
+      state.channelPort.onmessage = null;
+      state.channelPort.close();
+    }
+    state.channelNonce = null;
+    state.channelAppId = null;
+    state.channelParams = null;
+    state.channelPort = null;
+    state.channelRemounts = [];
+  }
+
+  // Loads a sandbox document for `appId`. The document opens the message
+  // channel itself (`sandbox.ready`).
+  function mountSandbox(appId, params) {
+    leaveView();
     state.channelNonce = randomNonce();
     state.channelAppId = appId;
-    state.channelReady = false;
-    state.channelWindow = null;
+    state.channelParams = params;
     params.set("nonce", state.channelNonce);
     $("overview-host").classList.add("hidden");
     const frame = replaceSandboxFrame(false);
     frame.src = `/sandbox/app/${encodeURIComponent(appId)}?${params.toString()}`;
   }
 
+  // Opens the page of the frame again, the menu and the address staying as
+  // they are: it reloaded itself (stock LuCI does that after every "Save &
+  // Apply") or left for an address that is no page. What the frame holds now
+  // was not mounted by the shell and gets no channel. A page that does so
+  // again and again is stopped.
+  const REMOUNT_LIMIT = 5;
+  const REMOUNT_WINDOW_MS = 10000;
+  function remountSandbox() {
+    if (!state.channelAppId) return;
+    const now = performance.now();
+    const recent = state.channelRemounts.filter((at) => now - at < REMOUNT_WINDOW_MS);
+    if (recent.length >= REMOUNT_LIMIT) {
+      unmountSandbox();
+      showPolicyBanner(_("This page kept reloading itself and was stopped. Open it again from the menu."));
+      return;
+    }
+    // The keyboard stays with the page, as when a frame loads a new document.
+    // Not under an open menu: losing the focus would close it.
+    const hadFocus = document.activeElement === $("sandbox-frame") && $("nav-catcher").classList.contains("hidden");
+    mountSandbox(state.channelAppId, state.channelParams);
+    state.channelRemounts = [...recent, now];
+    if (hadFocus) $("sandbox-frame").focus();
+  }
+
   // Unloads the sandbox document and closes its channel. Every view that is
   // not a sandbox page calls this: a merely hidden iframe would keep running
   // and keep a valid channel.
   function unmountSandbox() {
-    cancelAllShellConfirms();
-    state.channelNonce = null;
-    state.channelAppId = null;
-    state.channelReady = false;
-    state.channelWindow = null;
+    leaveView();
     replaceSandboxFrame(true);
   }
 
@@ -431,9 +826,10 @@
   // -------------------------------------------------------------------------
   function openOverview() {
     state.activeRoute = "overview";
+    state.activeArgs = [];
     state.activeAppId = "luci-mod-status-index";
     showPolicyBanner(null);
-    renderBreadcrumb(["Dashboard", "Overview"]);
+    renderBreadcrumb([_("Dashboard"), _("Overview")]);
     renderRouteTabs(null);
     if (window.location.hash && window.location.hash !== "#/") {
       history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -460,14 +856,59 @@
     host.textContent = "";
     host.appendChild(
       el("div", { class: "card" }, [
-        el("h3", {}, "System Overview"),
+        el("h3", {}, _("System Overview")),
         el(
           "p",
           { class: "muted" },
-          `Signed in as ${state.username || "root"} · ${state.flatRoutes.length} installed LuCI routes.`
+          format(N_(state.flatRoutes.length, "Signed in as %s · %d installed LuCI route.", "Signed in as %s · %d installed LuCI routes."), state.username || "root", state.flatRoutes.length)
         ),
       ])
     );
+  }
+
+  // -------------------------------------------------------------------------
+  // What the native pages below share
+  // -------------------------------------------------------------------------
+
+  // Why a request failed, or "" when it did not. A ubus status comes with
+  // HTTP 200 and `ok: false`.
+  function failure(res) {
+    if (res.ok && res.json && res.json.ok) return "";
+    return (res.json && res.json.error && _(res.json.error)) || `HTTP ${res.status}`;
+  }
+
+  // Reads with ubus: `{ result, error }`. What does not exist, for example a
+  // configuration file of a package that nobody has set up yet, is empty.
+  async function nativeRead(appId, object, method, params) {
+    const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ object, method, params: params || {} }),
+    });
+    const result = (res.json && res.json.result) || {};
+    if (result.ubus_status === 4) return { result: {}, error: "" };
+    return { result, error: failure(res) };
+  }
+
+  // Whether a write is done, given the outcome of withBrokerConfirm(). The
+  // operator is told when it was refused, failed, or dropped with its page.
+  function writeDone(what, { res, cancelled }, alive) {
+    const error = cancelled ? "" : failure(res);
+    if (cancelled) {
+      // Without a token the session is over, which the log-in form says.
+      if (!alive() && state.csrf) showPolicyBanner(format(_("%s: not carried out, because the page was left first."), what));
+    } else if (error) {
+      if (!endsSession(res.status, res.json?.error, null)) showPolicyBanner(format(_("%s: %s"), what, error));
+    } else if (alive()) {
+      showPolicyBanner(null);
+    }
+    return !cancelled && !error;
+  }
+
+  async function nativeWrite(what, appId, object, method, params, alive, accepted = null) {
+    const outcome = await brokerRpcCall(appId, object, method, params, accepted, alive);
+    if (stagesChanges({ object, method })) refreshPending();
+    return writeDone(what, outcome, alive);
   }
 
   // -------------------------------------------------------------------------
@@ -475,6 +916,7 @@
   // -------------------------------------------------------------------------
   async function openNativeCommands() {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
@@ -482,19 +924,21 @@
     const outputPre = el("pre", { class: "confirm-detail hidden" }, "");
     const statusBanner = el("div", { class: "banner banner-warn hidden" }, "");
 
-    const res = await apiFetch("/api/app/luci-app-commands/rpc", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ object: "uci", method: "get", params: { config: "luci", type: "command" } }),
-    });
-    const values = (res.json && res.json.result && res.json.result.values) || {};
-    const cmds = Object.entries(values);
+    const read = await nativeRead("luci-app-commands", "uci", "get", { config: "luci", type: "command" });
+    if (!alive()) return;
+    const cmds = Object.entries(read.result.values || {});
 
     if (!cmds.length) {
       host.appendChild(
         el("div", { class: "card" }, [
-          el("h3", {}, "Custom Commands"),
-          el("p", { class: "muted" }, "No custom commands configured in UCI (`luci.@command[*]`)."),
+          el("h3", {}, _("Custom Commands")),
+          el(
+            "p",
+            { class: "muted" },
+            read.error
+              ? format(_("The custom commands could not be read: %s"), read.error)
+              : _("No custom commands configured in UCI (`luci.@command[*]`).")
+          ),
         ])
       );
       return;
@@ -502,7 +946,7 @@
 
     for (const [secId, spec] of cmds) {
       const argInput = spec.param === "1"
-        ? el("input", { type: "text", placeholder: "Arguments...", class: "input-select" })
+        ? el("input", { type: "text", placeholder: _("Arguments..."), class: "input-select" })
         : null;
       const runBtn = el(
         "button",
@@ -511,35 +955,42 @@
           class: "btn-primary btn-sm",
           onclick: async () => {
             const extra = argInput ? argInput.value : "";
-            const confirmed = await requestShellConfirm(
-              `Run Custom Command: ${spec.name || secId}`,
-              "This executes the configured command on the router via luci-rs-broker.",
-              { section: secId, command: spec.command, args: extra }
-            );
-            if (!confirmed) return;
-            const { res: out } = await withBrokerConfirm(
+            // One dialog, with the command line as the broker reads it now.
+            // The definition on this page may be older than that.
+            const { res: out, cancelled } = await withBrokerConfirm(
               (confirmId) =>
                 apiFetch("/api/native/commands/run", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({ section_id: secId, extra_args: extra, confirm_id: confirmId }),
                 }),
+              {
+                title: format(_("Run Custom Command: %s"), spec.name || secId),
+                message: _("This executes the configured command on the router via luci-rs-broker."),
+                detail: { section: secId, args: extra },
+              },
               null,
-              true
+              alive
             );
+            if (!alive()) {
+              writeDone(format(_("Command %s"), spec.name || secId), { res: out, cancelled }, alive);
+              return;
+            }
+            if (cancelled) return;
             if (out.ok && out.json && out.json.ok && out.json.result) {
               const r = out.json.result;
-              statusBanner.textContent = `Exit code: ${r.exitcode} (${r.command})`;
+              statusBanner.textContent =
+                format(r.truncated ? _("Exit code: %d (%s) — the output was too long and is cut.") : _("Exit code: %d (%s)"), r.exitcode, r.command);
               statusBanner.classList.remove("hidden");
               outputPre.textContent = (r.stdout || "") + (r.stderr ? `\n--- stderr ---\n${r.stderr}` : "");
               outputPre.classList.remove("hidden");
             } else {
-              statusBanner.textContent = (out.json && out.json.error) || "Command execution failed";
+              statusBanner.textContent = (out.json && out.json.error && _(out.json.error)) || _("Command execution failed");
               statusBanner.classList.remove("hidden");
             }
           },
         },
-        "Run"
+        _("Run", "command button")
       );
 
       host.appendChild(
@@ -560,33 +1011,37 @@
   // -------------------------------------------------------------------------
   async function openNativeOpenVpn() {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
 
-    const [instRes, recRes] = await Promise.all([
-      apiFetch("/api/app/luci-app-openvpn/rpc", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ object: "uci", method: "get", params: { config: "openvpn" } }),
-      }),
-      apiFetch("/api/app/luci-app-openvpn/rpc", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ object: "uci", method: "get", params: { config: "openvpn_recipes" } }),
-      }),
+    const [instRead, recRead] = await Promise.all([
+      nativeRead("luci-app-openvpn", "uci", "get", { config: "openvpn" }),
+      nativeRead("luci-app-openvpn", "uci", "get", { config: "openvpn_recipes" }),
     ]);
+    if (!alive()) return;
 
-    const instances = (instRes.json && instRes.json.result && instRes.json.result.values) || {};
-    const recipes = (recRes.json && recRes.json.result && recRes.json.result.values) || {};
+    const instances = instRead.result.values || {};
+    const recipes = recRead.result.values || {};
+    const write = (what, object, method, params) =>
+      nativeWrite(what, "luci-app-openvpn", object, method, params, alive);
 
     const listCard = el("div", { class: "card", style: "grid-column: 1 / -1" }, [
-      el("h3", {}, "OpenVPN Instances (Native luci-rs — zero Lua)"),
+      el("h3", {}, _("OpenVPN Instances (Native luci-rs — zero Lua)")),
     ]);
 
     const entries = Object.entries(instances).filter(([, v]) => v && v[".type"] === "openvpn");
     if (!entries.length) {
-      listCard.appendChild(el("p", { class: "muted" }, "No OpenVPN instances configured yet."));
+      listCard.appendChild(
+        el(
+          "p",
+          { class: "muted" },
+          instRead.error
+            ? format(_("The OpenVPN instances could not be read: %s"), instRead.error)
+            : _("No OpenVPN instances configured yet.")
+        )
+      );
     } else {
       for (const [name, cfg] of entries) {
         const enabled = cfg.enabled === "1";
@@ -596,41 +1051,30 @@
             type: "button",
             class: enabled ? "btn-ghost btn-sm" : "btn-primary btn-sm",
             onclick: async () => {
-              await apiFetch("/api/app/luci-app-openvpn/rpc", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  object: "uci",
-                  method: "set",
-                  params: { config: "openvpn", section: name, values: { enabled: enabled ? "0" : "1" } },
-                }),
+              const done = await write(format(enabled ? _("Disable %s") : _("Enable %s"), name), "uci", "set", {
+                config: "openvpn",
+                section: name,
+                values: { enabled: enabled ? "0" : "1" },
               });
-              refreshPending();
-              openNativeOpenVpn();
+              if (done && alive()) openNativeOpenVpn();
             },
           },
-          enabled ? "Disable" : "Enable"
+          enabled ? _("Disable", "service button") : _("Enable", "service button")
         );
         const restartBtn = el(
           "button",
           {
             type: "button",
             class: "btn-ghost btn-sm",
-            onclick: async () => {
-              await apiFetch("/api/app/luci-app-openvpn/rpc", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ object: "rc", method: "init", params: { name: "openvpn", action: "restart" } }),
-              });
-            },
+            onclick: () => write(_("Restart OpenVPN"), "rc", "init", { name: "openvpn", action: "restart" }),
           },
-          "Restart Service"
+          _("Restart Service")
         );
         listCard.appendChild(
           el("div", { style: "display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border-subtle)" }, [
             el("div", {}, [
               el("strong", {}, name),
-              el("div", { class: "muted" }, cfg.config ? `Config: ${cfg.config}` : `Dev: ${cfg.dev || "tun"} · Port: ${cfg.port || "1194"}`),
+              el("div", { class: "muted" }, cfg.config ? format(_("Config: %s"), cfg.config) : format(_("Dev: %s · Port: %s"), cfg.dev || "tun", cfg.port || "1194")),
             ]),
             el("div", { style: "display:flex;gap:8px" }, [toggleBtn, restartBtn]),
           ])
@@ -640,11 +1084,11 @@
     host.appendChild(listCard);
 
     // Upload `.ovpn` file card
-    const nameInput = el("input", { type: "text", placeholder: "instance_name (a-z, 0-9, _-)", class: "input-select" });
+    const nameInput = el("input", { type: "text", placeholder: _("instance_name (a-z, 0-9, _-)"), class: "input-select" });
     const fileInput = el("input", { type: "file", accept: ".ovpn,.conf" });
     const uploadMsg = el("div", { class: "muted", style: "margin-top:8px" }, "");
     const uploadCard = el("div", { class: "card" }, [
-      el("h3", {}, "Upload .ovpn Configuration"),
+      el("h3", {}, _("Upload .ovpn Configuration")),
       el("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
         nameInput,
         fileInput,
@@ -657,34 +1101,38 @@
               const name = nameInput.value.trim();
               const file = fileInput.files && fileInput.files[0];
               if (!/^[a-zA-Z0-9_-]+$/.test(name) || !file) {
-                uploadMsg.textContent = "Provide a valid instance name and .ovpn file.";
+                uploadMsg.textContent = _("Provide a valid instance name and .ovpn file.");
                 return;
               }
               const dest = `/etc/openvpn/${name}.ovpn`;
-              const fd = new FormData();
-              fd.append("filename", dest);
-              fd.append("chmod", "0600");
-              fd.append("filedata", file);
-              const up = await apiFetch("/api/app/luci-app-openvpn/upload", { method: "POST", body: fd });
-              if (!up.ok) {
-                uploadMsg.textContent = (up.json && up.json.error) || "Upload failed";
-                return;
-              }
-              await apiFetch("/api/app/luci-app-openvpn/rpc", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  object: "uci",
-                  method: "add",
-                  params: { config: "openvpn", type: "openvpn", name, values: { config: dest, enabled: "0" } },
-                }),
+              const uploaded = await withBrokerConfirm(
+                (confirmId) => {
+                  const fd = new FormData();
+                  fd.append("filename", dest);
+                  fd.append("chmod", "0600");
+                  if (confirmId) fd.append("confirm_id", confirmId);
+                  fd.append("filedata", file);
+                  return apiFetch("/api/app/luci-app-openvpn/upload", { method: "POST", body: fd });
+                },
+                {
+                  title: _("Confirm file upload (luci-app-openvpn)"),
+                  message: _("Writing this file requires confirmation."),
+                  detail: { path: dest, bytes: file.size },
+                },
+                null,
+                alive
+              );
+              if (!writeDone(format(_("Upload of %s"), dest), uploaded, alive)) return;
+              const added = await write(format(_("%s is uploaded, but its instance was not created"), dest), "uci", "add", {
+                config: "openvpn",
+                type: "openvpn",
+                name,
+                values: { config: dest, enabled: "0" },
               });
-              uploadMsg.textContent = `Uploaded ${dest} and staged UCI instance '${name}'.`;
-              refreshPending();
-              openNativeOpenVpn();
+              if (added && alive()) openNativeOpenVpn();
             },
           },
-          "Upload & Create Instance"
+          _("Upload & Create Instance")
         ),
         uploadMsg,
       ]),
@@ -694,14 +1142,14 @@
     // Create from OpenWrt recipe card
     const recipeNames = Object.entries(recipes);
     if (recipeNames.length) {
-      const rNameInput = el("input", { type: "text", placeholder: "new_instance", class: "input-select" });
+      const rNameInput = el("input", { type: "text", placeholder: _("new_instance"), class: "input-select" });
       const rSel = el("select", { class: "input-select" });
       for (const [rk, rv] of recipeNames) {
         rSel.appendChild(el("option", { value: rk }, `${rk} — ${(rv && rv._description) || ""}`));
       }
       host.appendChild(
         el("div", { class: "card" }, [
-          el("h3", {}, "Create from Recipe"),
+          el("h3", {}, _("Create from Recipe")),
           el("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
             rNameInput,
             rSel,
@@ -718,20 +1166,16 @@
                     if (k.startsWith(".") || k.startsWith("_")) delete tpl[k];
                   }
                   tpl.enabled = "0";
-                  await apiFetch("/api/app/luci-app-openvpn/rpc", {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      object: "uci",
-                      method: "add",
-                      params: { config: "openvpn", type: "openvpn", name: n, values: tpl },
-                    }),
+                  const added = await write(format(_("Create %s"), n), "uci", "add", {
+                    config: "openvpn",
+                    type: "openvpn",
+                    name: n,
+                    values: tpl,
                   });
-                  refreshPending();
-                  openNativeOpenVpn();
+                  if (added && alive()) openNativeOpenVpn();
                 },
               },
-              "Create Instance"
+              _("Create Instance")
             ),
           ]),
         ])
@@ -744,13 +1188,15 @@
   // -------------------------------------------------------------------------
   async function openDeclarativePlugin(pluginId) {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
 
     const res = await apiFetch(`/api/plugins/${encodeURIComponent(pluginId)}/manifest`);
+    if (!alive()) return;
     if (!res.ok || !res.json || !res.json.ok || !res.json.result) {
-      host.appendChild(el("div", { class: "card" }, "Failed to load native plugin manifest."));
+      host.appendChild(el("div", { class: "card" }, format(_("Failed to load native plugin manifest: %s"), failure(res))));
       return;
     }
     const m = res.json.result;
@@ -759,38 +1205,39 @@
     if (m.description) {
       host.appendChild(
         el("div", { class: "card", style: "grid-column: 1 / -1" }, [
-          el("h3", {}, m.title),
-          el("p", { class: "muted" }, m.description),
+          el("h3", {}, _(m.title)),
+          el("p", { class: "muted" }, _(m.description)),
         ])
       );
     }
 
     for (const sec of (m.sections || [])) {
       if (sec.kind === "ubus-summary") {
-        const card = el("div", { class: "card" }, [el("h3", {}, sec.title)]);
-        const r = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ object: sec.ubus_object, method: sec.ubus_method, params: sec.params || {} }),
-        });
-        const data = (r.json && r.json.result) || {};
-        for (const f of (sec.fields || [])) {
+        const card = el("div", { class: "card" }, [el("h3", {}, _(sec.title))]);
+        const read = await nativeRead(appId, sec.ubus_object, sec.ubus_method, sec.params);
+        if (!alive()) return;
+        const data = read.result;
+        if (read.error) card.appendChild(el("p", { class: "muted" }, format(_("This could not be read: %s"), read.error)));
+        for (const f of read.error ? [] : sec.fields || []) {
           card.appendChild(
             el("div", { style: "display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-subtle)" }, [
-              el("span", { class: "muted" }, f.label),
+              el("span", { class: "muted" }, _(f.label)),
               el("strong", {}, String(data[f.key] ?? "—")),
             ])
           );
         }
         host.appendChild(card);
       } else if (sec.kind === "uci-form") {
-        const card = el("div", { class: "card" }, [el("h3", {}, sec.title)]);
-        const r = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ object: "uci", method: "get", params: { config: sec.config, section: sec.section } }),
-        });
-        const vals = (r.json && r.json.result && r.json.result.values) || {};
+        const card = el("div", { class: "card" }, [el("h3", {}, _(sec.title))]);
+        const read = await nativeRead(appId, "uci", "get", { config: sec.config, section: sec.section });
+        if (!alive()) return;
+        if (read.error) {
+          // No form: saving it would replace the unknown values with blanks.
+          card.appendChild(el("p", { class: "muted" }, format(_("The settings could not be read: %s"), read.error)));
+          host.appendChild(card);
+          continue;
+        }
+        const vals = read.result.values || {};
         const inputs = {};
         for (const f of (sec.fields || [])) {
           const cur = vals[f.option] ?? "";
@@ -801,19 +1248,19 @@
           } else if (f.field_type === "select") {
             ctrl = el("select", { class: "input-select" });
             for (const opt of (f.options || [])) {
-              const o = el("option", { value: opt }, opt);
+              const o = el("option", { value: opt }, _(opt));
               if (opt === cur) o.selected = true;
               ctrl.appendChild(o);
             }
           } else {
             ctrl = el("input", {
               type: f.field_type === "secret" ? "password" : f.field_type === "number" ? "number" : "text",
-              placeholder: f.placeholder || "",
+              placeholder: _(f.placeholder || ""),
               value: f.field_type === "secret" ? "" : String(cur),
             });
           }
           inputs[f.option] = { ctrl, type: f.field_type };
-          card.appendChild(el("label", { class: "field", style: "margin-bottom:10px" }, [el("span", {}, f.label), ctrl]));
+          card.appendChild(el("label", { class: "field", style: "margin-bottom:10px" }, [el("span", {}, _(f.label)), ctrl]));
         }
         card.appendChild(
           el(
@@ -827,19 +1274,17 @@
                   if (info.type === "toggle") nextVals[k] = info.ctrl.checked ? "1" : "0";
                   else if (info.type !== "secret" || info.ctrl.value) nextVals[k] = info.ctrl.value;
                 }
-                await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    object: "uci",
-                    method: "set",
-                    params: { config: sec.config, section: sec.section, values: nextVals },
-                  }),
-                });
-                refreshPending();
+                await nativeWrite(
+                  _(sec.title),
+                  appId,
+                  "uci",
+                  "set",
+                  { config: sec.config, section: sec.section, values: nextVals },
+                  alive
+                );
               },
             },
-            "Stage Changes"
+            _("Stage Changes")
           )
         );
         host.appendChild(card);
@@ -854,63 +1299,176 @@
                 class: b.danger ? "btn-danger btn-sm" : "btn-primary btn-sm",
                 onclick: async () => {
                   if (b.confirm) {
-                    const ok = await requestShellConfirm(b.label, `Execute ${b.ubus_object}.${b.ubus_method}?`, b.params || {});
+                    const ok = await requestShellConfirm(_(b.label), format(_("Execute %s.%s?"), b.ubus_object, b.ubus_method), b.params || {}, alive);
                     if (!ok) return;
                   }
-                  await withBrokerConfirm(
-                    (confirmId) =>
-                      apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                          object: b.ubus_object,
-                          method: b.ubus_method,
-                          params: b.params || {},
-                          confirm_id: confirmId,
-                        }),
-                      }),
-                    {
-                      title: b.label,
-                      message: `Execute ${b.ubus_object}.${b.ubus_method}?`,
-                      detail: b.params || {},
-                    },
-                    Boolean(b.confirm)
+                  await nativeWrite(
+                    _(b.label),
+                    appId,
+                    b.ubus_object,
+                    b.ubus_method,
+                    b.params,
+                    alive,
+                    b.confirm ? OWN_DIALOG : null
                   );
                 },
               },
-              b.label
+              _(b.label)
             )
           );
         }
-        host.appendChild(el("div", { class: "card" }, [el("h3", {}, sec.title), row]));
+        host.appendChild(el("div", { class: "card" }, [el("h3", {}, _(sec.title)), row]));
       }
     }
   }
 
+  const trimRoute = (route) => String(route || "").replace(/^\/+|\/+$/g, "");
+
   // Resolves a menu route to the page behind it (`firstchild` / `alias`
   // entries carry the resolved `target`).
   function resolveRouteEntry(route) {
-    const clean = String(route || "").replace(/^\/+|\/+$/g, "");
-    const find = (r) => state.flatRoutes.find((e) => e.route === r);
+    const clean = trimRoute(route);
+    const find = (r) => state.flatRoutes.find((e) => e.route === r) || state.hiddenPages.get(r);
     const direct = find(clean);
     if (direct) return direct;
     const indexed = state.routeIndex.get(clean);
     return indexed && indexed.node.target ? find(indexed.node.target) : undefined;
   }
 
+  // A page and the path segments after its route. LuCI hands those to the
+  // view as arguments: "admin/services/unbound/zone-details/<section>" is the
+  // page "…/zone-details" editing that section. Only a view takes arguments.
+  // "." and ".." are no arguments: in an address a browser takes them away.
+  const DOT_SEGMENT = /^(?:\.|%2e){1,2}$/i;
+  function resolveRouteWithArgs(route) {
+    const clean = trimRoute(route);
+    const entry = resolveRouteEntry(clean);
+    if (entry) return { entry, args: [] };
+    const parts = clean.split("/");
+    if (parts.length > 24 || !parts.every((p) => /^[A-Za-z0-9._~%@:+,=-]{1,128}$/.test(p) && !DOT_SEGMENT.test(p))) {
+      return null;
+    }
+    for (let n = parts.length - 1; n >= 3; n--) {
+      const base = parts.slice(0, n).join("/");
+      const page = resolveRouteEntry(base);
+      if (page && page.route === base && page.action && page.action.type === "view") {
+        return { entry: page, args: parts.slice(n) };
+      }
+    }
+    return null;
+  }
+
+  const pagePath = (route, args) => (args && args.length ? `${route}/${args.join("/")}` : route);
+
+  function activePath() {
+    return pagePath(state.activeRoute, state.activeArgs);
+  }
+
+  // The start page of LuCI: "/cgi-bin/luci", "/cgi-bin/luci/admin" and the
+  // status overview, which has a page of its own here.
+  const HOME_ROUTES = ["", "admin", "admin/status/overview"];
+  function isHomeRoute(route) {
+    return HOME_ROUTES.includes(route) && !resolveRouteEntry(route);
+  }
+
+  // Never the address itself: a page chose it, and the banner speaks for the
+  // interface.
+  function showPageUnavailable(route) {
+    console.warn("luci-rs: no page at", JSON.stringify(String(route).slice(0, 160)));
+    showPolicyBanner(_("This page is not available on this device."));
+  }
+
+  // Where an address of stock LuCI leads: the path of a page, "overview" for
+  // the Dashboard, null when this device has no page there.
+  function pathForPage(route) {
+    if (isHomeRoute(route)) return "overview";
+    const found = resolveRouteWithArgs(route);
+    return found && pagePath(found.entry.route, found.args);
+  }
+
+  function openPath(path) {
+    if (path === "overview") openOverview();
+    else openRoute(path);
+  }
+
+  // A link inside a page. Unlike a hand-typed address, a link to a page this
+  // device does not have keeps the current page open.
+  function followPageLink(raw) {
+    const route = trimRoute(raw);
+    const path = pathForPage(route);
+    if (path) openPath(path);
+    else showPageUnavailable(route);
+  }
+
+  // The frame of the current page went to an address of stock LuCI. Open
+  // that page. When it is the current one, or when this device has none at
+  // that address, load the current page again: its frame holds only the stub
+  // now.
+  function followFrameNavigation(msg) {
+    let route = msg.route;
+    if (typeof route !== "string") {
+      const relative = typeof msg.relative === "string" ? msg.relative : "";
+      // "?x=y" asked from a page is the page itself.
+      if (!relative || relative === state.channelAppId) {
+        remountSandbox();
+        return;
+      }
+      // "plugins/x" asked from "admin/statistics/collectd" is
+      // "admin/statistics/plugins/x", as in the address bar of stock LuCI.
+      const parent = state.channelParams.get("route").split("/").slice(0, -1).join("/");
+      route = `${parent}/${relative}`;
+    }
+    route = trimRoute(route.slice(0, 512));
+    const path = pathForPage(route);
+    if (path && path !== activePath()) {
+      openPath(path);
+      return;
+    }
+    remountSandbox();
+    if (!path && state.channelAppId) showPageUnavailable(route);
+  }
+
+  // Whether an address leads to luci-rs itself. Next to stock LuCI, port 80 of
+  // this host belongs to that. In its place luci-rs has the HTTP port too, and
+  // sends a browser on to the origin of the shell.
+  function isThisInterface(url) {
+    if (url.origin === window.location.origin) return true;
+    if (url.hostname !== window.location.hostname) return false;
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    const mode = state.serverMode;
+    return port === mode.httpsPort || (!mode.coexist && port === mode.httpPort);
+  }
+
+  // Opens an address of another host or service in a new tab for a page. Never
+  // an address of this interface: a page must not get a document of its choice
+  // opened in the origin of the shell.
+  function openExternalLink(raw) {
+    let url;
+    try {
+      url = new URL(String(raw));
+    } catch {
+      return;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return;
+    if (isThisInterface(url)) return;
+    window.open(url.href, "_blank", "noopener,noreferrer");
+  }
+
   function openRoute(route, highlightTerm) {
-    const entry = resolveRouteEntry(route);
-    if (!entry) {
+    const resolved = resolveRouteWithArgs(route);
+    if (!resolved) {
       openOverview();
       return;
     }
+    const entry = resolved.entry;
     state.activeRoute = entry.route;
+    state.activeArgs = resolved.args;
     state.activeAppId = entry.appId;
     showPolicyBanner(null);
     renderBreadcrumb(entry.trail);
     renderRouteTabs(entry.route);
-    if (window.location.hash !== `#/${entry.route}`) {
-      window.location.hash = `#/${entry.route}`;
+    if (window.location.hash !== `#/${activePath()}`) {
+      window.location.hash = `#/${activePath()}`;
     }
     highlightActiveNav();
 
@@ -945,6 +1503,7 @@
       lang: state.lang,
     });
     if (highlightTerm) params.set("highlight", highlightTerm);
+    if (resolved.args.length) params.set("args", resolved.args.join("/"));
     mountSandbox(entry.appId, params);
   }
 
@@ -955,6 +1514,8 @@
   const confirmQueue = [];
   let confirmOpen = false;
   let activeConfirmCancel = null;
+  // What had the focus before the first of several dialogs in a row.
+  let confirmReturnFocus = null;
 
   function cancelAllShellConfirms() {
     if (typeof activeConfirmCancel === "function") {
@@ -968,45 +1529,89 @@
     }
   }
 
-  function requestShellConfirm(title, message, detailObj) {
-    if (confirmQueue.length >= MAX_CONFIRM_QUEUE) {
+  // `alive` (optional) tells whether the page that asked is still mounted. A
+  // request of a page the operator has left is answered "no" without a
+  // dialog: its handler may still be running when the next page is up.
+  function requestShellConfirm(title, message, detailObj, alive) {
+    if (confirmQueue.length >= MAX_CONFIRM_QUEUE || (typeof alive === "function" && !alive())) {
       return Promise.resolve(false);
     }
     return new Promise((resolve) => {
-      confirmQueue.push({ title, message, detailObj, resolve });
+      confirmQueue.push({ title, message, detailObj, resolve, alive });
       showNextShellConfirm();
     });
   }
 
+  // How long "Confirm" stays disabled after a dialog appears, and the pause
+  // before the next queued one. A dialog that pops up under a double click, or
+  // right where the previous one was, must not be approved by that click.
+  const CONFIRM_ARM_MS = 600;
+  const CONFIRM_NEXT_MS = 250;
+
   function showNextShellConfirm() {
     if (confirmOpen) return;
-    const next = confirmQueue.shift();
+    let next = confirmQueue.shift();
+    while (next && typeof next.alive === "function" && !next.alive()) {
+      next.resolve(false);
+      next = confirmQueue.shift();
+    }
     if (!next) return;
     confirmOpen = true;
 
     const backdrop = $("confirm-backdrop");
-    $("confirm-title").textContent = next.title || "Confirm Privileged Action";
-    $("confirm-message").textContent =
-      next.message || "A sandboxed app requested a high-risk router operation.";
-    $("confirm-detail").textContent =
-      typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj, null, 2);
+    $("confirm-title").textContent = plainText(next.title || _("Confirm Privileged Action"));
+    $("confirm-message").textContent = plainText(
+      next.message || _("A sandboxed app requested a high-risk router operation.")
+    );
+    $("confirm-detail").textContent = plainText(
+      typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj, null, 2)
+    );
     backdrop.classList.remove("hidden");
+
+    const okBtn = $("confirm-ok");
+    okBtn.disabled = true;
+    const armTimer = setTimeout(() => {
+      okBtn.disabled = false;
+    }, CONFIRM_ARM_MS);
+    // Enter and Space go to "Cancel" unless the operator moves the focus.
+    if (!confirmReturnFocus) confirmReturnFocus = document.activeElement;
+    $("confirm-cancel").focus();
 
     let settled = false;
     const cleanup = (val) => {
       if (settled) return;
       settled = true;
+      clearTimeout(armTimer);
+      okBtn.disabled = false;
       activeConfirmCancel = null;
       backdrop.classList.add("hidden");
-      $("confirm-ok").onclick = null;
+      okBtn.onclick = null;
       $("confirm-cancel").onclick = null;
-      confirmOpen = false;
       next.resolve(val);
-      showNextShellConfirm();
+      setTimeout(() => {
+        confirmOpen = false;
+        showNextShellConfirm();
+        if (!confirmOpen) returnConfirmFocus();
+      }, CONFIRM_NEXT_MS);
     };
     activeConfirmCancel = () => cleanup(false);
-    $("confirm-ok").onclick = () => cleanup(true);
+    okBtn.onclick = (ev) => {
+      // The second click of a double click is not an answer.
+      if (okBtn.disabled || (ev && ev.detail > 1)) return;
+      cleanup(true);
+    };
     $("confirm-cancel").onclick = () => cleanup(false);
+  }
+
+  // The keyboard goes back to where it was before the dialog, unless the
+  // operator or the answer has moved it meanwhile. Not under an open menu:
+  // the page taking the focus would close it.
+  function returnConfirmFocus() {
+    const back = confirmReturnFocus;
+    confirmReturnFocus = null;
+    const at = document.activeElement;
+    const free = !at || at === document.body || $("confirm-backdrop").contains(at);
+    if (back && back.isConnected && free && $("nav-catcher").classList.contains("hidden")) back.focus();
   }
 
   // Broker-held confirmation flow for high-risk requests.
@@ -1018,50 +1623,94 @@
   // bound to the session and to the exact request and is used up by the
   // repeat. Nothing a sandboxed app sends can stand in for this.
   //
-  // `prompt` is `{ title, message, detail }`. `preApproved` is for requests the
-  // shell itself built after the operator already confirmed exactly this
-  // operation in a shell dialog.
+  // `prompt` is `{ title, message, detail }`.
   //
-  // Returns `{ res, cancelled }`.
-  async function withBrokerConfirm(send, prompt, preApproved) {
+  // An acceptance covers what its dialog showed, is used once, and ends when
+  // its page is left. `accepted` is for a request the operator has already
+  // said yes to in another dialog: the `brokerWords()` of the answer that
+  // dialog was made from, or OWN_DIALOG. It takes the place of the dialog only
+  // while the broker still says the same.
+  //
+  // `alive` (optional) tells whether the page the request came from is still
+  // open. Once it is not, nothing more is asked, approved or sent for it. The
+  // request that carries the approval is the last step: what it started goes
+  // on without its page.
+  //
+  // Returns `{ res, cancelled }`; `res` is never null.
+  async function withBrokerConfirm(send, prompt, accepted, alive) {
+    const gone = () => typeof alive === "function" && !alive();
+    const left = { res: { status: 0, ok: false, json: null }, cancelled: true };
+    if (gone()) return left;
+    let expired = false;
     let res = await send(null);
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (!(res.status === 428 && res.json && res.json.requires_confirm && res.json.confirm_id)) {
-        return { res, cancelled: false };
+    for (;;) {
+      if (!needsConfirm(res)) return { res, cancelled: false };
+      if (gone()) return left;
+      if (!isCovered(res.json, accepted)) {
+        // What the broker says about the action wins over what the caller
+        // said, and comes first: it is what the confirmation is bound to.
+        const said = brokerFields(res.json);
+        const message = res.json.error ? _(res.json.error) : prompt.message;
+        const yes = await requestShellConfirm(
+          prompt.title,
+          expired ? format(_("The confirmation expired before it was used. %s"), message) : message,
+          { ...said, ...prompt.detail, ...said },
+          alive
+        );
+        if (!yes || gone()) return left;
       }
       const confirmId = String(res.json.confirm_id);
-      if (!preApproved) {
-        const accepted = await requestShellConfirm(
-          prompt.title,
-          res.json.error || prompt.message,
-          prompt.detail
-        );
-        if (!accepted) return { res, cancelled: true };
-        // The operator has now seen and accepted this exact request.
-        preApproved = true;
-      }
       const approval = await apiFetch("/api/confirm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ confirm_id: confirmId }),
       });
+      if (gone()) return left;
       if (approval.ok) {
         res = await send(confirmId);
-        return { res, cancelled: false };
+        if (!needsConfirm(res)) return { res, cancelled: false };
+      } else if (approval.status === 404) {
+        res = await send(null);
+      } else {
+        return { res: approval, cancelled: false };
       }
-      if (approval.status !== 404) return { res: approval, cancelled: false };
-      // The pending confirmation expired while the dialog was open: ask the
-      // broker for a new one for the same request.
-      res = await send(null);
+      // The confirmation was too late. The broker has described the request
+      // anew, and the operator reads it anew.
+      accepted = null;
+      expired = true;
     }
-    return { res, cancelled: false };
+  }
+
+  function needsConfirm(res) {
+    return Boolean(res.status === 428 && res.json && res.json.requires_confirm && res.json.confirm_id);
+  }
+
+  // What the broker says about an action it wants confirmed, e.g. the real
+  // `path` behind a link, beside its reason.
+  function brokerFields(json) {
+    const r = json && json.result;
+    return r && typeof r === "object" && !Array.isArray(r) ? r : {};
+  }
+
+  // Reason and fields as one text, to compare them with what a dialog showed.
+  function brokerWords(json) {
+    return JSON.stringify([(json && json.error) || "", brokerFields(json)]);
+  }
+
+  // Stands for a dialog that the shell made from the request itself before it
+  // asked the broker. It covers the request unless the broker names a field.
+  const OWN_DIALOG = "shell";
+
+  function isCovered(json, accepted) {
+    if (accepted === OWN_DIALOG) return Object.keys(brokerFields(json)).length === 0;
+    return accepted === brokerWords(json);
   }
 
   // One sandbox-originated RPC call, with the confirmation flow when the
   // broker demands it. The dialog shows exactly the fields that are sent.
-  // `preApproved`: the operator has already accepted this exact call in a
-  // dialog that listed it (several calls of one batch share one dialog).
-  function brokerRpcCall(appId, object, method, params, preApproved) {
+  // `accepted`: see withBrokerConfirm(); several calls of one batch share the
+  // dialog that listed them.
+  function brokerRpcCall(appId, object, method, params, accepted, alive) {
     const callParams = params && typeof params === "object" ? params : {};
     return withBrokerConfirm(
       (confirmId) =>
@@ -1071,17 +1720,20 @@
           body: JSON.stringify({ object, method, params: callParams, confirm_id: confirmId }),
         }),
       {
-        title: `Confirm ${appId} action`,
-        message: "This privileged action requires confirmation.",
+        title: format(_("Confirm %s action"), appId),
+        message: _("This privileged action requires confirmation."),
         detail: { app: appId, object, method, params: callParams },
       },
-      Boolean(preApproved)
+      accepted,
+      alive
     );
   }
 
+  // Both return "" or, when there was no usable answer, the reason. What is
+  // shown on the Web Server page must come from the device, not from defaults.
   async function refreshServerMode() {
     const { ok, json } = await apiFetch("/api/server/mode");
-    if (!ok || !json || !json.ok || !json.result) return;
+    if (!ok || !json || !json.ok || !json.result) return (json && json.error && _(json.error)) || _("no answer");
     const r = json.result;
     const liveCoexist = typeof r.live_coexist === "boolean" ? r.live_coexist : Boolean(r.coexist);
     const livePort = Number(r.live_https_port || r.https_port || (liveCoexist ? 8443 : 443));
@@ -1097,25 +1749,14 @@
       uhttpdInstalled: Boolean(r.uhttpd_installed),
       uhttpdRunning: Boolean(r.uhttpd_running),
     };
-    renderServerControls();
+    return "";
   }
 
   async function refreshTlsStatus() {
     const { ok, json } = await apiFetch("/api/server/tls");
-    if (ok && json && json.ok && json.result) {
-      state.tlsStatus = json.result;
-      renderServerControls();
-    }
-    return state.tlsStatus;
-  }
-
-  function renderServerControls() {
-    const s = state.serverMode;
-    const acmeTag = state.tlsStatus && state.tlsStatus.acme_domain ? " · ACME" : "";
-    $("server-label").textContent = s.coexist
-      ? `Port ${s.httpsPort}${acmeTag}`
-      : `Port ${s.httpsPort} · Primary${acmeTag}`;
-    $("server-dot").classList.toggle("primary", !s.coexist);
+    const known = Boolean(ok && json && json.ok && json.result);
+    state.tlsStatus = known ? json.result : null;
+    return known ? "" : (json && json.error && _(json.error)) || _("no answer");
   }
 
   function buildTargetOriginUrl(targetPort) {
@@ -1134,23 +1775,34 @@
       errBox.textContent = "";
     }
 
-    const confirmed = await requestShellConfirm(
-      replaceLuci ? "Replace LuCI on port 443?" : "Restore LuCI coexistence on port 8443?",
-      replaceLuci
-        ? "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
-        : "luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically.",
-      {
+    const alive = viewAlive();
+    const fail = (text) => {
+      if (errBox && alive()) {
+        errBox.textContent = text;
+        errBox.classList.remove("hidden");
+      } else {
+        showPolicyBanner(text);
+      }
+    };
+    const prompt = {
+      title: replaceLuci ? _("Replace LuCI on port 443?") : _("Restore LuCI coexistence on port 8443?"),
+      message: replaceLuci
+        ? _("uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443.")
+        : _("luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically."),
+      detail: {
         action: replaceLuci ? "replace_luci_on_443" : "restore_coexist_8443",
         target_https_port: targetPort,
         http_redirect_port: replaceLuci ? 80 : null,
         uhttpd: replaceLuci ? "stop + disable" : "enable + start",
         automatic_rollback: true,
-      }
-    );
-    if (!confirmed) return;
+      },
+    };
+    if (!(await requestShellConfirm(prompt.title, prompt.message, prompt.detail, alive))) return;
 
     if (btn) btn.disabled = true;
-    const { res } = await withBrokerConfirm(
+    // Leaving the page stops this up to the request with the approval. Then
+    // the server moves, and this browser follows it from whatever page is open.
+    const { res, cancelled } = await withBrokerConfirm(
       (confirmId) =>
         apiFetch("/api/server/mode", {
           method: "POST",
@@ -1163,59 +1815,112 @@
             confirm_id: confirmId,
           }),
         }),
-      null,
-      true
+      prompt,
+      OWN_DIALOG,
+      alive
     );
     if (btn) btn.disabled = false;
+    if (cancelled) {
+      writeDone(_("Switch of the server port"), { res, cancelled }, alive);
+      return;
+    }
 
     if (!res.ok || !res.json || !res.json.ok) {
-      if (errBox) {
-        errBox.textContent = (res.json && res.json.error) || "Failed to switch server port";
-        errBox.classList.remove("hidden");
-      }
+      fail((res.json && res.json.error && _(res.json.error)) || _("Failed to switch server port"));
       return;
     }
 
     const r = res.json.result || {};
     const finalPort = Number(r.https_port || targetPort);
-    const delayMs = Number(r.redirect_delay_ms || 2200);
     const targetUrl = buildTargetOriginUrl(finalPort);
     const healthUrl = `${targetUrl.split("#")[0]}api/health`;
 
     $("redirect-title").textContent = replaceLuci
-      ? "Replacing LuCI on port 443…"
-      : "Restoring coexistence on port 8443…";
+      ? _("Replacing LuCI on port 443…")
+      : _("Restoring coexistence on port 8443…");
     $("redirect-message").textContent =
-      `Waiting for luci-rs on ${targetUrl} and redirecting automatically (your session stays signed in)…`;
+      format(_("Waiting for luci-rs on %s and redirecting automatically (your session stays signed in)…"), targetUrl);
     const link = $("redirect-link");
     link.href = targetUrl;
-    link.textContent = `Open ${targetUrl} now`;
+    link.textContent = format(_("Open %s now"), targetUrl);
     $("redirect-backdrop").classList.remove("hidden");
 
-    let navigated = false;
+    // The broker answers before it moves the server, so the outcome is read
+    // from the two addresses. The new one says when luci-rs has arrived in
+    // the new mode (uhttpd, which may still hold that port, does not answer
+    // like luci-rs). This one comes back in the old mode when the switch was
+    // undone. A browser that does not yet accept the certificate on the new
+    // port cannot ask there; it goes over once this address has been silent
+    // for longer than an undone switch takes.
+    const wantCoexist = !replaceLuci;
+    const sameOrigin = new URL(targetUrl).origin === window.location.origin;
+    const startedAt = Date.now();
+    let wasDown = false;
+    let downSince = 0;
+    let finished = false;
     const go = () => {
-      if (navigated) return;
-      navigated = true;
+      if (finished) return;
+      finished = true;
       window.location.replace(targetUrl);
     };
-    const fallbackTimer = setTimeout(go, delayMs);
-    setTimeout(async () => {
-      while (!navigated) {
-        try {
-          await fetch(healthUrl, { mode: "no-cors", cache: "no-store" });
-          clearTimeout(fallbackTimer);
-          go();
-          return;
-        } catch (_) {
-          await new Promise((resolve) => setTimeout(resolve, 350));
-        }
+    const undone = () => {
+      if (finished) return;
+      finished = true;
+      $("redirect-backdrop").classList.add("hidden");
+      fail(
+        _("The switch did not take effect: luci-rs still answers on this address in the previous mode. The system log (luci-rs-broker) names the reason.")
+      );
+      refreshServerMode();
+    };
+    link.addEventListener("click", () => {
+      finished = true;
+    });
+    while (!finished) {
+      await new Promise((resolve) => setTimeout(resolve, SWITCH_POLL_MS));
+      const [here, there] = await Promise.all([
+        probeHealth("/api/health"),
+        sameOrigin ? null : probeHealth(healthUrl),
+      ]);
+      if (finished) return;
+      const now = Date.now();
+      if (there && there.coexist === wantCoexist) return go();
+      if (here) {
+        if (wasDown) return here.coexist === wantCoexist ? go() : undone();
+        if (now - startedAt > SWITCH_UNDONE_MS) return undone();
+      } else {
+        if (!wasDown || !downSince) downSince = now;
+        wasDown = true;
+        if (now - downSince > SWITCH_UNDONE_MS) return go();
       }
-    }, 1000);
+    }
+  }
+
+  const SWITCH_POLL_MS = 400;
+  // Longer than the broker waits for the moved server before it undoes the
+  // switch (about 12 s in all).
+  const SWITCH_UNDONE_MS = 14000;
+
+  // `/api/health` of luci-rs at `url`, or null: no answer, not luci-rs, or
+  // the broker behind it is away.
+  async function probeHealth(url) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 1500);
+    try {
+      const r = await fetch(url, { cache: "no-store", credentials: "omit", signal: ctl.signal });
+      if (!r.ok) return null;
+      const j = await r.json();
+      return j && typeof j.coexist === "boolean" ? j : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // Native Module: Services -> Web Server (luci-rs)
   async function openNativeLuciRsSettings() {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
@@ -1223,19 +1928,34 @@
       el(
         "div",
         { class: "lrs-page" },
-        el("div", { class: "lrs-card" }, el("span", { class: "muted" }, "Loading luci-rs Web Server settings…"))
+        el("div", { class: "lrs-card" }, el("span", { class: "muted" }, _("Loading luci-rs Web Server settings…")))
       )
     );
 
-    const [, tls, sessRes] = await Promise.all([
+    const [modeProblem, tlsProblem, sessRes] = await Promise.all([
       refreshServerMode(),
       refreshTlsStatus(),
       apiFetch("/api/auth/sessions"),
     ]);
-    if (state.activeRoute !== "admin/services/luci-rs") return;
+    if (!alive()) return;
+    if (modeProblem) {
+      // The form would hold default values, and saving would store them.
+      host.textContent = "";
+      host.appendChild(
+        el("div", { class: "lrs-page" }, [
+          el("section", { class: "lrs-card" }, [
+            el("div", { class: "banner banner-danger", role: "alert" }, format(_("The settings could not be read: %s"), modeProblem)),
+            el("div", { class: "lrs-actions" }, [
+              el("button", { type: "button", class: "btn-primary", onclick: openNativeLuciRsSettings }, _("Try again")),
+            ]),
+          ]),
+        ])
+      );
+      return;
+    }
 
     const s = state.serverMode;
-    const t = tls || {};
+    const t = state.tlsStatus || {};
     const sessions = (sessRes.ok && sessRes.json && sessRes.json.result && sessRes.json.result.sessions) || [];
 
     host.textContent = "";
@@ -1251,41 +1971,41 @@
         class: s.coexist ? "btn-primary" : "btn-ghost",
         onclick: () => triggerServerModeSwitch(modeErr, switchBtn),
       },
-      s.coexist ? "Replace LuCI on port 443" : "Restore LuCI coexistence (port 8443)"
+      s.coexist ? _("Replace LuCI on port 443") : _("Restore LuCI coexistence (port 8443)")
     );
     topGrid.appendChild(
       el("section", { class: "lrs-card" }, [
         el("div", { class: "lrs-card-head" }, [
-          el("h3", {}, "Web Server & Port Mode"),
+          el("h3", {}, _("Web Server & Port Mode")),
           el(
             "span",
             { class: s.coexist ? "lrs-badge" : "lrs-badge lrs-badge-ok" },
-            s.coexist ? `Coexistence (:${s.httpsPort})` : `Primary (:${s.httpsPort})`
+            format(s.coexist ? _("Coexistence (:%d)") : _("Primary (:%d)"), s.httpsPort)
           ),
         ]),
         el("div", { class: "lrs-kv" }, [
           el("div", { class: "lrs-kv-row" }, [
-            el("span", { class: "muted" }, "Active HTTPS port"),
+            el("span", { class: "muted" }, _("Active HTTPS port")),
             el("code", {}, `${s.listenAddr}:${s.httpsPort}`),
           ]),
           el("div", { class: "lrs-kv-row" }, [
-            el("span", { class: "muted" }, "HTTP redirect"),
+            el("span", { class: "muted" }, _("HTTP redirect")),
             el(
               "span",
               {},
               s.coexist
-                ? "Handled by uHTTPd"
+                ? _("Handled by uHTTPd")
                 : s.redirectHttps
-                ? `Port ${s.httpPort} → HTTPS ${s.httpsPort}`
-                : "Disabled"
+                ? format(_("Port %d → HTTPS %d"), s.httpPort, s.httpsPort)
+                : _("Disabled")
             ),
           ]),
           el("div", { class: "lrs-kv-row" }, [
-            el("span", { class: "muted" }, "Legacy LuCI (uHTTPd)"),
+            el("span", { class: "muted" }, _("Legacy LuCI (uHTTPd)")),
             el(
               "span",
               { class: s.uhttpdRunning ? "lrs-badge lrs-badge-ok" : "lrs-badge" },
-              !s.uhttpdInstalled ? "Not installed" : s.uhttpdRunning ? "Running" : "Stopped"
+              !s.uhttpdInstalled ? _("Not installed") : s.uhttpdRunning ? _("Running") : _("Stopped")
             ),
           ]),
         ]),
@@ -1293,8 +2013,8 @@
           "p",
           { class: "server-desc muted" },
           s.coexist
-            ? "Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound."
-            : "Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed)."
+            ? _("Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound.")
+            : _("Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed).")
         ),
         modeErr,
         el("div", { class: "lrs-actions" }, [switchBtn]),
@@ -1307,7 +2027,6 @@
     const runTlsAction = async (source, domain, title, msg) => {
       tlsErr.classList.add("hidden");
       tlsOk.classList.add("hidden");
-      const needPrompt = source !== "reload";
       const { res, cancelled } = await withBrokerConfirm(
         (confirmId) =>
           apiFetch("/api/server/tls", {
@@ -1319,62 +2038,77 @@
               confirm_id: confirmId,
             }),
           }),
-        needPrompt
-          ? {
-              title,
-              message: msg,
-              detail: {
-                action: source,
-                acme_domain: domain || null,
-                target: t.tls_cert || "/etc/luci-rs/cert.pem",
-              },
-            }
-          : null,
-        !needPrompt
+        {
+          title,
+          message: msg,
+          detail: {
+            action: source,
+            acme_domain: domain || null,
+            target: t.tls_cert || "/etc/luci-rs/cert.pem",
+          },
+        },
+        null,
+        alive
       );
+      if (!alive()) writeDone(_("TLS certificate"), { res, cancelled }, alive);
       if (cancelled) return;
       if (!res.ok || !res.json || !res.json.ok) {
-        tlsErr.textContent = (res.json && res.json.error) || "TLS update failed";
+        tlsErr.textContent = (res.json && res.json.error && _(res.json.error)) || _("TLS update failed");
+        tlsErr.classList.remove("hidden");
+        return;
+      }
+      const r = res.json.result || {};
+      const loaded = r.reloaded !== false;
+      const problems = [];
+      if (!loaded) {
+        problems.push(_("The web server could not be told to load the certificate. It uses the one from before until it is restarted."));
+      }
+      if (r.warning) problems.push(_(String(r.warning)));
+      if (problems.length) {
+        // Not followed by a new drawing of the page, which would remove it.
+        tlsErr.textContent = problems.join(" ");
         tlsErr.classList.remove("hidden");
         return;
       }
       tlsOk.textContent =
         source === "acme"
-          ? `ACME certificate for ${domain} installed and reloaded. Future renewals sync automatically.`
+          ? format(_("ACME certificate for %s installed and reloaded. Future renewals sync automatically."), domain)
           : source === "self-signed"
-          ? "Self-signed certificate regenerated and reloaded."
-          : "TLS certificate reloaded from disk.";
+          ? _("Self-signed certificate regenerated and reloaded.")
+          : _("TLS certificate reloaded from disk.");
       tlsOk.classList.remove("hidden");
-      setTimeout(() => openNativeLuciRsSettings(), 900);
+      setTimeout(() => {
+        if (alive()) openNativeLuciRsSettings();
+      }, 900);
     };
 
     const acmeCerts = Array.isArray(t.acme_certs) ? t.acme_certs : [];
     const tlsBadgeText = t.acme_domain
-      ? `ACME: ${t.acme_domain}`
+      ? format(_("ACME: %s"), t.acme_domain)
       : t.tls_source === "custom"
-      ? "Custom PEM"
-      : "Self-signed";
+      ? _("Custom PEM")
+      : _("Self-signed");
 
     const tlsChildren = [
       el("div", { class: "lrs-card-head" }, [
-        el("h3", {}, "TLS Certificate & ACME"),
+        el("h3", {}, _("TLS Certificate & ACME")),
         el("span", { class: t.acme_domain ? "lrs-badge lrs-badge-ok" : "lrs-badge" }, tlsBadgeText),
       ]),
       el("div", { class: "lrs-kv" }, [
         el("div", { class: "lrs-kv-row" }, [
-          el("span", { class: "muted" }, "Certificate file"),
+          el("span", { class: "muted" }, _("Certificate file")),
           el("code", {}, t.tls_cert || "/etc/luci-rs/cert.pem"),
         ]),
         el("div", { class: "lrs-kv-row" }, [
-          el("span", { class: "muted" }, "SHA-256 fingerprint"),
+          el("span", { class: "muted" }, _("SHA-256 fingerprint")),
           el("code", {}, t.fingerprint ? `${t.fingerprint.slice(0, 24)}…` : "—"),
         ]),
         el("div", { class: "lrs-kv-row" }, [
-          el("span", { class: "muted" }, "OpenWrt ACME package"),
+          el("span", { class: "muted" }, _("OpenWrt ACME package")),
           el(
             "span",
             { class: t.acme_installed ? "lrs-badge lrs-badge-ok" : "lrs-badge" },
-            t.acme_installed ? "Installed" : "Not installed"
+            t.acme_installed ? _("Installed") : _("Not installed")
           ),
         ]),
       ]),
@@ -1386,7 +2120,7 @@
           "select",
           { class: "input-select" },
           acmeCerts.map((c) => {
-            const label = `${c.domain} — ${c.ready ? (c.active ? "Active" : "Ready") : "Not issued yet"}`;
+            const label = c.domain + " — " + (c.ready ? (c.active ? _("Active") : _("Ready")) : _("Not issued yet"));
             const opt = el("option", { value: c.domain }, label);
             if (c.active) opt.selected = true;
             return opt;
@@ -1402,12 +2136,12 @@
               runTlsAction(
                 "acme",
                 domain,
-                "Install ACME TLS certificate?",
-                `Copy the issued ACME certificate for ${domain} into /etc/luci-rs and hot-reload luci-rs TLS (auto-renewals will sync via /etc/hotplug.d/acme/99-luci-rs).`
+                _("Install ACME TLS certificate?"),
+                format(_("Copy the issued ACME certificate for %s into /etc/luci-rs and hot-reload luci-rs TLS (auto-renewals will sync via /etc/hotplug.d/acme/99-luci-rs)."), domain)
               );
             },
           },
-          "Install ACME Certificate"
+          _("Install ACME Certificate")
         );
         const syncInstallState = () => {
           const cur = acmeCerts.find((c) => c.domain === sel.value);
@@ -1418,12 +2152,12 @@
 
         tlsChildren.push(
           el("div", { class: "lrs-field" }, [
-            el("label", {}, "Discovered ACME Certificates"),
+            el("label", {}, _("Discovered ACME Certificates")),
             sel,
             el(
               "small",
               {},
-              "Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal."
+              _("Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal.")
             ),
           ]),
           el("div", { class: "lrs-actions" }, [
@@ -1436,7 +2170,7 @@
                     class: "btn-ghost btn-sm",
                     onclick: () => openRoute("admin/services/acme"),
                   },
-                  "Open Services › ACME"
+                  _("Open Services › ACME")
                 )
               : null,
           ])
@@ -1446,7 +2180,7 @@
           el(
             "p",
             { class: "server-desc muted" },
-            "OpenWrt ACME is installed, but no issued certificates were found yet. Configure and issue a domain certificate in Services › ACME, then install it here with one click."
+            _("OpenWrt ACME is installed, but no issued certificates were found yet. Configure and issue a domain certificate in Services › ACME, then install it here with one click.")
           ),
           resolveRouteEntry("admin/services/acme")
             ? el("div", { class: "lrs-actions" }, [
@@ -1457,7 +2191,7 @@
                     class: "btn-primary btn-sm",
                     onclick: () => openRoute("admin/services/acme"),
                   },
-                  "Configure in Services › ACME"
+                  _("Configure in Services › ACME")
                 ),
               ])
             : null
@@ -1468,7 +2202,7 @@
         el(
           "p",
           { class: "server-desc muted" },
-          "Install OpenWrt's acme + luci-app-acme packages to manage Let's Encrypt certificates here, or place your own PEM files in /etc/luci-rs/cert.pem and /etc/luci-rs/key.pem."
+          _("Install OpenWrt's acme + luci-app-acme packages to manage Let's Encrypt certificates here, or place your own PEM files in /etc/luci-rs/cert.pem and /etc/luci-rs/key.pem.")
         )
       );
     }
@@ -1479,9 +2213,10 @@
         {
           type: "button",
           class: "btn-ghost btn-sm",
-          onclick: () => runTlsAction("reload", null),
+          onclick: () =>
+            runTlsAction("reload", null, _("Reload the TLS certificate?"), _("Loads the certificate files of luci-rs again.")),
         },
-        "Reload TLS from Disk"
+        _("Reload TLS from Disk")
       ),
     ];
     if (t.acme_domain || t.tls_source !== "self-signed") {
@@ -1495,16 +2230,27 @@
               runTlsAction(
                 "self-signed",
                 null,
-                "Revert to self-signed TLS certificate?",
-                "Disconnects ACME sync for luci-rs, generates a new self-signed certificate in /etc/luci-rs, and reloads TLS."
+                _("Revert to self-signed TLS certificate?"),
+                _("Disconnects ACME sync for luci-rs, generates a new self-signed certificate in /etc/luci-rs, and reloads TLS.")
               ),
           },
-          "Revert to Self-Signed"
+          _("Revert to Self-Signed")
         )
       );
     }
     tlsChildren.push(tlsErr, tlsOk, el("div", { class: "lrs-actions" }, tlsFooterBtns));
-    topGrid.appendChild(el("section", { class: "lrs-card" }, tlsChildren));
+    topGrid.appendChild(
+      el(
+        "section",
+        { class: "lrs-card" },
+        tlsProblem
+          ? [
+              el("div", { class: "lrs-card-head" }, [el("h3", {}, _("TLS Certificate & ACME"))]),
+              el("p", { class: "server-desc muted" }, format(_("The state of the certificate is not available: %s"), tlsProblem)),
+            ]
+          : tlsChildren
+      )
+    );
     page.appendChild(topGrid);
 
     // Card 3: Listener, Security Policy & Terminal Settings
@@ -1512,9 +2258,9 @@
     const cfgOk = el("div", { class: "banner banner-ok hidden", role: "status" });
     const listenInput = el("input", { type: "text", value: s.listenAddr, placeholder: "0.0.0.0" });
     const policySelect = el("select", {}, [
-      el("option", { value: "enforcing" }, "Enforcing — strict per-app Capability Firewall (Recommended)"),
-      el("option", { value: "learning" }, "Learning — allow & log ACL suggestions"),
-      el("option", { value: "admin-unrestricted" }, "Admin Unrestricted — operator rpcd ACL only"),
+      el("option", { value: "enforcing" }, _("Enforcing — strict per-app Capability Firewall (Recommended)")),
+      el("option", { value: "learning" }, _("Learning — allow & log ACL suggestions")),
+      el("option", { value: "admin-unrestricted" }, _("Admin Unrestricted — operator rpcd ACL only")),
     ]);
     policySelect.value = s.policyMode || "enforcing";
     const ttydInput = el("input", {
@@ -1524,7 +2270,7 @@
     });
     const hostsInput = el(
       "textarea",
-      { placeholder: "One hostname or IP per line (leave empty to allow any valid Host header)" },
+      { placeholder: _("One hostname or IP per line (leave empty to allow any valid Host header)") },
       (s.allowedHosts || []).join("\n")
     );
 
@@ -1540,80 +2286,102 @@
             .split(/[\s,]+/)
             .map((x) => x.trim())
             .filter(Boolean);
+          // Two ways to lock oneself out. The server refuses them as well;
+          // here the operator learns why before anything is sent.
+          const bare = (h) => {
+            const t = String(h).trim().toLowerCase();
+            if (t.startsWith("[")) return t.slice(1).replace(/\](?::\d+)?$/, "");
+            return t.split(":").length === 2 ? t.replace(/:\d+$/, "") : t;
+          };
+          const here = bare(window.location.hostname);
+          const loopback = (h) => h === "localhost" || h === "::1" || /^127\./.test(h);
+          let refusal = "";
+          if (hosts.length && !hosts.map(bare).includes(here)) {
+            refusal =
+              format(_("The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."), here);
+          } else if (loopback(bare(listenInput.value)) && !loopback(here)) {
+            refusal =
+              _("A loopback listen address would make the interface unreachable from this browser.");
+          }
+          if (refusal) {
+            cfgErr.textContent = refusal;
+            cfgErr.classList.remove("hidden");
+            return;
+          }
           saveCfgBtn.disabled = true;
+          // Read once: the dialog shows what is sent, also when it comes a
+          // second time and the form has changed under it.
+          const settings = {
+            listen_addr: listenInput.value.trim(),
+            policy_mode: policySelect.value,
+            allowed_hosts: hosts,
+            ttyd_upstream: ttydInput.value.trim(),
+          };
           const { res, cancelled } = await withBrokerConfirm(
             (confirmId) =>
               apiFetch("/api/server/config", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  listen_addr: listenInput.value.trim(),
-                  policy_mode: policySelect.value,
-                  allowed_hosts: hosts,
-                  ttyd_upstream: ttydInput.value.trim(),
-                  confirm_id: confirmId,
-                }),
+                body: JSON.stringify({ ...settings, confirm_id: confirmId }),
               }),
             {
-              title: "Save luci-rs Server Settings?",
+              title: _("Save luci-rs Server Settings?"),
               message:
-                "Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway.",
-              detail: {
-                listen_addr: listenInput.value.trim(),
-                policy_mode: policySelect.value,
-                allowed_hosts: hosts,
-                ttyd_upstream: ttydInput.value.trim(),
-              },
-            }
+                _("Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway."),
+              detail: settings,
+            },
+            null,
+            alive
           );
           saveCfgBtn.disabled = false;
+          if (!alive()) writeDone(_("Web Server settings"), { res, cancelled }, alive);
           if (cancelled) return;
           if (!res.ok || !res.json || !res.json.ok) {
-            cfgErr.textContent = (res.json && res.json.error) || "Failed to save settings";
+            cfgErr.textContent = (res.json && res.json.error && _(res.json.error)) || _("Failed to save settings");
             cfgErr.classList.remove("hidden");
             return;
           }
           const r = res.json.result || {};
           cfgOk.textContent = r.restarting_gateway
-            ? "Settings saved. Gateway is restarting to apply listener changes…"
-            : "Settings saved and applied.";
+            ? _("Settings saved. Gateway is restarting to apply listener changes…")
+            : _("Settings saved and applied.");
           cfgOk.classList.remove("hidden");
           refreshServerMode();
         },
       },
-      "Save Server Settings"
+      _("Save Server Settings")
     );
 
     page.appendChild(
       el("section", { class: "lrs-card" }, [
         el("div", { class: "lrs-card-head" }, [
-          el("h3", {}, "Listener, Security Policy & Terminal"),
+          el("h3", {}, _("Listener, Security Policy & Terminal")),
           el("span", { class: "lrs-badge" }, "/etc/config/luci-rs"),
         ]),
         el("div", { class: "lrs-form" }, [
           el("label", { class: "lrs-field" }, [
-            "Listen address",
+            _("Listen address"),
             listenInput,
             el(
               "small",
               {},
-              "0.0.0.0 (all IPv4), :: (IPv4+IPv6), or a specific LAN IP to keep the WebUI off WAN."
+              _("0.0.0.0 (all IPv4), :: (IPv4+IPv6), or a specific LAN IP to keep the WebUI off WAN.")
             ),
           ]),
           el("label", { class: "lrs-field" }, [
-            "Capability Firewall policy mode",
+            _("Capability Firewall policy mode"),
             policySelect,
-            el("small", {}, "Applies immediately on broker reload without dropping active sessions."),
+            el("small", {}, _("Applies immediately on broker reload without dropping active sessions.")),
           ]),
           el("label", { class: "lrs-field" }, [
-            "ttyd WebSocket upstream",
+            _("ttyd WebSocket upstream"),
             ttydInput,
-            el("small", {}, "Local ttyd endpoint used by Services › Terminal and /ws/app/luci-app-ttyd."),
+            el("small", {}, _("Local ttyd endpoint used by Services › Terminal and /ws/app/luci-app-ttyd.")),
           ]),
           el("label", { class: "lrs-field" }, [
-            "Allowed Host headers (optional)",
+            _("Allowed Host headers (optional)"),
             hostsInput,
-            el("small", {}, "Restricts accepted Host/:authority values and adds them to generated TLS SANs."),
+            el("small", {}, _("Restricts accepted Host/:authority values and adds them to generated TLS SANs.")),
           ]),
         ]),
         cfgErr,
@@ -1625,9 +2393,9 @@
             {
               type: "button",
               class: "btn-ghost",
-              onclick: () => $("theme-popover").classList.remove("hidden"),
+              onclick: openThemePopover,
             },
-            "Appearance & Color Accent…"
+            _("Appearance & Color Accent…")
           ),
         ]),
       ])
@@ -1640,31 +2408,32 @@
         el("td", {}, [
           el("strong", {}, item.username || "—"),
           item.current
-            ? el("span", { class: "lrs-badge lrs-badge-ok", style: "margin-left:8px" }, "Current")
+            ? el("span", { class: "lrs-badge lrs-badge-ok", style: "margin-left:8px" }, _("Current", "session"))
             : null,
         ]),
         el("td", {}, el("code", {}, item.client_ip || "—")),
-        el("td", { class: "muted" }, `${mins} min left`),
+        el("td", { class: "muted" }, format(N_(mins, "%d min left", "%d min left"), mins)),
         el(
           "td",
           { style: "text-align:right" },
           item.current
-            ? el("span", { class: "muted" }, "This browser")
+            ? el("span", { class: "muted" }, _("This browser"))
             : el(
                 "button",
                 {
                   type: "button",
                   class: "btn-danger btn-sm",
                   onclick: async () => {
-                    const r = await apiFetch("/api/auth/sessions/revoke", {
+                    const res = await apiFetch("/api/auth/sessions/revoke", {
                       method: "POST",
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ mgmt_id: item.mgmt_id }),
                     });
-                    if (r.ok) openNativeLuciRsSettings();
+                    const done = writeDone(_("Revoke session"), { res, cancelled: false }, alive);
+                    if (done && alive()) openNativeLuciRsSettings();
                   },
                 },
-                "Revoke"
+                _("Revoke", "session button")
               )
         ),
       ]);
@@ -1672,8 +2441,8 @@
     page.appendChild(
       el("section", { class: "lrs-card" }, [
         el("div", { class: "lrs-card-head" }, [
-          el("h3", {}, "Active WebUI Sessions"),
-          el("span", { class: "lrs-badge" }, `${sessions.length} active`),
+          el("h3", {}, _("Active WebUI Sessions")),
+          el("span", { class: "lrs-badge" }, format(N_(sessions.length, "%d active", "%d active", "sessions"), sessions.length)),
         ]),
         sessions.length
           ? el("table", { class: "lrs-table" }, [
@@ -1681,15 +2450,15 @@
                 "thead",
                 {},
                 el("tr", {}, [
-                  el("th", {}, "Account"),
-                  el("th", {}, "Client IP"),
-                  el("th", {}, "Remaining"),
-                  el("th", { style: "text-align:right" }, "Action"),
+                  el("th", {}, _("Account")),
+                  el("th", {}, _("Client IP")),
+                  el("th", {}, _("Remaining", "session time")),
+                  el("th", { style: "text-align:right" }, _("Action", "table heading")),
                 ])
               ),
               el("tbody", {}, sessRows),
             ])
-          : el("p", { class: "muted" }, "No active sessions reported."),
+          : el("p", { class: "muted" }, _("No active sessions reported.")),
       ])
     );
 
@@ -1699,11 +2468,12 @@
   // Native Notice: Services -> uHTTPd (explains uHTTPd is legacy LuCI only)
   async function openNativeUhttpdNotice() {
     unmountSandbox();
+    const alive = viewAlive();
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
     await refreshServerMode();
-    if (state.activeRoute !== "admin/services/uhttpd") return;
+    if (!alive()) return;
 
     const s = state.serverMode;
     const actions = [
@@ -1714,7 +2484,7 @@
           class: "btn-primary",
           onclick: () => openRoute("admin/services/luci-rs"),
         },
-        "Open Web Server (luci-rs) Settings"
+        _("Open Web Server (luci-rs) Settings")
       ),
     ];
     if (s.coexist && s.uhttpdRunning) {
@@ -1733,7 +2503,7 @@
               mountSandbox("luci-app-uhttpd", params);
             },
           },
-          "Open legacy uHTTPd settings anyway"
+          _("Open legacy uHTTPd settings anyway")
         )
       );
     }
@@ -1742,24 +2512,24 @@
       el("div", { class: "lrs-notice-box" }, [
         el("section", { class: "lrs-card" }, [
           el("div", { class: "lrs-card-head" }, [
-            el("h3", {}, "Legacy LuCI Web Server (uHTTPd)"),
+            el("h3", {}, _("Legacy LuCI Web Server (uHTTPd)")),
             el(
               "span",
               { class: s.uhttpdRunning ? "lrs-badge lrs-badge-warn" : "lrs-badge" },
-              s.uhttpdRunning ? "Running (Coexistence)" : "Stopped (Replaced by luci-rs)"
+              s.uhttpdRunning ? "Running (Coexistence)" : _("Stopped (Replaced by luci-rs)")
             ),
           ]),
           el(
             "p",
             {},
-            "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
+            _("You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration.")
           ),
           el(
             "p",
             { class: "muted" },
             s.coexist
-              ? "luci-rs is currently running alongside uHTTPd. To switch luci-rs to port 443, install an ACME certificate, or adjust listener settings, use Services › Web Server (luci-rs)."
-              : "uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs)."
+              ? _("luci-rs is currently running alongside uHTTPd. To switch luci-rs to port 443, install an ACME certificate, or adjust listener settings, use Services › Web Server (luci-rs).")
+              : _("uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs).")
           ),
           el("div", { class: "lrs-actions" }, actions),
         ]),
@@ -1787,9 +2557,13 @@
     }
   }
 
+  /** Shows the staged changes; the result is their number, if it is known. */
   async function refreshPending() {
+    const csrf = state.csrf;
     const { ok, json } = await apiFetch("/api/uci/pending");
-    if (!ok || !json || !json.ok) return;
+    // The changes belong to the session that asked: showLogin() has removed
+    // them if it is over.
+    if (!ok || !json || !json.ok || csrf !== state.csrf) return null;
     const changes = (json.result && json.result.changes && json.result.changes.changes) || {};
     const stagedBy = (json.result && json.result.staged_by_app) || {};
     const count = Object.values(changes).reduce(
@@ -1801,7 +2575,7 @@
     const body = $("pending-body");
     body.textContent = "";
     if (!count) {
-      body.textContent = "No pending changes.";
+      body.textContent = _("No pending changes.");
     }
     for (const [config, list] of Object.entries(changes)) {
       if (!Array.isArray(list) || !list.length) continue;
@@ -1813,7 +2587,7 @@
       if (apps.length) {
         const by = document.createElement("span");
         by.className = "pending-apps";
-        by.textContent = `changed by ${apps.join(", ")}`;
+        by.textContent = format(_("changed by %s"), apps.join(", "));
         head.appendChild(by);
       }
       box.appendChild(head);
@@ -1826,8 +2600,16 @@
       }
       body.appendChild(box);
     }
-    $("pending-apply").disabled = count === 0 || applyState.phase === "confirming";
-    $("pending-revert").disabled = count === 0 || applyState.phase === "confirming";
+    $("pending-apply").disabled = count === 0 || applyRuns();
+    $("pending-revert").disabled = count === 0 || applyRuns();
+    return count;
+  }
+
+  function openPendingDrawer() {
+    // An apply may end after its session: nothing opens over the log-in form.
+    if (!state.csrf) return;
+    closeThemePopover();
+    $("pending-drawer").classList.remove("hidden");
   }
 
   // -------------------------------------------------------------------------
@@ -1841,7 +2623,9 @@
   // does not depend on that page staying open.
   // -------------------------------------------------------------------------
   const APPLY_HOLDOFF_MS = 4000; // time for services to pick up the new settings
-  const applyState = { phase: "idle", deadline: 0, promise: null };
+  // `starting`: the request that starts an apply has no answer yet.
+  const applyState = { phase: "idle", starting: false, deadline: 0, promise: null };
+  const applyRuns = () => applyState.starting || applyState.phase === "confirming";
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function setPendingStatus(kind, text) {
@@ -1865,21 +2649,34 @@
       if (res.ok && res.json && res.json.result) {
         return res.json.result.confirmed === true ? "confirmed" : "nothing";
       }
-      return "retry";
-    } catch (_) {
-      return "retry"; // device not reachable (yet)
+      return "retry"; // for one, the device is not reachable (yet)
     } finally {
       clearTimeout(timer);
     }
   }
 
-  function startConfirmLoop(rollbackSecs) {
+  // The committed setting is public. Re-read it only after confirmation,
+  // never during the rollback period. Reload keeps the current route hash.
+  async function checkAppliedLanguage(session, result) {
+    if (!session || session !== state.csrf || result?.language_staged === false) return;
+    if (result?.configs && !result.configs.includes("luci")) return;
+    const { ok, json } = await apiFetch("/api/ui/language", { cache: "no-store" });
+    if (session === state.csrf && ok && json?.ok && json.setting && json.setting !== state.languageSetting) {
+      window.location.reload();
+    }
+  }
+
+  // `sentAt`: when the apply was sent. `unknown`: the text for an apply whose
+  // answer was lost, when no confirmation goes through either.
+  function startConfirmLoop(rollbackSecs, sentAt, unknown, result) {
+    const session = state.csrf;
     applyState.phase = "confirming";
     applyState.deadline = Date.now() + rollbackSecs * 1000;
     const tick = setInterval(() => {
       if (applyState.phase !== "confirming") return;
       const left = Math.max(0, Math.ceil((applyState.deadline - Date.now()) / 1000));
-      setPendingStatus("", `Applying configuration changes… ${left}s`);
+      const doing = unknown ? _("No answer yet, checking whether the changes were applied… %ds") : _("Applying configuration changes… %ds");
+      setPendingStatus("", format(doing, left));
     }, 500);
     applyState.promise = (async () => {
       await sleep(APPLY_HOLDOFF_MS);
@@ -1890,25 +2687,40 @@
         await sleep(1000);
       }
       clearInterval(tick);
+      if (outcome === "nothing") {
+        // rpcd waits for no confirmation. Its timer started after the apply
+        // was sent, so before that time is over it has not restored anything:
+        // it has a confirmation whose answer was lost, or it was loaded again
+        // and forgot the timer. Later the list of the staged changes tells:
+        // rpcd puts them back there when it restores the old configuration.
+        const inTime = !unknown && Date.now() < sentAt + rollbackSecs * 1000;
+        const staged = inTime || state.csrf !== session ? null : await refreshPending();
+        if (inTime || staged === 0) outcome = "confirmed";
+      }
       if (outcome === "unauth") {
         applyState.phase = "idle";
-        showLogin("Session expired during apply confirmation. Please sign in again.");
+        setPendingStatus("", "");
+        // Unless somebody has signed in again by now.
+        if (!state.csrf) showLogin(_("Session expired during apply confirmation. Please sign in again."));
         return false;
       }
       if (outcome === "confirmed") {
         applyState.phase = "confirmed";
-        setPendingStatus("ok", "Configuration changes applied.");
+        setPendingStatus("ok", _("Configuration changes applied."));
+        checkAppliedLanguage(session, result);
+        refreshTheme();
+      } else if (unknown) {
+        applyState.phase = "idle";
+        setPendingStatus("err", unknown);
+        openPendingDrawer();
       } else {
-        // Not confirmed in time, or rpcd no longer waits for a confirmation:
-        // rpcd has restored the previous configuration.
+        // Not confirmed in time: rpcd has restored the previous configuration.
         applyState.phase = "rolled-back";
         setPendingStatus(
           "warn",
-          "The device could not be reached in time after applying the changes, so the " +
-            "previous configuration was restored. The changes are still pending: edit them, " +
-            "apply again, or revert."
+          _("The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert.")
         );
-        $("pending-drawer").classList.remove("hidden");
+        openPendingDrawer();
       }
       refreshPending();
       return outcome === "confirmed";
@@ -1918,38 +2730,70 @@
 
   // Starts an apply on behalf of `appId`. Returns the API response.
   async function uciApply(appId, rollback) {
-    if (applyState.phase === "confirming") {
-      return { ok: false, status: 409, json: { ok: false, error: "an apply is already in progress" } };
+    if (applyRuns()) {
+      return { ok: false, status: 409, json: { ok: false, error: _("an apply is already in progress") } };
     }
-    setPendingStatus("", "Starting configuration apply…");
-    const res = await apiFetch("/api/uci/apply", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ app_id: appId, rollback }),
-    });
+    setPendingStatus("", _("Starting configuration apply…"));
+    applyState.starting = true;
+    $("pending-apply").disabled = true;
+    $("pending-revert").disabled = true;
+    const session = state.csrf;
+    const sentAt = Date.now();
+    let res;
+    try {
+      res = await apiFetch("/api/uci/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app_id: appId, rollback }),
+      });
+    } finally {
+      applyState.starting = false;
+    }
     const result = res.ok && res.json && res.json.result;
+    if (res.status === 401) {
+      setPendingStatus("", "");
+      return res;
+    }
+    // The device may have applied the changes all the same, and would then
+    // restore the previous configuration unless somebody confirms.
+    if (res.status === 0 || res.status === 502 || res.status === 504) {
+      const unknown =
+        format(_("It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."), whyFailed(res));
+
+      if (rollback && (await startConfirmLoop(90, sentAt, unknown))) {
+        return { ok: true, status: 200, json: { ok: true, result: { applied: true, rollback: true } } };
+      }
+      if (!rollback) {
+        applyState.phase = "idle";
+        setPendingStatus("err", unknown);
+        refreshPending();
+      }
+      return { ok: false, status: res.status, json: { ok: false, error: unknown } };
+    }
     if (!result) {
       applyState.phase = "idle";
-      setPendingStatus("err", `Apply failed: ${(res.json && res.json.error) || res.status}`);
+      setPendingStatus("err", format(_("Apply failed: %s"), (res.json && res.json.error && _(res.json.error)) || res.status));
     } else if (!result.applied) {
       applyState.phase = "idle";
-      setPendingStatus("", "There are no changes to apply.");
+      setPendingStatus("", _("There are no changes to apply."));
     } else if (result.rollback) {
-      startConfirmLoop(Number(result.rollback_secs) || 90);
+      startConfirmLoop(Number(result.rollback_secs) || 90, sentAt, null, result);
     } else {
       applyState.phase = "confirmed";
-      setPendingStatus("ok", "Configuration changes applied (without rollback).");
+      setPendingStatus("ok", _("Configuration changes applied (without rollback)."));
+      checkAppliedLanguage(session, result);
+      refreshTheme();
     }
     refreshPending();
     return res;
   }
 
   async function uciRevert(appId) {
-    if (applyState.phase === "confirming") {
+    if (applyRuns()) {
       return {
         ok: false,
         status: 409,
-        json: { ok: false, error: "cannot revert while an apply is being confirmed" },
+        json: { ok: false, error: _("cannot revert while an apply is being confirmed") },
       };
     }
     const res = await apiFetch("/api/uci/revert", {
@@ -1957,17 +2801,14 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ app_id: appId }),
     });
-    if (res.status === 401) {
-      showLogin("Session expired. Please sign in again.");
-      return res;
-    }
+    if (res.status === 401) return res;
     if (res.ok) {
       if (applyState.phase === "confirmed" || applyState.phase === "rolled-back") {
         applyState.phase = "idle";
       }
-      setPendingStatus("", "Pending changes were reverted.");
+      setPendingStatus("", _("Pending changes were reverted."));
     } else {
-      setPendingStatus("err", `Revert failed: ${(res.json && res.json.error) || res.status}`);
+      setPendingStatus("err", format(_("Revert failed: %s"), (res.json && res.json.error && _(res.json.error)) || res.status));
     }
     refreshPending();
     return res;
@@ -1989,45 +2830,166 @@
     return 204;
   }
 
+  // Stores a change of the theme settings. A request carries all of them, so
+  // one that is built before the last answer came would write old values back:
+  // what is chosen meanwhile waits and goes out as one request.
+  let themeChange = null;
+  let themeStoring = false;
+  let themeStores = 0; // changes sent so far
   async function persistTheme(partial) {
+    themeChange = { ...themeChange, ...partial };
+    if (themeStoring) return;
+    themeStoring = true;
+    try {
+      while (themeChange && state.csrf) {
+        const change = themeChange;
+        themeChange = null;
+        await storeTheme(change);
+      }
+    } finally {
+      themeChange = null;
+      themeStoring = false;
+    }
+  }
+
+  /** Reads the theme again after an apply: the System page of LuCI sets the
+   * same colour. */
+  async function refreshTheme() {
+    const before = state.theme;
+    const mine = themeStores;
+    const { ok, json } = await apiFetch("/api/theme");
+    if (!ok || !json || !json.ok || !json.result) return;
+    // A choice made in the panel meanwhile is the newer one.
+    if (themeStoring || mine !== themeStores) return;
+    const theme = themeFrom(json.result);
+    state.themeKnown = true;
+    if (JSON.stringify(theme) === JSON.stringify(before)) return;
+    state.theme = theme;
+    applyThemeToDoc(document.documentElement, theme);
+    applyMenuLayout();
+    syncThemeToSandbox();
+    renderThemeControls();
+  }
+
+  async function storeTheme(partial) {
+    themeStores += 1;
+    let res = null;
+    if (!state.themeKnown) {
+      // A request carries all options, and these are not the stored ones.
+      res = await apiFetch("/api/theme");
+      if (res.ok && res.json && res.json.ok && res.json.result) {
+        state.theme = themeFrom(res.json.result);
+        state.themeKnown = true;
+      }
+    }
     const next = {
       mode: partial.mode ?? state.theme.mode,
       surface: partial.surface ?? state.theme.surface,
       accent: partial.accent ?? state.theme.accent,
       ha_role_accent: partial.haRoleAccent ?? state.theme.haRoleAccent,
+      menu: partial.menu ?? state.theme.menu ?? "sidebar",
     };
-    const { ok, json } = await apiFetch("/api/theme", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(next),
-    });
-    if (ok && json && json.ok && json.result) {
+    if (state.themeKnown) {
+      res = await apiFetch("/api/theme", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(next),
+      });
+    }
+    const { ok, json } = res;
+    const stored = Boolean(state.themeKnown && ok && json && json.ok && json.result);
+    if (stored) {
       state.theme.mode = next.mode;
       state.theme.surface = next.surface;
       state.theme.accent = json.result.accent_token || next.accent;
       state.theme.effectiveAccent = json.result.effective_accent || state.theme.accent;
       state.theme.palette = json.result.palette || null;
       state.theme.haRoleAccent = next.ha_role_accent;
+      state.theme.menu = (json.result.config && json.result.config.menu) || next.menu;
       applyThemeToDoc(document.documentElement, state.theme);
+      applyMenuLayout();
       syncThemeToSandbox();
-      renderThemeControls();
     }
+    // Also after a failure: the controls show again what is in force.
+    renderThemeControls();
+    const err = $("theme-error");
+    err.textContent = stored ? "" : format(_("The change was not saved: %s."), whyFailed(res));
+    err.classList.toggle("hidden", stored);
+    placeThemePopover();
+  }
+
+  function themePopoverOpen() {
+    return !$("theme-popover").classList.contains("hidden");
+  }
+
+  // The panel is never open together with a menu, nor under the drawer of the
+  // pending changes, which takes the same corner.
+  function openThemePopover() {
+    closeNavDropdowns();
+    $("sidebar").classList.remove("open");
+    $("pending-drawer").classList.add("hidden");
+    $("theme-error").classList.add("hidden");
+    $("theme-popover").classList.remove("hidden");
+    placeThemePopover();
+  }
+
+  function closeThemePopover() {
+    $("theme-popover").classList.add("hidden");
+  }
+
+  let themeKeepUntil = 0;
+  function focusThemePopover() {
+    $("theme-popover").querySelector("button").focus();
+  }
+
+  // Closes everything that lies over the page, except the dialogs that wait
+  // for an answer.
+  function closeOverlays() {
+    closeNavDropdowns();
+    closeThemePopover();
+    $("sidebar").classList.remove("open");
+    $("cmdk-backdrop").classList.add("hidden");
+    $("sidebar-search-results").classList.add("hidden");
+    $("pending-drawer").classList.add("hidden");
+  }
+
+  // The theme panel hangs below its button, wherever the layout puts that.
+  function placeThemePopover() {
+    if (!themePopoverOpen()) return;
+    const pop = $("theme-popover");
+    const rect = $("theme-btn").getBoundingClientRect();
+    const top = Math.round(rect.bottom + 8);
+    pop.style.top = top + "px";
+    // On a small screen the panel scrolls inside itself.
+    pop.style.maxHeight = Math.max(160, window.innerHeight - top - 8) + "px";
   }
 
   function renderThemeControls() {
     document.querySelectorAll("#mode-group button").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.mode === state.theme.mode);
     });
+    document.querySelectorAll("#menu-group button").forEach((btn) => {
+      const on = btn.dataset.menu === (state.theme.menu || "sidebar");
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
     $("surface-select").value = state.theme.surface || "neutral";
     $("ha-accent-toggle").checked = Boolean(state.theme.haRoleAccent);
 
     const swatchBox = $("accent-swatches");
     swatchBox.textContent = "";
-    for (const [name, hex] of PRESET_SWATCHES) {
+    const swatches = [...PRESET_SWATCHES];
+    const { accent, effectiveAccent, palette } = state.theme;
+    if (accent && !accent.startsWith("#") && !swatches.some(([name]) => name === accent)) {
+      // One of the further colours of the System page. While the role of the
+      // device tints the interface, its shade is not known here.
+      swatches.push([accent, effectiveAccent === accent && palette ? palette.high : "transparent"]);
+    }
+    for (const [name, hex] of swatches) {
       const b = el("button", {
         type: "button",
         class: "swatch" + (state.theme.accent === name ? " active" : ""),
-        title: name,
+        title: _(name),
         onclick: () => persistTheme({ accent: name }),
       });
       b.style.background = hex;
@@ -2042,71 +3004,174 @@
   // Largest file a page may read into memory with `fs.read_direct()`.
   const READ_DIRECT_LIMIT = 16 * 1024 * 1024;
 
-  function storageKey(appId, k) {
-    return `luci-rs:${appId}:${k}`;
+  const STORAGE_MAX_KEYS = 64;
+  const STORAGE_MAX_KEY = 256;
+  const STORAGE_MAX_VALUE = 65536;
+  // Characters, names and values, that one app may keep in both of its stores
+  // together. A browser gives the whole tab about five million.
+  const STORAGE_MAX_TOTAL = 256 * 1024;
+
+  // What pages keep in this browser tab. With the storage switched off
+  // nothing is kept, and nothing else fails.
+  const pageStore = {
+    keys(prefix) {
+      try {
+        return Object.keys(sessionStorage).filter((k) => k.startsWith(prefix));
+      } catch {
+        return [];
+      }
+    },
+    get(key) {
+      try {
+        return sessionStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    },
+    // Says whether the value was stored.
+    set(key, value) {
+      try {
+        sessionStorage.setItem(key, value);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    remove(key) {
+      try {
+        sessionStorage.removeItem(key);
+      } catch {
+        // Nothing was kept.
+      }
+    },
+    clear(prefix) {
+      for (const k of this.keys(prefix)) this.remove(k);
+    },
+  };
+
+  function storagePrefix(appId, kind) {
+    return `luci-rs:${appId}:${kind}:`;
   }
 
-  // postMessage Bridge from null-origin sandbox iframe
+  // What a page of `appId` stored earlier in this browser tab.
+  function storedItems(appId) {
+    const out = {};
+    for (const kind of ["local", "session"]) {
+      const prefix = storagePrefix(appId, kind);
+      // No prototype: "__proto__" is a name like any other here.
+      out[kind] = Object.create(null);
+      for (const k of pageStore.keys(prefix)) out[kind][k.slice(prefix.length)] = pageStore.get(k);
+    }
+    return out;
+  }
+
+  // The message channel of the page in the frame.
+  //
+  // Two messages arrive at the window. Neither proves who sent it, because a
+  // page can send its frame to any document of this server, and neither gives
+  // the sender more than a page that the shell opens.
+  //  * `nav.request`: the gateway's stub document asks for the page whose
+  //    address the frame went to.
+  //  * `sandbox.ready`: a page document has started. The first one after a
+  //    mount is the document the shell mounted (its bootstrap runs before any
+  //    code of the app) and hands over the port of the channel. Every later
+  //    one is another document in the same frame.
+  // Everything else comes over the port.
   const RPC_BATCH_CHUNK = 32;
-  window.addEventListener("message", async (ev) => {
+  const stagesChanges = (call) => call.object === "uci" && call.method !== "get" && call.method !== "changes";
+  window.addEventListener("message", (ev) => {
     const frame = $("sandbox-frame");
-    if (!frame || ev.source !== frame.contentWindow) return;
+    if (!frame || ev.source !== frame.contentWindow || !state.channelAppId) return;
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
-    if (!state.channelNonce || !state.channelAppId || msg.nonce !== state.channelNonce) return;
-
-    // Bind both identity and channel nonce/window at receipt time (CRIT-01):
-    // if another app mounts while this request is in flight, `reply()` drops
-    // the stale response and NEVER discloses the new mount's channel nonce.
-    const boundNonce = state.channelNonce;
-    const boundWindow = ev.source;
-    const appId = state.channelAppId;
-    const reply = (payload, transfer) => {
-      const curFrame = $("sandbox-frame");
-      if (
-        !curFrame ||
-        state.channelNonce !== boundNonce ||
-        curFrame.contentWindow !== boundWindow
-      ) {
-        return;
+    if (msg.type === "nav.request") {
+      followFrameNavigation(msg);
+    } else if (msg.type === "sandbox.ready") {
+      const port = ev.ports[0];
+      if (!state.channelPort && port && msg.nonce === state.channelNonce && msg.appId === state.channelAppId) {
+        state.channelPort = port;
+        port.onmessage = (e) => handlePageMessage(e.data, port);
+        syncThemeToSandbox();
+        const storage = storedItems(state.channelAppId);
+        port.postMessage({ type: "reply", id: msg.id, ok: true, i18n: state.i18n, lang: state.lang, storage });
+      } else {
+        remountSandbox();
       }
-      boundWindow.postMessage(
-        { type: "reply", id: msg.id, nonce: boundNonce, ...payload },
-        "*",
-        transfer || []
+    }
+  });
+
+  // Keep the absence of an error on success, including the plain OK of uci.revert.
+  const bridgeError = (json, fallback) => json ? (json.error && _(json.error)) : fallback;
+
+  // Limit each page to six of the broker's eight concurrent command slots.
+  // Its other requests wait here while the previous page's commands can finish.
+  const COMMANDS_PER_PAGE = 6;
+  const commandPlaces = new WeakMap();
+  /** Waits for a place; the result gives it back. */
+  async function commandPlace(port) {
+    if (!commandPlaces.has(port)) commandPlaces.set(port, { taken: 0, waiting: [] });
+    const places = commandPlaces.get(port);
+    if (places.taken < COMMANDS_PER_PAGE) places.taken += 1;
+    else await new Promise((resolve) => places.waiting.push(resolve));
+    return () => {
+      const next = places.waiting.shift();
+      if (next) next();
+      else places.taken -= 1;
+    };
+  }
+
+  // A message of the mounted page. `port` belongs to that page alone.
+  async function handlePageMessage(msg, port) {
+    if (!msg || typeof msg !== "object" || state.channelPort !== port) return;
+    // Bound at receipt time (CRIT-01).
+    const appId = state.channelAppId;
+    // False once this page is unmounted. A handler that is still waiting for
+    // an answer then stops: it asks nothing, approves nothing, sends nothing.
+    const alive = () => state.channelPort === port;
+    const csrf = state.csrf;
+    const reply = (payload, transfer) => {
+      if (alive()) port.postMessage({ type: "reply", id: msg.id, ...payload }, transfer || []);
+    };
+    // Only on the screen of the page that asked.
+    const tellIfBlocked = (status, violation) => {
+      if (!alive() || status !== 403 || !violation) return;
+      showPolicyBanner(format(_("Capability Firewall blocked %s: %s"), appId, _(violation.reason)));
+    };
+    // After a confirmation that was not given. When the page went away before
+    // the operator could answer (one that loads itself again does not wait
+    // for its own requests), the operator is told: nobody else is left to say
+    // that the action did not happen.
+    const tellIfGone = () => {
+      if (alive()) return;
+      showPolicyBanner(
+        format(_("An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."), appId)
       );
     };
 
     try {
-      if (msg.type === "sandbox.ready") {
-        state.channelReady = true;
-        state.channelWindow = boundWindow;
-        syncThemeToSandbox();
-        reply({ ok: true, i18n: state.i18n, lang: state.lang });
-        return;
-      }
-
       if (msg.type === "rpc.call") {
-        const { res, cancelled } = await brokerRpcCall(appId, msg.object, msg.method, msg.params);
+        const { res, cancelled } = await brokerRpcCall(
+          appId,
+          msg.object,
+          msg.method,
+          msg.params,
+          null,
+          alive
+        );
         if (cancelled) {
-          reply({ ok: false, status: 403, error: "Cancelled by operator" });
+          tellIfGone();
+          reply({ ok: false, status: 403, error: _("Cancelled by operator") });
           return;
         }
-        if (res.status === 401) {
-          showLogin("Session expired. Please sign in again.");
-          return;
-        }
-        if (res.status === 403 && res.json && res.json.audit_violation) {
-          showPolicyBanner(`Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`);
-        }
-        if (msg.object === "uci" && msg.method !== "get" && msg.method !== "changes") {
-          refreshPending();
-        }
+        if (res.status === 401) return;
+        tellIfBlocked(res.status, res.json && res.json.audit_violation);
+        // Also when the page is gone by now: what it staged is there.
+        if (stagesChanges(msg)) refreshPending();
         reply({
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
           result: res.json ? res.json.result : null,
-          error: res.json ? res.json.error : "RPC error",
+          error: bridgeError(res.json, _("RPC error")),
         });
         return;
       }
@@ -2121,36 +3186,46 @@
           method: String((c && c.method) || ""),
           params: c && c.params && typeof c.params === "object" ? c.params : {},
         }));
+        // One result per call, in order. A chunk that fails as a whole gives
+        // its own calls an error; the calls of the other chunks keep theirs.
         const rawResults = [];
-        let batchOk = true;
-        let lastStatus = 200;
+        const stages = calls.some(stagesChanges);
+        let unanswered = null;
         for (let off = 0; off < calls.length; off += RPC_BATCH_CHUNK) {
-          const slice = calls.slice(off, off + RPC_BATCH_CHUNK);
-          const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ calls: slice }),
-          });
-          lastStatus = res.status;
-          if (res.status === 401) {
-            showLogin("Session expired. Please sign in again.");
+          if (!alive()) {
+            if (stages) refreshPending();
             return;
           }
-          if (!res.ok || !res.json || !res.json.ok) {
-            batchOk = false;
-            for (const c of slice) {
-              rawResults.push({
-                id: c.id,
-                ok: false,
-                status: res.status,
-                error: (res.json && res.json.error) || "RPC batch failed",
-              });
-            }
-          } else {
-            const chunkRes = Array.isArray(res.json.results) ? res.json.results : [];
-            for (const r of chunkRes) rawResults.push(r);
+          const slice = calls.slice(off, off + RPC_BATCH_CHUNK);
+          const res =
+            unanswered ||
+            (await apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc-batch`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ calls: slice }),
+            }));
+          if (res.status === 401) return;
+          // No answer at all: the remaining chunks are not sent.
+          if (!res.status) unanswered = res;
+          const chunkRes =
+            res.ok && res.json && res.json.ok && Array.isArray(res.json.results)
+              ? res.json.results
+              : null;
+          for (let i = 0; i < slice.length; i++) {
+            rawResults.push(
+              chunkRes && chunkRes[i]
+                ? chunkRes[i]
+                : {
+                    id: slice[i].id,
+                    ok: false,
+                    status: res.status || 502,
+                    error: (res.json && res.json.error && _(res.json.error)) || _("RPC batch failed"),
+                  }
+            );
           }
         }
+        // The batch endpoint answers 200 and reports the end of the session per call.
+        if (rawResults.some((r) => endsSession(r.status, r.error, csrf))) return;
 
         const needConfirm = [];
         for (let i = 0; i < rawResults.length; i++) {
@@ -2161,13 +3236,18 @@
         if (needConfirm.length > 1) {
           const summaryLines = needConfirm.map((i, idx) => {
             const c = calls[i];
-            const reason = (rawResults[i] && rawResults[i].error) || "Requires confirmation";
-            return `${idx + 1}. ${c.object}.${c.method} — ${reason}\n   ${JSON.stringify(c.params)}`;
+            const reason = rawResults[i].error ? _(rawResults[i].error) : _("Requires confirmation");
+            // As JSON: a file name may hold a line break and look like the
+            // next entry of the list.
+            const said = Object.entries(brokerFields(rawResults[i])).map(([k, v]) => `\n   ${k}: ${JSON.stringify(v)}`);
+            const shown = JSON.stringify(c.params, null, 2).replace(/\n/g, "\n   ");
+            return `${idx + 1}. ${c.object}.${c.method} — ${reason}${said.join("")}\n   ${shown}`;
           });
           batchAccepted = await requestShellConfirm(
-            `Confirm ${appId} actions (${needConfirm.length})`,
-            `Review all ${needConfirm.length} privileged actions before confirming:`,
-            summaryLines.join("\n\n")
+            format(N_(needConfirm.length, "Confirm %s action (%d)", "Confirm %s actions (%d)"), appId, needConfirm.length),
+            format(N_(needConfirm.length, "Review the %d privileged action before confirming:", "Review all %d privileged actions before confirming:"), needConfirm.length),
+            summaryLines.join("\n\n"),
+            alive
           );
         }
         const results = [];
@@ -2178,13 +3258,21 @@
             const single =
               needConfirm.length > 1 && !batchAccepted
                 ? { cancelled: true }
-                : await brokerRpcCall(appId, call.object, call.method, call.params, batchAccepted);
-            if (!single.cancelled && single.res && single.res.status === 401) {
-              showLogin("Session expired. Please sign in again.");
-              return;
-            }
+                : await brokerRpcCall(
+                    appId,
+                    call.object,
+                    call.method,
+                    call.params,
+                    batchAccepted ? brokerWords(item) : null,
+                    alive
+                  );
+            if (!single.cancelled && single.res.status === 401) return;
             if (single.cancelled) {
-              item = { id: item.id, ok: false, status: 403, error: "Cancelled by operator" };
+              tellIfGone();
+              // A "no" to a call that is not what the list showed any more
+              // ends the rest as well.
+              batchAccepted = false;
+              item = { id: item.id, ok: false, status: 403, error: _("Cancelled by operator") };
             } else {
               const j = single.res.json || {};
               item = {
@@ -2202,39 +3290,86 @@
             ok: Boolean(item.ok),
             status: item.status,
             result: item.result === undefined ? null : item.result,
-            error: item.error === undefined ? null : item.error,
+            error: item.error == null ? null : _(item.error),
             audit_violation: item.audit_violation,
           });
         }
-        for (const item of results) {
-          if (item && item.status === 403 && item.audit_violation) {
-            showPolicyBanner(`Capability Firewall blocked ${appId}: ${item.audit_violation.reason}`);
-            break;
-          }
-        }
-        if (msg.calls.some((c) => c.object === "uci" && c.method !== "get" && c.method !== "changes")) {
-          refreshPending();
-        }
-        reply({ ok: batchOk, status: lastStatus, results });
+        const blocked = results.find((r) => r.status === 403 && r.audit_violation);
+        if (blocked) tellIfBlocked(blocked.status, blocked.audit_violation);
+        if (stages) refreshPending();
+        reply({ ok: true, status: 200, results });
         return;
       }
 
       if (msg.type === "cgi.exec") {
-        const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/exec`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            command: msg.command,
-            args: msg.args || [],
-            timeout_secs: msg.timeout_secs || 120,
-          }),
-        });
+        const leave = await commandPlace(port);
+        let res;
+        try {
+          if (!alive()) return;
+          res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/exec`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              command: msg.command,
+              args: msg.args || [],
+              timeout_secs: msg.timeout_secs || 120,
+            }),
+          });
+        } finally {
+          leave();
+        }
+        if (res.status === 401) return;
         reply({
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
           result: res.json ? res.json.result : null,
-          error: res.json ? res.json.error : "exec failed",
+          error: bridgeError(res.json, _("exec failed")),
         });
+        return;
+      }
+
+      // "Generate archive" of System > Backup. Stock LuCI posts a form to
+      // `cgi-backup`; here the broker runs the same command for an app that
+      // holds the `cgi-io: backup` grant, and the shell saves the archive.
+      if (msg.type === "cgi.backup") {
+        const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/exec`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            command: "/sbin/sysupgrade",
+            args: ["--create-backup", "-"],
+            timeout_secs: 120,
+          }),
+        });
+        if (res.status === 401) return;
+        const out = res.ok && res.json && res.json.ok ? res.json.result : null;
+        if (!alive()) return;
+        if (!out || out.code !== 0 || !out.stdout_b64) {
+          const why =
+            (res.json && res.json.audit_violation && _(res.json.audit_violation.reason)) ||
+            (res.json && res.json.error && _(res.json.error)) ||
+            (out && String(out.stderr || "").trim().slice(0, 200)) ||
+            `HTTP ${res.status}`;
+          showPolicyBanner(format(_("The configuration backup could not be created: %s"), why));
+          reply({ ok: false, status: res.status, error: why });
+          return;
+        }
+        const raw = atob(out.stdout_b64);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        const url = URL.createObjectURL(new Blob([bytes], { type: "application/gzip" }));
+        const host = String(window.location.hostname || "OpenWrt").replace(
+          /[^A-Za-z0-9._-]/g,
+          "_"
+        );
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `backup-${host}-${new Date().toISOString().slice(0, 10)}.tar.gz`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        reply({ ok: true, status: 200 });
         return;
       }
 
@@ -2251,19 +3386,21 @@
           });
         };
         const { res, cancelled } = await withBrokerConfirm(doUpload, {
-          title: `Confirm sensitive file upload (${appId})`,
-          message: "Overwriting this file requires confirmation.",
+          title: format(_("Confirm sensitive file upload (%s)"), appId),
+          message: _("Overwriting this file requires confirmation."),
           detail: { app: appId, path: msg.filename, bytes: msg.buffer.byteLength },
-        });
+        }, null, alive);
         if (cancelled) {
-          reply({ ok: false, status: 403, error: "Cancelled by operator" });
+          tellIfGone();
+          reply({ ok: false, status: 403, error: _("Cancelled by operator") });
           return;
         }
+        if (res.status === 401) return;
         reply({
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
           result: res.json ? res.json.result : null,
-          error: res.json ? res.json.error : "upload failed",
+          error: bridgeError(res.json, _("upload failed")),
         });
         return;
       }
@@ -2274,6 +3411,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ path: msg.path, filename: msg.filename || "" }),
         });
+        if (!alive()) return;
         if (res.ok && res.json && res.json.ok && res.json.result && res.json.result.ticket) {
           const a = document.createElement("a");
           a.href = `/api/download/${encodeURIComponent(res.json.result.ticket)}`;
@@ -2283,7 +3421,10 @@
           a.remove();
           reply({ ok: true });
         } else {
-          reply({ ok: false, error: (res.json && res.json.error) || "Download denied" });
+          const why = (res.json && res.json.error && _(res.json.error)) || `HTTP ${res.status}`;
+          // A page that sent a form does not learn that nothing will come.
+          showPolicyBanner(format(_("%s could not be downloaded: %s"), String(msg.path).slice(0, 200), why));
+          reply({ ok: false, error: why });
         }
         return;
       }
@@ -2293,34 +3434,64 @@
       // this app and path); the bytes go back to the sandbox instead of into
       // a browser download.
       if (msg.type === "cgi.read") {
+        // Leaving the page ends the transfer, also one that stalls.
+        const { signal } = viewAbort;
         const res = await apiFetch(`/api/app/${encodeURIComponent(appId)}/download-ticket`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ path: String(msg.path || ""), filename: "" }),
         });
+        if (!alive()) return;
         const ticket = res.json && res.json.ok && res.json.result && res.json.result.ticket;
         if (!ticket) {
           const status = (res.json && res.json.status) || (res.status === 200 ? 403 : res.status);
-          reply({ ok: false, status, error: (res.json && res.json.error) || "Read denied" });
+          reply({ ok: false, status, error: (res.json && res.json.error && _(res.json.error)) || _("Read denied") });
           return;
         }
         const resp = await fetch(`/api/download/${encodeURIComponent(ticket)}`, {
           credentials: "same-origin",
+          signal,
         });
+        if (endsSession(resp.status, null, csrf)) return;
         if (!resp.ok) {
-          reply({ ok: false, status: resp.status, error: "Read failed" });
+          reply({ ok: false, status: resp.status, error: _("Read failed") });
           return;
         }
         if (Number(resp.headers.get("content-length") || 0) > READ_DIRECT_LIMIT) {
-          reply({ ok: false, status: 413, error: "File too large to read into a page" });
+          reply({ ok: false, status: 413, error: _("File too large to read into a page") });
           return;
         }
-        const buffer = await resp.arrayBuffer();
-        if (buffer.byteLength > READ_DIRECT_LIMIT) {
-          reply({ ok: false, status: 413, error: "File too large to read into a page" });
-          return;
+        // A pseudo file (/proc, /sys) comes without a length, so the limit is
+        // enforced while reading and not after the whole body is in memory.
+        const chunks = [];
+        let total = 0;
+        const reader = resp.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > READ_DIRECT_LIMIT) {
+            reader.cancel().catch(() => {});
+            reply({ ok: false, status: 413, error: _("File too large to read into a page") });
+            return;
+          }
+          chunks.push(value);
         }
+        const joined = new Uint8Array(total);
+        let at = 0;
+        for (const c of chunks) {
+          joined.set(c, at);
+          at += c.byteLength;
+        }
+        const buffer = joined.buffer;
         reply({ ok: true, status: 200, buffer }, [buffer]);
+        return;
+      }
+
+      // LuCI's menu tree (`ui.menu.load()`), made of the entries this session
+      // may see. Views use it to find out whether another page exists.
+      if (msg.type === "menu.get") {
+        reply({ ok: true, status: 200, menu: luciMenuTree() });
         return;
       }
 
@@ -2354,26 +3525,58 @@
       }
 
       if (msg.type === "storage.op") {
-        const prefix = `luci-rs:${appId}:`;
+        const kind = msg.store === "local" ? "local" : "session";
+        const prefix = storagePrefix(appId, kind);
+        const key = String(msg.key == null ? "" : msg.key);
         if (msg.op === "get") {
-          reply({ ok: true, value: sessionStorage.getItem(storageKey(appId, msg.key)) });
+          reply({ ok: true, value: pageStore.get(prefix + key) });
         } else if (msg.op === "set") {
-          sessionStorage.setItem(storageKey(appId, msg.key), String(msg.value));
-          reply({ ok: true });
+          // A page keeps small things here. The store is shared by all apps
+          // of the shell, so one of them may not fill it.
+          const value = String(msg.value);
+          let total = key.length + value.length;
+          for (const store of ["local", "session"]) {
+            const other = storagePrefix(appId, store);
+            for (const k of pageStore.keys(other)) {
+              if (k !== prefix + key) total += k.length - other.length + pageStore.get(k).length;
+            }
+          }
+          const own = pageStore.keys(prefix);
+          const fits =
+            key.length <= STORAGE_MAX_KEY &&
+            value.length <= STORAGE_MAX_VALUE &&
+            total <= STORAGE_MAX_TOTAL &&
+            (own.includes(prefix + key) || own.length < STORAGE_MAX_KEYS);
+          // The page keeps its own copy, so a refusal costs it nothing before
+          // it is opened again.
+          if (fits && pageStore.set(prefix + key, value)) reply({ ok: true });
+          else reply({ ok: false, error: _("storage limit") });
         } else if (msg.op === "remove") {
-          sessionStorage.removeItem(storageKey(appId, msg.key));
+          pageStore.remove(prefix + key);
           reply({ ok: true });
         } else if (msg.op === "clear") {
-          Object.keys(sessionStorage)
-            .filter((k) => k.startsWith(prefix))
-            .forEach((k) => sessionStorage.removeItem(k));
+          pageStore.clear(prefix);
           reply({ ok: true });
         }
         return;
       }
 
-      if (msg.type === "nav.push" && msg.route) {
-        openRoute(msg.route);
+      if (msg.type === "nav.push" && typeof msg.route === "string") {
+        followPageLink(msg.route);
+        return;
+      }
+      if (msg.type === "nav.external" && typeof msg.url === "string") {
+        openExternalLink(msg.url);
+        return;
+      }
+      if (msg.type === "theme.open" && state.activeRoute === "admin/system/system") {
+        // The panel closes when the focus goes to the page frame, so it must
+        // not be there now. The message can arrive before the news that the
+        // click on the page's button has moved the focus there.
+        const newsToCome = document.activeElement !== $("sandbox-frame");
+        themeKeepUntil = newsToCome ? Date.now() + 500 : 0;
+        openThemePopover();
+        focusThemePopover();
         return;
       }
       if (msg.type === "uci.dirty") {
@@ -2385,20 +3588,15 @@
       // buttons of every page (`ui.changes`).
       if (msg.type === "uci.apply") {
         const res = await uciApply(appId, msg.rollback !== false);
-        if (res.status === 401) {
-          showLogin("Session expired. Please sign in again.");
-          return;
-        }
+        if (res.status === 401) return;
         const result = res.ok && res.json && res.json.result;
-        if (res.status === 403 && res.json && res.json.audit_violation) {
-          showPolicyBanner(`Capability Firewall blocked ${appId}: ${res.json.audit_violation.reason}`);
-        }
+        tellIfBlocked(res.status, res.json && res.json.audit_violation);
         reply({
           ok: Boolean(result),
           status: res.status,
           applied: Boolean(result && result.applied),
           rollback: Boolean(result && result.rollback),
-          error: res.json ? res.json.error : "apply failed",
+          error: bridgeError(res.json, _("apply failed")),
         });
         return;
       }
@@ -2409,13 +3607,13 @@
       if (msg.type === "uci.revert") {
         const res = await uciRevert(appId);
         if (res.status === 401) return;
-        reply({ ok: res.ok, status: res.status, error: res.json ? res.json.error : "revert failed" });
+        reply({ ok: res.ok, status: res.status, error: bridgeError(res.json, _("revert failed")) });
         return;
       }
     } catch (err) {
       reply({ ok: false, error: String(err) });
     }
-  });
+  }
 
   // -------------------------------------------------------------------------
   // Full-Text Settings Search Engine (Inline Sidebar Quick Menu + Ctrl+K Modal)
@@ -2426,20 +3624,20 @@
     $("cmdk-backdrop").classList.add("hidden");
     $("sidebar-search-results").classList.add("hidden");
     $("sidebar").classList.remove("open");
+    closeThemePopover();
 
     if (hit.kind === "action") {
       if (hit.target === "open:server") {
-        $("theme-popover").classList.add("hidden");
         openRoute("admin/services/luci-rs");
         return;
       }
       if (hit.target === "open:theme") {
-        $("theme-popover").classList.remove("hidden");
+        openThemePopover();
         return;
       }
       if (hit.target === "open:pending") {
         refreshPending();
-        $("pending-drawer").classList.remove("hidden");
+        openPendingDrawer();
         return;
       }
     }
@@ -2455,7 +3653,7 @@
     container.textContent = "";
     if (!hits.length) {
       container.appendChild(
-        el("div", { class: "search-empty" }, rawQuery ? `No settings found for "${rawQuery}"` : "Type to search settings, options, or pages…")
+        el("div", { class: "search-empty" }, rawQuery ? format(_("No settings found for \"%s\""), rawQuery) : _("Type to search settings, options, or pages…"))
       );
       return;
     }
@@ -2496,19 +3694,19 @@
         kind: "action",
         target: "open:server",
         app_id: "luci-rs",
-        title: "Web Server & Port 443",
-        trail: "luci-rs / Web Server (Port 443)",
-        snippets: ["Replace LuCI on port 443", "Coexistence port 8443"],
+        title: _("Web Server & Port 443"),
+        trail: "luci-rs / " + _("Web Server (Port 443)"),
+        snippets: [_("Replace LuCI on port 443"), _("Coexistence port 8443")],
       },
       {
         kind: "action",
         target: "open:theme",
         app_id: "luci-rs",
-        title: "Appearance & Color Accent",
-        trail: "luci-rs / Appearance & Theme",
-        snippets: ["Dark / Light", "Tokyo Night", "luci.main.accent"],
+        title: _("Appearance & Color Accent"),
+        trail: "luci-rs / " + _("Appearance & Theme"),
+        snippets: [_("Dark / Light"), _("Tokyo Night"), "luci.main.accent"],
       },
-    ];
+    ].filter((hit) => hit.target !== "open:server" || resolveRouteEntry("admin/services/luci-rs"));
     const routes = state.flatRoutes.slice(0, 12).map((r) => ({
       kind: "route",
       target: r.route,
@@ -2522,8 +3720,9 @@
 
   async function queryFullTextSearch(rawQuery) {
     const q = rawQuery.trim();
-    if (!q) return localDefaultHits();
+    // An emptied field supersedes the question before it as well.
     const mySeq = ++searchSeq;
+    if (!q) return localDefaultHits();
     const params = new URLSearchParams({ q, lang: state.lang || "en", limit: "15" });
     const res = await apiFetch(`/api/search?${params.toString()}`);
     if (mySeq !== searchSeq) return null; // superseded by newer keystroke
@@ -2533,7 +3732,7 @@
     // Fallback to local route title filtering if backend is unreachable
     const qlc = q.toLowerCase();
     return state.flatRoutes
-      .filter((r) => r.trail.toLowerCase().includes(qlc) || r.route.toLowerCase().includes(qlc))
+      .filter((r) => r.trail.toLowerCase().includes(qlc) || r.englishTrail.toLowerCase().includes(qlc) || r.route.toLowerCase().includes(qlc))
       .slice(0, 15)
       .map((r) => ({
         kind: "route",
@@ -2553,12 +3752,16 @@
     const update = async (forceShow) => {
       const q = inputEl.value.trim();
       if (hideWhenEmpty && !q && !forceShow) {
+        searchSeq++;
         resultsEl.classList.add("hidden");
         currentHits = [];
         return;
       }
       const hits = await queryFullTextSearch(q);
       if (hits === null) return;
+      // The list below a field belongs to it: an answer that comes after the
+      // field was left does not open it over the page again.
+      if (hideWhenEmpty && document.activeElement !== inputEl) return;
       currentHits = hits;
       selectedIdx = 0;
       renderHitList(resultsEl, currentHits, q, selectedIdx);
@@ -2611,6 +3814,10 @@
   );
 
   function openCmdk() {
+    if ($("app-shell").classList.contains("hidden")) return;
+    // Nor under a dialog, which would lie over the field that is typed into.
+    if (confirmOpen || !$("redirect-backdrop").classList.contains("hidden")) return;
+    closeThemePopover();
     $("sidebar-search-results").classList.add("hidden");
     $("cmdk-backdrop").classList.remove("hidden");
     const input = $("cmdk-input");
@@ -2619,10 +3826,38 @@
     input.focus();
   }
 
-  async function bootstrap() {
-    const sess = await apiFetch("/api/auth/session");
-    if (!sess.ok || !sess.json || !sess.json.ok) {
+  // While the device does not answer, the shell asks again after this time.
+  const START_RETRY_MS = 3000;
+  let startTimer = null;
+  // Counts the starts and the log-ins: only the latest may change the screen.
+  let startSeq = 0;
+  function supersedeStart() {
+    clearTimeout(startTimer);
+    return ++startSeq;
+  }
+
+  // The log-in form in place of the shell, with the reason. "Not signed in"
+  // needs none.
+  function startFailed(res) {
+    if (res.status === 401) {
       showLogin(null);
+      localizeLogin(startSeq);
+      return;
+    }
+    const why = res.status
+      ? format(_("The interface could not start: %s."), whyFailed(res))
+      : _("The device did not answer.");
+    const again = !res.status || res.status >= 500;
+    showLogin(again ? format(_("%s Trying again…"), why) : why);
+    if (again) startTimer = setTimeout(bootstrap, START_RETRY_MS);
+  }
+
+  async function bootstrap() {
+    const mine = supersedeStart();
+    const sess = await apiFetch("/api/auth/session");
+    if (mine !== startSeq) return;
+    if (!sess.ok || !sess.json || !sess.json.ok) {
+      startFailed(sess);
       return;
     }
     state.csrf = sess.json.result.csrf;
@@ -2632,48 +3867,44 @@
     if (av && state.username) av.textContent = state.username.charAt(0).toUpperCase();
 
     const boot = await apiFetch("/api/bootstrap");
-    if (boot.ok && boot.json && boot.json.ok) {
-      const data = boot.json.result;
-      state.navTree = data.menu || [];
-      state.flatRoutes = [];
-      state.routeIndex = new Map();
-      flattenNav(state.navTree);
-      state.statusCards = data.status_cards || [];
-      state.lang = data.lang || "en";
-      state.i18n = data.i18n || {};
-      if (data.theme) {
-        const cfg = data.theme.config || {};
-        state.theme = {
-          mode: cfg.mode || "auto",
-          surface: cfg.surface || "neutral",
-          accent: data.theme.accent_token || "blue",
-          effectiveAccent: data.theme.effective_accent || "blue",
-          palette: data.theme.palette || null,
-          haRoleAccent: Boolean(cfg.ha_role_accent),
-          haRole: data.theme.ha_role || null,
-        };
-        applyThemeToDoc(document.documentElement, state.theme);
-        if (state.theme.haRole) {
-          const badge = $("ha-badge");
-          badge.textContent = state.theme.haRole;
-          badge.classList.remove("hidden");
-        }
+    if (mine !== startSeq) return;
+    if (!boot.ok || !boot.json || !boot.json.ok) {
+      startFailed(boot);
+      return;
+    }
+    const data = boot.json.result;
+    state.lang = data.lang || "en";
+    state.i18n = data.i18n || {};
+    state.languageSetting = data.language_setting || "auto";
+    localize(state.lang, state.i18n);
+    state.navTree = data.menu || [];
+    state.flatRoutes = [];
+    state.hiddenPages = new Map();
+    state.routeIndex = new Map();
+    flattenNav(state.navTree);
+    state.statusCards = data.status_cards || [];
+    state.themeKnown = Boolean(data.theme);
+    if (data.theme) {
+      state.theme = themeFrom(data.theme);
+      applyThemeToDoc(document.documentElement, state.theme);
+      if (state.theme.haRole) {
+        const badge = $("ha-badge");
+        badge.textContent = state.theme.haRole;
+        badge.classList.remove("hidden");
       }
     }
 
     renderNavTree();
+    applyMenuLayout();
     renderThemeControls();
     showShell();
     refreshPending();
     refreshServerMode();
-    refreshTlsStatus();
 
+    // An address without a page opens the Dashboard, here as in openRoute().
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
-    if (hashRoute && resolveRouteEntry(hashRoute)) {
-      openRoute(hashRoute);
-    } else {
-      openOverview();
-    }
+    if (hashRoute) openRoute(hashRoute);
+    else openOverview();
   }
 
   // Back / forward buttons and hand-edited links.
@@ -2682,7 +3913,7 @@
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
     if (!hashRoute) {
       if (state.activeRoute !== "overview") openOverview();
-    } else if (hashRoute !== state.activeRoute) {
+    } else if (hashRoute !== activePath()) {
       openRoute(hashRoute);
     }
   });
@@ -2692,6 +3923,7 @@
     e.preventDefault();
     const btn = $("login-submit");
     btn.disabled = true;
+    supersedeStart();
     const res = await apiFetch("/api/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2705,23 +3937,82 @@
       $("login-pass").value = "";
       await bootstrap();
     } else {
-      showLogin((res.json && res.json.error) || "Authentication failed");
+      showLogin((res.json && res.json.error && _(res.json.error)) || _("Authentication failed"));
     }
   });
 
+  // The plain log-in form means that the session is closed, so it comes up
+  // only when the device said so. 401: there was none any more.
   $("logout-btn").addEventListener("click", async () => {
-    await apiFetch("/api/auth/logout", { method: "POST" });
-    state.csrf = null;
-    unmountSandbox();
-    showLogin(null);
+    const btn = $("logout-btn");
+    btn.disabled = true;
+    const res = await apiFetch("/api/auth/logout", { method: "POST" });
+    btn.disabled = false;
+    if (res.ok || res.status === 401) {
+      showLogin(null);
+    } else if (state.csrf) {
+      $("sidebar").classList.remove("open");
+      showPolicyBanner(format(_("The log-out was not confirmed (%s). The session may still be open: log out again."), whyFailed(res)));
+    }
   });
 
   $("theme-btn").addEventListener("click", () => {
-    $("theme-popover").classList.toggle("hidden");
+    if (themePopoverOpen()) closeThemePopover();
+    else openThemePopover();
   });
-  $("server-btn").addEventListener("click", () => {
-    $("theme-popover").classList.add("hidden");
-    openRoute("admin/services/luci-rs");
+  document.querySelectorAll("#menu-group button").forEach((b) => {
+    b.addEventListener("click", () => persistTheme({ menu: b.dataset.menu }));
+  });
+  $("nav-search-btn").addEventListener("click", () => {
+    closeNavDropdowns();
+    openCmdk();
+  });
+  window.addEventListener("resize", () => {
+    closeNavDropdowns();
+    // A wide window has no drawer. In a narrow one the drawer stays: there the
+    // change may be the keyboard of a phone, opened by the drawer's own search
+    // field.
+    if (navFollowsMouse()) $("sidebar").classList.remove("open");
+    placeThemePopover();
+  });
+  // A click or tap inside the page frame never reaches this document; the
+  // window losing focus to the frame is the sign of it.
+  window.addEventListener("blur", () => {
+    closeNavDropdowns();
+    $("sidebar").classList.remove("open");
+    // The panel and the hits stay when the focus goes elsewhere: the colour
+    // field may open a window of its own.
+    const closeForFrame = (settled) => {
+      if (document.activeElement !== $("sandbox-frame")) return;
+      $("sidebar-search-results").classList.add("hidden");
+      if (!themePopoverOpen() || Date.now() >= themeKeepUntil) closeThemePopover();
+      // Taken back during the event, the focus would be in both documents, and
+      // the next click into the page would not be noticed.
+      else if (settled) focusThemePopover();
+    };
+    closeForFrame(false);
+    // Firefox names the frame as the active element only after this event.
+    setTimeout(closeForFrame, 0, true);
+  });
+  // In the capture phase, so before the click reaches its target: a button or
+  // a search hit that opens the panel opens it after this has closed it.
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (themePopoverOpen() && !(e.target instanceof Element && e.target.closest("#theme-popover, #theme-btn"))) {
+        closeThemePopover();
+      }
+    },
+    true
+  );
+  $("nav-catcher").addEventListener("click", () => {
+    closeNavDropdowns();
+    $("sidebar").classList.remove("open");
+  });
+  new MutationObserver(syncNavCatcher).observe($("sidebar"), {
+    attributes: true,
+    attributeFilter: ["class"],
+    subtree: true,
   });
   document.querySelectorAll("#mode-group button").forEach((b) => {
     b.addEventListener("click", () => persistTheme({ mode: b.dataset.mode }));
@@ -2744,25 +4035,29 @@
 
   $("pending-btn").addEventListener("click", () => {
     refreshPending();
-    $("pending-drawer").classList.remove("hidden");
+    openPendingDrawer();
   });
   $("pending-close").addEventListener("click", () => {
     $("pending-drawer").classList.add("hidden");
   });
   // After an apply or a revert the open page shows stale values: load it again.
-  function reloadOpenPage() {
-    if (state.activeRoute) openRoute(state.activeRoute);
+  // `alive` belongs to the page that was open at the click. Another one has
+  // read its values later, and may hold input or wait for an answer.
+  function reloadOpenPage(alive) {
+    if (state.csrf && alive() && state.activeRoute) openRoute(activePath());
   }
   $("pending-revert").addEventListener("click", async () => {
+    const alive = viewAlive();
     const res = await uciRevert("luci-rs-shell");
-    if (res.ok) reloadOpenPage();
+    if (res.ok) reloadOpenPage(alive);
   });
   $("pending-apply").addEventListener("click", async () => {
+    const alive = viewAlive();
     const res = await uciApply("luci-rs-shell", true);
     if (res.ok && applyState.promise && applyState.phase === "confirming") {
       await applyState.promise;
     }
-    if (res.ok) reloadOpenPage();
+    if (res.ok) reloadOpenPage(alive);
   });
 
   $("cmdk-open").addEventListener("click", openCmdk);
@@ -2774,21 +4069,34 @@
     if (wrap && !wrap.contains(e.target)) {
       $("sidebar-search-results").classList.add("hidden");
     }
+    if (!(e.target instanceof Element) || !e.target.closest("#nav-tree .nav-section")) {
+      closeNavDropdowns();
+    }
+    // The side menu of a narrow screen closes with a tap next to it.
+    if (!(e.target instanceof Element) || !e.target.closest("#sidebar, #mobile-menu-btn")) {
+      $("sidebar").classList.remove("open");
+    }
   });
   $("mobile-menu-btn").addEventListener("click", () => {
     $("sidebar").classList.toggle("open");
   });
 
   window.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      if (!$("app-shell").classList.contains("hidden")) openCmdk();
-    } else if (e.key === "Escape") {
-      $("cmdk-backdrop").classList.add("hidden");
-      $("sidebar-search-results").classList.add("hidden");
-      $("theme-popover").classList.add("hidden");
-      $("pending-drawer").classList.add("hidden");
+    const search = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k";
+    // The browser would open a search field of its own.
+    if (search) e.preventDefault();
+    if (confirmOpen) {
+      // The dialog has the keyboard: Escape says "no" and closes nothing below
+      // it. Between two dialogs, and while the key is held down, it says
+      // nothing: the next one has to be seen before it is answered.
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (activeConfirmCancel && !e.repeat) activeConfirmCancel();
+      }
+      return;
     }
+    if (search) openCmdk();
+    else if (e.key === "Escape") closeOverlays();
   });
 
   bootstrap();

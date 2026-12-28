@@ -34,7 +34,7 @@ Out of scope:
 
 ### 2.2. Per-App Browser Sandbox & Zero `'unsafe-eval'`
 - The **Trusted App Shell** runs on the router origin with strict CSP (`script-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'`), `HttpOnly; Secure; SameSite=Strict` cookies, and constant-time `X-CSRF-Token` verification on every mutating endpoint.
-- Every legacy `luci-app-*` runs inside `<iframe sandbox="allow-scripts allow-forms allow-downloads">` **without `allow-same-origin`**, giving it a unique opaque `null` origin.
+- Every legacy `luci-app-*` runs inside `<iframe sandbox="allow-scripts allow-forms allow-downloads allow-modals">` **without `allow-same-origin`**, giving it a unique opaque `null` origin.
 - Each mount receives a fresh `<iframe>` element and a fresh 256-bit ephemeral `channelNonce`; replies are bound to the receiving `event.source` and nonce.
 - Stock `luci-base` modules are wrapped server-side (`/sandbox/mod/*.js` → `__luci_rs_define`) so `LuCI.prototype.require` executes cleanly with **zero `eval()` or `new Function()`**.
 - Static HTML/SVG assets served under `/luci-static/` are isolated with a `sandbox` CSP header so package documents cannot execute in the shell's origin.

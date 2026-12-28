@@ -22,9 +22,9 @@ OpenWrt 25.12 LuCI apps depend on the following core `luci-base` modules (plus a
 
 | `luci-base` Module | Handling in `luci-rs` Sandbox |
 |---|---|
-| `ui` | Loaded from `/sandbox/mod/ui.js` (zero-eval); `ui.uploadFile` XHR routed via `postMessage`; all widgets styled in `luci-rs-compat.css` |
+| `ui` | Loaded from `/sandbox/mod/ui.js` (zero-eval); `ui.uploadFile` XHR handed to the shell over the `MessagePort` of the page; all widgets styled in `luci-rs-compat.css` |
 | `poll` | Built into `luci.js`, exposed via overridden `L.require` |
-| `rpc` | Loaded from `/sandbox/mod/rpc.js`; `/ubus` XHR (single + chunked batch `<= 32`) bridged via `postMessage` without real `sid` |
+| `rpc` | Loaded from `/sandbox/mod/rpc.js`; underlying `/ubus` XHR (single + chunked batch `<= 32`) bridged over the `MessagePort` of the page, without the real `sid` |
 | `view` | Built into `luci.js`, exposed via overridden `L.require` |
 | `form` | Loaded from `/sandbox/mod/form.js` (zero-eval), styled by `luci-rs-compat.css` |
 | `uci` | Loaded from `/sandbox/mod/uci.js` over bridged `rpc` + centralized Pending Changes / Diff / Rollback |
@@ -47,7 +47,7 @@ OpenWrt 25.12 LuCI apps depend on the following core `luci-base` modules (plus a
 
 | Tier | Description | Sandbox & Policy Profile |
 |---|---|---|
-| **Tier 1 (Pure Sandbox)** | Pure JS `view` + `ubus`/`uci`, no `cgi-io`, no external `fetch`, no subframes | `sandbox="allow-scripts allow-forms allow-downloads"`, `connect-src 'none'`, `frame-src 'none'`, `enforcing` |
+| **Tier 1 (Pure Sandbox)** | Pure JS `view` + `ubus`/`uci`, no `cgi-io`, no external `fetch`, no subframes | `sandbox="allow-scripts allow-forms allow-downloads allow-modals"`, `connect-src 'none'`, `frame-src 'none'`, `enforcing` |
 | **Tier 2 (Sandbox + Native `cgi-io`)** | Pure JS `view` using `cgi-upload` / `cgi-download` / `cgi-exec` / `cgi-backup` | Same + Rust streaming endpoints `/api/app/<id>/{upload,download-ticket,exec}` |
 | **Tier 3 (Sandbox + Scoped Policy)** | Needs narrow `connect-src`, local `frame-src` (`map.html`), or WS proxy | Base sandbox + per-app `CspProfile` or authenticated `/ws/app/<id>` |
 | **Tier 4 (Privileged Admin Tool)** | Wide root-level `acl.d` (`file:*`, `rpcd`, `sysupgrade`) | Sandbox + strict symlink/path checks + **Trusted Shell confirmation (`HTTP 428`) on critical mutations** |
@@ -63,7 +63,7 @@ OpenWrt 25.12 LuCI apps depend on the following core `luci-base` modules (plus a
 | `luci-app-firewall` | Multi-select `ui.Dropdown`, zone/interface badges, `nftables` status | **Tier 1–2** | Verified modals, multi-select protocol chips, and `nftables` tables |
 | `luci-app-kea`, `luci-app-ha-cluster`, `luci-app-mqtt-metrics`, `luci-app-network-topology`, `luci-app-apcontroller`, `luci-app-haproxy-advanced`, `luci-app-avahi`, `luci-app-frr`, `luci-app-snort3`, `luci-app-freeradius3` | Pure JS `view` over `ubus`/`uci` (`sessionStorage`, `canvas`, `svg`, status cards, read-only `session.access`) | **Tier 1** | Isolated in `null`-origin sandbox; `session.access` evaluated against `OperatorACL ∩ AppPolicy`; `ha-cluster` also provides optional HA role accent tinting |
 | `luci-app-mwan3`, `luci-app-cake-autorate-rs`, `luci-app-tcpdump`, `luci-app-unbound`, `luci-app-statistics`, `luci-app-acme`, `luci-app-nlbwmon`, `luci-app-vnstat2`, `luci-app-chrony`, `luci-app-ddns`, `luci-app-upnp`, `luci-app-wol` | `cgi-{upload,download,exec}`, `<form action=".../cgi-download">`, or bare PATH commands | **Tier 2** | Form/XHR/fetch intercepted by Shim; downloads use single-use 30 s tickets |
-| `luci-app-adblock`, `luci-app-banip` | Local `map.html` iframe + `log.read` + `cgi-io` | **Tier 3** | Scoped `frame-src 'self'` + narrow `log.read` overlay |
+| `luci-app-adblock`, `luci-app-banip` | Local `map.html` iframe + `log.read` + `cgi-io` | **Tier 3** | Scoped `frame-src 'self'` + narrow `log.read` overlay. The map itself is shown; its markers are not, because the page hands them over in `sessionStorage`, which an opaque origin does not have |
 | `luci-app-attendedsysupgrade`, `luci-app-tailscale-community` | External HTTPS metadata `fetch()` | **Tier 3** | Narrow `connect-src` allowlist in `CspProfile` |
 | `luci-app-acl`, `luci-app-advanced-reboot`, `luci-app-filemanager`, `luci-app-package-manager` | Wide admin capabilities (`file:*`, `uci:rpcd`, `reboot`, `apk`, large batches) | **Tier 4** | Client-side batch chunking (`<= 32`) + out-of-iframe confirmation (`HTTP 428`) |
 | `luci-app-commands`, `luci-app-openvpn` | Legacy `.ut` dashboard / Lua CBI | **Tier 5** | Built-in native replacements (`builtin-commands`, `builtin-openvpn`) |

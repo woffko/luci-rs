@@ -33,8 +33,8 @@ flowchart TB
         subgraph Shell["Trusted App Shell (origin: https://router, strict CSP: script-src 'self')"]
             Nav["Sidebar (menu.d + native) · Ctrl+K · Theme & Accent · Pending Changes / Diff / Rollback"]
             Auth["Auth UI · Out-of-iframe Confirm (HTTP 428) · Native Modules (Commands, OpenVPN, Plugins)"]
-            Bridge["postMessage RPC & Storage Broker (verifies event.source + 256-bit channelNonce)"]
-            subgraph Sandbox["Per-App Sandbox (<iframe sandbox='allow-scripts allow-forms allow-downloads'> without allow-same-origin)"]
+            Bridge["RPC & Storage Bridge (one MessagePort per mounted page)"]
+            subgraph Sandbox["Per-App Sandbox (<iframe sandbox='allow-scripts allow-forms allow-downloads allow-modals'> without allow-same-origin)"]
                 Shim["Bootstrap Shim: XHR/fetch/form/storage intercept + zero-eval L.require + CSS tokens"]
                 SDK["Unmodified OpenWrt luci-base (cbi.js, luci.js, form.js, ui.js, uci.js, fs.js, network.js)"]
                 App["Unmodified /www/luci-static/resources/view/<app>/*.js (wrapped via /sandbox/mod/)"]
@@ -42,7 +42,7 @@ flowchart TB
         end
     end
 
-    Bridge <-->|"postMessage (JSON-RPC single/batch, storage, theme.sync, upload/download)"| Shim
+    Bridge <-->|"MessagePort (JSON-RPC single/batch, storage, theme.sync, upload/download)"| Shim
     Shell <-->|"HTTPS (TLS 1.2/1.3, HTTP/2) · HttpOnly Cookie + X-CSRF-Token\nWSS /ws/app/ttyd"| Gateway
 
     subgraph Router["OpenWrt 25.12+ Router"]
@@ -84,7 +84,7 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
      - Every mutating request verifies idle timeout (30 min), absolute timeout (12 h), constant-time CSRF (`X-CSRF-Token`), and **unconditionally injects `ubus_rpc_session = rpcd_sid`** into every `ubus` call while scrubbing `ubus_rpc_session` from all responses.
      - Background renewer refreshes `rpcd_sid` every 60 s, distinguishing `Phase::Lookup` (`rpcd` restart — keep session) from `Phase::Invoke` (`STATUS_NOT_FOUND` — evict session).
      - Logout, session revocation, and password changes immediately invoke `session.destroy`.
-     - Login uses a fail-closed decoy probe against passwordless `rpcd` and a concurrency-safe rate limiter with IPv6 `/64` bucketing (applied to both login and password verification).
+     - Login uses a fail-closed decoy probe against passwordless `rpcd` and a concurrency-safe rate limiter (applied to both login and password verification). It counts wrong passwords and attempts in flight per client address (5 and 2), wrong passwords and attempts in flight together per IPv6 `/64` (20 a minute) and wrong passwords in total (40 a minute). An address that logged in within the last 7 days is exempt from the limit of its `/64` and from the total of the strangers, so nobody can lock the administrator out by guessing; known addresses share a total of their own (40 a minute).
 
 ### 3.2. Browser Per-App Sandbox
 
@@ -99,7 +99,7 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
 - **Each `luci-app-*`** runs inside:
   ```html
   <iframe
-    sandbox="allow-scripts allow-forms allow-downloads"
+    sandbox="allow-scripts allow-forms allow-downloads allow-modals"
     referrerpolicy="no-referrer"
     src="/sandbox/app/<app-id>?route=<route>&view=<view>&nonce=<ephemeral>"
   ></iframe>
@@ -111,9 +111,20 @@ Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl
     - External metadata (`luci-app-attendedsysupgrade`, `luci-app-tailscale-community`): narrow HTTPS allowlist in `connect-src` (safe because `null` origin carries no router cookies).
     - Local subframe (`luci-app-adblock`, `luci-app-banip`): `frame-src 'self'` for local `map.html`.
     - Terminal (`luci-app-ttyd`): `frame-src 'self'` + authenticated `/ws/app/ttyd`.
-  - **`postMessage` Bridge:**
-    - Trusted Shell accepts messages only when `event.source === activeIframe.contentWindow` and `event.data.nonce === channelNonce` (256-bit ephemeral per mount).
+  - **Documents a Package Ships** (`/luci-static/**.html`, `.svg`): an app page can send its own frame to one, with data in the address, so such a document gets an opaque origin and no more ways out than the app page. SVG: no script. HTML: scripts and styles inline or from the device, no `connect-src`, no forms, no pop-ups. The `map.html` of adblock and banIP may also load from `unpkg.com` (Leaflet) and `*.basemaps.cartocdn.com` (map tiles).
+    - *What a policy cannot stop:* a document opened as a page of its own can navigate to any address (`location`, a link, `<meta http-equiv=refresh>`, a download link). Inside the interface the shell's `frame-src 'self'` refuses that request, but Chromium may already have looked up the host name and opened a connection. `<link rel=preconnect>`, `<link rel=dns-prefetch>` and WebRTC (STUN) reach other hosts from every sandboxed document, app pages included; Chromium implements neither CSP `webrtc 'block'` nor `X-DNS-Prefetch-Control` for them.
+  - **Page address:** the policy follows from `<app-id>` alone, so the gateway serves the page document only when the menu entry `<route>` belongs to that app and opens that `<view>` (plus LuCI's own status overview for the Dashboard). Any other mix gets a plain 404 document without script: a page cannot have its own code run under the wider policy of another app.
+  - **Bridge:**
+    - The page document makes a `MessageChannel` and hands one end to the Trusted Shell with its first message, `sandbox.ready`. The Shell takes it once per mount, and only with the 256-bit nonce and the app it mounted; the document does this before any code of the app runs. Everything else goes over that port. A page may send its own frame to any document of the router, but the port ends with the page document, so no other document can speak for the app or receive an answer meant for it.
+    - A second `sandbox.ready` means that the page loaded itself again, as stock LuCI does after every "Save & Apply". The Shell then mounts the same page anew, with a new nonce and a new port; menu position, address and stored values stay. More than 5 times in 10 seconds stops the page. The Shell reports a confirmation that was still open for the old document as not carried out.
+    - At the window itself the Shell only accepts `sandbox.ready` and `nav.request`, and only from the page frame. `nav.request` comes from the document the gateway serves for addresses of stock LuCI inside the frame (`/cgi-bin/luci/...`, a relative address, `/`) and names a page to open, as a link does.
     - Supports `rpc.call`, `rpc.batch`, `cgi.exec`, `cgi.download` (single-use 30 s ticket), `cgi.upload` (`Transferable ArrayBuffer`), isolated per-app `storage.op`, `nav.push`, `uci.dirty`, and `theme.sync`.
+    - The stored values of a page live in the `sessionStorage` of the Shell, at most 256 KiB per app, and end with the session.
+  - **Confirmation dialog:** the broker answers a high-risk request with HTTP 428, a one-time `confirm_id`, a reason and, where the request alone does not say what it does, details in `result` (`path`: the real file behind a link; `command`: the command line). An acceptance covers exactly what the dialog showed, is used once, and ends when its page is left. One save has one dialog that lists its calls; a call that the broker describes differently when it is repeated, or whose confirmation has expired, is shown again. Characters that hide or turn text are written out as `\uXXXX`. While the dialog is up it has the keyboard: `Escape` answers "no" and closes nothing else, `Ctrl+K` does nothing.
+  - **Pages of the Shell itself** (Commands, OpenVPN, plugins, Web Server) follow the same rules. They share one element of the window, so each asks after every wait whether it is still open.
+  - **End of the session:** a 401 stops the open page and brings up the log-in form. `invalid CSRF token` means that the session was renewed in another tab: the Shell loads itself again, once. A log-out that the broker did not confirm is not shown as done, and the browser keeps its cookie.
+  - **Menus and panels:** the theme panel is open or a menu is, not both. A click elsewhere closes either; one into the page reaches the Shell only as the loss of the focus. The order of the layers is written down in `shell.css` and tested in `assets.rs`. The log-in form closes all of them and removes the list of the pending changes, which may hold passwords.
+  - **"Save & Apply":** `rpcd` restores the previous configuration unless the Shell confirms within 90 s. The Shell does so as soon as the device answers again, also when the answer to the apply itself was lost.
 
 ### 3.3. Per-App Capability Firewall
 
@@ -126,26 +137,67 @@ $$\text{Allowed}(sid, app, scope, obj, fn) = \text{rpcd.session.access}(sid, sco
   2. `MinimalBaseRead`: minimal read-only grants required by `luci.js` / `network.js` / `tools/widgets.js` (`system:{info,board}`, `luci:{getFeatures,getInitList,getTimezones,getLocaltime,getVersion}`, `luci-rpc:{getNetworkDevices,getHostHints,getBoardJSON}`, `network.interface:dump`, `network.device:status`, `network:get_proto_handlers`, `uci:{changes,configs,confirm}`, read-only `uci:luci`, `file.list("/www/luci-static/resources/preload")`, and intersected read-only `session.access`).
   3. Audited narrow per-app compatibility overlays (`app_compat_overlay`) for the 48-package OpenWrt 25.12 set.
   4. **Hard-deny in every sandbox (even under `admin-unrestricted`):** `session.{login,list,set,grant,destroy}`.
+- **Paths and programs are judged where they lead.** A path is authorised as the page wrote it first, before the file system is looked at, so a refusal says nothing about what exists. When a symbolic link other than the OS aliases (`/var -> /tmp`, `/var/run -> /run`) is on the way, `file.write` and `file.remove` are authorised once more for the place it leads to, and `rpcd` is given that place. The confirmation names this file (`result.path` of the `428`) and holds for it only. `file.exec` and `cgi-exec` share one gate, `authorize_exec`: directory links of the program are judged in the same way, the last component is not followed, because ACLs grant links such as `/sbin/reboot`. Reads through ubus (`file.read`, `file.md5`) are judged by the path as written only; `rpcd` 2026.07.19 and later checks the target against the session.
 - **Three policy modes (`uci: luci-rs.main.policy_mode`):**
   - `enforcing` (default) — rejects out-of-policy calls and returns structured audit violation details.
   - `learning` — permits within the operator's `rpcd` ACL while logging a ready-to-paste minimal `acl.d` JSON snippet.
-  - `admin-unrestricted` — explicit opt-in for root-equivalent admin tools (`filemanager`, `acl`), while high-risk actions (`system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` write, writing `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/apk/keys/*`) return `HTTP 428 Precondition Required` for out-of-iframe confirmation in Trusted Shell.
+  - `admin-unrestricted` — explicit opt-in for root-equivalent admin tools (`filemanager`, `acl`), while high-risk actions (`system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` write, writing `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/apk/keys/*` or a device below `/dev`, removing a directory that holds such a file) return `HTTP 428 Precondition Required` for out-of-iframe confirmation in Trusted Shell.
 
 ### 3.4. Hardened `cgi-io` & WebSocket Reverse Proxy
 
 - **Streaming Downloads (`POST /api/app/<id>/download-ticket` → `GET /api/download/<ticket>`):** Single-use 30 s session-bound tickets; broker verifies ACL + `open_regular_nofollow` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) and locks `(dev, ino)` across 128 KiB chunks (zero TOCTOU, zero tmpfs duplication, zero `sid` in URLs/forms).
-- **Streaming Uploads (`POST /api/app/<id>/upload`):** 64 MiB cap, 128 KiB chunks streamed to `0600` files in `/var/run/luci-rs-broker/staging` with RAII `Drop` cleanup on abort/error, strips SUID/SGID/exec bits (`mode & 0o666`), refuses to overwrite symlinks/FIFOs/devices.
+- **Streaming Uploads (`POST /api/app/<id>/upload`):** 64 MiB cap, 128 KiB chunks streamed to `0600` files in `/var/run/luci-rs-broker/staging` with RAII `Drop` cleanup on abort/error, strips SUID/SGID/exec bits (`mode & 0o666`), refuses at the start to overwrite symlinks, directories, FIFOs and devices, and checks again before the file is replaced.
 - **Backup Inspection (`inspect_backup_tar_gz`):** Streaming decompression cap against gzip bombs (checking both declared tar sizes and actual decompressed byte limit + gzip CRC32 trailer) and strict rejection of absolute paths, `..`, devices, FIFOs, and unsafe symlinks/hardlinks.
-- **Subprocess Execution (`run_bounded_command`):** Direct `exec` without shell (or broker-fetched UCI command for `RunConfiguredCommand`), `env_clear()`, fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `process_group(0)` with `SIGKILL` of the entire process group on timeout or output cap overflow.
-- **WebSocket Proxy (`/ws/app/{app_id}`):** Requires valid `HttpOnly` session cookie, mandatory same-origin `Origin` header (anti-CSWSH), and broker `AuthorizeWs` write-level ACL verification before `101 Switching Protocols` to local `ttyd` (`Sec-WebSocket-Protocol: tty`).
+- **Subprocess Execution (`run_bounded_command`):** Direct `exec` without shell (or broker-fetched UCI command for `RunConfiguredCommand`), `env_clear()`, fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `process_group(0)` with `SIGKILL` of the entire process group on timeout, on output cap overflow, and when the client is gone. Output is cut (`truncated` in the answer of `RunConfiguredCommand`) or sent as base64 (`CgiExec`) when its JSON text would not fit the 24 MiB that the gateway takes.
+- **WebSocket Proxy (`/ws/app/{app_id}`):** Requires valid `HttpOnly` session cookie, mandatory same-origin `Origin` header (anti-CSWSH), and broker `AuthorizeWs` write-level ACL verification before `101 Switching Protocols` to local `ttyd` (`Sec-WebSocket-Protocol: tty`). The proxy speaks plain `ws://`, so it connects only to a loopback address; `localhost` is mapped, not looked up. Another `ttyd_upstream` in an older configuration is logged at start and refused with 403, while the web interface itself still starts. At most 8 sessions, 4 per address; a message or frame above 1 MiB in either direction ends the session.
 - **Unified `Host` Validation:** Enforced before `:80 -> :443` redirect and on every request, blocking host-header injection and open redirects.
+
+### 3.5. Changing the Listener Settings
+
+- **One change at a time.** Requests that change `luci-rs.main` hold one flag from the first look at the present settings until the gateway has restarted; another one gets `409`. A request also ends with `409` when the session has other staged `luci-rs` changes, which the commit would save unseen, or when an apply waits for its confirmation. If a step of the change fails, what was staged for it is reverted.
+- **A listen address must be able to take connections.** The broker binds a TCP listener to it and refuses multicast and broadcast addresses, which Linux would bind as well. An address that stays the same is not tested again: it may belong to an interface that is down or to the other node of a pair. The init script accepts such an address and `procd` retries without limit.
+- **Mode switch (`cutover.rs`).** The ports are checked before anything changes. After the restart the old gateway process has to be gone and the new one has to own every port of the mode; otherwise the old settings are written back. `uhttpd` never retries a port it could not bind, so it is started only when the gateway has left the web ports.
+- **Certificate and key (`acme.rs`, `tls_pair.rs`).** The broker installs an ACME pair only when the public key in the key file is the one in the certificate; the comparison reads the DER structure and needs no crypto library. When the files do not tell (Ed25519, an EC key without its public part), the pair is installed and the log says so. Both files replace the old ones, or none does. If `acme_domain` cannot be stored afterwards, the certificate stays and the answer has a `warning`.
+
+### 3.6. Request Bodies
+
+What a request may cost the gateway before it is refused is decided in `gate.rs` and `budget.rs`:
+
+- **No body without a session.** Cookie and CSRF token are checked before a body is read, against an answer of the broker that is at most 60 s old. That the headers are there proves nothing. A refusal always comes from the broker, and after a 401 or a log-out the remembered answer is dropped. The handlers and the broker keep all their own checks.
+- **The log-in form** is the one body that is read without a session: at most 8 KiB, 30 s and two at a time per connection. It shares no budget, so other traffic cannot keep an operator out.
+- **JSON bodies** are at most 512 KiB long (one call to the broker: 256 KiB). All of them together may take 24 MiB, those of one session 4 MiB. A body is charged by its declared length while it arrives, then by an estimate that counts objects, arrays and elements, because `{"":0},` takes 100 times its length when parsed. Over budget: 503 with `Retry-After`; too large for any budget: 413.
+- **A batch** of calls has 120 s in all. The calls run one after the other; those without an answer by then are answered with 504 each.
+- **Commands** wait for their turn: the broker runs eight at a time and refuses the next. The shell sends at most six of one page and keeps the others back; the gateway lets a command wait up to 25 s for one of the eight places, without a connection to the broker.
+- **Uploads** (64 MiB) are streamed and take nothing from the budget, but the session is checked first as well.
+- An HTTP/1 peer that is refused while it still sends gets 10 s to finish, so that it sees the answer.
+
+### 3.7. Connections
+
+Each listener (`serve.rs`) has 128 places, at most 32 for one address:
+
+- A peer never waits for a place, because it would hold up everybody behind it. When all places are taken, a newcomer gets the place of the oldest connection without a session of whoever holds most of them, counted per network (IPv4 address, IPv6 /64) and then per address. A host with many addresses gains nothing, and hosts of one LAN do not share a cap.
+- A connection on which a live session was seen is never closed for a newcomer. That covers uploads and downloads. A WebSocket leaves the table at the upgrade.
+- A connection without a session is shut down gracefully after 10 minutes. Requests in flight finish; an open log-in page simply connects again.
+- Of a connection with requests in flight, something has to move within 150 s. Each HTTP/2 stream has its own limit of 160 s, which runs only while the peer has to act: a stream whose peer sends no more, or takes no more of its answer, is reset, and the others go on. A handler that works is not cut.
+- An HTTP/2 ping goes out every 20 s and may take 90 s: during a download it waits behind the data on its way, which takes long on a slow line.
+- Not covered: a flood of connections from ever new addresses.
+
+### 3.8. Responses in Flight
+
+Static files, wrapped modules and catalogs need no session, and a peer may ask for them many times without reading an answer. What that can cost is bounded by what is installed, not by the number of requests:
+
+- **One buffer for one content** (`shared_buf.rs`). All responses for a file refer to the same buffer, also when the cache has given the file up in the meantime: it remembers every buffer that a response still holds and hands that one out again. The caches keep at most 4 MiB of static files, 4 MiB of modules and 8 MiB of catalogs by themselves.
+- **Files above 1 MiB** are read from disk in pieces of 64 KiB. Each such response holds an open file, so there are 32 places (`slots.rs`), 8 for one address and 16 for one IPv6 /64. Without a place the answer is 503 with `Retry-After`. The place belongs to the response body and comes back when the body ends or the stream is cut.
 
 ---
 
 ## 4. On-the-Fly Compatibility, `.lmo` i18n, and Built-in Native Modules
 
 - **Dynamic Discovery (`SIGHUP` reloadable):** Reads `/usr/share/luci/menu.d/*.json`, `/usr/share/rpcd/acl.d/*.json`, `/usr/lib/lua/luci/i18n/*.lmo`, `/www/luci-static/resources/view/status/include/*.js`, and `/usr/share/luci-rs/apps/*.json`.
-- **Native `.lmo` Engine (`luci-rs-lmo`):** Bit-for-bit `SuperFastHash` parity with `lmo.c`, bounded gettext `Plural-Forms` evaluator + CLDR fallbacks (`ru`, `uk`, `sl`, `pl`, `cs`, `fr`, `en`, etc.), and RFC 4647 `Accept-Language` negotiation that properly honors `en` quality weights.
+- **Language selection.** The broker reads only the committed `luci.main.lang` option through ubus without a session. The public, uncached `GET /api/ui/language` and authenticated `/api/bootstrap` both use `luci-rs-lmo` to resolve that preference. An empty, automatic, malformed or unavailable setting selects by `Accept-Language`, including English quality weights. A missing explicitly selected language uses English. Codes are lowercased and underscores become hyphens.
+- **Catalogs.** The gateway checks the modification time of LuCI's catalog directory at login and language selection. A change refreshes the installed languages and clears the parsed and serialized caches. For an installed language, `/usr/share/luci-rs/i18n/luci-rs.<lang>.lmo` fills gaps in the LuCI map. LuCI wins on duplicate keys, including the plural rule.
+- **Login and apply.** The English form works immediately. A background language request followed by `/api/i18n/<lang>` has a shared 300 ms deadline. Bootstrap supplies the shell and frames with the merged map. After a successful apply that included the language option, the shell compares the committed setting with the previous one and reloads the same route if it changed. With rollback enabled, this happens only after confirmation.
+- **Runtime and search.** The shell and page frames load the same content-tagged `frontend/common/i18n.js` before their controllers. It implements LuCI's canonical hash, indexed plural keys, a bounded expression parser and placeholder formatting. Each document sets its own language. Route keys, icons, stored section IDs and `menu.get` stay independent of display text. Search matches both languages and returns the visible labels for highlighting. See [Translating luci-rs](TRANSLATING.md) for catalog maintenance and testing.
 - **Built-in Native Replacements (`replaces`) for the 2 Non-JS Legacy Packages:**
   - `builtin-commands` (`replaces: admin/system/commands/dashboard`) — replaces `commands.ut` / `commands.uc`; broker fetches `luci.@command[section_id]` from UCI and executes with Trusted Shell confirmation (`HTTP 428`).
   - `builtin-openvpn` (`replaces: admin/vpn/openvpn`) — replaces OpenWrt 25.12's only Lua CBI app (`luci-app-openvpn`), supporting instance management, `rc:init`, `openvpn_recipes`, and `.ovpn` uploads without Lua or `luci-compat`.
@@ -158,10 +210,14 @@ The visual layer is organized along two orthogonal axes plus optional cluster co
 
 1. **Mode & Surface:** `auto` / `light` / `dark` combined with `neutral`, `sand`, `tokyo-night`, or `catppuccin-mocha`.
 2. **Color Accent (`luci.main.accent`):**
-   - Full bidirectional compatibility with `luci-color-patch` (reads and writes `luci.main.accent`; first-boot `uci-defaults` migrates existing settings).
-   - 6 canonical presets (`blue`, `sky`, `green`, `red`, `yellow`, `orange`) with exact `--primary-color-{high,medium,low}` shades + 4 extended presets (`purple`, `teal`, `rose`, `slate`) + strictly validated `#RRGGBB` custom colors with automatic WCAG foreground contrast calculation.
+   - One colour for stock LuCI and `luci-rs`: the 48 names of the "Interface Color" field that `luci-color-patch` adds to System > System. The theme panel offers ten of them and any `#RRGGBB` value.
+   - Stock LuCI knows names only. For a value, `luci-rs` stores the nearest name in `luci.main.accent` and the value in `luci-rs.ui.accent`. The value counts as long as that name stands; another name was chosen later, on the System page, and counts instead. The shell reads the theme again after every apply.
+   - A change of the theme is stored in both configs or in neither. It is refused while the session has other staged changes of them, which the commit would store unseen, and while an apply waits for its confirmation.
+   - An accent with a contrast below 2 to the surfaces of the light or the dark mode is mixed with the text colour where it is the colour of text (`--accent-text`, `data-accent-tone`).
 3. **Optional HA Cluster Role Accent (`luci-rs.ui.ha_role_accent`):** Probes `ha-cluster:status` to dynamically tint `BACKUP` (`orange`) and `MAINTENANCE` (`red`) nodes.
-4. **Live Sync & Anti-Injection:** Every accent is validated server-side against the preset allowlist or `^#[0-9a-fA-F]{6}$`, then synced live into the active sandbox iframe via `theme.sync`.
+4. **Menu layout (`luci-rs.ui.menu`):** `sidebar` (the default: a rail at the side, an off-canvas drawer on narrow screens) or `classic` (a bar across the top whose sections open drop-down lists, as in the stock LuCI themes; on narrow screens the bar wraps and a list is a panel below it). The choice is made in the Themes panel and stored with the other theme options. Which sections of the side menu are folded is kept in the browser (`localStorage` key `luci-rs.nav.collapsed`), never on the device.
+5. **Live Sync & Anti-Injection:** Every accent is validated server-side against the preset allowlist or `^#[0-9a-fA-F]{6}$`, then synced live into the active sandbox iframe via `theme.sync`.
+6. **Tables of LuCI pages (`luci-rs-compat.css`, with two marks set by the shim):** a table of nine or more columns is set tighter; the filter row of a table section takes the widths of its columns; the shim marks a cell that holds a long unbreakable value (`data-luci-rs-long`: an IPv6 address, a path) so that only such a cell may break a value. Up to 720 px a table is a list of records, one line per field with the column name to the left, and the filter row shows only while a filter is set; a table of two columns without column names stays a table; a DHCP lease list shows a lease in two lines, in every language: the shim finds the columns by their names in the loaded catalog and marks the cells (`data-luci-rs-lease`); a line that LuCI keeps whole (`nowrap`) may wrap. The boxes of the Dashboard's Network card take the width of their longest line.
 
 ---
 
@@ -181,8 +237,9 @@ luci-rs/
 │   └── luci-rs-gateway/            # Unprivileged gateway (#![forbid(unsafe_code)]): TLS/H2/WS/Shell/Shim
 ├── frontend/
 │   ├── shell/                      # Trusted App Shell (index.html, shell.css, shell.js)
-│   ├── sandbox/                    # Zero-eval Bootstrap Shim (shim.js)
-│   └── themes/                     # Design tokens (tokens.css) + LuCI compat theme (luci-rs-compat.css)
+│   ├── sandbox/                    # Zero-eval Bootstrap Shim (shim.js), navigation stub (nav.js)
+│   ├── themes/                     # Design tokens (tokens.css) + LuCI compat theme (luci-rs-compat.css)
+│   └── tests/                      # Tests of the scripts, with and without a browser (see its README.md)
 ├── examples/plugins/               # Example declarative manifests (avahi.json, wol.json)
 ├── openwrt/luci-rs/                # OpenWrt 25.12 apk Makefile, init.d, ujail, capabilities, uci-defaults
 ├── docker/                         # Unprivileged OpenWrt 25.12 container lab

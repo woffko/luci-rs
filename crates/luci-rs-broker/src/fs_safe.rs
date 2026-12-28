@@ -5,6 +5,7 @@
 
 use crate::peercred::kill_process_group;
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -79,14 +80,111 @@ pub fn resolve_parent_realpath(clean_path: &str) -> Result<(String, bool), SafeF
     let Some(resolved_str) = resolved.to_str() else {
         return Err(SafeFsError::InvalidPath("non-UTF-8 resolved path".into()));
     };
-    if resolved_str == clean_path {
-        return Ok((resolved_str.to_owned(), false));
+    let untrusted = follows_untrusted_link(clean_path, resolved_str);
+    Ok((resolved_str.to_owned(), untrusted))
+}
+
+/// `true` when `resolved` differs from `clean_path` by more than OpenWrt's own
+/// top-level aliases `/var -> /tmp` and `/var/run -> /run`.
+fn follows_untrusted_link(clean_path: &str, resolved: &str) -> bool {
+    if resolved == clean_path {
+        return false;
     }
     let only_os_var_alias = (clean_path.starts_with("/var/")
-        && resolved_str == format!("/tmp/{}", &clean_path[5..]))
+        && resolved == format!("/tmp/{}", &clean_path[5..]))
         || (clean_path.starts_with("/var/run/")
-            && resolved_str == format!("/run/{}", &clean_path[9..]));
-    Ok((resolved_str.to_owned(), !only_os_var_alias))
+            && resolved == format!("/run/{}", &clean_path[9..]));
+    !only_os_var_alias
+}
+
+/// Where a write to, or a removal of, a path really lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteTarget {
+    /// The path with every directory link on the way followed.
+    pub path: String,
+    /// A link other than the OS aliases of [`resolve_parent_realpath`] was
+    /// followed on the way.
+    pub untrusted_link: bool,
+    /// The file the last component points to, when it is a link and the
+    /// caller asked for it to be followed.
+    pub link_target: Option<String>,
+}
+
+impl WriteTarget {
+    /// The file the request reaches.
+    pub fn lands_at(&self) -> &str {
+        self.link_target.as_deref().unwrap_or(&self.path)
+    }
+
+    /// The same, but only when a link other than the OS aliases leads there.
+    /// The caller did not name that place and must be allowed to use it. The
+    /// name of an OS alias stays: an ACL that grants `/var/...` does not cover
+    /// `/tmp/...`.
+    pub fn elsewhere(&self) -> Option<&str> {
+        (self.untrusted_link || self.link_target.is_some()).then(|| self.lands_at())
+    }
+}
+
+/// Resolves the directory links of `clean_path` (lexically canonical and
+/// absolute) for a write through rpcd, which would follow them. rpcd is given
+/// the result: what remains open is a link put on the resolved path before
+/// rpcd opens it, and neither `file.write` nor an upload can make a link.
+///
+/// Unlike [`resolve_parent_realpath`] the directories need not exist: the
+/// deepest existing one is resolved and the rest is appended. With
+/// `follow_final`, a last component that is a link is followed as well, as
+/// `open(O_CREAT)` does; a link whose target does not resolve is an error.
+pub fn resolve_write_target(
+    clean_path: &str,
+    follow_final: bool,
+) -> Result<WriteTarget, SafeFsError> {
+    let path = Path::new(clean_path);
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(WriteTarget {
+            path: clean_path.to_owned(),
+            untrusted_link: false,
+            link_target: None,
+        });
+    };
+    let mut missing = Vec::new();
+    let mut dir = parent;
+    let mut resolved = loop {
+        match fs::canonicalize(dir) {
+            Ok(real) => break real,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match (dir.parent(), dir.file_name()) {
+                    (Some(up), Some(part)) => {
+                        missing.push(part);
+                        dir = up;
+                    }
+                    _ => return Err(SafeFsError::Io(e)),
+                }
+            }
+            Err(e) => return Err(SafeFsError::Io(e)),
+        }
+    };
+    for part in missing.iter().rev() {
+        resolved.push(part);
+    }
+    resolved.push(name);
+    let non_utf8 = || SafeFsError::InvalidPath("non-UTF-8 resolved path".into());
+    let resolved_str = resolved.to_str().ok_or_else(non_utf8)?.to_owned();
+    let untrusted_link = follows_untrusted_link(clean_path, &resolved_str);
+
+    let mut link_target = None;
+    if follow_final
+        && fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        let real = fs::canonicalize(&resolved).map_err(|_| {
+            SafeFsError::InvalidPath("the path is a link whose target does not resolve".into())
+        })?;
+        link_target = Some(real.to_str().ok_or_else(non_utf8)?.to_owned());
+    }
+    Ok(WriteTarget {
+        path: resolved_str,
+        untrusted_link,
+        link_target,
+    })
 }
 
 /// Opens an existing file strictly with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
@@ -229,6 +327,10 @@ pub async fn run_bounded_command(
         .id()
         .and_then(|id| i32::try_from(id).ok())
         .unwrap_or(0);
+    // When the caller gives up (its client is gone and this future is
+    // dropped), the command and everything it started go with it.
+    // `kill_on_drop` alone reaches only the first process.
+    let mut on_drop = KillGroupOnDrop(pgid);
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -266,7 +368,6 @@ pub async fn run_bounded_command(
         let stdout = out_res?;
         let stderr = err_res?;
         if stdout.len() > max_stdout {
-            kill_process_group(pgid);
             return Err(SafeFsError::OutputTooLarge(max_stdout));
         }
         let status = status_res?;
@@ -277,12 +378,29 @@ pub async fn run_bounded_command(
         })
     };
 
-    match tokio::time::timeout(timeout, run_future).await {
+    let result = match tokio::time::timeout(timeout, run_future).await {
         Ok(res) => res,
         Err(_) => {
             kill_process_group(pgid);
             let _ = child.wait().await;
             Err(SafeFsError::Timeout)
+        }
+    };
+    // Only now: the end of the first process is not the end of the command.
+    // A child that it left behind still holds the pipes, and is stopped with
+    // the group when the caller gives up. The id cannot be reused as long as
+    // a member of the group lives; from here on it may belong to another one.
+    on_drop.0 = 0;
+    result
+}
+
+/// Kills a process group when dropped, unless disarmed by setting the id to 0.
+struct KillGroupOnDrop(i32);
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        if self.0 > 1 {
+            kill_process_group(self.0);
         }
     }
 }
@@ -305,14 +423,21 @@ pub fn read_regular_chunk_locked(
     let file_len = meta.len();
     if file_len == 0 {
         // Pseudo-files under /proc report st_size == 0 even when readable.
+        // A file that cannot seek must not answer a later chunk with its
+        // start again.
         if offset > 0 {
-            let _ = file.seek(SeekFrom::Start(offset));
+            file.seek(SeekFrom::Start(offset))?;
         }
         let mut buf = vec![0u8; max_len];
         let mut filled = 0usize;
         let mut hit_eof = false;
         while filled < max_len {
-            let n = file.read(&mut buf[filled..])?;
+            let n = match file.read(&mut buf[filled..]) {
+                Ok(n) => n,
+                // What was read so far is still good data.
+                Err(_) if filled > 0 => break,
+                Err(e) => return Err(SafeFsError::Io(e)),
+            };
             if n == 0 {
                 hit_eof = true;
                 break;
@@ -361,6 +486,12 @@ pub fn create_staging_file(
     Ok(path)
 }
 
+/// `true` when a staged file may take the place of `dest_path`: nothing is
+/// there, or a regular file. A symlink, directory, FIFO or device stays.
+pub fn is_replaceable(dest_path: &Path) -> bool {
+    fs::symlink_metadata(dest_path).map_or(true, |meta| meta.file_type().is_file())
+}
+
 /// Commits a staged file to `dest_path`, stripping SUID/SGID/exec bits (`mode & 0o666`)
 /// and rejecting symlinks, FIFOs and devices at `dest_path`.
 ///
@@ -377,11 +508,8 @@ pub fn commit_staged_file(
     let mut src = open_regular_nofollow(staged_path, None)?;
     let size = src.metadata()?.len();
 
-    // Refuse to overwrite an existing symlink, FIFO, or device at `dest_path`.
-    if let Ok(dest_meta) = fs::symlink_metadata(dest_path) {
-        if !dest_meta.file_type().is_file() {
-            return Err(SafeFsError::NotRegularFile);
-        }
+    if !is_replaceable(dest_path) {
+        return Err(SafeFsError::NotRegularFile);
     }
 
     // Final mode goes onto the staged inode through its descriptor before the
@@ -403,6 +531,20 @@ pub fn commit_staged_file(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// SHA-256 of a regular file in hexadecimal digits, as `sha256sum` prints it.
+pub fn sha256_hex(path: &Path) -> Result<String, SafeFsError> {
+    let mut file = open_regular_nofollow(path, None)?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf)? {
+            0 => break,
+            n => hash.update(&buf[..n]),
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 /// Copies `src` into a new temporary file in the directory of `dest_path` and
@@ -554,6 +696,60 @@ mod tests {
         )
         .await;
         assert!(matches!(res, Err(SafeFsError::Timeout)));
+    }
+
+    /// Runs `script` (which writes the pid of a background child to `$1`),
+    /// gives the call up while it runs, and expects the child to end.
+    async fn assert_child_dies_with_the_call(tag: &str, script: &str) {
+        let dir = std::env::temp_dir().join(format!("luci-rs-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let pidfile = dir.join("child.pid");
+        let args = [
+            "-c".to_owned(),
+            script.to_owned(),
+            "sh".to_owned(),
+            pidfile.to_str().expect("utf-8").to_owned(),
+        ];
+        let call = run_bounded_command("/bin/sh", &args, Duration::from_secs(60), 1024);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), call)
+                .await
+                .is_err(),
+            "the command is still running when the caller gives up"
+        );
+        let child: i32 = fs::read_to_string(&pidfile)
+            .expect("pid file")
+            .trim()
+            .parse()
+            .expect("pid");
+        // A killed process that nobody waited for yet shows state Z.
+        let gone = |pid: i32| match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z')),
+        };
+        let mut waited = 0;
+        while !gone(child) && waited < 40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += 1;
+        }
+        assert!(gone(child), "the background child {child} is still alive");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A caller that gives up takes the command and its children with it.
+    #[tokio::test]
+    async fn dropping_the_call_kills_the_whole_process_group() {
+        assert_child_dies_with_the_call("dropkill", "sleep 60 & echo $! > \"$1\"; sleep 60").await;
+    }
+
+    /// The first process has ended and was waited for, but its child still
+    /// holds the pipes: the group must stay armed until they are closed.
+    #[tokio::test]
+    async fn a_background_child_dies_with_the_dropped_call_after_the_leader_left() {
+        assert_child_dies_with_the_call("leaderleft", "sleep 60 & echo $! > \"$1\"").await;
     }
 
     fn commit_dir(tag: &str) -> std::path::PathBuf {

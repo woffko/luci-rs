@@ -1,6 +1,6 @@
 {
 	"luci-rs-admin": {
-		"description": "Manage luci-rs WebUI server port, coexistence mode, and theme preferences",
+		"description": "Full management of luci-rs: listener and ports, stopping and starting uHTTPd, TLS certificate and key, theme, and the per-application security policy that applies to all users. Includes luci.setInitAction, which can start, stop, enable and disable every service",
 		"read": {
 			"uci": [ "luci-rs" ]
 		},

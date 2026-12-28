@@ -224,7 +224,16 @@ pub fn extract_rpc_checks(
                 method,
                 "set" | "add" | "delete" | "order" | "rename" | "revert" | "commit" | "apply"
             );
-            if let Some(cfg) = params.get("config").and_then(Value::as_str) {
+            // rpcd acts on the whole session for these and ignores a
+            // `config` attribute. They are never the read of one config,
+            // whatever the caller adds to the call.
+            let whole_session =
+                matches!(method, "apply" | "confirm" | "rollback" | "reload_config");
+            if let Some(cfg) = params
+                .get("config")
+                .and_then(Value::as_str)
+                .filter(|_| !whole_session)
+            {
                 return vec![RpcCheck::Uci {
                     config: cfg.to_owned(),
                     write,
@@ -240,7 +249,7 @@ pub fn extract_rpc_checks(
                 "read" | "md5" => Some(FilePerm::Read),
                 "write" => Some(FilePerm::Write),
                 "list" => Some(FilePerm::List),
-                "stat" => Some(FilePerm::Stat),
+                "stat" | "lstat" => Some(FilePerm::Stat),
                 "remove" => Some(FilePerm::Remove),
                 "exec" => Some(FilePerm::Exec),
                 _ => None,
@@ -328,6 +337,61 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    /// A `config` attribute added to a call that rpcd applies to the whole
+    /// session does not turn it into the read of that config.
+    #[test]
+    fn session_wide_uci_methods_are_judged_by_method() {
+        let with_config = json!({ "config": "luci" });
+        let params = with_config.as_object().unwrap();
+        for method in ["apply", "confirm", "rollback", "reload_config"] {
+            assert_eq!(
+                extract_rpc_checks("uci", method, params),
+                vec![RpcCheck::Ubus {
+                    object: "uci".into(),
+                    method: method.into(),
+                }],
+                "{method}"
+            );
+        }
+        assert_eq!(
+            extract_rpc_checks("uci", "get", params),
+            vec![RpcCheck::Uci {
+                config: "luci".into(),
+                write: false,
+            }]
+        );
+        assert_eq!(
+            extract_rpc_checks("uci", "set", params),
+            vec![RpcCheck::Uci {
+                config: "luci".into(),
+                write: true,
+            }]
+        );
+    }
+
+    /// `fs.lstat()` of LuCI needs the grant that `fs.stat()` needs: `list` on
+    /// the path.
+    #[test]
+    fn lstat_is_judged_by_the_path_like_stat() {
+        let params = json!({ "path": "/etc/hosts" });
+        for method in ["stat", "lstat"] {
+            let checks = extract_rpc_checks("file", method, params.as_object().unwrap());
+            assert_eq!(
+                checks,
+                vec![RpcCheck::File {
+                    path: "/etc/hosts".into(),
+                    perm: FilePerm::Stat,
+                }],
+                "{method}"
+            );
+            assert_eq!(
+                rpcd_access_triple(&checks[0]),
+                ("file", "/etc/hosts".to_owned(), "list".to_owned()),
+                "{method}"
+            );
+        }
+    }
 
     type MockHandler = Box<
         dyn Fn(&str, &str, &Map<String, Value>) -> Result<Map<String, Value>, UbusError> + Send,

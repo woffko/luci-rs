@@ -5,7 +5,7 @@ use axum::http::{header, HeaderMap, Uri};
 use luci_rs_policy::CspProfile;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 pub const SESSION_COOKIE_NAME: &str = "luci_rs_sid";
@@ -17,6 +17,30 @@ const MAX_ACTIVE_TICKETS: usize = 512;
 /// once: the statistics pages read some fifty plugin definitions in parallel
 /// with `fs.read_direct()`.
 pub const MAX_TICKETS_PER_SESSION: usize = 128;
+
+/// The address that per-client limits are counted against: an IPv4 address
+/// as it is, an IPv6 address reduced to its /64 (one host usually owns the
+/// whole prefix). IPv4-mapped IPv6 addresses count as IPv4.
+pub fn client_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
+    }
+}
+
+/// One address of a client; an IPv4-mapped IPv6 address is the IPv4 address.
+pub fn client_addr(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
 
 /// Generates 256 bits of CSPRNG hex via `getrandom`.
 pub fn random_hex_256() -> Result<String, getrandom::Error> {
@@ -319,6 +343,36 @@ pub fn shell_csp() -> &'static str {
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 }
 
+/// The HTTPS ports between which the Web Server page moves this server:
+/// the standard port when it replaces uhttpd, 8443 next to it.
+pub const SWITCH_HTTPS_PORTS: [u16; 2] = [443, 8443];
+
+/// The origins of this host on [`SWITCH_HTTPS_PORTS`]. `host` is a value
+/// [`validate_host_header`] returned.
+pub fn sibling_origins(host: &str) -> [String; 2] {
+    SWITCH_HTTPS_PORTS.map(|port| {
+        if port == 443 {
+            format!("https://{host}")
+        } else {
+            format!("https://{host}:{port}")
+        }
+    })
+}
+
+/// [`shell_csp`] for one request. While the server moves to the other port,
+/// the shell asks `/api/health` there whether it has arrived, so
+/// `connect-src` also names this host on those two ports and nothing else.
+pub fn shell_csp_for_host(host: Option<&str>) -> String {
+    let Some(host) = host else {
+        return shell_csp().to_owned();
+    };
+    let extra = SWITCH_HTTPS_PORTS.map(|port| format!("https://{host}:{port}"));
+    shell_csp().replace(
+        "connect-src 'self';",
+        &format!("connect-src 'self' {};", extra.join(" ")),
+    )
+}
+
 /// Sandbox flags of app documents: scripts, forms and downloads as before;
 /// `allow-modals` for the `confirm()` / `alert()` dialogs some LuCI pages use
 /// (firmware reset, file browser, key regeneration), which the browser labels
@@ -481,6 +535,37 @@ impl DownloadTicketStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_csp_names_only_this_host_on_the_two_switch_ports() {
+        assert_eq!(shell_csp_for_host(None), shell_csp());
+        let csp = shell_csp_for_host(Some("router.lan"));
+        assert!(csp.contains("connect-src 'self' https://router.lan:443 https://router.lan:8443;"));
+        assert_eq!(csp.matches("router.lan").count(), 2);
+        assert!(shell_csp_for_host(Some("[fd00::1]"))
+            .contains("connect-src 'self' https://[fd00::1]:443 https://[fd00::1]:8443;"));
+        assert_eq!(
+            sibling_origins("router.lan"),
+            [
+                "https://router.lan".to_owned(),
+                "https://router.lan:8443".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn client_key_keeps_ipv4_and_reduces_ipv6_to_its_64() {
+        let v4: IpAddr = "192.0.2.7".parse().unwrap();
+        assert_eq!(client_key(v4), v4);
+        let a: IpAddr = "2001:db8:1:2:aaaa:bbbb:cccc:dddd".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(client_key(a), client_key(b));
+        assert_eq!(client_key(a), "2001:db8:1:2::".parse::<IpAddr>().unwrap());
+        assert_ne!(client_key(a), client_key(other));
+        let mapped: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+        assert_eq!(client_key(mapped), v4);
+    }
 
     #[test]
     fn host_validator_accepts_valid_and_blocks_open_redirect_payloads() {

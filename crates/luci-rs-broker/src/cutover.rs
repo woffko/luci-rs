@@ -11,6 +11,7 @@ use crate::fs_safe::run_bounded_command;
 use crate::ubus_bridge::BoxFuture;
 use std::collections::BTreeSet;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -77,14 +78,21 @@ pub trait CutoverHost: Send + Sync + std::fmt::Debug + 'static {
         action: &'a str,
     ) -> BoxFuture<'a, Option<i32>>;
     fn port_owner(&self, port: u16) -> BoxFuture<'_, PortOwner>;
+    /// `true` when a listener on `ip` can be reached on this device: the
+    /// address is assigned to one of its interfaces, or stands for all of
+    /// them.
+    fn address_is_local(&self, _ip: IpAddr) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
     /// Current PIDs of the luci-rs gateway process(es), if observable.
-    /// Used to verify that `procd` actually spawned a fresh gateway after
-    /// `restart` when `prev` and `target` share a listening port.
+    /// Used to see that the old process is gone after a `restart`, which
+    /// `procd` carries out later than the command returns.
     fn gateway_pids(&self) -> BoxFuture<'_, BTreeSet<u32>> {
         Box::pin(async { BTreeSet::new() })
     }
-    /// Writes and commits the listener settings (rollback path).
-    fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, ()>;
+    /// Writes and commits the listener settings (rollback path). The error
+    /// says which step failed; the steps after it are tried all the same.
+    fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, Result<(), String>>;
 }
 
 /// Pauses and polling limits of a cutover.
@@ -165,6 +173,13 @@ fn describe(owner: &PortOwner) -> String {
     }
 }
 
+/// What uhttpd was doing before the switch.
+#[derive(Debug, Clone, Copy)]
+struct UhttpdState {
+    running: bool,
+    enabled: bool,
+}
+
 /// Performs the switch from `prev` to `target`. The settings of `target` are
 /// already committed when this runs; on failure `prev` is written back.
 pub async fn run_cutover(
@@ -175,29 +190,29 @@ pub async fn run_cutover(
 ) -> CutoverOutcome {
     tokio::time::sleep(timings.settle).await;
 
-    let uhttpd_present = host.has_service("uhttpd");
-    let uhttpd_was_running =
-        uhttpd_present && host.service_action("uhttpd", "running").await == Some(0);
-    let uhttpd_was_enabled =
-        uhttpd_present && host.service_action("uhttpd", "enabled").await == Some(0);
-    let old_gateway_pids = host.gateway_pids().await;
+    let uhttpd = if host.has_service("uhttpd") {
+        Some(UhttpdState {
+            running: host.service_action("uhttpd", "running").await == Some(0),
+            enabled: host.service_action("uhttpd", "enabled").await == Some(0),
+        })
+    } else {
+        None
+    };
 
     if target.coexist {
         // Back next to uhttpd: move the gateway first (this releases the
         // standard ports), start uhttpd only once the gateway has moved.
-        host.service_action("luci-rs", "restart").await;
-        if let Err(owner) = wait_for_gateway(host, &target, &old_gateway_pids, timings).await {
-            let reason = format!(
-                "luci-rs does not own port {} after the restart (held by {})",
-                owner.0,
-                describe(&owner.1)
-            );
-            error!("{reason}; rolling back");
-            host.restore_mode(prev).await;
-            host.service_action("luci-rs", "restart").await;
-            return CutoverOutcome::RolledBack(reason);
+        if let Err(reason) = move_gateway(host, &target, timings).await {
+            // uhttpd was not touched yet.
+            return roll_back(host, prev, target, None, timings, reason).await;
         }
-        if uhttpd_present {
+        // Only a return from the standard ports brings uhttpd back. A change
+        // of the port while already next to it leaves uhttpd as the
+        // administrator has it, which may be stopped and disabled.
+        if uhttpd.is_some() && !prev.coexist {
+            if !wait_until_left(host, &prev, &target, timings).await {
+                warn!("luci-rs still holds a port of its old mode; starting uhttpd anyway");
+            }
             host.service_action("uhttpd", "enable").await;
             host.service_action("uhttpd", "start").await;
         }
@@ -209,13 +224,12 @@ pub async fn run_cutover(
     }
 
     // Replacing uhttpd.
-    if uhttpd_present {
+    if uhttpd.is_some() {
         host.service_action("uhttpd", "stop").await;
         host.service_action("uhttpd", "disable").await;
     }
     // The ports must now be free (or the gateway's already). If something
-    // else still holds one, the gateway could not bind it: put uhttpd back
-    // and leave the running gateway alone.
+    // else still holds one, the gateway could not bind it.
     for port in target.listen_ports() {
         let released = wait_for_owner(
             host,
@@ -230,75 +244,127 @@ pub async fn run_cutover(
                 "port {port} is still held by {} after stopping uhttpd",
                 describe(&owner)
             );
-            error!("{reason}; rolling back");
-            host.restore_mode(prev).await;
-            restore_uhttpd(host, uhttpd_present, uhttpd_was_running, uhttpd_was_enabled).await;
-            return CutoverOutcome::RolledBack(reason);
+            return roll_back(host, prev, target, uhttpd, timings, reason).await;
         }
     }
 
-    host.service_action("luci-rs", "restart").await;
-    if let Err(owner) = wait_for_gateway(host, &target, &old_gateway_pids, timings).await {
-        let reason = format!(
-            "luci-rs does not own port {} after the restart (held by {})",
-            owner.0,
-            describe(&owner.1)
-        );
-        error!("{reason}; rolling back");
-        host.restore_mode(prev).await;
-        host.service_action("luci-rs", "restart").await;
-        restore_uhttpd(host, uhttpd_present, uhttpd_was_running, uhttpd_was_enabled).await;
-        return CutoverOutcome::RolledBack(reason);
+    if let Err(reason) = move_gateway(host, &target, timings).await {
+        return roll_back(host, prev, target, uhttpd, timings, reason).await;
     }
     info!(https_port = target.https_port, "luci-rs replaced uhttpd");
     CutoverOutcome::Switched
 }
 
-/// Waits until a restarted gateway owns every port of `mode`.
+/// Restarts the gateway and waits for the old process to exit. `false` when
+/// it is still there after the last poll.
 ///
-/// When `old_pids` is non-empty, also waits for the running gateway PID set to
-/// differ from `old_pids` so an asynchronous `procd restart` cannot falsely
-/// succeed while the previous process is still exiting on a shared port.
-async fn wait_for_gateway(
+/// The init script returns at once; procd starts the new process when the old
+/// one has exited. Until then the old one is the gateway that a look at a
+/// port finds, also on a port that both modes use. The processes are listed
+/// right before the restart: the commit of the settings makes procd restart
+/// the gateway as well (the reload trigger of the init script), so an earlier
+/// list may name processes that are long gone.
+async fn restart_gateway(host: &dyn CutoverHost, timings: CutoverTimings) -> bool {
+    let old = host.gateway_pids().await;
+    host.service_action("luci-rs", "restart").await;
+    if old.is_empty() {
+        return true;
+    }
+    for attempt in 0..timings.bind_polls.max(1) {
+        if host.gateway_pids().await.is_disjoint(&old) {
+            return true;
+        }
+        if attempt + 1 < timings.bind_polls {
+            tokio::time::sleep(timings.poll_interval).await;
+        }
+    }
+    false
+}
+
+/// Restarts the gateway and waits until the new process owns every port of
+/// `mode`.
+async fn move_gateway(
     host: &dyn CutoverHost,
     mode: &ServerMode,
-    old_pids: &BTreeSet<u32>,
     timings: CutoverTimings,
-) -> Result<(), (u16, PortOwner)> {
-    if !old_pids.is_empty() {
-        for attempt in 0..timings.bind_polls.max(1) {
-            let cur = host.gateway_pids().await;
-            if !cur.is_empty() && cur.is_disjoint(old_pids) {
-                break;
-            }
-            if attempt + 1 < timings.bind_polls {
-                tokio::time::sleep(timings.poll_interval).await;
-            }
-        }
+) -> Result<(), String> {
+    if !restart_gateway(host, timings).await {
+        return Err("the old luci-rs process is still running after the restart".to_owned());
     }
     for port in mode.listen_ports() {
         wait_for_owner(host, port, timings.bind_polls, timings.poll_interval, |o| {
             *o == PortOwner::Gateway
         })
         .await
-        .map_err(|owner| (port, owner))?;
+        .map_err(|owner| {
+            format!(
+                "luci-rs does not own port {port} after the restart (held by {})",
+                describe(&owner)
+            )
+        })?;
     }
     Ok(())
 }
 
-async fn restore_uhttpd(
+/// Waits until the gateway has let go of the ports of `from` that `to` does
+/// not use. A port both modes use stays with the gateway, and one that another
+/// program took is no longer the gateway's: neither is waited for.
+async fn wait_until_left(
     host: &dyn CutoverHost,
-    present: bool,
-    was_running: bool,
-    was_enabled: bool,
-) {
-    if !present {
-        return;
+    from: &ServerMode,
+    to: &ServerMode,
+    timings: CutoverTimings,
+) -> bool {
+    let keep = to.listen_ports();
+    for port in from.listen_ports() {
+        if keep.contains(&port) {
+            continue;
+        }
+        let left = wait_for_owner(host, port, timings.bind_polls, timings.poll_interval, |o| {
+            *o != PortOwner::Gateway
+        });
+        if left.await.is_err() {
+            return false;
+        }
     }
-    if was_enabled || was_running {
+    true
+}
+
+/// Writes the old mode back, starts the gateway in it, then puts uhttpd back
+/// (`None`: it was left alone). The restart is needed also when the switch
+/// has not restarted the gateway yet: the commit of the new mode made procd
+/// define the service anew (the reload trigger of the init script), so by now
+/// it is running, or failing to start, in the new mode.
+async fn roll_back(
+    host: &dyn CutoverHost,
+    prev: ServerMode,
+    target: ServerMode,
+    uhttpd: Option<UhttpdState>,
+    timings: CutoverTimings,
+    mut reason: String,
+) -> CutoverOutcome {
+    error!("{reason}; rolling back");
+    if let Err(e) = host.restore_mode(prev).await {
+        error!("the old settings could not be written back: {e}");
+        reason = format!("{reason}; the old settings could not be written back: {e}");
+    }
+    let exited = restart_gateway(host, timings).await;
+    if let Some(state) = uhttpd {
+        // uhttpd keeps the sockets it could bind and never tries the others
+        // again, so it must not start while the gateway holds one of them.
+        if state.running && !(exited && wait_until_left(host, &target, &prev, timings).await) {
+            error!("luci-rs still holds a web port; starting uhttpd anyway");
+        }
+        restore_uhttpd(host, state).await;
+    }
+    CutoverOutcome::RolledBack(reason)
+}
+
+async fn restore_uhttpd(host: &dyn CutoverHost, was: UhttpdState) {
+    if was.enabled || was.running {
         host.service_action("uhttpd", "enable").await;
     }
-    if was_running {
+    if was.running {
         host.service_action("uhttpd", "start").await;
     }
 }
@@ -323,8 +389,8 @@ impl CutoverHost for InertHost {
     fn port_owner(&self, _port: u16) -> BoxFuture<'_, PortOwner> {
         Box::pin(async { PortOwner::Free })
     }
-    fn restore_mode(&self, _mode: ServerMode) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+    fn restore_mode(&self, _mode: ServerMode) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -359,6 +425,7 @@ impl GatewayIdentity {
 #[derive(Debug)]
 pub struct SystemHost {
     gateway: GatewayIdentity,
+    uci: PathBuf,
 }
 
 impl SystemHost {
@@ -368,8 +435,53 @@ impl SystemHost {
                 exe: PathBuf::from(GATEWAY_EXE),
                 uid: gateway_uid,
             },
+            uci: PathBuf::from("/sbin/uci"),
         }
     }
+
+    /// Runs the `uci` program. Anything but a clean exit is an error: a full
+    /// or read-only overlay is told by the exit code alone.
+    async fn run_uci(&self, args: &[&str]) -> Result<(), String> {
+        let argv: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let what = format!("uci {}", args.join(" "));
+        let program = self.uci.to_string_lossy();
+        match run_bounded_command(&program, &argv, Duration::from_secs(3), 4096).await {
+            Ok(out) if out.code == Some(0) => Ok(()),
+            Ok(out) => Err(format!(
+                "{what} failed ({}): {}",
+                out.code
+                    .map_or_else(|| "killed".to_owned(), |code| format!("exit code {code}")),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(e) => Err(format!("{what} failed: {e}")),
+        }
+    }
+}
+
+/// `true` when a TCP listener on `ip` can be bound here and be reached.
+///
+/// Linux binds a listener to a multicast or broadcast address without
+/// complaint, although no connection can ever arrive there.
+fn is_usable_listen_address(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_multicast() || TcpListener::bind((ip, 0)).is_err() {
+        return false;
+    }
+    let IpAddr::V4(v4) = ip else {
+        return true;
+    };
+    if v4.is_unspecified() {
+        return true;
+    }
+    if v4.is_broadcast() {
+        return false;
+    }
+    // Only the kernel knows the broadcast addresses of the networks the device
+    // is in. It refuses to connect a datagram socket to one (nothing is sent).
+    // Any other error says nothing about the address: one that an HA
+    // set-up will bring up later may have no route yet.
+    let probe = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).and_then(|s| s.connect((v4, 9)));
+    !probe.is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 fn valid_service_name(name: &str) -> bool {
@@ -397,6 +509,8 @@ impl CutoverHost for SystemHost {
             let timeout = match action {
                 "restart" => Duration::from_secs(15),
                 "start" | "stop" => Duration::from_secs(10),
+                // Creating a key pair takes seconds on a slow CPU.
+                "regen_cert" => Duration::from_secs(40),
                 _ => Duration::from_secs(5),
             };
             let script = format!("/etc/init.d/{service}");
@@ -407,6 +521,14 @@ impl CutoverHost for SystemHost {
                     None
                 }
             }
+        })
+    }
+
+    fn address_is_local(&self, ip: IpAddr) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || is_usable_listen_address(ip))
+                .await
+                .unwrap_or(false)
         })
     }
 
@@ -432,36 +554,22 @@ impl CutoverHost for SystemHost {
         })
     }
 
-    fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, ()> {
+    fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let flag = |b: bool| if b { 1 } else { 0 };
-            for arg in [
+            let settings = [
                 format!("luci-rs.main.coexist={}", flag(mode.coexist)),
                 format!("luci-rs.main.https_port={}", mode.https_port),
                 format!("luci-rs.main.http_port={}", mode.http_port),
                 format!("luci-rs.main.redirect_https={}", flag(mode.redirect_https)),
-            ] {
-                if let Err(e) = run_bounded_command(
-                    "/sbin/uci",
-                    &["set".to_owned(), arg.clone()],
-                    Duration::from_secs(3),
-                    4096,
-                )
-                .await
-                {
-                    error!(arg, "rollback uci set failed: {e}");
-                }
+            ];
+            let mut result = Ok(());
+            for setting in &settings {
+                result = result.and(self.run_uci(&["set", setting]).await);
             }
-            if let Err(e) = run_bounded_command(
-                "/sbin/uci",
-                &["commit".to_owned(), "luci-rs".to_owned()],
-                Duration::from_secs(3),
-                4096,
-            )
-            .await
-            {
-                error!("rollback uci commit failed: {e}");
-            }
+            // Also after a failed step: most of the old mode is better than
+            // nothing of it.
+            result.and(self.run_uci(&["commit", "luci-rs"]).await)
         })
     }
 }
@@ -660,6 +768,8 @@ mod tests {
         uci: ServerMode,
         /// A foreign program that grabs this port whenever it is free.
         squatter: Option<u16>,
+        /// The settings cannot be written.
+        read_only: bool,
         log: Vec<String>,
     }
 
@@ -683,6 +793,7 @@ mod tests {
                 uhttpd_enabled: uhttpd_running,
                 uci,
                 squatter: None,
+                read_only: false,
                 log: Vec::new(),
             }))
         }
@@ -761,11 +872,15 @@ mod tests {
             Box::pin(async move { self.owner(port) })
         }
 
-        fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, ()> {
+        fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
                 let mut m = self.model();
                 m.log.push("uci restore".into());
+                if m.read_only {
+                    return Err("uci commit luci-rs failed (exit code 1)".into());
+                }
                 m.uci = mode;
+                Ok(())
             })
         }
     }
@@ -840,17 +955,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn takeover_rolls_back_without_restart_when_the_port_is_not_released() {
+    async fn takeover_rolls_back_into_the_old_mode_when_the_port_is_not_released() {
         // Another program takes 443 the moment uhttpd lets go of it.
         let host = FakeHost::new(COEXIST, true, TAKEOVER);
         host.model().squatter = Some(443);
         let out = run_cutover(&host, COEXIST, TAKEOVER, fast()).await;
         assert!(matches!(out, CutoverOutcome::RolledBack(_)), "{out:?}");
-        // The running gateway was never restarted and still serves 8443.
         assert_eq!(host.owner(8443), PortOwner::Gateway);
-        assert!(!host.log().contains(&"luci-rs restart".to_owned()));
         assert_eq!(host.model().uci, COEXIST);
         assert!(host.model().uhttpd_running && host.model().uhttpd_enabled);
+        // The gateway is started in the old mode after the settings are
+        // back and before uhttpd returns: on a device the commit of the new
+        // mode has already made procd restart it for the new ports.
+        let log = host.log();
+        let pos = |what: &str| log.iter().rposition(|l| l == what).unwrap();
+        assert!(pos("luci-rs restart") < pos("uhttpd start"), "{log:?}");
     }
 
     #[tokio::test]
@@ -884,7 +1003,7 @@ mod tests {
             fn port_owner(&self, port: u16) -> BoxFuture<'_, PortOwner> {
                 self.0.port_owner(port)
             }
-            fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, ()> {
+            fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, Result<(), String>> {
                 self.0.restore_mode(mode)
             }
         }
@@ -921,6 +1040,332 @@ mod tests {
         assert_eq!(host.model().uci, TAKEOVER);
         assert_eq!(host.owner(443), PortOwner::Gateway);
         assert!(!host.log().contains(&"uhttpd start".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_port_change_next_to_uhttpd_leaves_a_stopped_uhttpd_alone() {
+        let moved = ServerMode {
+            https_port: 9443,
+            ..COEXIST
+        };
+        let host = FakeHost::new(COEXIST, false, moved);
+        let out = run_cutover(&host, COEXIST, moved, fast()).await;
+        assert_eq!(out, CutoverOutcome::Switched);
+        assert_eq!(host.owner(9443), PortOwner::Gateway);
+        let log = host.log();
+        assert!(!log.contains(&"uhttpd start".to_owned()), "{log:?}");
+        assert!(!log.contains(&"uhttpd enable".to_owned()), "{log:?}");
+        assert!(!host.model().uhttpd_running);
+    }
+
+    #[tokio::test]
+    async fn a_rollback_that_cannot_store_the_old_settings_says_so() {
+        let host = FakeHost::new(COEXIST, true, TAKEOVER);
+        host.model().squatter = Some(443);
+        host.model().read_only = true;
+        let out = run_cutover(&host, COEXIST, TAKEOVER, fast()).await;
+        let CutoverOutcome::RolledBack(reason) = out else {
+            panic!("{out:?}");
+        };
+        assert!(reason.contains("443 is still held by squatter"), "{reason}");
+        assert!(reason.contains("could not be written back"), "{reason}");
+        // The device is not left without any web interface.
+        assert!(host.model().uhttpd_running);
+    }
+
+    /// A host whose restart is asynchronous, as with procd: the command
+    /// returns at once, the old process leaves a few looks at the host later,
+    /// and only then does the new one start. uhttpd keeps the sockets it could
+    /// bind when it started and never tries the others again.
+    #[derive(Debug)]
+    struct Procd {
+        /// The committed settings the gateway reads when it starts.
+        uci: ServerMode,
+        pid: u32,
+        /// Ports of the running gateway process.
+        held: Vec<u16>,
+        /// Looks at the host until the process that was told to stop is gone.
+        leaving: Option<u32>,
+        linger: u32,
+        /// The process ignores the request to stop.
+        stuck: bool,
+        /// The process the switch starts opens its ports only after the last
+        /// look for them, when the rollback has begun.
+        late: bool,
+        /// The gateway's processes cannot be told apart.
+        no_pids: bool,
+        squatter: Option<u16>,
+        uhttpd_ports: Vec<u16>,
+        uhttpd: Option<Vec<u16>>,
+        log: Vec<String>,
+    }
+
+    impl Procd {
+        fn owner(&self, port: u16) -> PortOwner {
+            if self.held.contains(&port) {
+                PortOwner::Gateway
+            } else if self.uhttpd.as_ref().is_some_and(|p| p.contains(&port)) {
+                PortOwner::Uhttpd
+            } else if self.squatter == Some(port) {
+                PortOwner::Other("squatter".into())
+            } else {
+                PortOwner::Free
+            }
+        }
+
+        /// The gateway opens all ports of the stored mode or exits.
+        fn open_ports(&mut self) {
+            let wanted = self.uci.listen_ports();
+            if wanted.iter().all(|p| self.owner(*p) == PortOwner::Free) {
+                self.held = wanted;
+            }
+        }
+
+        /// Time passes with every look at the host.
+        fn look(&mut self) {
+            match self.leaving {
+                _ if self.stuck => {}
+                None => {}
+                Some(0) => {
+                    self.leaving = None;
+                    self.held.clear();
+                    self.pid += 1;
+                    if !self.late {
+                        self.open_ports();
+                    }
+                }
+                Some(n) => self.leaving = Some(n - 1),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct ProcdHost(Mutex<Procd>);
+
+    impl ProcdHost {
+        /// The gateway runs as `prev`, `target` is committed. `uhttpd` are
+        /// the ports uhttpd serves when it runs, if it runs.
+        fn new(prev: ServerMode, target: ServerMode, uhttpd: Option<&[u16]>, linger: u32) -> Self {
+            Self(Mutex::new(Procd {
+                uci: target,
+                pid: 100,
+                held: prev.listen_ports(),
+                leaving: None,
+                linger,
+                stuck: false,
+                late: false,
+                no_pids: false,
+                squatter: None,
+                uhttpd_ports: uhttpd.unwrap_or(&[80, 443]).to_vec(),
+                uhttpd: uhttpd.map(<[u16]>::to_vec),
+                log: Vec::new(),
+            }))
+        }
+        fn model(&self) -> std::sync::MutexGuard<'_, Procd> {
+            self.0.lock().unwrap()
+        }
+    }
+
+    impl CutoverHost for ProcdHost {
+        fn has_service(&self, _service: &str) -> bool {
+            true
+        }
+        fn service_action<'a>(
+            &'a self,
+            service: &'a str,
+            action: &'a str,
+        ) -> BoxFuture<'a, Option<i32>> {
+            Box::pin(async move {
+                let mut m = self.model();
+                m.log.push(format!("{service} {action}"));
+                match (service, action) {
+                    ("uhttpd", "running" | "enabled") => {
+                        return Some(i32::from(m.uhttpd.is_none()));
+                    }
+                    ("uhttpd", "stop") => m.uhttpd = None,
+                    ("uhttpd", "start") => {
+                        let ports = m.uhttpd_ports.clone();
+                        let free = |p: &u16| m.owner(*p) == PortOwner::Free;
+                        let got = ports.into_iter().filter(free).collect();
+                        m.uhttpd = Some(got);
+                    }
+                    ("luci-rs", "restart") => m.leaving = Some(m.linger),
+                    _ => {}
+                }
+                Some(0)
+            })
+        }
+        fn port_owner(&self, port: u16) -> BoxFuture<'_, PortOwner> {
+            Box::pin(async move {
+                let mut m = self.model();
+                m.log.push(format!("look at {port}"));
+                m.look();
+                m.owner(port)
+            })
+        }
+        fn gateway_pids(&self) -> BoxFuture<'_, BTreeSet<u32>> {
+            Box::pin(async move {
+                let mut m = self.model();
+                m.look();
+                if m.no_pids {
+                    BTreeSet::new()
+                } else {
+                    BTreeSet::from([m.pid])
+                }
+            })
+        }
+        fn restore_mode(&self, mode: ServerMode) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                let mut m = self.model();
+                m.log.push("uci restore".into());
+                if std::mem::take(&mut m.late) {
+                    m.open_ports();
+                }
+                m.uci = mode;
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rollback_waits_for_the_gateway_to_leave_the_web_ports_before_uhttpd_returns() {
+        for (linger, no_pids) in [(0, false), (2, false), (2, true)] {
+            let host = ProcdHost::new(COEXIST, TAKEOVER, Some(&[80, 443]), linger);
+            host.model().late = true;
+            host.model().no_pids = no_pids;
+            let out = run_cutover(&host, COEXIST, TAKEOVER, fast()).await;
+            assert!(matches!(out, CutoverOutcome::RolledBack(_)), "{out:?}");
+            let m = host.model();
+            assert_eq!(m.uhttpd, Some(vec![80, 443]), "{:?}", m.log);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_gateway_that_never_exits_is_not_taken_for_a_finished_switch() {
+        // Both modes use port 8443, and the old process holds it.
+        let prev = ServerMode {
+            https_port: 8443,
+            ..TAKEOVER
+        };
+        let host = ProcdHost::new(prev, COEXIST, None, 0);
+        host.model().stuck = true;
+        let out = run_cutover(&host, prev, COEXIST, fast()).await;
+        let CutoverOutcome::RolledBack(reason) = out else {
+            panic!("{out:?}");
+        };
+        assert!(reason.contains("old luci-rs process"), "{reason}");
+        assert_eq!(host.model().uhttpd, None, "uhttpd was off and stays off");
+    }
+
+    #[tokio::test]
+    async fn uhttpd_starts_after_the_old_gateway_even_if_its_processes_are_not_seen() {
+        let prev = ServerMode {
+            https_port: 8443,
+            ..TAKEOVER
+        };
+        let host = ProcdHost::new(prev, COEXIST, None, 2);
+        host.model().no_pids = true;
+        let out = run_cutover(&host, prev, COEXIST, fast()).await;
+        assert_eq!(out, CutoverOutcome::Switched);
+        let m = host.model();
+        assert_eq!(m.uhttpd, Some(vec![80, 443]), "{:?}", m.log);
+    }
+
+    #[tokio::test]
+    async fn rollback_does_not_wait_for_a_port_both_modes_use() {
+        // uhttpd serves another port beside a gateway on the web ports, and
+        // moving the gateway's HTTPS port fails.
+        let target = ServerMode {
+            https_port: 8444,
+            ..TAKEOVER
+        };
+        let host = ProcdHost::new(TAKEOVER, target, Some(&[8080]), 0);
+        host.model().late = true;
+        let out = run_cutover(&host, TAKEOVER, target, fast()).await;
+        assert!(matches!(out, CutoverOutcome::RolledBack(_)), "{out:?}");
+        let m = host.model();
+        assert_eq!(m.held, vec![443, 80]);
+        assert_eq!(m.uhttpd, Some(vec![8080]));
+        let restored = m.log.iter().position(|l| l == "uci restore").unwrap();
+        let after = &m.log[restored..];
+        assert!(after.contains(&"look at 8444".to_owned()), "{after:?}");
+        assert!(!after.contains(&"look at 80".to_owned()), "{after:?}");
+    }
+
+    #[tokio::test]
+    async fn a_listen_address_must_be_able_to_accept_connections() {
+        let host = SystemHost::new(None);
+        let usable = |ip: &str| host.address_is_local(ip.parse().unwrap());
+        for ip in [
+            "224.0.0.1",
+            "239.1.2.3",
+            "255.255.255.255",
+            "127.255.255.255",
+            "::ffff:224.0.0.1",
+            "ff0e::5",
+            // Not an address of this host, and one that needs an interface.
+            "203.0.113.7",
+            "fe80::1",
+        ] {
+            assert!(!usable(ip).await, "{ip}");
+        }
+        for ip in ["0.0.0.0", "127.0.0.1", "::ffff:127.0.0.1"] {
+            assert!(usable(ip).await, "{ip}");
+        }
+        // Where the kernel has no IPv6, "::" is an address like any other
+        // that cannot be bound.
+        let has_ipv6 = TcpListener::bind("[::1]:0").is_ok();
+        assert_eq!(usable("::1").await, has_ipv6);
+        if has_ipv6 {
+            assert!(usable("::").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_uci_command_that_fails_is_reported() {
+        let dir = std::env::temp_dir().join(format!("luci-rs-cutover-uci-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        // Written by a shell of its own: a file that this process has open for
+        // writing while another test starts a program cannot be executed.
+        let script = |on_commit: &str| {
+            let path = dir.join("uci");
+            let made = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf '%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                    "sh",
+                ])
+                .arg(&path)
+                .arg(format!(
+                    "#!/bin/sh\necho \"$@\" >> '{}'\n[ \"$1\" != commit ] || {{ {on_commit}; }}",
+                    log.display()
+                ))
+                .status()
+                .unwrap();
+            assert!(made.success());
+            path
+        };
+        let mut host = SystemHost::new(None);
+
+        host.uci = script("true");
+        assert_eq!(host.restore_mode(COEXIST).await, Ok(()));
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "set luci-rs.main.coexist=1\nset luci-rs.main.https_port=8443\n\
+             set luci-rs.main.http_port=80\nset luci-rs.main.redirect_https=1\n\
+             commit luci-rs\n"
+        );
+
+        host.uci = script("echo 'uci: I/O error' >&2; exit 1");
+        let failed = host.restore_mode(COEXIST).await.unwrap_err();
+        assert!(failed.contains("commit luci-rs"), "{failed}");
+        assert!(failed.contains("exit code 1): uci: I/O error"), "{failed}");
+
+        host.uci = dir.join("missing");
+        assert!(host.restore_mode(COEXIST).await.is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -53,6 +53,8 @@
   --primary-color-medium: #0059b8;
   --primary-color-low: #004a99;
   --on-primary-color: #ffffff;
+  /* The accent as the colour of text; see data-accent-tone below. */
+  --accent-text: var(--primary-color-high);
   --accent-soft: color-mix(in srgb, var(--primary-color-high) 12%, transparent);
   --accent-soft-strong: color-mix(in srgb, var(--primary-color-high) 20%, transparent);
   --accent-ring: color-mix(in srgb, var(--primary-color-high) 28%, transparent);
@@ -118,6 +120,16 @@
     --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
     --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.65);
   }
+}
+
+/* An accent about as light as the light surfaces, or as dark as the dark ones,
+ * cannot be read there as text. It is mixed with the colour of the text then.
+ * The shell sets the attribute for such accents only. */
+:root[data-accent-tone="light"] {
+  --accent-text: light-dark(color-mix(in srgb, var(--primary-color-high) 35%, var(--text-primary)), var(--primary-color-high));
+}
+:root[data-accent-tone="dark"] {
+  --accent-text: light-dark(var(--primary-color-high), color-mix(in srgb, var(--primary-color-high) 35%, var(--text-primary)));
 }
 
 /* Surface palettes */

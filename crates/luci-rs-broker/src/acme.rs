@@ -9,15 +9,18 @@
 //! `/etc/luci-rs/{cert,key}.pem` (`root:luci-rs`, `0644`/`0640`) and signals
 //! `SIGHUP` for zero-downtime hot reload.
 
+use crate::fs_safe::{open_regular_nofollow, SafeFsError};
 use crate::peercred::lchown_path;
 use crate::session::random_hex_256;
+use crate::tls_pair::{check_pair, PairCheck};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use tracing::warn;
 
 pub const DEFAULT_ACME_STATE_DIR: &str = "/etc/acme";
 pub const DEFAULT_ACME_SSL_DIR: &str = "/etc/ssl/acme";
@@ -52,39 +55,56 @@ pub fn is_valid_acme_domain(domain: &str) -> bool {
     })
 }
 
+/// Reads a PEM file. The checks are made on the file that was opened, so it
+/// cannot be exchanged in between, and a FIFO does not hold up the caller.
+/// `path` has to be canonical: a link is refused.
+fn read_pem_file(path: &Path, what: &str, kind: &str) -> Result<Vec<u8>, String> {
+    let file = open_regular_nofollow(path, None).map_err(|e| match e {
+        SafeFsError::NotRegularFile => format!("{kind} is not a regular file"),
+        e => format!("cannot read {what}: {e}"),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PEM_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {what}: {e}"))?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_PEM_BYTES {
+        return Err(format!("{kind} file size out of bounds"));
+    }
+    Ok(bytes)
+}
+
 /// Reads and checks a PEM certificate file (must contain `-----BEGIN CERTIFICATE-----`).
 pub fn read_validated_cert_pem(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("cannot read cert: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err("certificate is not a regular file".into());
-    }
-    if meta.len() == 0 || meta.len() > MAX_PEM_BYTES {
-        return Err("certificate file size out of bounds".into());
-    }
-    let bytes = fs::read(path).map_err(|e| format!("cannot read cert: {e}"))?;
+    let bytes = read_pem_file(path, "cert", "certificate")?;
     if !bytes
         .windows(27)
         .any(|w| w == b"-----BEGIN CERTIFICATE-----")
     {
         return Err("certificate file does not contain a PEM certificate".into());
     }
+    // The certificate is installed world-readable. A file that also carries
+    // a private key (the "combined" layout of some ACME clients) is refused.
+    if bytes.windows(16).any(|w| w == b"PRIVATE KEY-----") {
+        return Err("certificate file also contains a private key".into());
+    }
     Ok(bytes)
 }
 
 /// Reads and checks a PEM private key file (`-----BEGIN ... PRIVATE KEY-----`).
 pub fn read_validated_key_pem(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("cannot read key: {e}"))?;
-    if !meta.file_type().is_file() {
-        return Err("private key is not a regular file".into());
-    }
-    if meta.len() == 0 || meta.len() > MAX_PEM_BYTES {
-        return Err("private key file size out of bounds".into());
-    }
-    let bytes = fs::read(path).map_err(|e| format!("cannot read key: {e}"))?;
+    let bytes = read_pem_file(path, "key", "private key")?;
     let has_begin = bytes.windows(11).any(|w| w == b"-----BEGIN ");
     let has_key = bytes.windows(16).any(|w| w == b"PRIVATE KEY-----");
     if !(has_begin && has_key) {
         return Err("key file does not contain a PEM private key".into());
+    }
+    // The gateway has no passphrase to open it with.
+    if bytes
+        .windows(26)
+        .any(|w| w == b"ENCRYPTED PRIVATE KEY-----")
+        || bytes.windows(20).any(|w| w == b"Proc-Type: 4,ENCRYPT")
+    {
+        return Err("private key is encrypted".into());
     }
     Ok(bytes)
 }
@@ -153,13 +173,43 @@ pub fn resolve_acme_cert_files(
         let Some(key_canon) = canonical_under_roots(&key_p, &allowed_roots) else {
             continue;
         };
-        if read_validated_cert_pem(&cert_canon).is_ok()
-            && read_validated_key_pem(&key_canon).is_ok()
-        {
+        let (Ok(cert), Ok(key)) = (
+            read_validated_cert_pem(&cert_canon),
+            read_validated_key_pem(&key_canon),
+        ) else {
+            continue;
+        };
+        // A client that was interrupted may have left a new key beside the
+        // old certificate. Another candidate may still be complete.
+        if matches!(
+            check_pair(&cert, &key),
+            Ok(PairCheck::Match | PairCheck::Unknown)
+        ) {
             return Some((cert_canon, key_canon));
         }
     }
     None
+}
+
+/// Whether a `state_dir` from UCI may serve as a place to take certificates
+/// from. The value is the operator's (anyone with `uci: acme` write), and
+/// what is found below it is installed as the TLS identity by root, so it has
+/// to be a directory that only its owner can write to, owned by the user the
+/// broker runs as, and never the file system root.
+fn is_private_state_dir(dir: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(canon) = fs::canonicalize(dir) else {
+        // Not there yet: nothing can be taken from it either.
+        return true;
+    };
+    if canon.parent().is_none() {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    let own_uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+    meta.is_dir() && meta.mode() & 0o022 == 0 && (meta.uid() == 0 || meta.uid() == own_uid)
 }
 
 /// Extracts ACME `state_dir` and configured `cert` sections from the JSON map
@@ -178,7 +228,7 @@ pub fn discover_acme_certs(
         for sec in vals.values().filter_map(Value::as_object) {
             if sec.get(".type").and_then(Value::as_str) == Some("acme") {
                 if let Some(sd) = sec.get("state_dir").and_then(Value::as_str) {
-                    if sd.starts_with('/') && !sd.contains("..") {
+                    if sd.starts_with('/') && !sd.contains("..") && is_private_state_dir(sd) {
                         state_dir = PathBuf::from(sd);
                     }
                 }
@@ -265,12 +315,30 @@ pub fn discover_acme_certs(
     (state_dir, by_domain.into_values().collect())
 }
 
-fn write_atomic_pem(
+/// `true` for a file directly inside `/etc/luci-rs`: the only place where the
+/// broker, the init script and the ACME hook replace TLS files. The test is
+/// made on the configured text itself, so a value such as
+/// `/etc/luci-rs/../shadow` or `/etc/luci-rs//cert.pem` is not accepted (the
+/// init script reads the same option and applies the same rule).
+pub fn is_managed_tls_path(path: &str) -> bool {
+    path.strip_prefix("/etc/luci-rs/").is_some_and(|name| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    })
+}
+
+/// Writes `data` to a new file beside `dest` (mode, group and content final,
+/// synced) and returns its path; [`fs::rename`] then puts it in place.
+fn stage_pem(
     dest: &Path,
     data: &[u8],
     mode: u32,
     group_gid: Option<u32>,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let parent = dest
         .parent()
         .ok_or_else(|| "invalid TLS target path".to_owned())?;
@@ -308,22 +376,25 @@ fn write_atomic_pem(
             .map_err(|e| format!("chmod temp TLS file failed: {e}"))?;
         f.sync_all()
             .map_err(|e| format!("fsync temp TLS file failed: {e}"))?;
-        fs::rename(&tmp, dest).map_err(|e| format!("rename TLS file failed: {e}"))?;
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
         Ok(())
     })();
 
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
+    match write_res {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
     }
-    write_res
 }
 
 /// Atomically installs a validated ACME certificate & private key pair to
 /// `dest_cert` (`0644`) and `dest_key` (`0640` when `group_gid` is set, else
 /// `0600`), owned by `root:<gateway_gid>`.
+///
+/// A key that does not belong to the certificate is refused. The gateway
+/// would keep the running pair and serve a temporary self-signed certificate
+/// after its next start.
 pub fn install_tls_pair_atomic(
     cert_src: &Path,
     key_src: &Path,
@@ -333,19 +404,281 @@ pub fn install_tls_pair_atomic(
 ) -> Result<(), String> {
     let cert_bytes = read_validated_cert_pem(cert_src)?;
     let key_bytes = read_validated_key_pem(key_src)?;
+    match check_pair(&cert_bytes, &key_bytes)? {
+        PairCheck::Match => {}
+        PairCheck::Mismatch => {
+            return Err("the private key does not belong to the certificate".into());
+        }
+        PairCheck::Unknown => warn!(
+            cert = %cert_src.display(),
+            "cannot tell whether the private key belongs to this certificate; installing both"
+        ),
+    }
     let key_mode = if group_gid.is_some() { 0o640 } else { 0o600 };
-    write_atomic_pem(dest_key, &key_bytes, key_mode, group_gid)?;
-    write_atomic_pem(dest_cert, &cert_bytes, 0o644, group_gid)?;
-    Ok(())
+    // Both files are complete and on disk before either takes its final
+    // name: a full disk or a refused target leaves the old pair untouched,
+    // not a new key beside the old certificate.
+    let key_tmp = stage_pem(dest_key, &key_bytes, key_mode, group_gid)?;
+    let cert_tmp = match stage_pem(dest_cert, &cert_bytes, 0o644, group_gid) {
+        Ok(tmp) => tmp,
+        Err(e) => {
+            let _ = fs::remove_file(&key_tmp);
+            return Err(e);
+        }
+    };
+    let renamed = fs::rename(&key_tmp, dest_key)
+        .and_then(|()| fs::rename(&cert_tmp, dest_cert))
+        .map_err(|e| format!("rename TLS file failed: {e}"));
+    if renamed.is_err() {
+        let _ = fs::remove_file(&key_tmp);
+        let _ = fs::remove_file(&cert_tmp);
+    }
+    for dir in [dest_key.parent(), dest_cert.parent()]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(dir) = File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    renamed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls_pair::samples::{ec_certificate, ec_key_pem};
     use serde_json::json;
+    use std::time::Duration;
 
-    const SAMPLE_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
-    const SAMPLE_KEY: &[u8] = b"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n";
+    fn sample_cert() -> Vec<u8> {
+        ec_certificate(1)
+    }
+    fn sample_key() -> Vec<u8> {
+        ec_key_pem(1)
+    }
+
+    /// A new pair `src/{cert,key}.pem` and an old one `dst/{cert,key}.pem`.
+    fn pair_dirs(tag: &str, cert: &[u8], key: &[u8]) -> [PathBuf; 5] {
+        let root = std::env::temp_dir().join(format!("luci-rs-acme-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("dst")).unwrap();
+        fs::write(root.join("src/cert.pem"), cert).unwrap();
+        fs::write(root.join("src/key.pem"), key).unwrap();
+        fs::write(root.join("dst/cert.pem"), b"old cert").unwrap();
+        fs::write(root.join("dst/key.pem"), b"old key").unwrap();
+        let files = ["src/cert.pem", "src/key.pem", "dst/cert.pem", "dst/key.pem"];
+        let [a, b, c, d] = files.map(|f| root.join(f));
+        [root, a, b, c, d]
+    }
+
+    /// R3-B8: the gateway cannot use such a pair.
+    #[test]
+    fn a_key_of_another_certificate_is_not_installed() {
+        for (tag, cert, key, says) in [
+            ("other", sample_cert(), ec_key_pem(2), "does not belong"),
+            (
+                "noder",
+                b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".to_vec(),
+                sample_key(),
+                "cannot be read",
+            ),
+        ] {
+            let [root, cert_src, key_src, dest_cert, dest_key] = pair_dirs(tag, &cert, &key);
+            let err = install_tls_pair_atomic(&cert_src, &key_src, &dest_cert, &dest_key, None)
+                .unwrap_err();
+            assert!(err.contains(says), "{err}");
+            assert_eq!(fs::read(&dest_cert).unwrap(), b"old cert");
+            assert_eq!(fs::read(&dest_key).unwrap(), b"old key");
+            assert_eq!(fs::read_dir(root.join("dst")).unwrap().count(), 2);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// R3-B8: an unfinished renewal in one place does not hide the complete
+    /// pair in another one.
+    #[test]
+    fn a_pair_that_does_not_match_is_not_offered() {
+        let root = std::env::temp_dir().join(format!("luci-rs-acme-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (state, ssl) = (root.join("acme"), root.join("ssl"));
+        let ecc = state.join("gw.example.com_ecc");
+        let rsa = state.join("gw.example.com");
+        for dir in [&ecc, &rsa, &ssl] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(ecc.join("fullchain.cer"), sample_cert()).unwrap();
+        fs::write(ecc.join("gw.example.com.key"), ec_key_pem(2)).unwrap();
+        assert_eq!(
+            resolve_acme_cert_files("gw.example.com", &state, &ssl),
+            None
+        );
+        fs::write(rsa.join("fullchain.cer"), sample_cert()).unwrap();
+        fs::write(rsa.join("gw.example.com.key"), sample_key()).unwrap();
+        let (cert, _) = resolve_acme_cert_files("gw.example.com", &state, &ssl).unwrap();
+        assert_eq!(cert, fs::canonicalize(rsa.join("fullchain.cer")).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// R3-B8: opening a FIFO waits for a writer that never comes.
+    #[test]
+    fn a_fifo_as_source_is_refused_at_once() {
+        let [root, cert_src, ..] = pair_dirs("fifo", &sample_cert(), &sample_key());
+        let fifo = root.join("src/fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        // A check of the path before the read refuses a FIFO as well, but not
+        // one that takes the place of the file after the check.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sources = [fifo, cert_src.with_file_name("absent"), root.join("src")];
+        std::thread::spawn(move || {
+            for path in sources {
+                let _ = tx.send(read_pem_file(&path, "cert", "certificate"));
+            }
+        });
+        let mut answers = Vec::new();
+        for _ in 0..3 {
+            answers.push(
+                rx.recv_timeout(Duration::from_secs(2))
+                    .expect("an answer")
+                    .unwrap_err(),
+            );
+        }
+        assert_eq!(answers[0], "certificate is not a regular file");
+        assert!(answers[1].starts_with("cannot read cert: "), "{answers:?}");
+        assert_eq!(answers[2], "certificate is not a regular file");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pem_file_is_not_a_link_and_not_too_long() {
+        let [root, cert_src, ..] = pair_dirs("size", &sample_cert(), &sample_key());
+        let link = root.join("src/link.pem");
+        std::os::unix::fs::symlink(&cert_src, &link).unwrap();
+        assert!(read_validated_cert_pem(&link).is_err());
+        let mut long = sample_cert();
+        long.resize(MAX_PEM_BYTES as usize, b'\n');
+        fs::write(&cert_src, &long).unwrap();
+        assert_eq!(read_validated_cert_pem(&cert_src).unwrap(), long);
+        long.push(b'\n');
+        fs::write(&cert_src, &long).unwrap();
+        let err = read_validated_cert_pem(&cert_src).unwrap_err();
+        assert_eq!(err, "certificate file size out of bounds");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_tls_path_is_a_plain_file_name_in_etc_luci_rs() {
+        for ok in [
+            "/etc/luci-rs/cert.pem",
+            "/etc/luci-rs/key.pem",
+            "/etc/luci-rs/my_cert-2.pem",
+        ] {
+            assert!(is_managed_tls_path(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/etc/luci-rs",
+            "/etc/luci-rs/",
+            "/etc/luci-rs/.",
+            "/etc/luci-rs/..",
+            "/etc/luci-rs/../shadow",
+            "/etc/luci-rs/../../bin/busybox",
+            "/etc/luci-rs//cert.pem",
+            "/etc/luci-rs/sub/cert.pem",
+            "/etc/luci-rs/a:b",
+            "/etc/luci-rs/a b",
+            "/etc/luci-rsx/cert.pem",
+            "/etc/ssl/cert.pem",
+            "etc/luci-rs/cert.pem",
+        ] {
+            assert!(!is_managed_tls_path(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pair_that_cannot_be_staged_leaves_the_old_pair_untouched() {
+        let root = std::env::temp_dir().join(format!("luci-rs-acme-pair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("dst")).unwrap();
+        let cert_src = root.join("src/cert.pem");
+        let key_src = root.join("src/key.pem");
+        fs::write(&cert_src, sample_cert()).unwrap();
+        fs::write(&key_src, sample_key()).unwrap();
+        let dest_key = root.join("dst/key.pem");
+        fs::write(&dest_key, b"old key").unwrap();
+        // The certificate target is a directory: it cannot be replaced.
+        let dest_cert = root.join("dst/cert.pem");
+        fs::create_dir_all(&dest_cert).unwrap();
+
+        assert!(install_tls_pair_atomic(&cert_src, &key_src, &dest_cert, &dest_key, None).is_err());
+        assert_eq!(fs::read(&dest_key).unwrap(), b"old key");
+        let left: Vec<_> = fs::read_dir(root.join("dst"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left.len(), 2, "no temporary file is left: {left:?}");
+
+        // A good target: both files are replaced.
+        fs::remove_dir_all(&dest_cert).unwrap();
+        install_tls_pair_atomic(&cert_src, &key_src, &dest_cert, &dest_key, None).unwrap();
+        assert_eq!(fs::read(&dest_key).unwrap(), sample_key());
+        assert_eq!(fs::read(&dest_cert).unwrap(), sample_cert());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pem_checks_refuse_a_key_in_the_certificate_file_and_an_encrypted_key() {
+        let root = std::env::temp_dir().join(format!("luci-rs-acme-pem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let combined = root.join("combined.cer");
+        fs::write(&combined, [sample_cert(), sample_key()].concat()).unwrap();
+        assert!(read_validated_cert_pem(&combined).is_err());
+        let plain = root.join("fullchain.cer");
+        fs::write(&plain, sample_cert()).unwrap();
+        assert!(read_validated_cert_pem(&plain).is_ok());
+
+        let key = root.join("plain.key");
+        fs::write(&key, sample_key()).unwrap();
+        assert!(read_validated_key_pem(&key).is_ok());
+        for locked in [
+            &b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIB\n-----END ENCRYPTED PRIVATE KEY-----\n"[..],
+            &b"-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n\nMIIB\n-----END RSA PRIVATE KEY-----\n"[..],
+        ] {
+            fs::write(&key, locked).unwrap();
+            assert!(read_validated_key_pem(&key).is_err());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_state_dir_others_can_write_to_is_not_taken_from_uci() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("luci-rs-acme-sd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let private = root.join("private");
+        let shared = root.join("shared");
+        let fallback = root.join("default");
+        for d in [&private, &shared, &fallback] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        let ssl = root.join("ssl");
+        let chosen = |dir: &str| {
+            let uci = json!({ "cfg01": { ".type": "acme", "state_dir": dir } });
+            discover_acme_certs(uci.as_object(), None, &fallback, &ssl).0
+        };
+        assert_eq!(chosen(private.to_str().unwrap()), private);
+        assert_eq!(chosen(shared.to_str().unwrap()), fallback);
+        assert_eq!(chosen("/"), fallback);
+        assert_eq!(chosen("/tmp"), fallback);
+        assert_eq!(chosen("/etc/../tmp"), fallback);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn domain_validation_rejects_traversal_and_accepts_hostnames() {
@@ -368,15 +701,15 @@ mod tests {
         fs::create_dir_all(&ecc_dir).unwrap();
         fs::create_dir_all(&ssl_dir).unwrap();
 
-        fs::write(ecc_dir.join("fullchain.cer"), SAMPLE_CERT).unwrap();
-        fs::write(ecc_dir.join("gw.example.com.key"), SAMPLE_KEY).unwrap();
+        fs::write(ecc_dir.join("fullchain.cer"), sample_cert()).unwrap();
+        fs::write(ecc_dir.join("gw.example.com.key"), sample_key()).unwrap();
 
         // Escape symlink pointing outside state_dir must be rejected.
         let outside = root.join("secret.key");
-        fs::write(&outside, SAMPLE_KEY).unwrap();
+        fs::write(&outside, sample_key()).unwrap();
         let evil_dir = state_dir.join("evil.example.com");
         fs::create_dir_all(&evil_dir).unwrap();
-        fs::write(evil_dir.join("fullchain.cer"), SAMPLE_CERT).unwrap();
+        fs::write(evil_dir.join("fullchain.cer"), sample_cert()).unwrap();
         std::os::unix::fs::symlink(&outside, evil_dir.join("evil.example.com.key")).unwrap();
 
         assert!(resolve_acme_cert_files("gw.example.com", &state_dir, &ssl_dir).is_some());
@@ -409,8 +742,8 @@ mod tests {
         let (src_c, src_k) =
             resolve_acme_cert_files("gw.example.com", &state_dir, &ssl_dir).unwrap();
         install_tls_pair_atomic(&src_c, &src_k, &dest_cert, &dest_key, None).unwrap();
-        assert_eq!(fs::read(&dest_cert).unwrap(), SAMPLE_CERT);
-        assert_eq!(fs::read(&dest_key).unwrap(), SAMPLE_KEY);
+        assert_eq!(fs::read(&dest_cert).unwrap(), sample_cert());
+        assert_eq!(fs::read(&dest_key).unwrap(), sample_key());
         assert_eq!(
             fs::metadata(&dest_key).unwrap().permissions().mode() & 0o777,
             0o600

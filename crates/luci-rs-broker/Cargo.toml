@@ -12,9 +12,11 @@ workspace = true
 base64 = { workspace = true }
 flate2 = { workspace = true }
 libc = { workspace = true }
+luci-rs-lmo = { path = "../luci-rs-lmo" }
 luci-rs-plugin-sdk = { path = "../luci-rs-plugin-sdk" }
 luci-rs-policy = { path = "../luci-rs-policy" }
 luci-rs-ubus = { path = "../luci-rs-ubus" }
+rustls-pemfile = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
