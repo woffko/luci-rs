@@ -327,11 +327,14 @@ impl Catalog {
     }
 
     pub fn translate<'a>(&'a self, key: &'a str, ctx: Option<&str>) -> &'a str {
-        let id = canon_hash(key, ctx, None);
-        if id == 0 {
-            return key;
-        }
-        self.entries.get(&id).map(String::as_str).unwrap_or(key)
+        self.text(canon_hash(key, ctx, None)).unwrap_or(key)
+    }
+
+    /// The translation of a key that [`canon_hash`] gave. 0 stands for the
+    /// plural rule and for what has no key.
+    pub fn text(&self, id: u32) -> Option<&str> {
+        let text = self.entries.get(&id).filter(|_| id != 0);
+        text.map(String::as_str)
     }
 
     pub fn translate_plural<'a>(

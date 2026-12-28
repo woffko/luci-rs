@@ -6,7 +6,7 @@
 //! cleanly on startup and `SIGHUP`.
 
 use crate::shared_buf::read_bounded;
-use luci_rs_lmo::Catalog;
+use luci_rs_lmo::{canon_hash, Catalog};
 use luci_rs_policy::{MenuAction, MenuIndex, NavNode};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -34,6 +34,47 @@ pub struct SearchHit {
     pub score: u32,
 }
 
+/// A text of a page, with what every search needs of it.
+#[derive(Debug, Clone)]
+struct Label {
+    original: String,
+    /// Folded, as the page shows it.
+    lower: String,
+    /// The page does not show it as it is written; see [`without_markup`].
+    marked: bool,
+    /// Its key in the catalogs.
+    key: u32,
+}
+
+impl Label {
+    fn new((original, lower): (String, String)) -> Self {
+        Self {
+            marked: without_markup(&original) != original.as_str(),
+            key: canon_hash(&original, None, None),
+            original,
+            lower,
+        }
+    }
+
+    fn translation<'a>(&self, catalog: Option<&'a Catalog>) -> Option<&'a str> {
+        catalog?.text(self.key)
+    }
+
+    /// As the page shows it, in one spelling even when the operator searched
+    /// in English.
+    fn shown<'a>(&'a self, catalog: Option<&'a Catalog>) -> Cow<'a, str> {
+        without_markup(self.translation(catalog).unwrap_or(&self.original))
+    }
+
+    /// What is shown, folded, unless the original says the same.
+    fn localized(&self, catalog: Option<&Catalog>) -> Option<Cow<'_, str>> {
+        match self.translation(catalog).map(without_markup) {
+            Some(shown) => (shown != self.original).then(|| folded(&shown).into()),
+            None => self.marked.then(|| self.lower.as_str().into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SearchDoc {
     kind: &'static str,
@@ -49,7 +90,7 @@ struct SearchDoc {
     route_lc: String,
     app_id_lc: String,
     /// Human-readable UI setting labels, headings, tabs, and descriptions (`_('...')`).
-    labels: Vec<(String, String)>, // (original, lowercase)
+    labels: Vec<Label>,
     /// Technical UCI config/option identifiers (`syn_flood`, `zonename`, `masquerade`, ...).
     identifiers_lc: Vec<String>,
 }
@@ -111,7 +152,7 @@ impl SearchIndex {
                             trail_lc: folded(&trail),
                             route_lc: folded(&node.route),
                             app_id_lc: folded(&node.app_id),
-                            labels,
+                            labels: labels.into_iter().map(Label::new).collect(),
                             identifiers_lc,
                         });
                     }
@@ -176,21 +217,19 @@ impl SearchIndex {
                     .join(" / "),
                 None => doc.trail.join(" / "),
             };
-            let title_lc = folded(title);
-            let trail_lc = folded(&trail);
-            // The page shows one spelling even when the operator searched in English.
+            // What is not translated is folded in the index already.
+            let (title_lc, trail_lc) = if catalog.is_some() {
+                (Cow::from(folded(title)), Cow::from(folded(&trail)))
+            } else {
+                (Cow::from(&doc.title_lc), Cow::from(&doc.trail_lc))
+            };
             let labels: Vec<_> = doc
                 .labels
                 .iter()
-                .map(|(original, lower)| {
-                    let shown = catalog.map_or(original.as_str(), |c| c.translate(original, None));
-                    let shown = without_markup(shown);
-                    let localized = (shown != original.as_str()).then(|| folded(&shown));
-                    (shown, lower, localized)
-                })
+                .map(|label| (label, label.localized(catalog)))
                 .collect();
             let mut score: u32 = 0;
-            let mut matched_snippets: Vec<(u32, String)> = Vec::new();
+            let mut matched_snippets: Vec<(u32, Cow<'_, str>)> = Vec::new();
             let mut all_tokens_matched = true;
 
             for tok in &tokens {
@@ -220,7 +259,8 @@ impl SearchIndex {
                     }
                 }
 
-                for (shown, english, localized) in &labels {
+                for (label, localized) in &labels {
+                    let english = &label.lower;
                     let points = if let Some(local) = localized.as_ref().filter(|s| s.contains(tok))
                     {
                         if local.starts_with(tok) {
@@ -238,7 +278,7 @@ impl SearchIndex {
                         continue;
                     };
                     tok_best = tok_best.max(points);
-                    matched_snippets.push((points, shown.to_string()));
+                    matched_snippets.push((points, label.shown(catalog)));
                 }
 
                 if tok_best == 0 {
@@ -260,12 +300,12 @@ impl SearchIndex {
                     || trail_lc.contains(&full_q)
                 {
                     score = score.saturating_add(45);
-                } else if let Some((shown, _, _)) = labels.iter().find(|(_, english, localized)| {
-                    english.contains(&full_q)
+                } else if let Some((label, _)) = labels.iter().find(|(label, localized)| {
+                    label.lower.contains(&full_q)
                         || localized.as_ref().is_some_and(|s| s.contains(&full_q))
                 }) {
                     score = score.saturating_add(35);
-                    matched_snippets.push((90, shown.to_string()));
+                    matched_snippets.push((90, label.shown(catalog)));
                 }
             }
 
@@ -275,7 +315,7 @@ impl SearchIndex {
             let mut seen_snip = HashSet::new();
             for (_, s) in matched_snippets {
                 if seen_snip.insert(folded(&s)) {
-                    snippets.push(s);
+                    snippets.push(s.into_owned());
                     if snippets.len() >= 3 {
                         break;
                     }
@@ -304,13 +344,30 @@ impl SearchIndex {
 /// Lower case, for comparing. Turkish has two letters i: the capital `İ`
 /// becomes an `i` with a combining dot, and `ı` has the capital `I`. All of
 /// them count as one letter here.
+///
+/// A search in another language does this for each text of each page. Most
+/// letters are small already, and to know that takes less than to look for
+/// their small form.
 fn folded(text: &str) -> String {
-    let lower = text.to_lowercase();
-    if lower.contains(['\u{307}', 'ı']) {
-        lower.replace('\u{307}', "").replace('ı', "i")
+    // Only the small form of `Σ` depends on what is around it.
+    let text = if text.contains('Σ') {
+        Cow::from(text.to_lowercase())
     } else {
-        lower
+        Cow::from(text)
+    };
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            'ı' => out.push('i'),
+            '\u{307}' => {}
+            _ if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+            // Chinese, Japanese and Yi have no capitals.
+            '\u{2e80}'..='\u{a63f}' => out.push(c),
+            _ if c.is_lowercase() => out.push(c),
+            _ => out.extend(c.to_lowercase().filter(|c| *c != '\u{307}')),
+        }
     }
+    out
 }
 
 /// A label as the page shows it. LuCI writes `<abbr title="...">UTC</abbr>`
@@ -379,7 +436,7 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             app_id_lc: folded(app_id),
             labels: labels
                 .iter()
-                .map(|s| ((*s).to_owned(), folded(s)))
+                .map(|s| Label::new(((*s).to_owned(), folded(s))))
                 .collect(),
             identifiers_lc: idents.iter().map(|s| folded(s)).collect(),
         }
@@ -738,6 +795,75 @@ fn collapse_whitespace(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luci_rs_lmo::LmoArchive;
+
+    /// A query, whether it is made in Russian, and the hits.
+    const EXPECTED_HITS: &[(&str, bool, &[&str])] = &[
+        (
+            "lease",
+            false,
+            &[
+                "leases 95 Active DHCP leases",
+                "dhcp 54 Lease time in minutes | Lease time",
+                "time 52 Lease",
+            ],
+        ),
+        (
+            "lease",
+            true,
+            &[
+                "leases 95 Active DHCP leases",
+                "dhcp 52 Время аренды | Время аренды, мин",
+                "time 52 Lease",
+            ],
+        ),
+        ("dhcp", true, &["dhcp 95 ", "leases 75 Active DHCP leases"]),
+        (
+            "time",
+            false,
+            &[
+                "time 95 Time server, a < b",
+                "leases 52 time left",
+                "dhcp 42 Lease time in minutes | Lease time",
+            ],
+        ),
+        (
+            "lease time",
+            true,
+            &[
+                "time 147 Lease | Сервер времени",
+                "leases 147 time left | Active DHCP leases",
+                "dhcp 127 Время аренды | Время аренды, мин",
+            ],
+        ),
+        (
+            "время аренды",
+            true,
+            &["dhcp 131 Время аренды | Время аренды, мин"],
+        ),
+        ("ВРЕМЯ", true, &["dhcp 54 Время аренды | Время аренды, мин"]),
+        (
+            "сеть dhcp",
+            true,
+            &["dhcp 155 ", "leases 135 Active DHCP leases"],
+        ),
+        ("in minutes", false, &["dhcp 127 Lease time in minutes"]),
+        (
+            "a < b",
+            false,
+            &["time 165 Time server, a < b | Lease | Zone name"],
+        ),
+        ("em", false, &[]),
+        (
+            "e",
+            false,
+            &[
+                "leases 75 Active DHCP leases | Host name | time left",
+                "time 75 Lease | Zone name | Time server, a < b",
+                "dhcp 60 Lease time in minutes | Lease time",
+            ],
+        ),
+    ];
 
     #[test]
     fn a_label_is_shown_as_the_page_shows_it() {
@@ -752,6 +878,21 @@ mod tests {
             ("Имя <em>узла</em>", "Имя узла"),
         ] {
             assert_eq!(without_markup(text), shown);
+        }
+    }
+
+    #[test]
+    fn folding_is_lower_case_with_one_letter_i() {
+        let expected = |text: &str| {
+            let lower = text.to_lowercase();
+            lower.replace('\u{307}', "").replace('ı', "i")
+        };
+        for c in '\0'..=char::MAX {
+            let text = String::from_iter(['A', c, 'b']);
+            assert_eq!(folded(&text), expected(&text), "{c:?}");
+        }
+        for text in ["ΟΔΟΣ ΣΑΣ", "Σ", "ΑΣ\u{307}İ", "I\u{307}ı"] {
+            assert_eq!(folded(text), expected(text));
         }
     }
 
@@ -807,7 +948,6 @@ mod tests {
             .iter()
             .any(|s| s.contains("SYN-flood protection")));
 
-        use luci_rs_lmo::{canon_hash, LmoArchive};
         let translations = [
             ("Network", "Section"),
             ("Firewall / Rules", "Parent"),
@@ -916,6 +1056,73 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Which pages are found, in which order, with which points and which
+    /// label to show: in English, and in a language with some translations.
+    #[test]
+    fn a_search_keeps_its_order_points_and_labels() {
+        let tmp = std::env::temp_dir().join(format!("luci-rs-search-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let views = tmp.join("luci-static/resources/view");
+        fs::create_dir_all(&views).expect("mkdir");
+        let mut menu = MenuIndex::default();
+        for (name, title, source) in [
+            (
+                "dhcp",
+                "DHCP and DNS",
+                "new form.Map('dhcp');_('Lease time');_('Lease time in <em>minutes</em>');_('DNS forwards');",
+            ),
+            (
+                "leases",
+                "Leases",
+                "s.option(form.Value,'lease_file',_('Active <b>DHCP</b> leases'));_('Host name');_('time left');",
+            ),
+            ("time", "Time Zone", "_('Zone name');_('Time server, a < b');_('Lease');"),
+        ] {
+            fs::write(views.join(format!("{name}.js")), source).expect("write");
+            let entry = format!(
+                r#"{{
+                    "admin/net": {{ "title": "Network" }},
+                    "admin/net/{name}": {{
+                        "title": "{title}", "action": {{ "type": "view", "path": "{name}" }}
+                    }}
+                }}"#
+            );
+            for e in MenuIndex::parse_str(&format!("luci-app-{name}"), &entry).expect("menu") {
+                menu.insert(e);
+            }
+        }
+        let idx = SearchIndex::build(&menu, &tmp);
+        fs::remove_dir_all(&tmp).expect("cleanup");
+        let texts = [
+            ("Network", "Сеть"),
+            ("Leases", "Аренда DHCP"),
+            ("Lease time", "Время аренды"),
+            (
+                "Lease time in <em>minutes</em>",
+                "Время аренды, <em>мин</em>",
+            ),
+            ("Time server, a < b", "Сервер времени"),
+            ("Lease", "Lease"),
+        ]
+        .map(|(id, text)| (canon_hash(id, None, None), text.to_owned()));
+        let mut russian = Catalog::new("ru");
+        russian.merge(LmoArchive::parse(&LmoArchive::encode(&texts.into())).unwrap());
+        let found = |query: &str, catalog: Option<&Catalog>| -> Vec<String> {
+            idx.query(query, catalog, &HashSet::new(), 30)
+                .into_iter()
+                .filter(|hit| hit.target.starts_with("admin/net/"))
+                .map(|hit| {
+                    let page = hit.target.trim_start_matches("admin/net/");
+                    format!("{page} {} {}", hit.score, hit.snippets.join(" | "))
+                })
+                .collect()
+        };
+        for (query, catalog, expected) in EXPECTED_HITS {
+            let catalog = catalog.then_some(&russian);
+            assert_eq!(found(query, catalog), *expected, "{query}");
+        }
     }
 
     /// A page that left the menu is not found any more; its name leads to the
