@@ -155,6 +155,31 @@ impl SearchIndex {
                 continue;
             }
 
+            let title = catalog.map_or(doc.title.as_str(), |c| c.translate(&doc.title, None));
+            let trail = match catalog {
+                Some(c) => doc
+                    .trail
+                    .split(" / ")
+                    .map(|part| c.translate(part, None))
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+                None => doc.trail.clone(),
+            };
+            let title_lc = title.to_lowercase();
+            let trail_lc = trail.to_lowercase();
+            // The page shows one spelling even when the operator searched in English.
+            let labels: Vec<_> = doc
+                .labels
+                .iter()
+                .map(|(original, lower)| {
+                    let shown = catalog.map_or(original.as_str(), |c| c.translate(original, None));
+                    (
+                        shown,
+                        lower,
+                        (shown != original).then(|| shown.to_lowercase()),
+                    )
+                })
+                .collect();
             let mut score: u32 = 0;
             let mut matched_snippets: Vec<(u32, String)> = Vec::new();
             let mut all_tokens_matched = true;
@@ -162,15 +187,15 @@ impl SearchIndex {
             for tok in &tokens {
                 let mut tok_best: u32 = 0;
 
-                if doc.title_lc == *tok {
+                if doc.title_lc == *tok || title_lc == *tok {
                     tok_best = tok_best.max(120);
-                } else if doc.title_lc.starts_with(tok) {
+                } else if doc.title_lc.starts_with(tok) || title_lc.starts_with(tok) {
                     tok_best = tok_best.max(95);
-                } else if doc.title_lc.contains(tok) {
+                } else if doc.title_lc.contains(tok) || title_lc.contains(tok) {
                     tok_best = tok_best.max(75);
                 }
 
-                if doc.trail_lc.contains(tok) {
+                if doc.trail_lc.contains(tok) || trail_lc.contains(tok) {
                     tok_best = tok_best.max(60);
                 }
                 if doc.app_id_lc.contains(tok) || doc.route_lc.contains(tok) {
@@ -186,24 +211,25 @@ impl SearchIndex {
                     }
                 }
 
-                for (orig, orig_lc) in &doc.labels {
-                    if orig_lc.contains(tok) {
-                        let pts = if orig_lc.starts_with(tok) { 52 } else { 40 };
-                        tok_best = tok_best.max(pts);
-                        matched_snippets.push((pts, orig.clone()));
-                        continue;
-                    }
-                    if let Some(cat) = catalog {
-                        let tr = cat.translate(orig, None);
-                        if tr != orig {
-                            let tr_lc = tr.to_lowercase();
-                            if tr_lc.contains(tok) {
-                                let pts = if tr_lc.starts_with(tok) { 54 } else { 42 };
-                                tok_best = tok_best.max(pts);
-                                matched_snippets.push((pts, tr.to_owned()));
-                            }
+                for (shown, english, localized) in &labels {
+                    let points = if let Some(local) = localized.as_ref().filter(|s| s.contains(tok))
+                    {
+                        if local.starts_with(tok) {
+                            54
+                        } else {
+                            42
                         }
-                    }
+                    } else if english.contains(tok) {
+                        if english.starts_with(tok) {
+                            52
+                        } else {
+                            40
+                        }
+                    } else {
+                        continue;
+                    };
+                    tok_best = tok_best.max(points);
+                    matched_snippets.push((points, (*shown).to_owned()));
                 }
 
                 if tok_best == 0 {
@@ -219,13 +245,18 @@ impl SearchIndex {
 
             // Phrase bonus when the full multi-word query appears contiguously.
             if tokens.len() > 1 {
-                if doc.title_lc.contains(&full_q) || doc.trail_lc.contains(&full_q) {
-                    score = score.saturating_add(45);
-                } else if let Some((orig, _)) =
-                    doc.labels.iter().find(|(_, lc)| lc.contains(&full_q))
+                if doc.title_lc.contains(&full_q)
+                    || doc.trail_lc.contains(&full_q)
+                    || title_lc.contains(&full_q)
+                    || trail_lc.contains(&full_q)
                 {
+                    score = score.saturating_add(45);
+                } else if let Some((shown, _, _)) = labels.iter().find(|(_, english, localized)| {
+                    english.contains(&full_q)
+                        || localized.as_ref().is_some_and(|s| s.contains(&full_q))
+                }) {
                     score = score.saturating_add(35);
-                    matched_snippets.push((90, orig.clone()));
+                    matched_snippets.push((90, (*shown).to_owned()));
                 }
             }
 
@@ -247,8 +278,8 @@ impl SearchIndex {
                 kind: doc.kind,
                 target: doc.target.clone(),
                 app_id: doc.app_id.clone(),
-                title: doc.title.clone(),
-                trail: doc.trail.clone(),
+                title: title.to_owned(),
+                trail,
                 snippets,
                 highlight,
                 score,
@@ -310,19 +341,19 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             "overview",
             Some("admin/status/overview"),
             "luci-mod-status-index",
-            "Dashboard Overview",
+            "Dashboard Overview", // i18n
             "Dashboard / Overview",
             &[
-                "System Overview",
-                "Hostname",
-                "Firmware Version",
-                "Kernel Version",
-                "Uptime",
-                "Load Average",
-                "Memory Usage",
-                "Storage",
-                "Network Interfaces",
-                "Active DHCP Leases",
+                "System Overview", // i18n
+                "Hostname", // i18n
+                "Firmware Version", // i18n
+                "Kernel Version", // i18n
+                "Uptime", // i18n
+                "Load Average", // i18n
+                "Memory Usage", // i18n
+                "Storage", // i18n
+                "Network Interfaces", // i18n
+                "Active DHCP Leases", // i18n
             ],
             &["overview", "dashboard", "status", "memory", "uptime", "dhcp"],
         ),
@@ -331,18 +362,17 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             "open:server",
             Some("admin/services/luci-rs"),
             "luci-rs",
-            "Web Server (luci-rs) — Port 443 & ACME TLS",
+            "Web Server (luci-rs) — Port 443 & ACME TLS", // i18n
             "Services / Web Server (luci-rs)",
             &[
-                "Replace LuCI on port 443",
-                "Restore LuCI coexistence (port 8443)",
-                "Install ACME TLS certificate",
-                "Stop and disable uhttpd",
-                "HTTPS port 443 & HTTP port 80 redirect",
-                "Listen address & allowed hosts",
-                "Capability Firewall policy mode",
-                "Active WebUI sessions",
-                "Заменить LuCI на порту 443",
+                "Replace LuCI on port 443", // i18n
+                "Restore LuCI coexistence (port 8443)", // i18n
+                "Install ACME TLS certificate", // i18n
+                "Stop and disable uhttpd", // i18n
+                "HTTPS port 443 & HTTP port 80 redirect", // i18n
+                "Listen address & allowed hosts", // i18n
+                "Capability Firewall policy mode", // i18n
+                "Active WebUI sessions", // i18n
             ],
             &[
                 "443", "8443", "80", "uhttpd", "coexist", "https", "port", "redirect", "tls",
@@ -354,15 +384,14 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             "open:theme",
             None,
             "luci-rs",
-            "Appearance & Color Accent",
+            "Appearance & Color Accent", // i18n
             "luci-rs / Appearance & Theme",
             &[
-                "Dark / Light / Auto mode",
-                "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate",
-                "Color accent presets (blue, sky, green, red, yellow, orange, purple, teal, rose, slate)",
-                "Custom hex accent (luci.main.accent)",
-                "Tint header by HA cluster role",
-                "Тема оформления и цветовой акцент",
+                "Dark / Light / Auto mode", // i18n
+                "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate", // i18n
+                "Color accent presets (blue, sky, green, red, yellow, orange, purple, teal, rose, slate)", // i18n
+                "Custom hex accent (luci.main.accent)", // i18n
+                "Tint header by HA cluster role", // i18n
             ],
             &["theme", "dark", "light", "accent", "color", "tokyo", "catppuccin", "sand", "orange", "green"],
         ),
@@ -371,13 +400,12 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             "open:pending",
             None,
             "luci-rs",
-            "Pending UCI Changes",
+            "Pending UCI Changes", // i18n
             "luci-rs / Pending UCI Changes",
             &[
-                "Review uncommitted UCI changes",
-                "Apply changes with 90s rollback",
-                "Revert all pending changes",
-                "Несохранённые изменения UCI",
+                "Review uncommitted UCI changes", // i18n
+                "Apply changes with 90s rollback", // i18n
+                "Revert all pending changes", // i18n
             ],
             &["uci", "pending", "apply", "revert", "rollback", "changes"],
         ),
@@ -388,9 +416,9 @@ fn native_extra_terms(native_path: &str) -> (Vec<(String, String)>, Vec<String>)
     match native_path {
         "commands" => (
             vec![
-                ("Custom Commands".into(), "custom commands".into()),
+                ("Custom Commands".into(), "custom commands".into()), // i18n
                 (
-                    "Run router shell command".into(),
+                    "Run router shell command".into(), // i18n
                     "run router shell command".into(),
                 ),
             ],
@@ -399,19 +427,19 @@ fn native_extra_terms(native_path: &str) -> (Vec<(String, String)>, Vec<String>)
         "luci-rs" => (
             vec![
                 (
-                    "Web Server & Port 443 Takeover".into(),
+                    "Web Server & Port 443 Takeover".into(), // i18n
                     "web server & port 443 takeover".into(),
                 ),
-                ("ACME TLS Certificate".into(), "acme tls certificate".into()),
+                ("ACME TLS Certificate".into(), "acme tls certificate".into()), // i18n
                 (
-                    "Capability Firewall Policy Mode".into(),
+                    "Capability Firewall Policy Mode".into(), // i18n
                     "capability firewall policy mode".into(),
                 ),
                 (
-                    "Listen Address & Allowed Hosts".into(),
+                    "Listen Address & Allowed Hosts".into(), // i18n
                     "listen address & allowed hosts".into(),
                 ),
-                ("Active Sessions".into(), "active sessions".into()),
+                ("Active Sessions".into(), "active sessions".into()), // i18n
             ],
             vec![
                 "luci-rs".into(),
@@ -427,9 +455,9 @@ fn native_extra_terms(native_path: &str) -> (Vec<(String, String)>, Vec<String>)
         ),
         "openvpn" => (
             vec![
-                ("OpenVPN Instances".into(), "openvpn instances".into()),
+                ("OpenVPN Instances".into(), "openvpn instances".into()), // i18n
                 (
-                    "Start / Stop OpenVPN tunnel".into(),
+                    "Start / Stop OpenVPN tunnel".into(), // i18n
                     "start / stop openvpn tunnel".into(),
                 ),
             ],
@@ -708,6 +736,32 @@ mod tests {
             .snippets
             .iter()
             .any(|s| s.contains("SYN-flood protection")));
+
+        use luci_rs_lmo::{canon_hash, LmoArchive};
+        let translations = [
+            ("Network", "Section"),
+            ("Firewall", "Parent"),
+            ("General Settings", "Options"),
+            ("Enable SYN-flood protection", "Local label"),
+        ]
+        .map(|(id, label)| (canon_hash(id, None, None), label.to_owned()));
+        let mut catalog = Catalog::new("test");
+        catalog.merge(LmoArchive::parse(&LmoArchive::encode(&translations.into())).unwrap());
+        for query in [
+            "network options",
+            "section parent",
+            "General Settings",
+            "syn-flood",
+            "local label",
+        ] {
+            let hits = idx.query(query, Some(&catalog), &HashSet::new(), 10);
+            assert_eq!(hits[0].title, "Options");
+            assert_eq!(hits[0].trail, "Section / Parent / Options");
+            if matches!(query, "syn-flood" | "local label") {
+                assert_eq!(hits[0].snippets, ["Local label"]);
+                assert_eq!(hits[0].highlight.as_deref(), Some("Local label"));
+            }
+        }
 
         let port_hits = idx.query("port 443", None, &HashSet::new(), 10);
         assert!(port_hits.iter().any(|h| h.target == "open:server"));

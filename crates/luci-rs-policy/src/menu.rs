@@ -410,7 +410,7 @@ impl MenuIndex {
                 self.insert(MenuEntry {
                     route: "admin/services/luci-rs".into(),
                     app_id: "luci-rs-admin".into(),
-                    title: "Web Server (luci-rs)".into(),
+                    title: "Web Server (luci-rs)".into(), // i18n
                     order: 5,
                     action: Some(MenuAction::Native {
                         plugin_id: "builtin-luci-rs".into(),
