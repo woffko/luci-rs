@@ -392,6 +392,8 @@
   function showLogin(errorMsg) {
     // Without a token no address opens a page behind the form.
     state.csrf = null;
+    started = false;
+    startProblem = null;
     // What the pages of the session that just ended kept in this tab.
     pageStore.clear("luci-rs:");
     // Its page too: behind the login form it would keep running and polling.
@@ -4144,6 +4146,7 @@
     let debounceTimer = null;
 
     const update = async (forceShow) => {
+      if (!started) return;
       const q = inputEl.value.trim();
       if (hideWhenEmpty && !q && !forceShow) {
         searchSeq++;
@@ -4208,7 +4211,7 @@
   );
 
   function openCmdk() {
-    if ($("app-shell").classList.contains("hidden")) return;
+    if (!started) return;
     // Nor under a dialog, which would lie over the field that is typed into.
     if (confirmOpen || !$("redirect-backdrop").classList.contains("hidden")) return;
     closeThemePopover();
@@ -4230,8 +4233,44 @@
     return ++startSeq;
   }
 
-  // The log-in form in place of the shell, with the reason. "Not signed in"
-  // needs none.
+  // The menu is there. Before that there is no page to open or to search.
+  let started = false;
+
+  // The reason why there is no menu, where a page would be, for somebody who
+  // is signed in: a form for the password would not help. Log out does, when
+  // another account is to try. A second try leaves the card in place, as the
+  // keyboard may be on its button.
+  let startProblem = null;
+  function showStartProblem(text) {
+    if (!startProblem) {
+      unmountSandbox();
+      showPolicyBanner(null);
+      // From the session before, if there was one in this tab.
+      state.activeRoute = null;
+      renderBreadcrumb([]);
+      renderRouteTabs(null);
+      $("nav-tree").textContent = "";
+      $("pending-btn").classList.add("hidden");
+      startProblem = el("div", { class: "banner banner-danger", role: "alert" });
+      const host = $("overview-host");
+      host.textContent = "";
+      host.appendChild(
+        el("section", { class: "lrs-card" }, [
+          startProblem,
+          el("div", { class: "lrs-actions" }, [
+            el("button", { type: "button", class: "btn-primary", onclick: () => bootstrap() }, _("Try again")),
+          ]),
+        ])
+      );
+      host.classList.remove("hidden");
+      showShell();
+    }
+    // Unchanged text stays as it is, see showLogin().
+    if (startProblem.textContent !== text) startProblem.textContent = text;
+  }
+
+  // The reason in place of the shell or, with a session, of its page. "Not
+  // signed in" needs none.
   function startFailed(res) {
     if (res.status === 401) {
       showLogin(null);
@@ -4242,7 +4281,9 @@
       ? format(_("The interface could not start: %s."), whyFailed(res))
       : _("The device did not answer.");
     const again = !res.status || res.status >= 500;
-    showLogin(again ? format(_("%s Trying again…"), why) : why);
+    const text = again ? format(_("%s Trying again…"), why) : why;
+    if (state.csrf) showStartProblem(text);
+    else showLogin(text);
     if (again) startTimer = setTimeout(bootstrap, START_RETRY_MS);
   }
 
@@ -4303,6 +4344,8 @@
     renderThemeControls();
     showShell();
     refreshPending();
+    started = true;
+    startProblem = null;
 
     // An address without a page opens the Dashboard, here as in openRoute().
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
@@ -4312,7 +4355,8 @@
 
   // Back / forward buttons and hand-edited links.
   window.addEventListener("hashchange", () => {
-    if (!state.csrf) return;
+    // The start opens the address that is there when it is done.
+    if (!state.csrf || !started) return;
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
     if (!hashRoute) {
       if (state.activeRoute !== "overview") openOverview();
@@ -4352,6 +4396,8 @@
     const res = await apiFetch("/api/auth/logout", { method: "POST" });
     btn.disabled = false;
     if (res.ok || res.status === 401) {
+      // A start that is tried again would take the form for a new problem.
+      supersedeStart();
       showLogin(null);
     } else if (state.csrf) {
       $("sidebar").classList.remove("open");

@@ -71,8 +71,6 @@ test("a start without an answer says so and goes on when the device is back", as
   for (const [away, reason] of [
     ["/api/auth/session", lost],
     ["/api/auth/session", () => ({ status: 502, json: { ok: false, error: "broker away" } })],
-    ["/api/bootstrap", lost],
-    ["/api/bootstrap", () => ({ status: 503, json: { ok: false, error: "broker away" } })],
   ]) {
     let down = true;
     const sh = await start({ api: (p) => (down && p === away ? reason() : undefined) });
@@ -91,6 +89,84 @@ test("a start without an answer says so and goes on when the device is back", as
     await wait(400);
     assert.equal(sh.requests.length, asked, "nothing is asked again after the start");
   }
+});
+
+// The reason in place of a page, and the button below it.
+const problem = (sh) => {
+  const [card] = sh.$("overview-host").all((e) => e.getAttribute("role") === "alert");
+  return card && !sh.hidden("overview-host") ? card.textContent : null;
+};
+const tryAgain = (sh) => sh.$("overview-host").all((e) => e.tagName === "BUTTON" && e.textContent === "Try again")[0];
+
+test("Round 4 (G7) without its menu a live session is neither shown the log-in form nor an empty page", async () => {
+  for (const [reason, text] of [
+    [lost, "The device did not answer. Trying again…"],
+    [() => ({ status: 500, json: { ok: false, status: 500, error: "broker away" } }), "The interface could not start: broker away. Trying again…"],
+    [() => ({ status: 502, json: { ok: false, error: "broker away" } }), "The interface could not start: broker away. Trying again…"],
+  ]) {
+    let down = true;
+    const sh = await start({ api: (p) => (down && p === "/api/bootstrap" ? reason() : undefined) });
+    try {
+      assert.equal(sh.hidden("login-view"), true);
+      assert.equal(sh.hidden("app-shell"), false);
+      assert.equal(problem(sh), text);
+      assert.ok(tryAgain(sh));
+      // There are no pages yet: the new address waits.
+      await sh.go("admin/services/other");
+      assert.equal(sh.frameApp(), null);
+      assert.equal(problem(sh), text);
+      assert.equal(sh.location.hash, "#/admin/services/other");
+      sh.key({ key: "k", ctrlKey: true });
+      assert.ok(sh.hidden("cmdk-backdrop"), "and nothing to search");
+      // The same card stays, so that the keyboard does.
+      const button = tryAgain(sh);
+      await wait(200);
+      assert.equal(tryAgain(sh), button);
+    } finally {
+      down = false;
+    }
+    await wait(400);
+    assert.equal(sh.frameApp(), "luci-app-other", "it goes on by itself");
+    assert.ok(sh.hidden("overview-host"));
+    const asked = sh.requests.length;
+    await wait(400);
+    assert.equal(sh.requests.length, asked, "nothing is asked again after the start");
+  }
+});
+
+test("Round 4 (G7) the operator can try a start again and can log out instead", async () => {
+  let answer = { status: 400, json: { ok: false, status: 400, error: "bad menu" } };
+  const sh = await start({ api: (p) => (p === "/api/bootstrap" ? answer : undefined) });
+  assert.equal(problem(sh), "The interface could not start: bad menu.");
+  const asked = sh.requests.length;
+  await wait(300);
+  assert.equal(sh.requests.length, asked, "not by itself, as it would not help");
+  answer = undefined;
+  await tryAgain(sh).click();
+  await flush();
+  assert.equal(sh.frameApp(), "luci-app-demo");
+
+  // The device goes away altogether meanwhile: that is no end of the session.
+  let away = false;
+  const other = await start({
+    api: (p) => {
+      if (p === "/api/auth/logout") return ok();
+      return p === "/api/bootstrap" || (away && p === "/api/auth/session") ? { status: 502, json: { ok: false, error: "broker away" } } : undefined;
+    },
+  });
+  try {
+    away = true;
+    await wait(250);
+    assert.equal(other.hidden("login-view"), true);
+    assert.match(problem(other), /broker away/);
+  } finally {
+    await other.$("logout-btn").click();
+  }
+  assert.equal(other.hidden("login-view"), false);
+  assert.equal(other.hidden("login-error"), true);
+  const before = other.requests.length;
+  await wait(300);
+  assert.equal(other.requests.length, before, "the form is left alone");
 });
 
 test("a start that is refused is not tried again", async () => {
