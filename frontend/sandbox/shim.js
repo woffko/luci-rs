@@ -777,7 +777,7 @@
     definedFactories.set(key, { deps: deps || [], factory });
   };
 
-  function instantiateFactory(key, from) {
+  function instantiateFactory(key, from) { // Partly after LuCI's luci.js, see NOTICE.
     if (moduleInstances.has(key)) return Promise.resolve(moduleInstances.get(key));
     const def = definedFactories.get(key);
     if (!def) return Promise.reject(new Error(format(_("Module '%s' not defined"), key)));
@@ -1180,7 +1180,7 @@
     new MutationObserver(explain).observe(root, { childList: true, subtree: true });
   }
 
-  function installStatusHelpers() {
+  function installStatusHelpers() { // Adapted from LuCI's admin_status/index.ut, see NOTICE.
     const E = window.E;
     const pairs = (args, from) =>
       window.L.itemlist(E("span"), Array.prototype.slice.call(args, from));

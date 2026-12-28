@@ -6,7 +6,8 @@
  * (tooltips, modal, hidden tabs) must be hidden by the theme, so this file
  * has to cover the whole vocabulary, not only the common form widgets.
  *
- * Colors, radii and shadows come from tokens.css.
+ * Colors, radii and shadows come from tokens.css. Some rules are adapted from the
+ * Bootstrap theme of LuCI, see NOTICE.
  */
 
 /* ------------------------------------------------------------------ base */

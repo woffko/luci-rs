@@ -19,7 +19,7 @@
     const bytes = encoder.encode(key);
     if (!bytes.length || bytes.length >= 4096) return headerKey;
 
-    // Paul Hsieh's SuperFastHash, including the signed trailing byte in lmo.c.
+    // Paul Hsieh's SuperFastHash, including the signed trailing byte in lmo.c. See NOTICE.
     let h = bytes.length;
     let i = 0;
     for (; i + 4 <= bytes.length; i += 4) {

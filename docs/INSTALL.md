@@ -20,7 +20,7 @@ Runtime dependencies declared by `openwrt/luci-rs/Makefile`:
 
 ### Using the OpenWrt 25.12 SDK
 
-`openwrt/luci-rs/Makefile` uses the standard OpenWrt `feeds/packages/lang/rust/rust-package.mk` integration (`PKG_LICENSE:=GPL-2.0-only`, `PKG_LICENSE_FILES:=LICENSE`, `PKG_BUILD_DEPENDS:=rust/host luci-base/host`, and `--locked` against the tracked `Cargo.lock`).
+`openwrt/luci-rs/Makefile` uses the standard OpenWrt `feeds/packages/lang/rust/rust-package.mk` integration (`PKG_LICENSE:=Apache-2.0`, `PKG_LICENSE_FILES:=LICENSE NOTICE`, `PKG_BUILD_DEPENDS:=rust/host luci-base/host`, and `--locked` against the tracked `Cargo.lock`).
 
 - **From a local git checkout** (automatic when `openwrt/luci-rs` is symlinked into the SDK, or via `LUCI_RS_REPO=/path/to/luci-rs`):
 

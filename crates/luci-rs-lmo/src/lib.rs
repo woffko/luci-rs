@@ -44,7 +44,7 @@ pub enum LmoError {
 }
 
 /// Paul Hsieh's SuperFastHash — exact bit-for-bit parity with `sfh_hash` in
-/// OpenWrt `luci-base/src/lib/lmo.c`.
+/// OpenWrt `luci-base/src/lib/lmo.c`, from which it is adapted: see NOTICE.
 pub fn sfh_hash(data: &[u8], init: u32) -> u32 {
     if data.is_empty() {
         return 0;
@@ -98,7 +98,7 @@ pub fn sfh_hash(data: &[u8], init: u32) -> u32 {
 }
 
 /// Canonicalizes `key` (plus optional gettext `ctx` and `plural` index `0..100`)
-/// and computes its LMO key id, matching `lmo_canon_hash` in `lmo.c`.
+/// and computes its LMO key id. Adapted from `lmo_canon_hash` in `lmo.c`, see NOTICE.
 pub fn canon_hash(key: &str, ctx: Option<&str>, plural: Option<u8>) -> u32 {
     let mut buf = Vec::with_capacity(key.len().min(MAX_CANON_LEN) + 16);
 

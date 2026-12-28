@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20MSRV%201.89-orange?logo=rust)](Cargo.toml)
 [![OpenWrt](https://img.shields.io/badge/OpenWrt-25.12%2B%20(apk)-00B5E2?logo=openwrt)](openwrt/luci-rs/Makefile)
 [![Gateway Safety](https://img.shields.io/badge/gateway-%23!%5Bforbid(unsafe__code)%5D-brightgreen)](crates/luci-rs-gateway/src/lib.rs)
-[![License](https://img.shields.io/badge/License-GPL--2.0--only-blue)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 
 `luci-rs` replaces `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, and legacy LuCI themes with a two-process Rust architecture that runs **unmodified OpenWrt 25.12 `luci-app-*` packages** inside per-app `null`-origin browser sandboxes. It is an alternative web interface for OpenWrt routers that installs beside stock LuCI, delivering an OPNsense-inspired interface, instant full-text settings search, orthogonal light/dark/accent theming, ten languages, one-click Port 443 takeover with rollback, native OpenWrt ACME TLS integration, and an optional hardened [web terminal](#web-terminal).
 
@@ -240,4 +240,6 @@ cd docker && docker compose up --build
 
 ## License
 
-`GPL-2.0-only` — see [LICENSE](LICENSE) and [openwrt/luci-rs/Makefile](openwrt/luci-rs/Makefile).
+[Apache License 2.0](LICENSE), the license of LuCI itself. [NOTICE](NOTICE) names the parts that come from other projects.
+
+Releases up to 0.1.0-r17 were published under GPL-2.0-only. They may be used under the Apache License 2.0 as well.

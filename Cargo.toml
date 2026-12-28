@@ -16,7 +16,7 @@ edition = "2021"
 # What the crates in Cargo.lock need, the TLS provider for MIPS included. The CI
 # builds with this version.
 rust-version = "1.89"
-license = "GPL-2.0-only"
+license = "Apache-2.0"
 repository = "https://github.com/woffko/luci-rs"
 
 [workspace.dependencies]

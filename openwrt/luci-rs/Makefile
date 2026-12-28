@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: Apache-2.0
 #
 # OpenWrt 25.12+ (apk) package Makefile for luci-rs (gateway + privileged broker).
 # Supports all 5 target architecture families: aarch64, x86_64, arm, mips/mipsel, riscv64.
@@ -32,8 +32,8 @@ ifeq ($(strip $(LUCI_RS_REPO)),)
 endif
 
 PKG_MAINTAINER:=woffko <woffko@users.noreply.github.com>
-PKG_LICENSE:=GPL-2.0-only
-PKG_LICENSE_FILES:=LICENSE
+PKG_LICENSE:=Apache-2.0
+PKG_LICENSE_FILES:=LICENSE NOTICE
 
 PKG_BUILD_DEPENDS:=rust/host luci-base/host
 PKG_BUILD_PARALLEL:=1
@@ -83,13 +83,13 @@ endef
 LUCI_RS_PO:=$(PKG_BUILD_DIR)/openwrt/luci-rs/po
 
 ifneq ($(strip $(LUCI_RS_REPO)),)
-# Local checkout build: copy workspace sources + LICENSE into PKG_BUILD_DIR.
+# Local checkout build: copy workspace sources, LICENSE and NOTICE into PKG_BUILD_DIR.
 # Cargo.lock is tracked, so rust-package.mk's default --locked pins every crate.
 define Build/Prepare
 	[ -f "$(LUCI_RS_REPO)/Cargo.lock" ] || { \
 		echo "luci-rs: no Cargo.lock in LUCI_RS_REPO=$(LUCI_RS_REPO)" >&2; exit 1; }
 	$(INSTALL_DIR) $(PKG_BUILD_DIR) $(LUCI_RS_PO)
-	$(CP) $(LUCI_RS_REPO)/Cargo.toml $(LUCI_RS_REPO)/Cargo.lock $(LUCI_RS_REPO)/LICENSE \
+	$(CP) $(LUCI_RS_REPO)/Cargo.toml $(LUCI_RS_REPO)/Cargo.lock $(LUCI_RS_REPO)/LICENSE $(LUCI_RS_REPO)/NOTICE \
 		$(LUCI_RS_REPO)/crates $(LUCI_RS_REPO)/frontend $(LUCI_RS_REPO)/examples \
 		$(PKG_BUILD_DIR)/
 	$(CP) $(LUCI_RS_REPO)/openwrt/luci-rs/po/. $(LUCI_RS_PO)/
@@ -143,11 +143,12 @@ endef
 # because a tarball is not unpacked yet when make reads this.
 LUCI_RS_LANGUAGES:=de:de es:es fr:fr it:it pl:pl pt_BR:pt-br ru:ru uk:uk zh_Hans:zh-cn
 
-# They follow the languages that are chosen for LuCI. The catalogs stay apart
-# from LuCI's directory, which determines the installed languages. po2lmo writes
-# no file for a catalog without translations and calls that a success, so the
-# result is tested. Up to r15 luci-rs itself had these files, and an upgrade from
-# there would take away the one of a language package that came first.
+# Adapted from LuciTranslation in luci.mk, see NOTICE. The packages follow the
+# languages that are chosen for LuCI. The catalogs stay apart from LuCI's
+# directory, which determines the installed languages. po2lmo writes no file for a
+# catalog without translations and calls that a success, so the result is tested.
+# Up to r15 luci-rs itself had these files, and an upgrade from there would take
+# away the one of a language package that came first.
 define LuciRsTranslation
   define Package/luci-i18n-luci-rs-$(2)
     SECTION:=luci

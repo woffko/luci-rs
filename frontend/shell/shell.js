@@ -136,7 +136,7 @@
   ];
 
   const SVG_NS = "http://www.w3.org/2000/svg";
-  const NAV_ICON_PATHS = {
+  const NAV_ICON_PATHS = { // Partly from Feather, see NOTICE.
     overview: ["M3 3h7v9H3z", "M14 3h7v5h-7z", "M14 12h7v9h-7z", "M3 16h7v5H3z"],
     status: ["M22 12h-4l-3 9L9 3l-3 9H2"],
     system: ["M4 21v-7", "M4 10V3", "M12 21v-9", "M12 8V3", "M20 21v-5", "M20 12V3", "M1 14h6", "M9 8h6", "M17 16h6"],
