@@ -3,7 +3,9 @@
 
 use crate::security::sha256_hex;
 use crate::shared_buf::read_bounded;
+use luci_rs_broker::tls_pair::{check_der_pair, PairCheck};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::ParsedCertificate;
 use rustls::ServerConfig;
 use serde::Serialize;
 use std::io::BufReader;
@@ -12,7 +14,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio_rustls::TlsAcceptor;
-use tracing::{error, info, warn};
+use tracing::info;
 
 #[derive(Debug, Error)]
 pub enum TlsError {
@@ -24,6 +26,8 @@ pub enum TlsError {
     NoPrivateKey,
     #[error("rustls configuration error: {0}")]
     Rustls(String),
+    #[error("{0}")]
+    Unusable(String),
     #[error("self-signed generation failed: {0}")]
     CertGen(String),
     #[error("certificate or key file is missing: {0}")]
@@ -71,21 +75,12 @@ impl TlsManager {
     /// would take away the interface in which the operator can put a good
     /// pair back; with the classic interface switched off it would leave
     /// none. The pair on disk is loaded at the next reload once it is good.
+    ///
+    /// A build without the `tls-ring` feature cannot make a certificate and
+    /// reports what is wrong with the pair on disk.
     pub fn load_or_generate(cert_path: &Path, key_path: &Path) -> Result<Self, TlsError> {
-        let state = match build_tls_state(cert_path, key_path) {
-            Ok(state) => state,
-            Err(e @ TlsError::CertGen(_)) => return Err(e),
-            Err(e) => {
-                error!(
-                    cert = %cert_path.display(),
-                    key = %key_path.display(),
-                    "the TLS certificate and key on disk cannot be used ({e}); \
-                     serving a temporary self-signed certificate until they are replaced"
-                );
-                let (certs, key) = generate_ephemeral_self_signed()?;
-                tls_state_from_pair(certs, key, true)?
-            }
-        };
+        let state = load_tls_state(cert_path, key_path)
+            .or_else(|e| temporary_tls_state(cert_path, key_path, e))?;
         Ok(Self {
             inner: Arc::new(RwLock::new(state)),
             cert_path: cert_path.to_path_buf(),
@@ -135,10 +130,7 @@ impl TlsManager {
         if let Some(missing) = missing {
             return Err(TlsError::Missing(missing.display().to_string()));
         }
-        // Not `build_tls_state`: that one generates a certificate when a file
-        // has disappeared since the check above.
-        let (certs, key) = load_cert_key_pair(&self.cert_path, &self.key_path)?;
-        let next = tls_state_from_pair(certs, key, false)?;
+        let next = load_tls_state(&self.cert_path, &self.key_path)?;
         let meta = next.meta.clone();
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = next;
         info!(fingerprint = %meta.sha256_fingerprint, "reloaded TLS certificate");
@@ -160,20 +152,38 @@ fn select_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     }
 }
 
-fn build_tls_state(cert_path: &Path, key_path: &Path) -> Result<TlsState, TlsError> {
-    let (certs, key, self_signed) = if cert_path.exists() && key_path.exists() {
-        let (c, k) = load_cert_key_pair(cert_path, key_path)?;
-        (c, k, false)
-    } else {
-        warn!(
-            cert = %cert_path.display(),
-            key = %key_path.display(),
+fn load_tls_state(cert_path: &Path, key_path: &Path) -> Result<TlsState, TlsError> {
+    let (certs, key) = load_cert_key_pair(cert_path, key_path)?;
+    tls_state_from_pair(certs, key, false)
+}
+
+/// What to serve when the pair on disk cannot be loaded because of `why`.
+#[cfg(feature = "tls-ring")]
+fn temporary_tls_state(
+    cert_path: &Path,
+    key_path: &Path,
+    why: TlsError,
+) -> Result<TlsState, TlsError> {
+    let (cert, key) = (cert_path.display(), key_path.display());
+    if matches!(why, TlsError::Missing(_)) {
+        tracing::warn!(
+            %cert, %key,
             "TLS cert/key not found; generating ephemeral self-signed certificate"
         );
-        let (c, k) = generate_ephemeral_self_signed()?;
-        (c, k, true)
-    };
-    tls_state_from_pair(certs, key, self_signed)
+    } else {
+        tracing::error!(
+            %cert, %key,
+            "the TLS certificate and key on disk cannot be used ({why}); \
+             serving a temporary self-signed certificate until they are replaced"
+        );
+    }
+    let (certs, key) = generate_ephemeral_self_signed()?;
+    tls_state_from_pair(certs, key, true)
+}
+
+#[cfg(not(feature = "tls-ring"))]
+fn temporary_tls_state(_: &Path, _: &Path, why: TlsError) -> Result<TlsState, TlsError> {
+    Err(why)
 }
 
 fn tls_state_from_pair(
@@ -181,10 +191,17 @@ fn tls_state_from_pair(
     key: PrivateKeyDer<'static>,
     self_signed: bool,
 ) -> Result<TlsState, TlsError> {
-    let fingerprint = certs
-        .first()
-        .map(|c| sha256_hex(c.as_ref()))
-        .unwrap_or_default();
+    let leaf = certs.first().ok_or(TlsError::NoCertificate)?;
+    // Not every provider can tell the public key of a private one. With such a
+    // one rustls takes any certificate and any key, and no handshake succeeds.
+    ParsedCertificate::try_from(leaf)
+        .map_err(|e| TlsError::Unusable(format!("the certificate cannot be read: {e}")))?;
+    if check_der_pair(leaf, &key).map_err(TlsError::Unusable)? == PairCheck::Mismatch {
+        return Err(TlsError::Unusable(
+            "the private key does not belong to the certificate".into(),
+        ));
+    }
+    let fingerprint = sha256_hex(leaf);
     let cert_count = certs.len();
 
     let mut cfg = ServerConfig::builder_with_provider(select_crypto_provider())
@@ -217,9 +234,13 @@ const MAX_PEM_BYTES: u64 = 256 * 1024;
 /// A reload runs on the only thread of the gateway: a FIFO at the configured
 /// path would stop it, a huge file would take its memory.
 fn read_pem_file(path: &Path) -> Result<Vec<u8>, TlsError> {
-    match read_bounded(path, MAX_PEM_BYTES)? {
-        Some((_, data)) => Ok(data),
-        None => Err(TlsError::Io(std::io::Error::new(
+    match read_bounded(path, MAX_PEM_BYTES) {
+        Ok(Some((_, data))) => Ok(data),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(TlsError::Missing(path.display().to_string()))
+        }
+        Err(e) => Err(e.into()),
+        Ok(None) => Err(TlsError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
                 "{} is not a regular file of at most {} KiB",
@@ -230,13 +251,35 @@ fn read_pem_file(path: &Path) -> Result<Vec<u8>, TlsError> {
     }
 }
 
+const PEM_BEGIN: &[u8] = b"-----BEGIN ";
+
+/// Tells PEM from DER. A DER file may hold the same words, in a comment for
+/// one, but it is one sequence from its first byte to its last.
+fn is_pem(data: &[u8]) -> bool {
+    data.windows(PEM_BEGIN.len()).any(|w| w == PEM_BEGIN) && !is_one_sequence(data)
+}
+
+fn is_one_sequence(data: &[u8]) -> bool {
+    let [0x30, first, rest @ ..] = data else {
+        return false;
+    };
+    let count = match usize::from(*first) {
+        short @ ..=0x7f => return rest.len() == short,
+        long => long - 0x80,
+    };
+    let Some((length, value)) = rest.split_at_checked(count).filter(|_| count <= 4) else {
+        return false;
+    };
+    let length = length.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+    value.len() as u64 == length
+}
+
 fn load_cert_key_pair(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
     let cert_bytes = read_pem_file(cert_path)?;
-    let certs: Vec<CertificateDer<'static>> = if cert_bytes.windows(11).any(|w| w == b"-----BEGIN ")
-    {
+    let certs: Vec<CertificateDer<'static>> = if is_pem(&cert_bytes) {
         let mut reader = BufReader::new(cert_bytes.as_slice());
         rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()?
     } else if !cert_bytes.is_empty() {
@@ -250,7 +293,7 @@ fn load_cert_key_pair(
     }
 
     let key_bytes = read_pem_file(key_path)?;
-    let key = if key_bytes.windows(11).any(|w| w == b"-----BEGIN ") {
+    let key = if is_pem(&key_bytes) {
         let mut reader = BufReader::new(key_bytes.as_slice());
         rustls_pemfile::private_key(&mut reader)?.ok_or(TlsError::NoPrivateKey)?
     } else if !key_bytes.is_empty() {
@@ -262,16 +305,20 @@ fn load_cert_key_pair(
 }
 
 /// Names every generated certificate carries.
+#[cfg(feature = "tls-ring")]
 const DEFAULT_CERT_NAMES: &[&str] = &["localhost", "127.0.0.1", "::1"];
 /// Upper bound for the names of one certificate.
+#[cfg(feature = "tls-ring")]
 const MAX_CERT_NAMES: usize = 32;
 /// Validity of a generated certificate. Apple platforms refuse a server
 /// certificate that is valid for more than 825 days, even one the user
 /// trusted by hand. Since `not_before` starts yesterday (`today - 1`),
 /// `not_after = today + (CERT_VALIDITY_DAYS - 1)` gives a strict 824-day span.
+#[cfg(feature = "tls-ring")]
 const CERT_VALIDITY_DAYS: i64 = 824;
 
 /// Calendar date (year, month, day) of a day number counted from 1970-01-01.
+#[cfg(feature = "tls-ring")]
 fn civil_from_days(days: i64) -> (i32, u8, u8) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -286,6 +333,7 @@ fn civil_from_days(days: i64) -> (i32, u8, u8) {
 }
 
 /// A DNS name or an IP address literal that may go into a certificate.
+#[cfg(feature = "tls-ring")]
 fn is_valid_cert_name(name: &str) -> bool {
     if name.parse::<std::net::IpAddr>().is_ok() {
         return true;
@@ -304,6 +352,7 @@ fn is_valid_cert_name(name: &str) -> bool {
 }
 
 /// The given names (invalid ones dropped) plus the defaults, without duplicates.
+#[cfg(feature = "tls-ring")]
 fn certificate_names(names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for name in names
@@ -359,15 +408,6 @@ fn generate_ephemeral_self_signed(
     Ok((vec![cert.der().clone()], key_der))
 }
 
-#[cfg(not(feature = "tls-ring"))]
-fn generate_ephemeral_self_signed(
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), TlsError> {
-    Err(TlsError::CertGen(
-        "self-signed generation requires the `tls-ring` feature; provide --tls-cert and --tls-key"
-            .into(),
-    ))
-}
-
 /// Writes `data` to `path` through a new file with `mode`, then renames it
 /// into place, so a reader never sees a partial file and the key never exists
 /// with wider permissions.
@@ -414,7 +454,7 @@ pub fn generate_persistent(
         let _ = std::fs::remove_file(key_path);
         return Err(e);
     }
-    Ok(build_tls_state(cert_path, key_path)?.meta)
+    Ok(load_tls_state(cert_path, key_path)?.meta)
 }
 
 /// Builds without the `tls-ring` feature cannot create certificates; the init
@@ -430,11 +470,11 @@ pub fn generate_persistent(
     ))
 }
 
-#[cfg(test)]
+// What a build with the other provider has as well is in `tests/tls_pair.rs`.
+#[cfg(all(test, feature = "tls-ring"))]
 mod tests {
     use super::*;
 
-    #[cfg(feature = "tls-ring")]
     #[test]
     fn generates_ephemeral_tls_state_and_caches_fingerprint() {
         let missing_cert = Path::new("/nonexistent/luci-rs-test.crt");
@@ -487,7 +527,6 @@ mod tests {
         assert_eq!(certificate_names(&many).len(), MAX_CERT_NAMES);
     }
 
-    #[cfg(feature = "tls-ring")]
     #[test]
     fn stored_certificate_keeps_its_fingerprint_and_key_is_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -532,7 +571,6 @@ mod tests {
     /// Round 2 (gateway F8): a reload while the pair on disk is incomplete or
     /// broken keeps the running certificate and reports an error. It used to
     /// swap in a temporary self-signed certificate.
-    #[cfg(feature = "tls-ring")]
     #[test]
     fn reload_keeps_the_running_certificate_when_the_pair_on_disk_is_unusable() {
         let dir = std::env::temp_dir().join(format!("luci-rs-tls-reload-{}", std::process::id()));
@@ -598,7 +636,6 @@ mod tests {
 
     /// A start with an unusable pair on disk serves a temporary certificate
     /// instead of failing, and takes the pair once it is good.
-    #[cfg(feature = "tls-ring")]
     #[test]
     fn start_with_an_unusable_pair_serves_a_temporary_certificate() {
         let dir = std::env::temp_dir().join(format!("luci-rs-tls-badstart-{}", std::process::id()));
@@ -651,7 +688,6 @@ mod tests {
 
     /// Round 3 (G7): with one file of the pair on disk, a gateway that serves
     /// a temporary certificate kept it without a word.
-    #[cfg(feature = "tls-ring")]
     #[test]
     fn reload_with_half_a_pair_reports_the_missing_file() {
         let dir = std::env::temp_dir().join(format!("luci-rs-tls-half-{}", std::process::id()));
@@ -682,7 +718,6 @@ mod tests {
 
     /// Round 3 (G7): what is not a regular file of a sane size is refused
     /// without being read; the running certificate stays.
-    #[cfg(feature = "tls-ring")]
     #[test]
     fn reload_refuses_what_is_no_small_regular_file() {
         let dir = std::env::temp_dir().join(format!("luci-rs-tls-kind-{}", std::process::id()));
@@ -728,7 +763,6 @@ mod tests {
     }
 
     /// The temporary certificate of a start without files survives reloads.
-    #[cfg(feature = "tls-ring")]
     #[test]
     fn reload_without_files_keeps_the_temporary_certificate() {
         let mgr = TlsManager::load_or_generate(
