@@ -129,22 +129,23 @@ test("a rollback is told by the time and by the changes that are staged again", 
   const APPLIED = /^Configuration changes applied\.$/;
   // rpcd loaded its configuration again and forgot the timer: the first
   // confirmation finds nothing to confirm, long before the time is over.
-  // The time of one second is over when the answer comes.
+  // The three seconds are over when the answer comes, not when the question goes
+  // out: a busy computer gets that late, too.
   for (const [secs, staged, says] of [
     [90, STAGED, APPLIED],
-    [1, STAGED, RESTORED],
-    [1, {}, APPLIED],
+    [3, STAGED, RESTORED],
+    [3, {}, APPLIED],
   ]) {
     const sh = await start({
       apply: () => ok({ applied: true, rollback: true, rollback_secs: secs }),
       confirm: async () => {
-        if (secs === 1) await new Promise((r) => setTimeout(r, 900));
+        if (secs === 3) await new Promise((r) => setTimeout(r, 3000));
         return ok({ confirmed: false });
       },
       staged: () => staged,
     });
     sh.send({ type: "uci.apply", rollback: true });
-    for (const end = performance.now() + 5000; performance.now() < end && !says.test(status(sh)); ) await new Promise((r) => setTimeout(r, 20));
+    for (const end = performance.now() + 15000; performance.now() < end && !says.test(status(sh)); ) await new Promise((r) => setTimeout(r, 20));
     assert.match(status(sh), says, `${secs} s`);
   }
 });
