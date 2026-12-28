@@ -11,12 +11,12 @@ msgctxt "button"
 msgid "Apply"
 msgstr "Применить"
 
-#: frontend/shell/shell.js:2381
+#: frontend/shell/shell.js:2391
 msgctxt "certificate"
 msgid "Active"
 msgstr "Активен"
 
-#: frontend/shell/shell.js:2381
+#: frontend/shell/shell.js:2391
 msgctxt "certificate"
 msgid "Ready"
 msgstr "Готов"
@@ -36,22 +36,22 @@ msgctxt "service button"
 msgid "Enable"
 msgstr "Включить"
 
-#: frontend/shell/shell.js:2694
+#: frontend/shell/shell.js:2704
 msgctxt "session button"
 msgid "Revoke"
 msgstr "Завершить"
 
-#: frontend/shell/shell.js:2713
+#: frontend/shell/shell.js:2723
 msgctxt "session time"
 msgid "Remaining"
 msgstr "Осталось"
 
-#: frontend/shell/shell.js:2669
+#: frontend/shell/shell.js:2679
 msgctxt "session"
 msgid "Current"
 msgstr "Текущий"
 
-#: frontend/shell/shell.js:2703
+#: frontend/shell/shell.js:2713
 msgctxt "sessions"
 msgid "%d active"
 msgid_plural "%d active"
@@ -59,7 +59,7 @@ msgstr[0] "Активен %d"
 msgstr[1] "Активны %d"
 msgstr[2] "Активно %d"
 
-#: frontend/shell/shell.js:2714
+#: frontend/shell/shell.js:2724
 msgctxt "table heading"
 msgid "Action"
 msgstr "Действие"
@@ -124,18 +124,18 @@ msgctxt "theme palette"
 msgid "Surface"
 msgstr "Палитра"
 
-#: frontend/shell/shell.js:2673
+#: frontend/shell/shell.js:2683
 msgid "%d min left"
 msgid_plural "%d min left"
 msgstr[0] "Осталась %d мин"
 msgstr[1] "Осталось %d мин"
 msgstr[2] "Осталось %d мин"
 
-#: frontend/shell/shell.js:4187
+#: frontend/shell/shell.js:4200
 msgid "%s Trying again…"
 msgstr "%s Повторная попытка…"
 
-#: frontend/shell/shell.js:3760
+#: frontend/shell/shell.js:3773
 msgid "%s could not be downloaded: %s"
 msgstr "Не удалось скачать %s: %s"
 
@@ -160,15 +160,15 @@ msgstr "%s: %s"
 msgid "%s: not carried out, because the page was left first."
 msgstr "%s: действие отменено при уходе со страницы."
 
-#: frontend/shell/shell.js:2626
+#: frontend/shell/shell.js:2636
 msgid "0.0.0.0 (all IPv4), :: (IPv4+IPv6), or a specific LAN IP to keep the WebUI off WAN."
 msgstr "0.0.0.0 (все IPv4), :: (IPv4 и IPv6) или конкретный IP в LAN, чтобы закрыть доступ из WAN."
 
-#: frontend/shell/shell.js:2562
+#: frontend/shell/shell.js:2572
 msgid "A loopback listen address would make the interface unreachable from this browser."
 msgstr "Если слушать только адрес loopback (127.0.0.1 или ::1), этот браузер потеряет доступ к интерфейсу."
 
-#: frontend/shell/shell.js:1794
+#: frontend/shell/shell.js:1804
 msgid "A sandboxed app requested a high-risk router operation."
 msgstr "Изолированное приложение запросило операцию с высоким риском для маршрутизатора."
 
@@ -180,11 +180,11 @@ msgstr "Проверка ACL недоступна"
 msgid "ACME TLS Certificate"
 msgstr "Сертификат TLS от ACME"
 
-#: frontend/shell/shell.js:2333
+#: frontend/shell/shell.js:2343
 msgid "ACME certificate for %s installed and reloaded. Future renewals sync automatically."
 msgstr "Сертификат ACME для %s установлен и загружен. Обновления будут синхронизироваться автоматически."
 
-#: frontend/shell/shell.js:2345
+#: frontend/shell/shell.js:2355
 msgid "ACME: %s"
 msgstr "ACME: %s"
 
@@ -192,7 +192,7 @@ msgstr "ACME: %s"
 msgid "Access denied"
 msgstr "Доступ запрещён"
 
-#: frontend/shell/shell.js:2711
+#: frontend/shell/shell.js:2721
 msgid "Account"
 msgstr "Учётная запись"
 
@@ -200,7 +200,7 @@ msgstr "Учётная запись"
 msgid "Active DHCP Leases"
 msgstr "Активные аренды DHCP"
 
-#: frontend/shell/shell.js:2246
+#: frontend/shell/shell.js:2256
 msgid "Active HTTPS port"
 msgstr "Активный порт HTTPS"
 
@@ -208,7 +208,7 @@ msgstr "Активный порт HTTPS"
 msgid "Active Sessions"
 msgstr "Активные сеансы"
 
-#: frontend/shell/shell.js:2702
+#: frontend/shell/shell.js:2712
 msgid "Active WebUI Sessions"
 msgstr "Активные сеансы веб-интерфейса"
 
@@ -216,15 +216,15 @@ msgstr "Активные сеансы веб-интерфейса"
 msgid "Active WebUI sessions"
 msgstr "Активные сеансы веб-интерфейса"
 
-#: frontend/shell/shell.js:2521
+#: frontend/shell/shell.js:2531
 msgid "Admin Unrestricted — operator rpcd ACL only"
 msgstr "Администратор без ограничений — только ACL оператора в rpcd"
 
-#: frontend/shell/shell.js:2640
+#: frontend/shell/shell.js:2650
 msgid "Allowed Host headers (optional)"
 msgstr "Разрешённые заголовки Host (необязательно)"
 
-#: frontend/shell/shell.js:3481
+#: frontend/shell/shell.js:3494
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "Действие %s требовало подтверждения. Страницу закрыли или перезагрузили раньше, поэтому действие не выполнено."
 
@@ -232,17 +232,17 @@ msgstr "Действие %s требовало подтверждения. Ст�
 msgid "App '%s' mounted (%s)."
 msgstr "Приложение «%s» подключено (%s)."
 
-#: frontend/shell/shell.js:4039
+#: frontend/shell/shell.js:4052
 #: frontend/shell/index.html:114
 #: crates/luci-rs-gateway/src/search.rs:437
 msgid "Appearance & Color Accent"
 msgstr "Оформление и цвет акцента"
 
-#: frontend/shell/shell.js:2656
+#: frontend/shell/shell.js:2666
 msgid "Appearance & Color Accent…"
 msgstr "Оформление и цвет акцента…"
 
-#: frontend/shell/shell.js:4040
+#: frontend/shell/shell.js:4053
 msgid "Appearance & Theme"
 msgstr "Оформление и тема"
 
@@ -250,7 +250,7 @@ msgstr "Оформление и тема"
 msgid "Appearance of luci-rs…"
 msgstr "Оформление luci-rs…"
 
-#: frontend/shell/shell.js:2632
+#: frontend/shell/shell.js:2642
 msgid "Applies immediately on broker reload without dropping active sessions."
 msgstr "Вступает в силу при перезагрузке настроек брокера без разрыва сеансов."
 
@@ -258,11 +258,11 @@ msgstr "Вступает в силу при перезагрузке настр�
 msgid "Apply changes with 90s rollback"
 msgstr "Применить с откатом через 90 с"
 
-#: frontend/shell/shell.js:3112
+#: frontend/shell/shell.js:3125
 msgid "Apply failed: %s"
 msgstr "Не удалось применить: %s"
 
-#: frontend/shell/shell.js:3014
+#: frontend/shell/shell.js:3027
 msgid "Applying configuration changes… %ds"
 msgstr "Применение изменений… %d с"
 
@@ -274,7 +274,7 @@ msgstr "Аргументы..."
 msgid "Atom One"
 msgstr "Atom One"
 
-#: frontend/shell/shell.js:4276
+#: frontend/shell/shell.js:4289
 msgid "Authentication failed"
 msgstr "Ошибка аутентификации"
 
@@ -282,9 +282,9 @@ msgstr "Ошибка аутентификации"
 msgid "Cancel"
 msgstr "Отмена"
 
-#: frontend/shell/shell.js:3497
-#: frontend/shell/shell.js:3609
-#: frontend/shell/shell.js:3729
+#: frontend/shell/shell.js:3510
+#: frontend/shell/shell.js:3622
+#: frontend/shell/shell.js:3742
 msgid "Cancelled by operator"
 msgstr "Отменено оператором"
 
@@ -292,11 +292,11 @@ msgstr "Отменено оператором"
 msgid "Capability Firewall Policy Mode"
 msgstr "Режим контроля полномочий"
 
-#: frontend/shell/shell.js:3472
+#: frontend/shell/shell.js:3485
 msgid "Capability Firewall blocked %s: %s"
 msgstr "Контроль полномочий заблокировал %s: %s"
 
-#: frontend/shell/shell.js:2630
+#: frontend/shell/shell.js:2640
 #: crates/luci-rs-gateway/src/search.rs:424
 msgid "Capability Firewall policy mode"
 msgstr "Режим контроля полномочий"
@@ -309,11 +309,11 @@ msgstr "Catppuccin Latte"
 msgid "Catppuccin Mocha"
 msgstr "Catppuccin Mocha"
 
-#: frontend/shell/shell.js:2357
+#: frontend/shell/shell.js:2367
 msgid "Certificate file"
 msgstr "Файл сертификата"
 
-#: frontend/shell/shell.js:2418
+#: frontend/shell/shell.js:2428
 msgid "Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal."
 msgstr "Сертификаты OpenWrt ACME устанавливаются атомарно в /etc/luci-rs (0640 root:luci-rs) и автоматически синхронизируются при продлении."
 
@@ -329,15 +329,15 @@ msgstr "Циклическая зависимость: %s"
 msgid "Classic"
 msgstr "Классическое"
 
-#: frontend/shell/shell.js:2712
+#: frontend/shell/shell.js:2722
 msgid "Client IP"
 msgstr "IP клиента"
 
-#: frontend/shell/shell.js:2241
+#: frontend/shell/shell.js:2251
 msgid "Coexistence (:%d)"
 msgstr "Совместный режим (:%d)"
 
-#: frontend/shell/shell.js:4033
+#: frontend/shell/shell.js:4046
 msgid "Coexistence port 8443"
 msgstr "Совместный режим, порт 8443"
 
@@ -357,26 +357,26 @@ msgstr "Не удалось выполнить команду"
 msgid "Config: %s"
 msgstr "Конфигурация: %s"
 
-#: frontend/shell/shell.js:3120
+#: frontend/shell/shell.js:3133
 msgid "Configuration changes applied (without rollback)."
 msgstr "Изменения применены без отката."
 
-#: frontend/shell/shell.js:3045
+#: frontend/shell/shell.js:3058
 msgid "Configuration changes applied."
 msgstr "Конфигурация применена."
 
-#: frontend/shell/shell.js:2452
+#: frontend/shell/shell.js:2462
 msgid "Configure in Services › ACME"
 msgstr "Настроить в разделе «Службы › ACME»"
 
-#: frontend/shell/shell.js:3581
+#: frontend/shell/shell.js:3594
 msgid "Confirm %s action (%d)"
 msgid_plural "Confirm %s actions (%d)"
 msgstr[0] "Подтвердите действия %s (%d)"
 msgstr[1] "Подтвердите действия %s (%d)"
 msgstr[2] "Подтвердите действия %s (%d)"
 
-#: frontend/shell/shell.js:1981
+#: frontend/shell/shell.js:1991
 msgid "Confirm %s action"
 msgstr "Подтвердите действие %s"
 
@@ -385,7 +385,7 @@ msgid "Confirm Action"
 msgstr "Подтвердить действие"
 
 #: frontend/shell/shell.js:1525
-#: frontend/shell/shell.js:1792
+#: frontend/shell/shell.js:1802
 #: frontend/shell/index.html:199
 msgid "Confirm Privileged Action"
 msgstr "Подтверждение действия с повышенными правами"
@@ -394,11 +394,11 @@ msgstr "Подтверждение действия с повышенными п
 msgid "Confirm file upload (luci-app-openvpn)"
 msgstr "Подтвердите загрузку файла (luci-app-openvpn)"
 
-#: frontend/shell/shell.js:3723
+#: frontend/shell/shell.js:3736
 msgid "Confirm sensitive file upload (%s)"
 msgstr "Подтвердите загрузку важного файла (%s)"
 
-#: frontend/shell/shell.js:2398
+#: frontend/shell/shell.js:2408
 msgid "Copy the issued ACME certificate for %s into /etc/luci-rs and hot-reload luci-rs TLS (auto-renewals will sync via /etc/hotplug.d/acme/99-luci-rs)."
 msgstr "Скопировать выданный сертификат ACME для %s в /etc/luci-rs и обновить TLS без перезапуска luci-rs. При автопродлении синхронизацию выполнит /etc/hotplug.d/acme/99-luci-rs."
 
@@ -419,7 +419,7 @@ msgstr "Создать по шаблону"
 msgid "Custom Commands"
 msgstr "Пользовательские команды"
 
-#: frontend/shell/shell.js:2347
+#: frontend/shell/shell.js:2357
 msgid "Custom PEM"
 msgstr "Свой PEM"
 
@@ -435,7 +435,7 @@ msgstr "Свой цвет в HEX (luci.main.accent)"
 msgid "Dark / Light / Auto mode"
 msgstr "Тёмная / Светлая / Авто"
 
-#: frontend/shell/shell.js:4041
+#: frontend/shell/shell.js:4054
 msgid "Dark / Light"
 msgstr "Тёмная / Светлая"
 
@@ -456,15 +456,15 @@ msgstr "Устройство: %s · Порт: %s"
 msgid "Disable %s"
 msgstr "Отключить %s"
 
-#: frontend/shell/shell.js:2258
+#: frontend/shell/shell.js:2268
 msgid "Disabled"
 msgstr "Отключено"
 
-#: frontend/shell/shell.js:2492
+#: frontend/shell/shell.js:2502
 msgid "Disconnects ACME sync for luci-rs, generates a new self-signed certificate in /etc/luci-rs, and reloads TLS."
 msgstr "Отключает синхронизацию ACME для luci-rs, создаёт новый самоподписанный сертификат в /etc/luci-rs и перезагружает TLS."
 
-#: frontend/shell/shell.js:2413
+#: frontend/shell/shell.js:2423
 msgid "Discovered ACME Certificates"
 msgstr "Найденные сертификаты ACME"
 
@@ -476,7 +476,7 @@ msgstr "Dracula"
 msgid "Enable %s"
 msgstr "Включить %s"
 
-#: frontend/shell/shell.js:2519
+#: frontend/shell/shell.js:2529
 msgid "Enforcing — strict per-app Capability Firewall (Recommended)"
 msgstr "Строгий — контроль прав каждого приложения (рекомендуется)"
 
@@ -516,16 +516,16 @@ msgstr "Не удалось загрузить манифест плагина: 
 msgid "Failed to load view/%s:"
 msgstr "Не удалось загрузить view/%s:"
 
-#: frontend/shell/shell.js:2598
+#: frontend/shell/shell.js:2608
 msgid "Failed to save settings"
 msgstr "Не удалось сохранить настройки"
 
-#: frontend/shell/shell.js:2087
+#: frontend/shell/shell.js:2097
 msgid "Failed to switch server port"
 msgstr "Не удалось сменить порт сервера"
 
-#: frontend/shell/shell.js:3795
-#: frontend/shell/shell.js:3809
+#: frontend/shell/shell.js:3808
+#: frontend/shell/shell.js:3822
 msgid "File too large to read into a page"
 msgstr "Файл слишком велик для чтения на странице"
 
@@ -541,7 +541,7 @@ msgstr "Полнотекстовый поиск по настройкам"
 msgid "Gruvbox"
 msgstr "Gruvbox"
 
-#: frontend/shell/shell.js:2250
+#: frontend/shell/shell.js:2260
 msgid "HTTP redirect"
 msgstr "Перенаправление HTTP"
 
@@ -549,7 +549,7 @@ msgstr "Перенаправление HTTP"
 msgid "HTTPS port 443 & HTTP port 80 redirect"
 msgstr "HTTPS на порту 443 и перенаправление HTTP с порта 80"
 
-#: frontend/shell/shell.js:2255
+#: frontend/shell/shell.js:2265
 msgid "Handled by uHTTPd"
 msgstr "Обрабатывает uHTTPd"
 
@@ -561,7 +561,7 @@ msgstr "Имя хоста"
 msgid "IPv6 is not available on this device; use 0.0.0.0"
 msgstr "IPv6 недоступен на устройстве. Используйте 0.0.0.0"
 
-#: frontend/shell/shell.js:2402
+#: frontend/shell/shell.js:2412
 msgid "Install ACME Certificate"
 msgstr "Установить сертификат ACME"
 
@@ -569,15 +569,15 @@ msgstr "Установить сертификат ACME"
 msgid "Install ACME TLS certificate"
 msgstr "Установить сертификат TLS от ACME"
 
-#: frontend/shell/shell.js:2397
+#: frontend/shell/shell.js:2407
 msgid "Install ACME TLS certificate?"
 msgstr "Установить сертификат TLS от ACME?"
 
-#: frontend/shell/shell.js:2463
+#: frontend/shell/shell.js:2473
 msgid "Install OpenWrt's acme + luci-app-acme packages to manage Let's Encrypt certificates here, or place your own PEM files in /etc/luci-rs/cert.pem and /etc/luci-rs/key.pem."
 msgstr "Для управления сертификатами Let's Encrypt установите пакеты OpenWrt acme и luci-app-acme или поместите свои PEM-файлы в /etc/luci-rs/cert.pem и /etc/luci-rs/key.pem."
 
-#: frontend/shell/shell.js:2369
+#: frontend/shell/shell.js:2379
 msgid "Installed"
 msgstr "Установлен"
 
@@ -585,7 +585,7 @@ msgstr "Установлен"
 msgid "Invalid Request"
 msgstr "Неверный запрос"
 
-#: frontend/shell/shell.js:3098
+#: frontend/shell/shell.js:3111
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "Неизвестно, применены ли изменения: %s. Изменения, оставшиеся в списке, не действуют. Примените их повторно или отмените."
 
@@ -593,15 +593,15 @@ msgstr "Неизвестно, применены ли изменения: %s. И
 msgid "Kernel Version"
 msgstr "Версия ядра"
 
-#: frontend/shell/shell.js:2520
+#: frontend/shell/shell.js:2530
 msgid "Learning — allow & log ACL suggestions"
 msgstr "Обучение — разрешать и записывать рекомендации для ACL"
 
-#: frontend/shell/shell.js:2262
+#: frontend/shell/shell.js:2272
 msgid "Legacy LuCI (uHTTPd)"
 msgstr "Классический LuCI (uHTTPd)"
 
-#: frontend/shell/shell.js:2773
+#: frontend/shell/shell.js:2783
 msgid "Legacy LuCI Web Server (uHTTPd)"
 msgstr "Веб-сервер классического LuCI (uHTTPd)"
 
@@ -613,11 +613,11 @@ msgstr "Адрес прослушивания и разрешённые хост
 msgid "Listen address & allowed hosts"
 msgstr "Адрес прослушивания и разрешённые хосты"
 
-#: frontend/shell/shell.js:2621
+#: frontend/shell/shell.js:2631
 msgid "Listen address"
 msgstr "Адрес прослушивания"
 
-#: frontend/shell/shell.js:2616
+#: frontend/shell/shell.js:2626
 msgid "Listener, Security Policy & Terminal"
 msgstr "Прослушивание, политика безопасности и терминал"
 
@@ -629,15 +629,15 @@ msgstr "Нагрузка (за 1, 5, 15 мин)"
 msgid "Loading %s…"
 msgstr "Загрузка %s…"
 
-#: frontend/shell/shell.js:2189
+#: frontend/shell/shell.js:2199
 msgid "Loading luci-rs Web Server settings…"
 msgstr "Загрузка настроек веб-сервера luci-rs…"
 
-#: frontend/shell/shell.js:2475
+#: frontend/shell/shell.js:2485
 msgid "Loads the certificate files of luci-rs again."
 msgstr "Повторно загружает файлы сертификата luci-rs."
 
-#: frontend/shell/shell.js:2637
+#: frontend/shell/shell.js:2647
 msgid "Local ttyd endpoint behind /ws/app/luci-app-ttyd."
 msgstr "Локальный адрес ttyd для /ws/app/luci-app-ttyd."
 
@@ -674,7 +674,7 @@ msgstr "Модуль «%s» не вызвал __luci_rs_define"
 msgid "Module '%s' not defined"
 msgstr "Модуль «%s» не определён"
 
-#: frontend/shell/shell.js:2275
+#: frontend/shell/shell.js:2285
 msgid "Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed)."
 msgstr "Возвращает luci-rs на HTTPS :8443 и снова включает uHTTPd на :80/:443, если он установлен."
 
@@ -690,11 +690,11 @@ msgstr "Серый сланец"
 msgid "No OpenVPN instances configured yet."
 msgstr "Экземпляры OpenVPN ещё не настроены."
 
-#: frontend/shell/shell.js:2719
+#: frontend/shell/shell.js:2729
 msgid "No active sessions reported."
 msgstr "Нет активных сеансов."
 
-#: frontend/shell/shell.js:3014
+#: frontend/shell/shell.js:3027
 msgid "No answer yet, checking whether the changes were applied… %ds"
 msgstr "Пока нет ответа. Проверка применения изменений… %d с"
 
@@ -702,11 +702,11 @@ msgstr "Пока нет ответа. Проверка применения из
 msgid "No custom commands configured in UCI (`luci.@command[*]`)."
 msgstr "В UCI не настроены пользовательские команды (`luci.@command[*]`)."
 
-#: frontend/shell/shell.js:2900
+#: frontend/shell/shell.js:2913
 msgid "No pending changes."
 msgstr "Нет неприменённых изменений."
 
-#: frontend/shell/shell.js:3990
+#: frontend/shell/shell.js:4003
 msgid "No settings found for \"%s\""
 msgstr "По запросу «%s» настройки не найдены"
 
@@ -714,20 +714,20 @@ msgstr "По запросу «%s» настройки не найдены"
 msgid "Nord"
 msgstr "Nord"
 
-#: frontend/shell/shell.js:2266
-#: frontend/shell/shell.js:2369
+#: frontend/shell/shell.js:2276
+#: frontend/shell/shell.js:2379
 msgid "Not installed"
 msgstr "Не установлен"
 
-#: frontend/shell/shell.js:2381
+#: frontend/shell/shell.js:2391
 msgid "Not issued yet"
 msgstr "Ещё не выдан"
 
-#: frontend/shell/shell.js:2839
+#: frontend/shell/shell.js:2850
 msgid "Not secure"
 msgstr "Небезопасно"
 
-#: frontend/shell/shell.js:2531
+#: frontend/shell/shell.js:2541
 msgid "One hostname or IP per line (leave empty to allow any valid Host header)"
 msgstr "По одному имени хоста или IP в строке. Оставьте пустым, чтобы разрешить любой корректный Host."
 
@@ -735,19 +735,19 @@ msgstr "По одному имени хоста или IP в строке. Ос�
 msgid "Only for the classic LuCI interface."
 msgstr "Только для классического интерфейса LuCI."
 
-#: frontend/shell/shell.js:2103
+#: frontend/shell/shell.js:2113
 msgid "Open %s now"
 msgstr "Открыть %s сейчас"
 
-#: frontend/shell/shell.js:2431
+#: frontend/shell/shell.js:2441
 msgid "Open Services › ACME"
 msgstr "Открыть «Службы › ACME»"
 
-#: frontend/shell/shell.js:2812
+#: frontend/shell/shell.js:2841
 msgid "Open System › Software"
 msgstr "Открыть «Система › Пакеты»"
 
-#: frontend/shell/shell.js:2745
+#: frontend/shell/shell.js:2755
 msgid "Open Web Server (luci-rs) Settings"
 msgstr "Открыть настройки веб-сервера luci-rs"
 
@@ -755,7 +755,7 @@ msgstr "Открыть настройки веб-сервера luci-rs"
 msgid "Open full-text search (Ctrl+K)"
 msgstr "Открыть полнотекстовый поиск (Ctrl+K)"
 
-#: frontend/shell/shell.js:2764
+#: frontend/shell/shell.js:2774
 msgid "Open legacy uHTTPd settings anyway"
 msgstr "Всё равно открыть настройки uHTTPd"
 
@@ -763,7 +763,7 @@ msgstr "Всё равно открыть настройки uHTTPd"
 msgid "Open new address now"
 msgstr "Открыть новый адрес сейчас"
 
-#: frontend/shell/shell.js:2831
+#: frontend/shell/shell.js:2830
 msgid "Open ttyd settings"
 msgstr "Открыть настройки ttyd"
 
@@ -779,11 +779,11 @@ msgstr "Экземпляры OpenVPN"
 msgid "OpenWrt 25.12 Appliance Console"
 msgstr "Консоль устройства OpenWrt 25.12"
 
-#: frontend/shell/shell.js:2441
+#: frontend/shell/shell.js:2451
 msgid "OpenWrt ACME is installed, but no issued certificates were found yet. Configure and issue a domain certificate in Services › ACME, then install it here with one click."
 msgstr "OpenWrt ACME установлен, но выданных сертификатов пока нет. Настройте и выпустите сертификат домена в разделе «Службы › ACME», затем установите его здесь одним нажатием."
 
-#: frontend/shell/shell.js:2365
+#: frontend/shell/shell.js:2375
 msgid "OpenWrt ACME package"
 msgstr "Пакет OpenWrt ACME"
 
@@ -792,7 +792,7 @@ msgstr "Пакет OpenWrt ACME"
 msgid "Overview"
 msgstr "Обзор"
 
-#: frontend/shell/shell.js:3724
+#: frontend/shell/shell.js:3737
 msgid "Overwriting this file requires confirmation."
 msgstr "Подтвердите перезапись файла."
 
@@ -815,15 +815,15 @@ msgstr "Пароль"
 msgid "Pending UCI Changes"
 msgstr "Неприменённые изменения UCI"
 
-#: frontend/shell/shell.js:3146
+#: frontend/shell/shell.js:3159
 msgid "Pending changes were reverted."
 msgstr "Неприменённые изменения отменены."
 
-#: frontend/shell/shell.js:2257
+#: frontend/shell/shell.js:2267
 msgid "Port %d → HTTPS %d"
 msgstr "Порт %d → HTTPS %d"
 
-#: frontend/shell/shell.js:2241
+#: frontend/shell/shell.js:2251
 msgid "Primary (:%d)"
 msgstr "Основной (:%d)"
 
@@ -831,11 +831,11 @@ msgstr "Основной (:%d)"
 msgid "Provide a valid instance name and .ovpn file."
 msgstr "Укажите допустимое имя экземпляра и файл .ovpn."
 
-#: frontend/shell/shell.js:3556
+#: frontend/shell/shell.js:3569
 msgid "RPC batch failed"
 msgstr "Не удалось выполнить пакет запросов RPC"
 
-#: frontend/shell/shell.js:3508
+#: frontend/shell/shell.js:3521
 #: frontend/sandbox/shim.js:905
 msgid "RPC error"
 msgstr "Ошибка RPC"
@@ -844,37 +844,37 @@ msgstr "Ошибка RPC"
 msgid "RPC failed"
 msgstr "Сбой вызова RPC"
 
-#: frontend/shell/shell.js:3782
+#: frontend/shell/shell.js:3795
 msgid "Read denied"
 msgstr "Чтение запрещено"
 
-#: frontend/shell/shell.js:3791
+#: frontend/shell/shell.js:3804
 msgid "Read failed"
 msgstr "Ошибка чтения"
 
-#: frontend/shell/shell.js:2477
+#: frontend/shell/shell.js:2487
 msgid "Reload TLS from Disk"
 msgstr "Перечитать TLS с диска"
 
-#: frontend/shell/shell.js:2475
+#: frontend/shell/shell.js:2485
 msgid "Reload the TLS certificate?"
 msgstr "Перечитать сертификат TLS?"
 
-#: frontend/shell/shell.js:2232
-#: frontend/shell/shell.js:4033
+#: frontend/shell/shell.js:2242
+#: frontend/shell/shell.js:4046
 #: crates/luci-rs-gateway/src/search.rs:418
 msgid "Replace LuCI on port 443"
 msgstr "Заменить LuCI на порту 443"
 
-#: frontend/shell/shell.js:2046
+#: frontend/shell/shell.js:2056
 msgid "Replace LuCI on port 443?"
 msgstr "Заменить LuCI на порту 443?"
 
-#: frontend/shell/shell.js:2097
+#: frontend/shell/shell.js:2107
 msgid "Replacing LuCI on port 443…"
 msgstr "Замена LuCI на порту 443…"
 
-#: frontend/shell/shell.js:3573
+#: frontend/shell/shell.js:3586
 msgid "Requires confirmation"
 msgstr "Требуется подтверждение"
 
@@ -886,20 +886,20 @@ msgstr "Перезапустить OpenVPN"
 msgid "Restart Service"
 msgstr "Перезапустить службу"
 
-#: frontend/shell/shell.js:2232
+#: frontend/shell/shell.js:2242
 #: crates/luci-rs-gateway/src/search.rs:419
 msgid "Restore LuCI coexistence (port 8443)"
 msgstr "Вернуть совместный режим с LuCI (порт 8443)"
 
-#: frontend/shell/shell.js:2046
+#: frontend/shell/shell.js:2056
 msgid "Restore LuCI coexistence on port 8443?"
 msgstr "Вернуть совместный режим с LuCI (порт 8443)?"
 
-#: frontend/shell/shell.js:2098
+#: frontend/shell/shell.js:2108
 msgid "Restoring coexistence on port 8443…"
 msgstr "Возврат в совместный режим на порту 8443…"
 
-#: frontend/shell/shell.js:2642
+#: frontend/shell/shell.js:2652
 msgid "Restricts accepted Host/:authority values and adds them to generated TLS SANs."
 msgstr "Ограничивает допустимые значения Host/:authority и добавляет их в SAN создаваемых сертификатов TLS."
 
@@ -911,19 +911,19 @@ msgstr "Отменить изменения"
 msgid "Revert all pending changes"
 msgstr "Отменить все неприменённые изменения"
 
-#: frontend/shell/shell.js:3148
+#: frontend/shell/shell.js:3161
 msgid "Revert failed: %s"
 msgstr "Не удалось отменить изменения: %s"
 
-#: frontend/shell/shell.js:2495
+#: frontend/shell/shell.js:2505
 msgid "Revert to Self-Signed"
 msgstr "Вернуть самоподписанный"
 
-#: frontend/shell/shell.js:2491
+#: frontend/shell/shell.js:2501
 msgid "Revert to self-signed TLS certificate?"
 msgstr "Вернуться к самоподписанному сертификату TLS?"
 
-#: frontend/shell/shell.js:3582
+#: frontend/shell/shell.js:3595
 msgid "Review the %d privileged action before confirming:"
 msgid_plural "Review all %d privileged actions before confirming:"
 msgstr[0] "Перед подтверждением проверьте все %d действие с повышенными правами:"
@@ -934,7 +934,7 @@ msgstr[2] "Перед подтверждением проверьте все %d 
 msgid "Review uncommitted UCI changes"
 msgstr "Просмотреть незафиксированные изменения UCI"
 
-#: frontend/shell/shell.js:2690
+#: frontend/shell/shell.js:2700
 msgid "Revoke session"
 msgstr "Завершить сеанс"
 
@@ -950,15 +950,15 @@ msgstr "Выполнить пользовательскую команду: %s"
 msgid "Run router shell command"
 msgstr "Выполнить команду в оболочке маршрутизатора"
 
-#: frontend/shell/shell.js:2777
+#: frontend/shell/shell.js:2787
 msgid "Running (Coexistence)"
 msgstr "Работает (Совместный режим)"
 
-#: frontend/shell/shell.js:2266
+#: frontend/shell/shell.js:2276
 msgid "Running"
 msgstr "Работает"
 
-#: frontend/shell/shell.js:2361
+#: frontend/shell/shell.js:2371
 msgid "SHA-256 fingerprint"
 msgstr "Отпечаток SHA-256"
 
@@ -971,11 +971,11 @@ msgstr "Изолированное приложение LuCI"
 msgid "Save & Apply"
 msgstr "Сохранить и применить"
 
-#: frontend/shell/shell.js:2610
+#: frontend/shell/shell.js:2620
 msgid "Save Server Settings"
 msgstr "Сохранить настройки сервера"
 
-#: frontend/shell/shell.js:2586
+#: frontend/shell/shell.js:2596
 msgid "Save luci-rs Server Settings?"
 msgstr "Сохранить настройки сервера luci-rs?"
 
@@ -996,15 +996,15 @@ msgstr "Поиск настроек"
 msgid "Search settings…"
 msgstr "Поиск настроек…"
 
-#: frontend/shell/shell.js:2335
+#: frontend/shell/shell.js:2345
 msgid "Self-signed certificate regenerated and reloaded."
 msgstr "Самоподписанный сертификат создан заново и загружен."
 
-#: frontend/shell/shell.js:2348
+#: frontend/shell/shell.js:2358
 msgid "Self-signed"
 msgstr "Самоподписанный"
 
-#: frontend/shell/shell.js:3040
+#: frontend/shell/shell.js:3053
 msgid "Session expired during apply confirmation. Please sign in again."
 msgstr "Сеанс истёк во время подтверждения изменений. Войдите снова."
 
@@ -1012,11 +1012,11 @@ msgstr "Сеанс истёк во время подтверждения изм�
 msgid "Session expired. Please sign in again."
 msgstr "Сеанс истёк. Войдите снова."
 
-#: frontend/shell/shell.js:2605
+#: frontend/shell/shell.js:2615
 msgid "Settings saved and applied."
 msgstr "Настройки сохранены и применены."
 
-#: frontend/shell/shell.js:2604
+#: frontend/shell/shell.js:2614
 msgid "Settings saved. Gateway is restarting to apply listener changes…"
 msgstr "Настройки сохранены. Шлюз перезапускается для применения параметров прослушивания…"
 
@@ -1051,7 +1051,7 @@ msgstr "Подготовить изменения"
 msgid "Start / Stop OpenVPN tunnel"
 msgstr "Запустить или остановить туннель OpenVPN"
 
-#: frontend/shell/shell.js:3072
+#: frontend/shell/shell.js:3085
 msgid "Starting configuration apply…"
 msgstr "Применение конфигурации…"
 
@@ -1059,15 +1059,15 @@ msgstr "Применение конфигурации…"
 msgid "Stop and disable uhttpd"
 msgstr "Остановить и отключить uhttpd"
 
-#: frontend/shell/shell.js:2777
+#: frontend/shell/shell.js:2787
 msgid "Stopped (Replaced by luci-rs)"
 msgstr "Остановлен (Заменён на luci-rs)"
 
-#: frontend/shell/shell.js:2266
+#: frontend/shell/shell.js:2276
 msgid "Stopped"
 msgstr "Остановлен"
 
-#: frontend/shell/shell.js:2274
+#: frontend/shell/shell.js:2284
 msgid "Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound."
 msgstr "Останавливает и отключает uHTTPd, переводит luci-rs на HTTPS :443 с перенаправлением с HTTP :80 и автоматически перенаправляет браузер. Если занять порт 443 не удастся, luci-rs вернётся на :8443."
 
@@ -1075,7 +1075,7 @@ msgstr "Останавливает и отключает uHTTPd, перевод�
 msgid "Storage"
 msgstr "Хранилище"
 
-#: frontend/shell/shell.js:2082
+#: frontend/shell/shell.js:2092
 msgid "Switch of the server port"
 msgstr "Смена порта сервера"
 
@@ -1088,24 +1088,24 @@ msgstr "Смена порта веб-интерфейса…"
 msgid "System Overview"
 msgstr "Обзор системы"
 
-#: frontend/shell/shell.js:2352
-#: frontend/shell/shell.js:2506
+#: frontend/shell/shell.js:2362
+#: frontend/shell/shell.js:2516
 msgid "TLS Certificate & ACME"
 msgstr "Сертификат TLS и ACME"
 
-#: frontend/shell/shell.js:2336
+#: frontend/shell/shell.js:2346
 msgid "TLS certificate reloaded from disk."
 msgstr "Сертификат TLS перечитан с диска."
 
-#: frontend/shell/shell.js:2311
+#: frontend/shell/shell.js:2321
 msgid "TLS certificate"
 msgstr "Сертификат TLS"
 
-#: frontend/shell/shell.js:2314
+#: frontend/shell/shell.js:2324
 msgid "TLS update failed"
 msgstr "Ошибка обновления TLS"
 
-#: frontend/shell/shell.js:2838
+#: frontend/shell/shell.js:2849
 msgid "Terminal for stock LuCI (ttyd)"
 msgstr "Терминал для классического LuCI (ttyd)"
 
@@ -1113,19 +1113,19 @@ msgstr "Терминал для классического LuCI (ttyd)"
 msgid "The OpenVPN instances could not be read: %s"
 msgstr "Не удалось прочитать список экземпляров OpenVPN: %s"
 
-#: frontend/shell/shell.js:2559
+#: frontend/shell/shell.js:2569
 msgid "The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."
 msgstr "В список разрешённых хостов нужно включить имя, по которому открыта эта страница (%s). Иначе шлюз отклонит следующий запрос браузера."
 
-#: frontend/shell/shell.js:3253
+#: frontend/shell/shell.js:3266
 msgid "The change was not saved: %s."
 msgstr "Изменение не сохранено: %s."
 
-#: frontend/shell/shell.js:3687
+#: frontend/shell/shell.js:3700
 msgid "The configuration backup could not be created: %s"
 msgstr "Не удалось создать резервную копию конфигурации: %s"
 
-#: frontend/shell/shell.js:1914
+#: frontend/shell/shell.js:1924
 msgid "The confirmation expired before it was used. %s"
 msgstr "Срок подтверждения истёк до использования. %s"
 
@@ -1133,7 +1133,7 @@ msgstr "Срок подтверждения истёк до использова
 msgid "The custom commands could not be read: %s"
 msgstr "Не удалось прочитать пользовательские команды: %s"
 
-#: frontend/shell/shell.js:3057
+#: frontend/shell/shell.js:3070
 msgid "The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert."
 msgstr "После применения изменений устройство не ответило вовремя, поэтому восстановлена предыдущая конфигурация. Изменения остались в списке. Отредактируйте их, примените снова или отмените."
 
@@ -1141,11 +1141,11 @@ msgstr "После применения изменений устройство 
 msgid "The device did not answer. Check the connection and try again."
 msgstr "Устройство не ответило. Проверьте соединение и повторите попытку."
 
-#: frontend/shell/shell.js:4185
+#: frontend/shell/shell.js:4198
 msgid "The device did not answer."
 msgstr "Устройство не ответило."
 
-#: frontend/shell/shell.js:4184
+#: frontend/shell/shell.js:4197
 msgid "The interface could not start: %s."
 msgstr "Не удалось запустить интерфейс: %s."
 
@@ -1153,13 +1153,17 @@ msgstr "Не удалось запустить интерфейс: %s."
 msgid "The interface was updated. Reload this browser tab."
 msgstr "Интерфейс обновлён. Перезагрузите эту вкладку браузера."
 
-#: frontend/shell/shell.js:2995
+#: frontend/shell/shell.js:3008
 msgid "The language was changed. Reload this browser tab to see it."
 msgstr "Язык изменён. Обновите эту вкладку браузера, чтобы перейти на него."
 
-#: frontend/shell/shell.js:4291
+#: frontend/shell/shell.js:4304
 msgid "The log-out was not confirmed (%s). The session may still be open: log out again."
 msgstr "Выход не подтверждён (%s). Сеанс может быть активен. Выйдите ещё раз."
+
+#: frontend/shell/shell.js:2866
+msgid "The new terminal does not stop the ttyd service. Switch ttyd off in its settings before you install it, or remove the packages luci-app-ttyd and ttyd."
+msgstr "Новый терминал не останавливает службу ttyd. Перед его установкой выключите ttyd в настройках или удалите пакеты luci-app-ttyd и ttyd."
 
 #: frontend/shell/shell.js:1511
 msgid "The password is wrong. Please try again."
@@ -1174,23 +1178,19 @@ msgid "The session of this tab was replaced by another one. Please sign in again
 msgstr "Сеанс этой вкладки заменён другим. Войдите снова."
 
 #: frontend/shell/shell.js:1287
-#: frontend/shell/shell.js:2205
+#: frontend/shell/shell.js:2215
 msgid "The settings could not be read: %s"
 msgstr "Не удалось прочитать настройки: %s"
 
-#: frontend/shell/shell.js:2507
+#: frontend/shell/shell.js:2517
 msgid "The state of the certificate is not available: %s"
 msgstr "Состояние сертификата недоступно: %s"
 
-#: frontend/shell/shell.js:2129
+#: frontend/shell/shell.js:2139
 msgid "The switch did not take effect: luci-rs still answers on this address in the previous mode. The system log (luci-rs-broker) names the reason."
 msgstr "Переключение не произошло. luci-rs отвечает по этому адресу в прежнем режиме. Причина указана в системном журнале (luci-rs-broker)."
 
-#: frontend/shell/shell.js:2854
-msgid "The ttyd service may still be running. To stop it, switch it off in its settings or remove the packages luci-app-ttyd and ttyd."
-msgstr "Служба ttyd может продолжать работать. Чтобы остановить её, выключите её в настройках или удалите пакеты luci-app-ttyd и ttyd."
-
-#: frontend/shell/shell.js:2322
+#: frontend/shell/shell.js:2332
 msgid "The web server could not be told to load the certificate. It uses the one from before until it is restarted."
 msgstr "Не удалось передать веб-серверу команду загрузить сертификат. До перезапуска сервер использует прежний сертификат."
 
@@ -1206,11 +1206,11 @@ msgstr "Тема и акцент"
 msgid "Theme"
 msgstr "Тема"
 
-#: frontend/shell/shell.js:3115
+#: frontend/shell/shell.js:3128
 msgid "There are no changes to apply."
 msgstr "Нет изменений для применения."
 
-#: frontend/shell/shell.js:2678
+#: frontend/shell/shell.js:2688
 msgid "This browser"
 msgstr "Этот браузер"
 
@@ -1222,7 +1222,7 @@ msgstr "Не удалось прочитать данные: %s"
 msgid "This executes the configured command on the router via luci-rs-broker."
 msgstr "Настроенная команда будет выполнена на маршрутизаторе через luci-rs-broker."
 
-#: frontend/shell/shell.js:2844
+#: frontend/shell/shell.js:2856
 msgid "This is an old plugin made for stock LuCI, and it is not secure. It opens a port of its own on this device, does not use the sign-in and the access rights of luci-rs, and by default sends the password and everything you type over the network without encryption."
 msgstr "Это старый плагин для классического LuCI, и он небезопасен. Он открывает на устройстве собственный порт, не использует вход и права доступа luci-rs и по умолчанию передаёт пароль и всё, что вы вводите, по сети без шифрования."
 
@@ -1234,7 +1234,7 @@ msgstr "Страница недоступна на этом устройстве
 msgid "This page kept reloading itself and was stopped. Open it again from the menu."
 msgstr "Страница постоянно перезагружалась и была остановлена. Откройте её снова через меню."
 
-#: frontend/shell/shell.js:1982
+#: frontend/shell/shell.js:1992
 msgid "This privileged action requires confirmation."
 msgstr "Действие с повышенными правами требует подтверждения."
 
@@ -1243,7 +1243,7 @@ msgstr "Действие с повышенными правами требует
 msgid "Tint header by HA cluster role"
 msgstr "Окрашивать шапку по роли в кластере HA"
 
-#: frontend/shell/shell.js:4041
+#: frontend/shell/shell.js:4054
 #: frontend/shell/index.html:150
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
@@ -1252,11 +1252,11 @@ msgstr "Tokyo Night"
 msgid "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate"
 msgstr "Tokyo Night, Catppuccin Mocha, Тёплый песок, Серый сланец"
 
-#: frontend/shell/shell.js:2207
+#: frontend/shell/shell.js:2217
 msgid "Try again"
 msgstr "Повторить"
 
-#: frontend/shell/shell.js:3990
+#: frontend/shell/shell.js:4003
 msgid "Type to search settings, options, or pages…"
 msgstr "Поиск настроек, параметров и страниц…"
 
@@ -1264,7 +1264,7 @@ msgstr "Поиск настроек, параметров и страниц…"
 msgid "UCI section is not a custom command"
 msgstr "Раздел UCI не содержит пользовательскую команду"
 
-#: frontend/shell/shell.js:2588
+#: frontend/shell/shell.js:2598
 msgid "Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway."
 msgstr "Обновляет /etc/config/luci-rs. При изменении адреса прослушивания, разрешённых хостов или адреса сервера ttyd шлюз luci-rs перезапустится."
 
@@ -1284,15 +1284,15 @@ msgstr "Загрузка %s"
 msgid "Uptime"
 msgstr "Время работы"
 
-#: frontend/shell/shell.js:2849
-msgid "Use the luci-rs-terminal package instead. Its terminal runs inside luci-rs, with the same encryption, sign-in and access rights. Once it is installed, this menu entry disappears."
-msgstr "Используйте вместо него пакет luci-rs-terminal. Его терминал работает внутри luci-rs: с тем же шифрованием, входом и правами доступа. После установки этот пункт меню исчезнет."
+#: frontend/shell/shell.js:2861
+msgid "Use the luci-rs-terminal package instead. Its terminal runs inside luci-rs, with the same encryption, sign-in and access rights. The package is not in the OpenWrt package lists: use firmware that includes it, or copy its .apk file to the device and install it over SSH with apk add --allow-untrusted. Then reload this page, and the new terminal takes the place of this menu entry."
+msgstr "Используйте вместо него пакет luci-rs-terminal. Его терминал работает внутри luci-rs: с тем же шифрованием, входом и правами доступа. В списках пакетов OpenWrt его нет: используйте прошивку, в которую он входит, или скопируйте файл .apk на устройство и установите его по SSH командой apk add --allow-untrusted. Затем обновите эту страницу, и новый терминал займёт место этого пункта меню."
 
 #: frontend/shell/index.html:29
 msgid "Username"
 msgstr "Имя пользователя"
 
-#: frontend/shell/shell.js:2100
+#: frontend/shell/shell.js:2110
 msgid "Waiting for luci-rs on %s and redirecting automatically (your session stays signed in)…"
 msgstr "Ожидание luci-rs по адресу %s. Браузер перейдёт туда автоматически, сеанс сохранится…"
 
@@ -1304,15 +1304,15 @@ msgstr "Тёплый песок"
 msgid "Web Server & Port 443 Takeover"
 msgstr "Веб-сервер и переход на порт 443"
 
-#: frontend/shell/shell.js:4031
+#: frontend/shell/shell.js:4044
 msgid "Web Server & Port 443"
 msgstr "Веб-сервер и порт 443"
 
-#: frontend/shell/shell.js:2237
+#: frontend/shell/shell.js:2247
 msgid "Web Server & Port Mode"
 msgstr "Веб-сервер и режим порта"
 
-#: frontend/shell/shell.js:4032
+#: frontend/shell/shell.js:4045
 msgid "Web Server (Port 443)"
 msgstr "Веб-сервер (Порт 443)"
 
@@ -1320,11 +1320,11 @@ msgstr "Веб-сервер (Порт 443)"
 msgid "Web Server (luci-rs) — Port 443 & ACME TLS"
 msgstr "Веб-сервер (luci-rs) — Порт 443 и ACME TLS"
 
-#: crates/luci-rs-policy/src/menu.rs:452
+#: crates/luci-rs-policy/src/menu.rs:472
 msgid "Web Server (luci-rs)"
 msgstr "Веб-сервер (luci-rs)"
 
-#: frontend/shell/shell.js:2595
+#: frontend/shell/shell.js:2605
 msgid "Web Server settings"
 msgstr "Настройки веб-сервера"
 
@@ -1332,7 +1332,7 @@ msgstr "Настройки веб-сервера"
 msgid "Writing this file requires confirmation."
 msgstr "Подтвердите запись в этот файл."
 
-#: frontend/shell/shell.js:2783
+#: frontend/shell/shell.js:2793
 msgid "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
 msgstr "Вы управляете маршрутизатором через luci-rs. Настройки uHTTPd действуют только на веб-сервер классического LuCI и не меняют порты, сертификаты TLS и интеграцию с ACME в luci-rs."
 
@@ -1344,7 +1344,7 @@ msgstr "Для listen_addr нельзя использовать локальн�
 msgid "amber"
 msgstr "янтарный"
 
-#: frontend/shell/shell.js:3070
+#: frontend/shell/shell.js:3083
 msgid "an apply is already in progress"
 msgstr "Изменения уже применяются"
 
@@ -1356,7 +1356,7 @@ msgstr "Настройки сервера уже меняются. Повтор�
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "Применённые изменения ждут подтверждения. Повторите попытку через минуту или две"
 
-#: frontend/shell/shell.js:3933
+#: frontend/shell/shell.js:3946
 #: frontend/sandbox/shim.js:417
 msgid "apply failed"
 msgstr "Не удалось применить"
@@ -1409,11 +1409,11 @@ msgstr "коричневый"
 msgid "cannot read the current server settings; nothing was changed"
 msgstr "Не удалось прочитать текущие настройки сервера. Ничего не изменено"
 
-#: frontend/shell/shell.js:3133
+#: frontend/shell/shell.js:3146
 msgid "cannot revert while an apply is being confirmed"
 msgstr "Нельзя отменить изменения во время подтверждения"
 
-#: frontend/shell/shell.js:2912
+#: frontend/shell/shell.js:2925
 msgid "changed by %s"
 msgstr "изменено через %s"
 
@@ -1521,7 +1521,7 @@ msgstr "изумрудный"
 msgid "exactly one `filedata` part is allowed"
 msgstr "Допускается ровно одна часть `filedata`"
 
-#: frontend/shell/shell.js:3660
+#: frontend/shell/shell.js:3673
 msgid "exec failed"
 msgstr "Ошибка выполнения"
 
@@ -1641,11 +1641,11 @@ msgstr "лаймовый"
 msgid "listen_addr must be a valid IPv4 or IPv6 address (e.g. 0.0.0.0, ::, 192.168.1.1)"
 msgstr "В listen_addr укажите корректный адрес IPv4 или IPv6 (0.0.0.0, ::, 192.168.1.1)"
 
-#: frontend/shell/shell.js:2789
+#: frontend/shell/shell.js:2799
 msgid "luci-rs is currently running alongside uHTTPd. To switch luci-rs to port 443, install an ACME certificate, or adjust listener settings, use Services › Web Server (luci-rs)."
 msgstr "Сейчас luci-rs работает параллельно с uHTTPd. Чтобы перевести luci-rs на порт 443, установить сертификат ACME или изменить параметры прослушивания, откройте «Службы › Веб-сервер (luci-rs)»."
 
-#: frontend/shell/shell.js:2049
+#: frontend/shell/shell.js:2059
 msgid "luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically."
 msgstr "luci-rs вернётся на HTTPS :8443, uhttpd снова включится на :80/:443, а браузер автоматически перейдёт на новый адрес."
 
@@ -1701,8 +1701,8 @@ msgstr "Не получено поле `filedata`"
 msgid "no answer in time; it may still take effect"
 msgstr "Ответ не получен вовремя. Изменение ещё может вступить в силу"
 
-#: frontend/shell/shell.js:1994
-#: frontend/shell/shell.js:2017
+#: frontend/shell/shell.js:2004
+#: frontend/shell/shell.js:2027
 msgid "no answer"
 msgstr "Нет ответа"
 
@@ -1818,7 +1818,7 @@ msgstr "Тело запроса не получено вовремя"
 msgid "request body too large"
 msgstr "Слишком большое тело запроса"
 
-#: frontend/shell/shell.js:3944
+#: frontend/shell/shell.js:3957
 msgid "revert failed"
 msgstr "Не удалось отменить изменения"
 
@@ -1902,7 +1902,7 @@ msgstr "Допустимые значения source: 'acme', 'self-signed', 're
 msgid "stone"
 msgstr "каменный"
 
-#: frontend/shell/shell.js:3887
+#: frontend/shell/shell.js:3900
 msgid "storage limit"
 msgstr "Лимит хранилища"
 
@@ -1966,7 +1966,7 @@ msgstr "Слишком много запросов. Повторите попы�
 msgid "too many verification attempts"
 msgstr "Слишком много попыток проверки"
 
-#: frontend/shell/shell.js:2635
+#: frontend/shell/shell.js:2645
 msgid "ttyd WebSocket upstream"
 msgstr "Адрес WebSocket сервера ttyd"
 
@@ -1978,7 +1978,7 @@ msgstr "ttyd_upstream должен быть корректным URL ws:// ил�
 msgid "ttyd_upstream must be a ws:// URL on 127.0.0.1, [::1] or localhost"
 msgstr "Для ttyd_upstream укажите URL ws:// на одном из узлов: 127.0.0.1, [::1], localhost"
 
-#: frontend/shell/shell.js:2790
+#: frontend/shell/shell.js:2800
 msgid "uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs)."
 msgstr "uHTTPd остановлен и отключён, поскольку основным веб-интерфейсом на порту 443 стал luci-rs. Порты, сертификаты TLS от ACME и политика безопасности настраиваются в разделе «Службы › Веб-сервер (luci-rs)»."
 
@@ -1986,7 +1986,7 @@ msgstr "uHTTPd остановлен и отключён, поскольку ос
 msgid "ubus call timed out"
 msgstr "Истекло время ожидания ответа ubus"
 
-#: frontend/shell/shell.js:2048
+#: frontend/shell/shell.js:2058
 msgid "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
 msgstr "Служба uhttpd будет остановлена и отключена. luci-rs займёт порт HTTPS :443 и будет перенаправлять запросы с HTTP :80 на :443. Браузер перейдёт на новый адрес автоматически. Если занять порт 443 не удастся, luci-rs вернётся на :8443."
 
@@ -1998,7 +1998,7 @@ msgstr "Загрузка принадлежит другому сеансу"
 msgid "upload exceeded maximum allowed size"
 msgstr "Превышен допустимый размер загрузки"
 
-#: frontend/shell/shell.js:3737
+#: frontend/shell/shell.js:3750
 #: frontend/sandbox/shim.js:526
 msgid "upload failed"
 msgstr "Ошибка загрузки"

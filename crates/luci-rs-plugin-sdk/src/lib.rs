@@ -400,7 +400,8 @@ impl PluginRegistry {
 
     /// Registers every plugin's primary route and `replaces` entries into
     /// `MenuIndex`. An entry a plugin replaces opens the plugin and leaves the
-    /// menu, unless pages of other packages are below it.
+    /// menu, unless pages of other packages are below it. Of two plugins that
+    /// replace each other, the one whose id sorts first stays.
     pub fn apply_to_menu(&self, menu: &mut MenuIndex) {
         for p in self.plugins.values() {
             let native_path = format!("plugin:{}", p.id);
@@ -426,13 +427,20 @@ impl PluginRegistry {
             }
         }
         // After all of them are known: one plugin may replace the page of
-        // another.
-        for p in self.plugins.values() {
-            let native_path = format!("plugin:{}", p.id);
-            for rep in &p.replaces {
-                menu.register_replacement(rep, &p.id, &native_path);
-                menu.supersede(rep, &p.route);
+        // another. Sections come before the pages below them, so that a page
+        // goes to the plugin that names the page.
+        let mut replaced: Vec<(&str, &PluginManifest)> = self
+            .plugins
+            .values()
+            .flat_map(|p| p.replaces.iter().map(move |r| (r.trim_matches('/'), p)))
+            .collect();
+        replaced.sort_by_key(|(route, _)| route.split('/').count());
+        for (route, p) in replaced {
+            if menu.leads_into(p.route.trim_matches('/'), route) {
+                continue;
             }
+            menu.register_replacement(route, &p.id, &format!("plugin:{}", p.id));
+            menu.supersede(route, &p.route);
         }
     }
 }
@@ -770,6 +778,44 @@ mod tests {
             assert_eq!(listed(&menu), [kept.as_str()]);
             assert_eq!(target(&menu, "admin/services/old"), Some(kept));
         }
+
+        // Two plugins that replace each other: one of them stays, and opens
+        // its own page.
+        let menu = menu_with(&[
+            manifest("a", "admin/services/a", "\"admin/services/b\""),
+            manifest("b", "admin/services/b", "\"admin/services/a\""),
+        ]);
+        assert_eq!(listed(&menu), ["admin/services/a", "admin/services/old"]);
+        for route in ["admin/services/a", "admin/services/b"] {
+            assert_eq!(target(&menu, route).as_deref(), Some("admin/services/a"));
+        }
+        let own = menu.resolve("admin/services/a").and_then(|e| e.action);
+        assert!(matches!(&own, Some(MenuAction::Native { path, .. }) if path == "plugin:a"));
+
+        // The plugin that names a page gets it, whichever is read first.
+        for (section, page) in [("a", "b"), ("b", "a")] {
+            let menu = menu_with(&[
+                manifest(section, &format!("admin/services/{section}"), old),
+                manifest(
+                    page,
+                    &format!("admin/services/{page}"),
+                    "\"admin/services/old/tab\"",
+                ),
+            ]);
+            for (route, to) in [
+                ("admin/services/old", section),
+                ("admin/services/old/tab", page),
+            ] {
+                assert_eq!(target(&menu, route), Some(format!("admin/services/{to}")));
+            }
+        }
+
+        // A plugin in a section that nobody has: the old entry is the only way
+        // to it and stays.
+        let menu = menu_with(&[manifest("new", "admin/tools/new", old)]);
+        assert_eq!(listed(&menu), ["admin/services/old"]);
+        let kept = menu.resolve("admin/services/old").and_then(|e| e.action);
+        assert!(matches!(&kept, Some(MenuAction::Native { path, .. }) if path == "plugin:new"));
 
         // A section with a page of another package stays, and so does the page.
         let mut menu = menu_with(&[]);

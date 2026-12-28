@@ -1680,8 +1680,18 @@
     showPolicyBanner(null);
     renderBreadcrumb(entry.trail);
     renderRouteTabs(entry.route);
-    if (window.location.hash !== `#/${activePath()}`) {
-      window.location.hash = `#/${activePath()}`;
+    const address = `#/${activePath()}`;
+    if (window.location.hash !== address) {
+      // Another address of this very page, of a section or of a page that is
+      // replaced: it gives way. With an entry of its own in the history,
+      // "Back" would lead from there to here again and again.
+      const shown = trimRoute(window.location.hash.slice(1));
+      const same = shown && resolveRouteWithArgs(shown);
+      if (same && pagePath(same.entry.route, same.args) === activePath()) {
+        history.replaceState(null, "", address);
+      } else {
+        window.location.hash = address;
+      }
     }
     highlightActiveNav();
 
@@ -2802,23 +2812,12 @@
     const host = $("overview-host");
     host.classList.remove("hidden");
     host.textContent = "";
-    const actions = [];
-    const software = "admin/system/package-manager";
-    if (resolveRouteEntry(software)) {
-      actions.push(
-        el(
-          "button",
-          { type: "button", class: "btn-primary", onclick: () => openRoute(software) },
-          _("Open System › Software")
-        )
-      );
-    }
-    actions.push(
+    const actions = [
       el(
         "button",
         {
           type: "button",
-          class: "btn-ghost",
+          class: "btn-primary",
           onclick: () => {
             const params = new URLSearchParams({
               route: "admin/services/ttyd/config",
@@ -2829,8 +2828,20 @@
           },
         },
         _("Open ttyd settings")
-      )
-    );
+      ),
+    ];
+    // Where the packages can be removed. It cannot install the new terminal
+    // from a file: apk refuses a signature it does not know.
+    const software = "admin/system/package-manager";
+    if (resolveRouteEntry(software)) {
+      actions.push(
+        el(
+          "button",
+          { type: "button", class: "btn-ghost", onclick: () => openRoute(software) },
+          _("Open System › Software")
+        )
+      );
+    }
     host.appendChild(
       el("div", { class: "lrs-notice-box" }, [
         el("section", { class: "lrs-card" }, [
@@ -2838,21 +2849,23 @@
             el("h3", {}, _("Terminal for stock LuCI (ttyd)")),
             el("span", { class: "lrs-badge lrs-badge-warn" }, _("Not secure")),
           ]),
-          el(
-            "p",
-            {},
-            _("This is an old plugin made for stock LuCI, and it is not secure. It opens a port of its own on this device, does not use the sign-in and the access rights of luci-rs, and by default sends the password and everything you type over the network without encryption.")
-          ),
-          el(
-            "p",
-            {},
-            _("Use the luci-rs-terminal package instead. Its terminal runs inside luci-rs, with the same encryption, sign-in and access rights. Once it is installed, this menu entry disappears.")
-          ),
-          el(
-            "p",
-            { class: "muted" },
-            _("The ttyd service may still be running. To stop it, switch it off in its settings or remove the packages luci-app-ttyd and ttyd.")
-          ),
+          el("div", {}, [
+            el(
+              "p",
+              {},
+              _("This is an old plugin made for stock LuCI, and it is not secure. It opens a port of its own on this device, does not use the sign-in and the access rights of luci-rs, and by default sends the password and everything you type over the network without encryption.")
+            ),
+            el(
+              "p",
+              {},
+              _("Use the luci-rs-terminal package instead. Its terminal runs inside luci-rs, with the same encryption, sign-in and access rights. The package is not in the OpenWrt package lists: use firmware that includes it, or copy its .apk file to the device and install it over SSH with apk add --allow-untrusted. Then reload this page, and the new terminal takes the place of this menu entry.")
+            ),
+            el(
+              "p",
+              { class: "muted" },
+              _("The new terminal does not stop the ttyd service. Switch ttyd off in its settings before you install it, or remove the packages luci-app-ttyd and ttyd.")
+            ),
+          ]),
           el("div", { class: "lrs-actions" }, actions),
         ]),
       ])
@@ -4382,7 +4395,14 @@
   // read its values later, and may hold input or wait for an answer. That of a
   // plugin may have a session, which would end with it.
   function reloadOpenPage(alive) {
-    if (state.csrf && alive() && state.activeRoute && !pluginPage) openRoute(activePath());
+    if (!state.csrf || !alive() || !state.activeRoute || pluginPage) return;
+    const entry = resolveRouteEntry(state.activeRoute);
+    if (state.channelAppId && entry && entry.action.type === "native") {
+      // Settings a notice has opened. They have no address of their own.
+      mountSandbox(state.channelAppId, state.channelParams);
+    } else {
+      openRoute(activePath());
+    }
   }
   $("pending-revert").addEventListener("click", async () => {
     const alive = viewAlive();

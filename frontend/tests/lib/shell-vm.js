@@ -251,6 +251,8 @@ function startShell(options = {}) {
   const requests = [];
 
   let hash = url.hash;
+  // The addresses "Back" goes through, the shown one last.
+  const visited = [hash];
   const location = {
     origin: url.origin,
     protocol: url.protocol,
@@ -266,6 +268,7 @@ function startShell(options = {}) {
       const next = v.startsWith("#") ? v : `#${v}`;
       if (next === hash) return;
       hash = next;
+      visited.push(hash);
       setImmediate(() => dispatch("hashchange", {}));
     },
     replace: (to) => opened.push(["replace", to]),
@@ -318,6 +321,7 @@ function startShell(options = {}) {
     history: {
       replaceState(_state, _title, to) {
         hash = new URL(to, url).hash;
+        visited[visited.length - 1] = hash;
       },
     },
     fetch: fetchStub,
@@ -374,6 +378,14 @@ function startShell(options = {}) {
     /** Opens a route as the address bar does. */
     go(route) {
       location.hash = `#/${route}`;
+      return flush();
+    },
+
+    /** The "Back" button of the browser. */
+    back() {
+      visited.pop();
+      hash = visited.at(-1);
+      dispatch("hashchange", {});
       return flush();
     },
 

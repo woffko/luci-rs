@@ -382,24 +382,17 @@ impl MenuIndex {
 
     /// Takes the entry `route` and the pages below it out of the menu; links to
     /// them lead to `target`. Returns `false` and changes nothing when there is
-    /// no such entry, when `target` is missing or itself leads into `route`, and
-    /// when another package has a page below it, which nobody would find any
-    /// more.
+    /// no such entry, when no menu shows `target` or it leads into `route`
+    /// itself, and when another package has a page below `route`, which nobody
+    /// would find any more.
     pub fn supersede(&mut self, route: &str, target: &str) -> bool {
         let route = route.trim_matches('/');
         let target = target.trim_matches('/');
         let Some(app_id) = self.entries.get(route).map(|e| e.app_id.as_str()) else {
             return false;
         };
-        if !self.entries.contains_key(target) {
+        if is_within(target, route) || self.leads_into(target, route) || !self.is_shown(target) {
             return false;
-        }
-        let mut leads_to = Some(target);
-        while let Some(page) = leads_to {
-            if is_within(page, route) {
-                return false;
-            }
-            leads_to = self.superseded_routes.get(page).map(String::as_str);
         }
         let mut pages = Vec::new();
         for entry in self.entries.values() {
@@ -414,6 +407,33 @@ impl MenuIndex {
             self.superseded_routes.insert(page, target.to_owned());
         }
         true
+    }
+
+    /// `true` when another page has taken the place of `page` and links to it
+    /// lead to `route` or a page below it, directly or through other pages.
+    pub fn leads_into(&self, page: &str, route: &str) -> bool {
+        // `supersede` lets no circle arise, so this ends.
+        std::iter::successors(self.superseded_routes.get(page), |next| {
+            self.superseded_routes.get(*next)
+        })
+        .any(|next| is_within(next, route))
+    }
+
+    /// `true` when the menu shows the page that a link to `route` opens: it and
+    /// the sections above it are there and have titles.
+    fn is_shown(&self, route: &str) -> bool {
+        let mut page = route;
+        while let Some(next) = self.superseded_routes.get(page) {
+            page = next;
+        }
+        let sections = std::iter::successors(Some(page), |r| {
+            r.rsplit_once('/')
+                .map(|(parent, _)| parent)
+                .filter(|parent| parent.contains('/'))
+        });
+        sections
+            .into_iter()
+            .all(|r| self.entries.get(r).is_some_and(|e| self.is_listed(e)))
     }
 
     /// Automatically activates built-in native replacements for non-JS legacy
@@ -483,14 +503,15 @@ impl MenuIndex {
         // without the sign-in, the rights and the encryption of luci-rs. A
         // notice stands in for its pages, until a plugin that `replaces` them
         // takes them out of the menu altogether.
-        if self.entries.contains_key(TTYD_ROUTE) {
-            self.register_replacement(TTYD_ROUTE, "builtin-ttyd-notice", "ttyd-notice");
+        if let Some(ttyd) = self.entries.get(TTYD_ROUTE) {
             let tabs: Vec<String> = self
                 .entries
-                .keys()
-                .filter(|r| *r != TTYD_ROUTE && is_within(r, TTYD_ROUTE))
-                .cloned()
+                .values()
+                .filter(|e| e.route != TTYD_ROUTE && is_within(&e.route, TTYD_ROUTE))
+                .filter(|e| e.app_id == ttyd.app_id)
+                .map(|e| e.route.clone())
                 .collect();
+            self.register_replacement(TTYD_ROUTE, "builtin-ttyd-notice", "ttyd-notice");
             for tab in tabs {
                 self.supersede(&tab, TTYD_ROUTE);
             }
@@ -574,7 +595,7 @@ impl MenuIndex {
         let prefix = root_prefix.trim_matches('/');
         self.sorted_children(prefix, excluded_routes)
             .into_iter()
-            .filter(|e| self.is_listed(e))
+            .filter(|e| self.is_listed(e) || self.is_hidden_page(e))
             .map(|e| self.build_subtree(e, excluded_routes))
             .collect()
     }
@@ -1086,9 +1107,63 @@ mod tests {
         );
     }
 
+    /// `luci-app-statistics` has a section of its own at the first level.
+    #[test]
+    fn links_to_a_superseded_section_work() {
+        let mut idx = terminals(true);
+        let section = r#"{
+            "admin/statistics": { "title": "Statistics", "action": { "type": "firstchild" } },
+            "admin/statistics/graphs": {
+                "title": "Graphs", "action": { "type": "view", "path": "statistics/graphs" }
+            }
+        }"#;
+        for e in MenuIndex::parse_str("luci-app-statistics", section).expect("menu") {
+            idx.insert(e);
+        }
+        assert!(idx.supersede("admin/statistics", "admin/services/other"));
+        let tree = idx.build_tree("admin");
+        let node = tree
+            .iter()
+            .find(|n| n.route == "admin/statistics")
+            .expect("a node to follow links with");
+        for n in [node, &node.children[0]] {
+            assert_eq!(n.title, "");
+            assert_eq!(n.target.as_deref(), Some("admin/services/other"));
+        }
+    }
+
+    /// A page of another package below ttyd is not ttyd.
+    #[test]
+    fn the_ttyd_notice_leaves_the_pages_of_others() {
+        let mut idx = terminals(true);
+        let extra = r#"{
+            "admin/services/ttyd/profiles": {
+                "title": "Profiles", "action": { "type": "view", "path": "profiles" }
+            }
+        }"#;
+        for e in MenuIndex::parse_str("luci-app-profiles", extra).expect("menu") {
+            idx.insert(e);
+        }
+        idx.register_builtin_native_modules(&crate::AclSet::default());
+        let own = "admin/services/ttyd/profiles";
+        let none = HashSet::new();
+        assert_eq!(idx.resolve_target(own, &none).as_deref(), Some(own));
+        assert_eq!(idx.superseded_routes.len(), 2);
+        // Its section stays for it, whatever takes the place of ttyd.
+        assert!(!idx.supersede(TTYD_ROUTE, "admin/services/other"));
+        assert_eq!(idx.resolve_target(own, &none).as_deref(), Some(own));
+    }
+
     #[test]
     fn supersede_leaves_alone_what_others_need() {
         let mut idx = terminals(true);
+        let hidden = r#"{
+            "admin/tools/term": { "title": "Term", "action": { "type": "view", "path": "t" } },
+            "admin/services/untitled": { "action": { "type": "view", "path": "u" } }
+        }"#;
+        for e in MenuIndex::parse_str("hidden", hidden).expect("menu") {
+            idx.insert(e);
+        }
         for (route, target) in [
             // Pages of other packages are below it.
             ("admin/services", "admin/services/other"),
@@ -1096,6 +1171,9 @@ mod tests {
             ("admin/services/ttyd", "admin/services/ttyd/config"),
             ("admin/services/ttyd", "admin/services/missing"),
             ("admin/services/tty", "admin/services/other"),
+            // Nobody can get to these: no such section, and no title.
+            ("admin/services/ttyd", "admin/tools/term"),
+            ("admin/services/ttyd", "admin/services/untitled"),
         ] {
             assert!(!idx.supersede(route, target), "{route} -> {target}");
         }

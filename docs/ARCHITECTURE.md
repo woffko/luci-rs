@@ -213,7 +213,7 @@ A socket plugin can bring its own pages and hold sessions over a WebSocket. [PLU
 - **Built-in Native Replacements (`replaces`) for the 2 Non-JS Legacy Packages:**
   - `builtin-commands` (`replaces: admin/system/commands/dashboard`) — replaces `commands.ut` / `commands.uc`; broker fetches `luci.@command[section_id]` from UCI and executes with Trusted Shell confirmation (`HTTP 428`).
   - `builtin-openvpn` (`replaces: admin/vpn/openvpn`) — replaces OpenWrt 25.12's only Lua CBI app (`luci-app-openvpn`), supporting instance management, `rc:init`, `openvpn_recipes`, and `.ovpn` uploads without Lua or `luci-compat`.
-- **Notices in place of a page.** `builtin-uhttpd-notice` and `builtin-ttyd-notice` stand in for the pages of `luci-app-uhttpd` and `luci-app-ttyd`. The one for ttyd says why that terminal is not secure and names `luci-rs-terminal`; its settings stay one click away, so that the service can be switched off. A plugin that names the page in `replaces` takes the entry out of the menu (`MenuIndex::supersede`), and links to it open the plugin.
+- **Notices in place of a page.** `builtin-uhttpd-notice` and `builtin-ttyd-notice` stand in for the pages of `luci-app-uhttpd` and `luci-app-ttyd`. The one for ttyd says why that terminal is not secure and names `luci-rs-terminal`; its settings stay one click away, so that the service can be switched off. A plugin that names the page in `replaces` takes the entry out of the menu (`MenuIndex::supersede`), and links to it open the plugin. The notice and the way to the ttyd settings go with the entry; the `ttyd` service itself is not touched.
 
 ---
 

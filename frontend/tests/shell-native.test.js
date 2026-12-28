@@ -302,6 +302,19 @@ test("ttyd gets a warning in place of its page, and its settings stay reachable"
     assert.equal(sh.frameParams().get("view"), "ttyd/config");
     assert.ok(sh.hidden("overview-host"));
   }
+  // Neither an apply nor a revert leads back to the warning.
+  for (const button of ["pending-apply", "pending-revert"]) {
+    const sh = await open(TTYD, terminals(false));
+    click(sh, "Open ttyd settings");
+    await flush();
+    const before = sh.frame();
+    await sh.$(button).click();
+    await flush();
+    assert.notEqual(sh.frame(), before, `${button} loads the settings again`);
+    assert.equal(sh.frameApp(), "luci-app-ttyd", button);
+    assert.equal(sh.frameParams().get("route"), `${TTYD}/config`);
+    assert.ok(sh.hidden("overview-host"));
+  }
   const sh = await open(TTYD, terminals(false));
   click(sh, "Open System");
   await flush();
@@ -324,5 +337,22 @@ test("with a plugin in its place ttyd is in no menu, and its links open the plug
     assert.equal(banner(sh), null);
     assert.ok(entries(sh).includes("Console"));
     assert.ok(!entries(sh).includes("Terminal"), entries(sh).join());
+  }
+});
+
+test("an old address gives way to the page it leads to, and Back leaves that page", async () => {
+  const software = "admin/system/package-manager";
+  for (const [plugin, address, shown] of [
+    [false, `${TTYD}/config`, TTYD],
+    [false, "admin/services", TTYD],
+    [true, TTYD, "admin/services/console"],
+    [true, `${TTYD}/config`, "admin/services/console"],
+  ]) {
+    const sh = await open(software, terminals(plugin));
+    await sh.go(address);
+    assert.equal(sh.location.hash, `#/${shown}`, address);
+    await sh.back();
+    assert.equal(sh.location.hash, `#/${software}`, address);
+    assert.equal(sh.frameApp(), "luci-app-package-manager");
   }
 });
