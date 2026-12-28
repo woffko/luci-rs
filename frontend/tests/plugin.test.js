@@ -216,3 +216,12 @@ browserTest("a plugin whose first page does not arrive says so", async (h) => {
   await h.until(async () => (await h.banner()) === STRAY, "the reason is shown");
   assert.equal(await h.page.$('iframe[src^="/app/"]'), null);
 });
+
+// Who asks for less motion has a transition on every element, however short.
+browserTest("a plugin gets the colours of the theme also without animations", { context: { reducedMotion: "reduce" } }, async (h) => {
+  withConsole(h);
+  await h.start("admin/services/console");
+  const frame = await pageOf(h);
+  const { colors } = await frame.evaluate(() => heard.find((m) => m.type === "luci-rs:theme"));
+  assert.deepEqual([colors.canvas, colors.surface, colors.text], ["rgb(237, 240, 245)", "rgb(255, 255, 255)", "rgb(20, 25, 35)"]);
+});

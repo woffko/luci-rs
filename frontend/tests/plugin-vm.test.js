@@ -314,6 +314,14 @@ test("Round 4 (S1) a frame that has left the pages of its plugin learns nothing"
   await failed.frame.dispatch("load");
   assert.deepEqual(failed.heard(), []);
   assert.equal(failed.sh.$("policy-banner").textContent, STRAY);
+  // It was not there because the session has ended: that is what is shown.
+  let answer;
+  const ended = await open((p) => (p === "/api/auth/session" ? answer : undefined));
+  answer = fail(401, "session expired or invalid");
+  ended.frame.contentDocument = { contentType: "application/json" };
+  await ended.frame.dispatch("load");
+  await flush();
+  assert.equal(ended.sh.hidden("login-view"), false);
   // Any page of its own is as good as the first one.
   const { frame, win, heard } = await open();
   win.at = "/app/native-console/help/index.html?x#y";

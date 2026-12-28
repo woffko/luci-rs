@@ -1421,6 +1421,8 @@
     const { title } = pluginPage;
     unmountSandbox();
     showPolicyBanner(format(_("%s went to another address or could not be loaded, and was closed. Open it again from the menu."), title));
+    // Its own request may have been refused because the session has ended.
+    checkSession();
     return true;
   }
 
@@ -1459,6 +1461,9 @@
   };
   function colorsInForce() {
     const probe = document.body.appendChild(el("i"));
+    // Who asks for less motion has a transition on every element (tokens.css). A
+    // colour that is read at once would still be the one before.
+    probe.style.setProperty("transition", "none", "important");
     const style = getComputedStyle(probe);
     const colors = {};
     for (const [name, token] of Object.entries(PLUGIN_COLORS)) {
