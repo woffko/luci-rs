@@ -175,7 +175,9 @@ pub async fn ws_app_handler<B: BrokerClient>(
     // when its header arrives.
     let ws = ws
         .max_message_size(MAX_WS_FRAME_BYTES)
-        .max_frame_size(MAX_WS_FRAME_BYTES);
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        // Else the answers to a flood of pings pile up without end.
+        .max_write_buffer_size(2 * MAX_WS_FRAME_BYTES);
     let ws_configured = if requested_tty {
         ws.protocols(["tty"])
     } else {

@@ -187,11 +187,11 @@ The payload is JSON:
 - A frame that a browser must not send ends the connection with close code 1008 and a reason, a text message with 1003. A message over 1 MiB just ends the connection.
 - Close code 1000 means that the connection to the daemon has ended, also when it has crashed; a daemon that ends a session as planned should say so in a state message (`0x03`) first. 1008 with `session ended` that the web session is over, 1011 that the daemon does not answer as described here.
 - Data from the browser keeps the web session alive, output does not.
-- The gateway pings the browser every 30 s. Without a sign of life for 90 s, or if the browser takes no output for as long, the connection ends. The daemon sees nothing of the pings.
+- The gateway pings the browser every 30 s. Without a sign of life for 90 s, or if the browser takes no output for as long, the connection ends. Taking output is a sign of life. The daemon sees nothing of the pings.
 - After `kill_session` the daemon has 5 s to end the session, then the gateway closes the connection.
 - Sessions count together with the other WebSockets: 8 in all, 4 for one address.
 
-Everything from the browser arrives in order. "Go on" and `kill_session` are therefore behind the input that was sent before them. A daemon that stops reading its socket while the output is stopped locks itself up: the program waits for its output, the daemon for the program, and the "go on" is never read. Go on reading while the output is stopped, and take the stop as lifted when your queue for input is full. The gateway keeps up to 1 MiB of input that the daemon does not take. When that is full and the daemon has taken nothing for 30 s, the session ends with 1011 `the plugin takes no input`.
+Everything from the browser arrives in order. "Go on" and `kill_session` are therefore behind the input that was sent before them. A daemon that stops reading its socket while the output is stopped locks itself up: the program waits for its output, the daemon for the program, and the "go on" is never read. Go on reading while the output is stopped, and take the stop as lifted when your queue for input is full. The gateway keeps up to 1 MiB of input that the daemon does not take. When that is full and the daemon has taken nothing for 90 s, the session ends with 1011 `the plugin takes no input`. The gateway notices only larger steps, so a daemon that reads less than about 2 KB/s then counts as one that takes nothing.
 
 A frame may arrive at the daemon in pieces, with pauses between them. Read into a buffer that outlives the wait; a `read_exact` inside `select!` loses what it has read when another branch wins.
 

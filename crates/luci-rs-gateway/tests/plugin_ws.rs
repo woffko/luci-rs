@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
@@ -513,6 +513,7 @@ async fn a_daemon_that_takes_no_input_does_not_hold_the_session() {
     paste(&mut browser, 12).await;
     f.broker.ended.store(true, Ordering::SeqCst);
     assert_eq!(told(&mut browser).await.0, 1008);
+    drop(browser);
     f.all_ended().await;
 
     let f = Fixture::with("full-end", Duration::from_millis(300)).await;
@@ -530,18 +531,92 @@ async fn a_daemon_that_takes_no_input_does_not_hold_the_session() {
         }
     };
     assert_eq!(timeout(WAIT, told).await.unwrap(), 1000);
+    drop(browser);
     f.all_ended().await;
-    // More than the gateway keeps.
+    // More than the gateway keeps. The browser learns why that is the end. It
+    // comes some time after the last word that fitted, however long the daemon
+    // has taken nothing before.
     let (mut browser, _daemon) = f.session().await;
+    paste(&mut browser, 12).await;
+    let quiet = async {
+        loop {
+            let next = browser.next().await;
+            assert!(matches!(next, Some(Ok(Message::Ping(_)))), "{next:?}");
+        }
+    };
+    assert!(timeout(Duration::from_millis(1200), quiet).await.is_err());
+    let full = Instant::now();
+    let (mut to_gateway, mut from_gateway) = browser.split();
     let flood = async {
         loop {
             let frame = Message::Binary(vec![0; 64 * 1024].into());
-            if browser.send(frame).await.is_err() {
-                return;
+            if to_gateway.send(frame).await.is_err() {
+                return std::future::pending::<()>().await;
             }
         }
     };
-    timeout(WAIT, flood).await.expect("the flood goes on");
+    let told = async {
+        loop {
+            match from_gateway.next().await {
+                Some(Ok(Message::Close(Some(close)))) => return close,
+                Some(Ok(Message::Ping(_))) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let close = tokio::select! {
+        () = flood => unreachable!(),
+        close = timeout(WAIT, told) => close.expect("the flood goes on"),
+    };
+    assert_eq!(u16::from(close.code), 1011);
+    assert_eq!(close.reason.as_str(), "the plugin takes no input");
+    assert!(full.elapsed() >= Duration::from_millis(800));
+    drop((to_gateway, from_gateway));
+    f.all_ended().await;
+}
+
+/// Reads one message in so many milliseconds, up to the end.
+async fn read_slowly(browser: &mut Browser, pause: u64) -> (usize, u16) {
+    let mut bytes = 0;
+    loop {
+        match timeout(WAIT, browser.next()).await.expect("nothing comes") {
+            Some(Ok(Message::Binary(frame))) => bytes += frame.len(),
+            Some(Ok(Message::Ping(_))) => {}
+            Some(Ok(Message::Close(Some(close)))) => return (bytes, close.code.into()),
+            other => panic!("after {bytes} bytes: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_slow_browser_gets_all_of_the_output() {
+    let mut block = vec![0; 4 + 64 * 1024];
+    block[..4].copy_from_slice(&(64 * 1024u32).to_be_bytes());
+    // The daemon ends the session while much of its output, and pings in it,
+    // are still on their way. The browser answers those.
+    let f = Fixture::with("slow-end", Duration::from_millis(500)).await;
+    let (mut browser, mut daemon) = f.session().await;
+    let print = async {
+        for _ in 0..160 {
+            daemon.write_all(&block).await.unwrap();
+        }
+        drop(daemon);
+    };
+    let ((), read) = tokio::join!(print, read_slowly(&mut browser, 10));
+    assert_eq!(read, (160 * 64 * 1024, 1000));
+    f.all_ended().await;
+    // Its answers to the pings come late, behind all the output before them.
+    let f = Fixture::with("slow", Duration::from_millis(400)).await;
+    let (mut browser, mut daemon) = f.session().await;
+    let print = async {
+        for _ in 0..200 {
+            daemon.write_all(&block).await.unwrap();
+        }
+        drop(daemon);
+    };
+    let ((), read) = tokio::join!(print, read_slowly(&mut browser, 25));
+    assert_eq!(read, (200 * 64 * 1024, 1000));
     f.all_ended().await;
 }
 

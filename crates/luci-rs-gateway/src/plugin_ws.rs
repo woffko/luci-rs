@@ -17,11 +17,13 @@ use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpg
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::Response;
 use bytes::{Buf, BytesMut};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{poll, SinkExt, StreamExt};
 use luci_rs_broker::protocol::BrokerRequest;
 use serde_json::{Map, Value};
 use std::net::IpAddr;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -50,8 +52,13 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const TOUCH_INTERVAL: Duration = Duration::from_secs(30);
 /// Time the daemon has to end a session itself after `kill_session`.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
-/// A browser that reads nothing does not get to know why it is over.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Time a browser has to take the reason why it is over. One that reads nothing
+/// does not get to know it.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time to answer one that is leaving or has shown no sign of life.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Room for what the daemon sends, so that small frames do not need a read each.
+const READ_BYTES: usize = 16 * 1024;
 
 /// Connects a browser with the daemon of a plugin. The caller has checked the
 /// origin. Everything that can fail does so before the protocol is switched.
@@ -95,6 +102,8 @@ pub(crate) async fn open<B: BrokerClient>(
     };
     ws.max_message_size(MAX_READ_BYTES)
         .max_frame_size(MAX_READ_BYTES)
+        // Else the answers to a flood of pings pile up without end.
+        .max_write_buffer_size(MAX_READ_BYTES)
         .on_upgrade(move |browser| async move {
             // Held until the session has ended.
             let _slot = slot;
@@ -136,7 +145,7 @@ async fn bridge<B: BrokerClient>(
     let (mut to_browser, mut from_browser) = browser.split();
     let (mut from_plugin, mut to_plugin) = plugin.into_split();
     let ping_interval = state.config.ws_ping_interval.max(Duration::from_millis(10));
-    let typed = Notify::new();
+    let (typed, taking) = (Notify::new(), Notify::new());
     let alive = |touch| async move {
         let answer = state.broker.send(session_info(cookie, touch)).await;
         answer.is_ok_and(|info| info.ok)
@@ -165,7 +174,7 @@ async fn bridge<B: BrokerClient>(
                 }
                 None if full => {
                     let late = end(close_code::ERROR, "the plugin takes no input");
-                    (taken_at + ping_interval, late)
+                    (taken_at + 3 * ping_interval, late)
                 }
                 None => (heard + 3 * ping_interval, LEFT),
             };
@@ -182,6 +191,11 @@ async fn bridge<B: BrokerClient>(
                             taken = false;
                         }
                     }
+                    continue;
+                }
+                // It takes output: its answers to the pings are behind that.
+                () = taking.notified() => {
+                    heard = Instant::now();
                     continue;
                 }
                 () = sleep_until(deadline) => return late,
@@ -211,11 +225,10 @@ async fn bridge<B: BrokerClient>(
                 killed.get_or_insert(heard);
             }
             if taken {
-                if waiting.is_empty() {
-                    taken_at = heard;
-                }
                 waiting.extend_from_slice(&(frame.len() as u32).to_be_bytes());
                 waiting.extend_from_slice(&frame);
+                // Counts from the moment that it is full.
+                taken_at = heard;
             }
         }
     };
@@ -226,6 +239,9 @@ async fn bridge<B: BrokerClient>(
         ping.tick().await;
         let mut read = BytesMut::new();
         loop {
+            if read.capacity() - read.len() < READ_BYTES / 4 {
+                read.reserve(READ_BYTES);
+            }
             let message = match take_plugin_frame(&mut read) {
                 Err(reason) => return end(close_code::ERROR, reason),
                 Ok(Some(frame)) if matches!(frame[0], TAG_DATA | TAG_STATUS | TAG_CONTROL) => {
@@ -242,10 +258,20 @@ async fn bridge<B: BrokerClient>(
                     _ = ping.tick() => Message::Ping(Bytes::new()),
                 },
             };
-            // A browser that takes nothing for so long is as good as gone.
-            match timeout(3 * ping_interval, to_browser.send(message)).await {
-                Ok(Ok(())) => {}
-                _ => return LEFT,
+            let mut send = pin!(to_browser.send(message));
+            let sent = match poll!(send.as_mut()) {
+                Poll::Ready(sent) => sent,
+                // A browser that takes nothing for so long is as good as gone.
+                Poll::Pending => match timeout(3 * ping_interval, send).await {
+                    Ok(sent) => {
+                        taking.notify_one();
+                        sent
+                    }
+                    Err(_) => return LEFT,
+                },
+            };
+            if sent.is_err() {
+                return LEFT;
             }
         }
     };
@@ -276,18 +302,31 @@ async fn bridge<B: BrokerClient>(
         end = watch => end,
         end = keep_alive => end,
     };
+    drop((from_plugin, to_plugin));
     let farewell = async {
-        if end.code != LEFT.code {
-            let close = Message::Close(Some(CloseFrame {
-                code: end.code,
-                reason: end.reason.into(),
-            }));
-            let _ = to_browser.send(close).await;
+        if end.code == LEFT.code {
+            // Sends the answer to a browser that has closed properly.
+            let _ = to_browser.close().await;
+            return;
         }
-        // Also sends the answer to a browser that has closed properly.
-        let _ = to_browser.close().await;
+        let close = Message::Close(Some(CloseFrame {
+            code: end.code,
+            reason: end.reason.into(),
+        }));
+        if to_browser.send(close).await.is_ok() {
+            // Closing a connection that still brings something resets it, and
+            // what is on its way to the browser is lost. So the browser is
+            // heard, no longer listened to, until it has answered.
+            while let Some(Ok(_)) = from_browser.next().await {}
+        }
     };
-    let _ = timeout(CLOSE_TIMEOUT, farewell).await;
+    // The end of a long output takes its time on a slow line.
+    let patience = match end.code {
+        close_code::ABNORMAL => LEAVE_TIMEOUT,
+        close_code::NORMAL => CLOSE_TIMEOUT.max(3 * ping_interval),
+        _ => CLOSE_TIMEOUT,
+    };
+    let _ = timeout(patience, farewell).await;
     end
 }
 

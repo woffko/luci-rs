@@ -748,6 +748,9 @@ pub async fn serve_accept_loop<F, Fut>(
             continue;
         };
 
+        // Small messages, such as the echo of a key, are not held back until
+        // the peer has acknowledged the one before.
+        let _ = tcp.set_nodelay(true);
         let app = router.clone();
         let acceptor = tls.as_ref().map(TlsManager::acceptor);
         tokio::spawn(async move {
