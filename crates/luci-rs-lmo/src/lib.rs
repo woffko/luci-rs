@@ -12,11 +12,15 @@ pub mod plural;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use thiserror::Error;
 
-/// Maximum `.lmo` file size accepted (4 MiB — real OpenWrt catalogs are < 200 KiB).
+/// Maximum `.lmo` file size accepted (4 MiB — the largest one of LuCI has 320 KiB).
 pub const MAX_LMO_BYTES: usize = 4 << 20;
+
+/// What an entry takes in the map besides its text.
+const ENTRY_BYTES: usize = std::mem::size_of::<(u32, String)>();
 
 /// Maximum canonicalized key length matching `lmo_canon_hash` (`char res[4096]`).
 const MAX_CANON_LEN: usize = 4096;
@@ -33,6 +37,8 @@ pub enum LmoError {
     MisalignedIndex,
     #[error("lmo entry offset/length out of bounds")]
     EntryOutOfBounds,
+    #[error("lmo entries take more than {0} bytes")]
+    TooMuchText(usize),
     #[error("lmo I/O error: {0}")]
     Io(String),
 }
@@ -180,6 +186,11 @@ impl LmoArchive {
             return Err(LmoError::MisalignedIndex);
         }
 
+        // Entries may refer to the same bytes, so a small file could ask for any
+        // amount of memory. Without that it stays below this: an entry needs 16
+        // bytes in the index, and a byte that is not UTF-8 becomes three.
+        let limit = size.saturating_mul(3);
+        let mut decoded = 0usize;
         let mut entries = BTreeMap::new();
         for chunk in idx_bytes.as_chunks::<16>().0 {
             let key_id = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -193,8 +204,12 @@ impl LmoArchive {
             if end > idx_offset {
                 return Err(LmoError::EntryOutOfBounds);
             }
-            let text = String::from_utf8_lossy(&bytes[offset..end]).into_owned();
-            entries.insert(key_id, text);
+            let text = String::from_utf8_lossy(&bytes[offset..end]);
+            decoded = decoded.saturating_add(ENTRY_BYTES + text.len());
+            if decoded > limit {
+                return Err(LmoError::TooMuchText(limit));
+            }
+            entries.insert(key_id, text.into_owned());
         }
 
         Ok(Self { entries })
@@ -236,6 +251,21 @@ impl LmoArchive {
     }
 }
 
+/// Reads one catalog file. The type is looked at before the file is opened,
+/// because opening a FIFO waits for a writer. No more than the limit is read,
+/// although the file may be growing.
+fn read_archive(path: &Path) -> Option<LmoArchive> {
+    const MAX: u64 = MAX_LMO_BYTES as u64;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let file = fs::File::open(path).ok()?;
+    file.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+    LmoArchive::parse(&bytes).ok()
+}
+
 /// Combined catalog for one language (merged across all `*.<lang>.lmo` files).
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
@@ -272,16 +302,8 @@ impl Catalog {
         }
         paths.sort();
         for path in paths {
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
-            };
-            if meta.len() as usize > MAX_LMO_BYTES {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(ar) = LmoArchive::parse(&bytes) {
-                    catalog.merge(ar);
-                }
+            if let Some(archive) = read_archive(&path) {
+                catalog.merge(archive);
             }
         }
         Ok(catalog)
@@ -289,14 +311,9 @@ impl Catalog {
 
     /// Only fill missing keys. Installed LuCI terms and plural rules win.
     pub fn add_fallback(&mut self, path: &Path) {
-        if !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_LMO_BYTES as u64) {
-            return;
-        }
-        if let Ok(bytes) = fs::read(path) {
-            if let Ok(archive) = LmoArchive::parse(&bytes) {
-                for (id, value) in archive.entries {
-                    self.entries.entry(id).or_insert(value);
-                }
+        if let Some(archive) = read_archive(path) {
+            for (id, value) in archive.entries {
+                self.entries.entry(id).or_insert(value);
             }
         }
     }
@@ -455,5 +472,62 @@ mod tests {
             LmoArchive::parse(&[0, 0, 0, 0, 0, 0, 0xFF, 0xFF]),
             Err(LmoError::BadIndexOffset { .. })
         ));
+    }
+
+    /// `(key_id, offset, length)` entries over `texts`.
+    fn archive(texts: &[u8], entries: &[(u32, u32, u32)]) -> Vec<u8> {
+        let mut out = texts.to_vec();
+        for (key, offset, length) in entries {
+            for field in [*key, 0, *offset, *length] {
+                out.extend_from_slice(&field.to_be_bytes());
+            }
+        }
+        out.extend_from_slice(&(texts.len() as u32).to_be_bytes());
+        out
+    }
+
+    /// Round 4 (B5): entries that share their bytes do not multiply them.
+    #[test]
+    fn a_small_archive_cannot_ask_for_much_memory() {
+        let shared: Vec<_> = (0..1000).map(|key| (key, 0, 4096)).collect();
+        let bomb = archive(&[b'x'; 4096], &shared);
+        let limit = 3 * bomb.len();
+        let refused = LmoArchive::parse(&bomb).err();
+        assert_eq!(refused, Some(LmoError::TooMuchText(limit)));
+        // Two texts out of the same bytes are no reason to refuse it.
+        assert!(LmoArchive::parse(&archive(&[b'x'; 4096], &shared[..2])).is_ok());
+
+        // What the limit has to let through: nothing but empty texts, and
+        // texts that are not UTF-8 at all.
+        let empty: Vec<_> = (0..1000).map(|key| (key, 0, 0)).collect();
+        let parsed = LmoArchive::parse(&archive(&[], &empty)).unwrap();
+        assert_eq!(parsed.entries().len(), 1000);
+        let latin: Vec<_> = (0..64).map(|key| (key, key * 64, 64)).collect();
+        let parsed = LmoArchive::parse(&archive(&[0xe4; 4096], &latin)).unwrap();
+        assert_eq!(parsed.get(63), Some("\u{fffd}".repeat(64).as_str()));
+    }
+
+    /// Round 4 (B5): only regular files are opened.
+    #[test]
+    fn a_fifo_between_the_catalogs_does_not_hold_up_the_others() {
+        let dir = std::env::temp_dir().join(format!("lmo-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(dir.join("base.ru.lmo"))
+            .status();
+        assert!(made.unwrap().success());
+        let bytes = LmoArchive::encode(&BTreeMap::from([(1, "text".into())]));
+        fs::write(dir.join("other.ru.lmo"), bytes).unwrap();
+        let (done, loaded) = std::sync::mpsc::channel();
+        let from = dir.clone();
+        std::thread::spawn(move || {
+            let mut catalog = Catalog::load_dir(&from, "ru").unwrap();
+            catalog.add_fallback(&from.join("base.ru.lmo"));
+            done.send(catalog.entries).unwrap();
+        });
+        let entries = loaded.recv_timeout(std::time::Duration::from_secs(10));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(entries.unwrap(), BTreeMap::from([(1, "text".into())]));
     }
 }

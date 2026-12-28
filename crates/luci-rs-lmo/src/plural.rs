@@ -358,11 +358,15 @@ impl Parser<'_> {
 
     fn parse_unary(&mut self) -> Option<i64> {
         if self.eat(Tok::Not) {
+            self.enter()?;
             let v = self.parse_unary()?;
+            self.depth -= 1;
             return Some(i64::from(v == 0));
         }
         if self.eat(Tok::Sub) {
+            self.enter()?;
             let v = self.parse_unary()?;
+            self.depth -= 1;
             return v.checked_neg();
         }
         self.parse_primary()
@@ -408,5 +412,21 @@ mod tests {
         assert_eq!(cldr_plural("ru", 22), 1);
         assert_eq!(cldr_plural("ru", 25), 2);
         assert_eq!(cldr_plural("en", 101), 1);
+    }
+
+    /// Round 4 (B8): signs count as nesting, like parentheses.
+    #[test]
+    fn signs_and_parentheses_share_the_limit_of_nesting() {
+        let eval = |expr: &str| eval_plural_header(&format!("nplurals=2; plural={expr};"), 5);
+        for (open, close) in [("!", ""), ("-", ""), ("(", ")"), ("!(", ")")] {
+            let nested =
+                |depth: usize| eval(&format!("{}n{}", open.repeat(depth), close.repeat(depth)));
+            assert!(nested(10).is_some(), "{open}");
+            assert!(nested(MAX_DEPTH).is_none(), "{open}");
+            assert!(nested(100).is_none(), "{open}");
+        }
+        // Only nested signs count, not all there are.
+        assert_eq!(eval(&["!!n"; 40].join("+")), Some(40));
+        assert_eq!(eval("!(n==1)&&-n<-4"), Some(1));
     }
 }
