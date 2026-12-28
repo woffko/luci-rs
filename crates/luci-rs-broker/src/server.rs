@@ -80,6 +80,12 @@ fn ubus_failure(what: &str, e: &luci_rs_ubus::UbusError) -> BrokerResponse {
     }
 }
 
+/// The gateway shows no menu then, and the shell asks again. An answer that
+/// takes "not known" for "no" would stay until the page is loaded anew.
+fn menu_not_known(e: &luci_rs_ubus::UbusError) -> BrokerResponse {
+    BrokerResponse::err(503, format!("the menu cannot be checked now: {e}"))
+}
+
 /// The section where stock LuCI keeps the colour of its interface.
 const LUCI_MAIN: (&str, &str) = ("luci", "main");
 /// The section with the settings of the web server.
@@ -2148,14 +2154,20 @@ impl<T: UbusTransport> BrokerEngine<T> {
         for (name, slot) in &mut configs {
             let mut args = Map::new();
             args.insert("config".into(), Value::String(name.clone()));
-            if let Ok(mut reply) = self
+            match self
                 .ubus
                 .call("uci", "get", args, Duration::from_secs(2))
                 .await
             {
-                if let Some(Value::Object(sections)) = reply.remove("values") {
-                    *slot = Some(sections);
+                Ok(mut reply) => {
+                    if let Some(Value::Object(sections)) = reply.remove("values") {
+                        *slot = Some(sections);
+                    }
                 }
+                // There is no such config.
+                Err(luci_rs_ubus::UbusError::Status(_)) => {}
+                // Not known: the menu would lack pages until it is loaded anew.
+                Err(e) => return menu_not_known(&e),
             }
         }
 
@@ -2177,7 +2189,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 },
                 _ => Map::new(),
             },
-            Err(_) => Map::new(),
+            Err(e) => return menu_not_known(&e),
         };
 
         // Looks at the file system, off the thread that serves everybody.
@@ -2851,12 +2863,18 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if rollback {
             args.insert("timeout".into(), Value::from(UCI_ROLLBACK_SECS));
         }
-        if let Err(e) = self
+        match self
             .ubus
             .call("uci", "apply", args, Duration::from_secs(35))
             .await
         {
-            return ubus_failure("uci apply", &e);
+            Ok(_) => {}
+            // Without rollback the commits above have written everything and
+            // told the services, so rpcd finds no staged file any more. LuCI's
+            // `apply_unchecked` counts that answer (204) as success.
+            Err(luci_rs_ubus::UbusError::Status(se))
+                if !rollback && se.code == UBUS_STATUS_NO_DATA => {}
+            Err(e) => return ubus_failure("uci apply", &e),
         }
         {
             let mut store = self.sessions.lock().await;

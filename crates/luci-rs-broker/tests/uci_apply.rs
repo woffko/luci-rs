@@ -72,6 +72,14 @@ impl UbusTransport for FakeRpcd {
                 self.staged.lock().unwrap().retain(|c| *c != cfg);
                 Ok(Map::new())
             }
+            // As rpcd does: "no data" when no staged file is left.
+            ("uci", "apply") if self.staged.lock().unwrap().is_empty() => {
+                Err(UbusError::Status(StatusError {
+                    code: 5,
+                    phase: Phase::Invoke,
+                    call: "uci.apply".into(),
+                }))
+            }
             ("uci", "apply") => {
                 self.staged.lock().unwrap().clear();
                 if args.get("rollback").and_then(Value::as_bool) == Some(true) {
@@ -228,6 +236,7 @@ async fn unchecked_apply_commits_every_config_first() {
         })
         .await;
     assert!(r.ok, "{r:?}");
+    assert_eq!(r.result.unwrap()["applied"], json!(true));
     let seen = uci_calls(&calls);
     let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
     assert_eq!(methods, ["commit", "commit", "apply"]);

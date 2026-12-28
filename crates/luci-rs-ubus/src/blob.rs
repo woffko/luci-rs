@@ -58,8 +58,6 @@ pub enum BlobError {
     NameOutOfBounds,
     #[error("blobmsg string or name contains embedded NUL byte")]
     EmbeddedNul,
-    #[error("invalid UTF-8 in blobmsg string")]
-    InvalidUtf8,
     #[error("cannot encode JSON value of type {0} into blobmsg")]
     UnsupportedValue(&'static str),
     #[error("integer value out of i64 range")]
@@ -363,9 +361,10 @@ fn decode_blobmsg(attr: RawAttr<'_>, depth: usize) -> Result<(String, Value), Bl
     if 2 + name_len > p.len() || hdr_len > p.len() {
         return Err(BlobError::NameOutOfBounds);
     }
-    let name = std::str::from_utf8(&p[2..2 + name_len])
-        .map_err(|_| BlobError::InvalidUtf8)?
-        .to_owned();
+    // blobmsg strings are bytes: an SSID, a file name or a file may hold any.
+    // Such a byte costs the one character, not the whole message, as with
+    // stock LuCI, where the browser replaces it.
+    let name = String::from_utf8_lossy(&p[2..2 + name_len]).into_owned();
     let data = &p[hdr_len..];
 
     let val = match attr.id {
@@ -376,10 +375,7 @@ fn decode_blobmsg(attr: RawAttr<'_>, depth: usize) -> Result<(String, Value), Bl
                 Some(i) => &data[..i],
                 None => data,
             };
-            let s = std::str::from_utf8(trimmed)
-                .map_err(|_| BlobError::InvalidUtf8)?
-                .to_owned();
-            Value::String(s)
+            Value::String(String::from_utf8_lossy(trimmed).into_owned())
         }
         BM_INT64 => {
             if data.len() < 8 {
@@ -483,6 +479,22 @@ mod tests {
         // Decodes back to null, in tables and in arrays.
         let back = decode_table(&body).expect("decode");
         assert_eq!(Value::Object(back), input);
+    }
+
+    /// The name of a neighbour's network, a file or a line in one can hold any
+    /// byte. It must not cost the rest of the answer.
+    #[test]
+    fn a_byte_that_is_no_utf8_costs_one_character_only() {
+        let mut input = Map::new();
+        input.insert("ssid".into(), Value::String("caf#".into()));
+        input.insert("na#me".into(), Value::String("fine".into()));
+        let mut raw = encode_table(&input).expect("encode");
+        for byte in raw.iter_mut().filter(|b| **b == b'#') {
+            *byte = 0xe9;
+        }
+        let back = decode_table(&raw).expect("decode");
+        assert_eq!(back["ssid"], "caf\u{fffd}");
+        assert_eq!(back["na\u{fffd}me"], "fine");
     }
 
     #[test]
