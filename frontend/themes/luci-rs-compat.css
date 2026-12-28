@@ -44,6 +44,9 @@ body.modal-overlay-active {
   max-width: 1360px;
   margin: 0 auto;
 }
+/* In the middle of the frame. Its width with the scroll bar counts, or a page
+ * would move when it grows longer than the window, away from the path above it. */
+#maincontent { margin-left: max(0px, calc((100vw - 1360px) / 2 - 28px)); }
 
 .hidden,
 [hidden] {

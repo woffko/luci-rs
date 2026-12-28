@@ -131,32 +131,36 @@ browserTest("the entries of the classic bar are in the middle of the window", { 
   }
 });
 
-browserTest("the path and the tabs of a page are in the middle under the classic bar", { gateway: classic }, async (h) => {
-  const look = () => h.page.evaluate(() => {
-    const box = (el) => el.getBoundingClientRect().toJSON();
-    const lines = new Map();
-    for (const tab of document.querySelectorAll(".route-tab")) {
-      const b = box(tab);
-      const line = lines.get(b.top) || { left: b.left, right: b.right };
-      lines.set(b.top, { left: Math.min(line.left, b.left), right: Math.max(line.right, b.right) });
-    }
-    return { path: box(document.getElementById("breadcrumb")), buttons: box(document.querySelector(".topbar-right")), tabs: [...lines.values()] };
-  });
-  const middle = (b) => (b.left + b.right) / 2;
-  for (const width of [2560, 1366, 1024, PHONE.width]) {
+browserTest("under the classic bar the path and the tabs begin where the body of the page begins", { gateway: classic }, async (h) => {
+  const bodyOf = async (frame) => {
+    if (!frame) return h.page.evaluate(() => document.querySelector("#overview-host > *").getBoundingClientRect().left);
+    return (await h.box("#sandbox-frame")).left + (await frame.evaluate(() => document.getElementById("maincontent").getBoundingClientRect().left));
+  };
+  const pages = [["admin/status/logs/syslog", true], ["admin/network/dhcp", false], ["admin/services/luci-rs", false], ["admin/services/uhttpd", false], ["admin/status/overview", false]];
+  for (const width of [2560, 1500, 1366, 1024, PHONE.width]) {
     await h.page.setViewportSize({ width, height: 800 });
-    await h.start("admin/status/logs/syslog");
-    const { path, buttons, tabs } = await look();
-    assert.ok(tabs.length > 0, `${width}: the page has tabs`);
-    for (const line of tabs) assert.ok(Math.abs(middle(line) - width / 2) < 2, `${width}: the middle of a line of tabs is at ${middle(line)}`);
-    assert.ok(path.left >= 0 && path.right <= buttons.left, `${width}: the path ends at ${path.right}, the buttons begin at ${buttons.left}`);
-    if (width > PHONE.width) assert.ok(Math.abs(middle(path) - width / 2) < 2, `${width}: the middle of the path is at ${middle(path)}`);
-    assert.ok(width - buttons.right < 26, `${width}: the buttons are at the right edge`);
+    for (const [route, hasTabs] of pages) {
+      await h.start(route);
+      const frame = await h.current();
+      const where = `${width}, ${route}`;
+      const near = (left, what, of) => assert.ok(Math.abs(left - of) < 1.5, `${where}: ${what} at ${left}, the body at ${of}`);
+      const body = await bodyOf(frame);
+      const [path, buttons] = [await h.box("#breadcrumb"), await h.box(".topbar-right")];
+      near(path.left, "the path begins", body);
+      assert.ok(path.right <= buttons.left, `${where}: the path ends at ${path.right}, the buttons begin at ${buttons.left}`);
+      assert.ok(width - buttons.right < 26, `${where}: the buttons are at the right edge`);
+      const tabs = await h.page.evaluate(() => [...document.querySelectorAll(".route-tab-row")].filter((el) => el.offsetWidth).map((el) => el.firstElementChild.getBoundingClientRect().left));
+      assert.equal(tabs.length > 0, hasTabs, `${where}: tabs`);
+      for (const left of tabs) near(left, "the tabs begin", body);
+      if (!frame) {
+        await h.page.evaluate(() => { document.querySelector("#overview-host > *").textContent = "short"; });
+        near(await bodyOf(frame), "with little in it the body begins", body);
+      } else {
+        await frame.evaluate(() => { document.getElementById("view").style.height = "4000px"; });
+        near(await bodyOf(frame), "with a scroll bar the body begins", body);
+      }
+    }
   }
-  await h.page.setViewportSize({ width: 1366, height: 800 });
-  await h.page.evaluate(() => document.documentElement.removeAttribute("data-menu"));
-  const side = await look();
-  assert.ok(side.path.left < 330 && side.tabs[0].left < 330, "with the side menu both begin at the left");
 });
 
 browserTest(

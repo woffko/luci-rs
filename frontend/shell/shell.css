@@ -1500,16 +1500,26 @@ html[data-menu="classic"] .sidebar-footer {
   padding: 0;
   border-top: none;
 }
-/* The path and the tabs of a page are in the middle, below the entries. A path
- * that has no room there moves to the left, away from the buttons. */
-html[data-menu="classic"] .topbar {
-  height: 46px;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, auto) minmax(max-content, 1fr);
+/* Path and tabs begin where the title and the body of the page begin, and so do
+ * the pages of the shell: the edge is that of #maincontent in luci-rs-compat.css.
+ * It counts from the width of the window, so a scroll bar moves nothing. */
+html[data-menu="classic"] .workspace {
+  --page-width: 1360px;
+  --page-edge: max(28px, calc((100vw - var(--page-width)) / 2));
 }
-html[data-menu="classic"] .topbar-left { grid-column: 2; min-width: 0; }
-html[data-menu="classic"] .topbar-right { grid-column: 3; justify-self: end; }
-html[data-menu="classic"] .route-tab-row { justify-content: center; }
+html[data-menu="classic"] .workspace:has(.overview:not(.hidden) .lrs-page) { --page-width: 1120px; }
+html[data-menu="classic"] .topbar { height: 46px; padding-left: var(--page-edge); }
+html[data-menu="classic"] .route-tabs { padding-inline: var(--page-edge); }
+html[data-menu="classic"] .overview {
+  max-width: none;
+  margin: 0;
+  padding-inline: var(--page-edge);
+}
+/* As grid items with automatic margins they would shrink to their content. */
+html[data-menu="classic"] .overview > :is(.lrs-page, .lrs-notice-box) { width: 100%; margin-inline: 0; }
+@media (max-width: 720px) {
+  html[data-menu="classic"] .workspace:not(:has(.overview:not(.hidden))) { --page-edge: 12px; }
+}
 html[data-menu="classic"] #mobile-menu-btn { display: none; }
 
 @media (min-width: 861px) {
