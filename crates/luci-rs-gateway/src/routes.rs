@@ -92,10 +92,7 @@ impl<B: BrokerClient> AppState<B> {
         let (acls, _acl_errs) = AclSet::load_dir(&config.acl_dir);
         let (mut menu, _errs) = MenuIndex::load_dir(&config.menu_dir);
         menu.register_builtin_native_modules(&acls);
-        let (plugins, _p_errs) = PluginRegistry::load_dir_with_socket_root(
-            &config.plugins_dir,
-            &config.plugin_socket_root,
-        );
+        let (plugins, _p_errs) = PluginRegistry::load_with_roots(&config.plugin_roots());
         plugins.apply_to_menu(&mut menu);
         let stamp = language_stamp(&config);
         let languages = discover_languages(&config.lmo_dir);
@@ -126,10 +123,7 @@ impl<B: BrokerClient> AppState<B> {
         let (acls, _acl_errs) = AclSet::load_dir(&self.config.acl_dir);
         let (mut menu, _errs) = MenuIndex::load_dir(&self.config.menu_dir);
         menu.register_builtin_native_modules(&acls);
-        let (plugins, _p_errs) = PluginRegistry::load_dir_with_socket_root(
-            &self.config.plugins_dir,
-            &self.config.plugin_socket_root,
-        );
+        let (plugins, _p_errs) = PluginRegistry::load_with_roots(&self.config.plugin_roots());
         plugins.apply_to_menu(&mut menu);
         let search = SearchIndex::build(&menu, &self.config.www_root);
         *self.menu.write().unwrap_or_else(|e| e.into_inner()) = menu;
@@ -2563,7 +2557,7 @@ async fn api_plugin_action<B: BrokerClient>(
     let Some(manifest) = manifest else {
         return api_error(StatusCode::NOT_FOUND, "plugin not found");
     };
-    let PluginKind::Socket { socket_path } = manifest.kind else {
+    let PluginKind::Socket { socket_path, .. } = manifest.kind else {
         return api_error(
             StatusCode::BAD_REQUEST,
             "declarative plugins execute via /api/app/<app_id>/rpc",

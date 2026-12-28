@@ -1,5 +1,6 @@
 //! Configuration for unprivileged `luci-rs` gateway (CLI flags + env vars).
 
+use luci_rs_plugin_sdk::PluginRoots;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -81,6 +82,15 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// Where the plugins and what they name have to be.
+    pub fn plugin_roots(&self) -> PluginRoots {
+        PluginRoots {
+            apps: self.plugins_dir.clone(),
+            sockets: self.plugin_socket_root.clone(),
+            ..PluginRoots::default()
+        }
+    }
+
     /// Parses CLI flags and environment overrides.
     pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut cfg = Self::default();

@@ -6,6 +6,8 @@
 //!    UCI forms, and confirmed actions rendered natively by Trusted App Shell.
 //! 2. **External Unix-socket plugins** (`/var/run/luci-rs-plugins/<id>/plugin.sock`):
 //!    structured JSON request/response in the body (never stuffed into HTTP headers).
+//!    Such a plugin may also have a WebSocket (`ws_socket`), opened with a ticket
+//!    that the broker signs, and pages of its own (`static_dir`).
 //!
 //! Both models participate in `MenuIndex` `replaces` so native screens can replace
 //! legacy LuCI routes one-by-one without modifying installed `luci-app-*` packages.
@@ -25,8 +27,13 @@ use thiserror::Error;
 
 pub const DEFAULT_PLUGINS_DIR: &str = "/usr/share/luci-rs/apps";
 pub const PLUGIN_SOCKET_ROOT: &str = "/var/run/luci-rs-plugins";
+/// Keys that the broker shares with plugin daemons. The gateway must never see
+/// this directory: it is not mounted into the gateway's jail.
+pub const PLUGIN_KEY_ROOT: &str = "/var/run/luci-rs-broker-keys";
 const MAX_MANIFEST_BYTES: u64 = 128 * 1024; // 128 KiB
 const MAX_SECTIONS_PER_PLUGIN: usize = 32;
+/// Each of them is a question to rpcd when a ticket is asked for.
+pub const MAX_WS_PROFILES: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum PluginError {
@@ -46,13 +53,73 @@ pub enum PluginError {
     Invalid { id: String, reason: String },
     #[error("plugin socket rejected: {0}")]
     SocketPath(String),
+    #[error("static_dir rejected: {0}")]
+    StaticDir(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum PluginKind {
     Declarative,
-    Socket { socket_path: String },
+    Socket {
+        socket_path: String,
+        /// Socket of the plugin's WebSocket sessions, below
+        /// [`PLUGIN_SOCKET_ROOT`]. A session is opened with a ticket, so this
+        /// needs `ticket_key_path` and `ws_profiles` or `ws_acl_groups`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ws_socket: Option<String>,
+        /// Pages of the plugin, served as `/app/<id>/`: the directory
+        /// `<id>/www` below [`DEFAULT_PLUGINS_DIR`], or one inside it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        static_dir: Option<String>,
+        /// Without `ws_profiles`: every ticket needs the password again.
+        #[serde(default)]
+        require_step_up: bool,
+        /// Without `ws_profiles`: a session needs one of these ACL groups, and
+        /// the ticket names those that the operator has.
+        #[serde(default)]
+        ws_acl_groups: Vec<String>,
+        /// The kinds of session the plugin offers, by name.
+        #[serde(default)]
+        ws_profiles: BTreeMap<String, WsProfileSpec>,
+        /// Key that signs the tickets: a file in [`PLUGIN_KEY_ROOT`], read by
+        /// the broker and the plugin's daemon only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket_key_path: Option<String>,
+    },
+}
+
+/// What one kind of WebSocket session asks of the operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsProfileSpec {
+    /// ACL group that the operator must have.
+    pub acl: String,
+    /// The operator has to have entered the password again just now.
+    #[serde(default)]
+    pub step_up: bool,
+    /// The operator has to confirm each session in a dialog of the shell.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+impl PluginKind {
+    pub fn is_socket(&self) -> bool {
+        matches!(self, Self::Socket { .. })
+    }
+
+    pub fn ws_socket(&self) -> Option<&str> {
+        match self {
+            Self::Socket { ws_socket, .. } => ws_socket.as_deref(),
+            Self::Declarative => None,
+        }
+    }
+
+    pub fn static_dir(&self) -> Option<&str> {
+        match self {
+            Self::Socket { static_dir, .. } => static_dir.as_deref(),
+            Self::Declarative => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +263,29 @@ pub struct PluginSummary {
     pub app_id: String,
     pub replaces: Vec<String>,
     pub is_socket: bool,
+    /// The plugin has a WebSocket (`/ws/app/<id>`).
+    pub has_ws: bool,
+    /// The plugin has pages of its own (`/app/<id>/`).
+    pub has_static_ui: bool,
+}
+
+/// The directories that the paths in a manifest must stay in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginRoots {
+    /// The manifests themselves and the pages of the plugins.
+    pub apps: PathBuf,
+    pub sockets: PathBuf,
+    pub keys: PathBuf,
+}
+
+impl Default for PluginRoots {
+    fn default() -> Self {
+        Self {
+            apps: PathBuf::from(DEFAULT_PLUGINS_DIR),
+            sockets: PathBuf::from(PLUGIN_SOCKET_ROOT),
+            keys: PathBuf::from(PLUGIN_KEY_ROOT),
+        }
+    }
 }
 
 /// Registry of all validated native plugins discovered on disk.
@@ -207,15 +297,18 @@ pub struct PluginRegistry {
 impl PluginRegistry {
     /// Loads and validates every `*.json` manifest inside `dir`.
     pub fn load_dir(dir: &Path) -> (Self, Vec<PluginError>) {
-        Self::load_dir_with_socket_root(dir, Path::new(PLUGIN_SOCKET_ROOT))
+        Self::load_with_roots(&PluginRoots {
+            apps: dir.to_owned(),
+            ..PluginRoots::default()
+        })
     }
 
-    /// Like [`Self::load_dir`], with the directory that socket plugins must
-    /// live in given explicitly.
-    pub fn load_dir_with_socket_root(dir: &Path, socket_root: &Path) -> (Self, Vec<PluginError>) {
+    /// Like [`Self::load_dir`] for `roots.apps`, with the other directories
+    /// given as well.
+    pub fn load_with_roots(roots: &PluginRoots) -> (Self, Vec<PluginError>) {
         let mut reg = Self::default();
         let mut errors = Vec::new();
-        let Ok(rd) = fs::read_dir(dir) else {
+        let Ok(rd) = fs::read_dir(&roots.apps) else {
             return (reg, errors);
         };
         let mut paths: Vec<PathBuf> = rd
@@ -226,7 +319,7 @@ impl PluginRegistry {
         paths.sort();
 
         for path in paths {
-            match Self::parse_file_with_socket_root(&path, socket_root) {
+            match Self::parse_file_with_roots(&path, roots) {
                 Ok(manifest) => {
                     reg.insert(manifest);
                 }
@@ -237,12 +330,12 @@ impl PluginRegistry {
     }
 
     pub fn parse_file(path: &Path) -> Result<PluginManifest, PluginError> {
-        Self::parse_file_with_socket_root(path, Path::new(PLUGIN_SOCKET_ROOT))
+        Self::parse_file_with_roots(path, &PluginRoots::default())
     }
 
-    pub fn parse_file_with_socket_root(
+    pub fn parse_file_with_roots(
         path: &Path,
-        socket_root: &Path,
+        roots: &PluginRoots,
     ) -> Result<PluginManifest, PluginError> {
         let path_str = path.display().to_string();
         let meta = fs::metadata(path).map_err(|source| PluginError::Io {
@@ -256,24 +349,24 @@ impl PluginRegistry {
             path: path_str.clone(),
             source,
         })?;
-        Self::parse_str_with_socket_root(&path_str, &raw, socket_root)
+        Self::parse_str_with_roots(&path_str, &raw, roots)
     }
 
     pub fn parse_str(source_name: &str, raw: &str) -> Result<PluginManifest, PluginError> {
-        Self::parse_str_with_socket_root(source_name, raw, Path::new(PLUGIN_SOCKET_ROOT))
+        Self::parse_str_with_roots(source_name, raw, &PluginRoots::default())
     }
 
-    pub fn parse_str_with_socket_root(
+    pub fn parse_str_with_roots(
         source_name: &str,
         raw: &str,
-        socket_root: &Path,
+        roots: &PluginRoots,
     ) -> Result<PluginManifest, PluginError> {
         let manifest: PluginManifest =
             serde_json::from_str(raw).map_err(|source| PluginError::Json {
                 path: source_name.to_owned(),
                 source,
             })?;
-        validate_manifest(&manifest, socket_root)?;
+        validate_manifest(&manifest, roots)?;
         Ok(manifest)
     }
 
@@ -285,6 +378,10 @@ impl PluginRegistry {
         self.plugins.get(id)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &PluginManifest> {
+        self.plugins.values()
+    }
+
     pub fn summaries(&self) -> Vec<PluginSummary> {
         self.plugins
             .values()
@@ -294,7 +391,9 @@ impl PluginRegistry {
                 route: p.route.clone(),
                 app_id: p.app_id.clone(),
                 replaces: p.replaces.clone(),
-                is_socket: matches!(p.kind, PluginKind::Socket { .. }),
+                is_socket: p.kind.is_socket(),
+                has_ws: p.kind.ws_socket().is_some(),
+                has_static_ui: p.kind.static_dir().is_some(),
             })
             .collect()
     }
@@ -351,7 +450,7 @@ fn validate_route(s: &str) -> bool {
         })
 }
 
-fn validate_manifest(m: &PluginManifest, socket_root: &Path) -> Result<(), PluginError> {
+fn validate_manifest(m: &PluginManifest, roots: &PluginRoots) -> Result<(), PluginError> {
     if !validate_id(&m.id) {
         return Err(PluginError::Invalid {
             id: m.id.clone(),
@@ -392,12 +491,75 @@ fn validate_manifest(m: &PluginManifest, socket_root: &Path) -> Result<(), Plugi
             });
         }
     }
-    if let PluginKind::Socket { ref socket_path } = m.kind {
-        if !socket_path_is_under(socket_root, socket_path) {
-            return Err(PluginError::Invalid {
-                id: m.id.clone(),
-                reason: format!("socket_path must reside under {}", socket_root.display()),
-            });
+    validate_kind(&m.id, &m.kind, roots).map_err(|reason| PluginError::Invalid {
+        id: m.id.clone(),
+        reason,
+    })
+}
+
+fn validate_kind(id: &str, kind: &PluginKind, roots: &PluginRoots) -> Result<(), String> {
+    let PluginKind::Socket {
+        socket_path,
+        ws_socket,
+        static_dir,
+        require_step_up: _,
+        ws_acl_groups,
+        ws_profiles,
+        ticket_key_path,
+    } = kind
+    else {
+        return Ok(());
+    };
+    let root = roots.sockets.as_path();
+    if !socket_path_is_under(root, socket_path) {
+        return Err(format!("socket_path must reside under {}", root.display()));
+    }
+    if ws_socket
+        .as_ref()
+        .is_some_and(|ws| !socket_path_is_under(root, ws))
+    {
+        return Err(format!("ws_socket must reside under {}", root.display()));
+    }
+    if ws_profiles.len() > MAX_WS_PROFILES || ws_acl_groups.len() > MAX_WS_PROFILES {
+        return Err(format!(
+            "too many WebSocket profiles (max {MAX_WS_PROFILES})"
+        ));
+    }
+    for (name, spec) in ws_profiles {
+        if !validate_id(name) || !validate_acl_group(&spec.acl) {
+            return Err(format!("invalid ws_profiles entry '{name}'"));
+        }
+    }
+    if let Some(group) = ws_acl_groups.iter().find(|g| !validate_acl_group(g)) {
+        return Err(format!("invalid ws_acl_groups entry '{group}'"));
+    }
+    if ws_socket.is_some() {
+        // Without these nobody could be let in, or anybody would be.
+        if ticket_key_path.is_none() {
+            return Err("ws_socket needs ticket_key_path".into());
+        }
+        if ws_profiles.is_empty() && ws_acl_groups.is_empty() {
+            return Err("ws_socket needs ws_profiles or ws_acl_groups".into());
+        }
+    }
+    if let Some(key) = ticket_key_path {
+        // Directly in the directory: whoever may create a file in a directory
+        // of its own below it must not be able to offer a key.
+        if !path_is_under(&roots.keys, key) || Path::new(key).parent() != Some(&roots.keys) {
+            return Err(format!(
+                "ticket_key_path must be a file in {}",
+                roots.keys.display()
+            ));
+        }
+    }
+    if let Some(dir) = static_dir {
+        let own = roots.apps.join(id).join("www");
+        if !(path_is_under(&roots.apps, dir) && Path::new(dir).starts_with(&own)) {
+            return Err(format!("static_dir must be {} or below", own.display()));
+        }
+        // A directory that is not there yet is looked at when it is used.
+        if fs::symlink_metadata(dir).is_ok() {
+            resolve_static_dir(&roots.apps, dir).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
@@ -415,10 +577,14 @@ fn validate_acl_group(s: &str) -> bool {
 /// the name prefix (`<root>-other/x.sock`) is not below it, and `..` is never
 /// accepted.
 pub fn socket_path_is_under(root: &Path, socket_path: &str) -> bool {
-    if socket_path.is_empty() || socket_path.contains('\0') {
+    path_is_under(root, socket_path)
+}
+
+fn path_is_under(root: &Path, text: &str) -> bool {
+    if text.is_empty() || text.contains('\0') {
         return false;
     }
-    let path = Path::new(socket_path);
+    let path = Path::new(text);
     if !path.is_absolute()
         || path
             .components()
@@ -428,6 +594,26 @@ pub fn socket_path_is_under(root: &Path, socket_path: &str) -> bool {
     }
     path.strip_prefix(root)
         .is_ok_and(|rest| rest.components().next().is_some())
+}
+
+/// Resolves the `static_dir` of a validated manifest for serving files.
+///
+/// No part of the path below the directory of the plugins may be a link: a
+/// package has no reason for one, and it would publish another directory.
+pub fn resolve_static_dir(apps: &Path, static_dir: &str) -> Result<PathBuf, PluginError> {
+    let refused = |why: String| PluginError::StaticDir(why);
+    let rel = Path::new(static_dir)
+        .strip_prefix(apps)
+        .map_err(|_| refused(format!("path is not below {}", apps.display())))?;
+    let real_root = fs::canonicalize(apps).map_err(|e| refused(e.to_string()))?;
+    let real = fs::canonicalize(static_dir).map_err(|e| refused(e.to_string()))?;
+    if real != real_root.join(rel) || real == real_root {
+        return Err(refused("path leads through a link".into()));
+    }
+    if !real.is_dir() {
+        return Err(refused("path is not a directory".into()));
+    }
+    Ok(real)
 }
 
 /// Resolves a manifest's `socket_path` for connecting.
@@ -612,5 +798,197 @@ mod tests {
         assert!(resolve_socket_path(&root, foreign.to_str().expect("utf8")).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A plugin with everything a WebSocket plugin can have.
+    const CONSOLE: &str = r#"{
+        "id": "native-console", "title": "Console", "route": "admin/services/console",
+        "app_id": "native-console", "required_acl": ["console-view"],
+        "kind": {
+            "type": "socket",
+            "socket_path": "/var/run/luci-rs-plugins/console/plugin.sock",
+            "ws_socket": "/var/run/luci-rs-plugins/console/plugin.sock",
+            "static_dir": "/usr/share/luci-rs/apps/native-console/www",
+            "require_step_up": true,
+            "ws_acl_groups": ["console-view", "console-admin"],
+            "ws_profiles": {
+                "view": { "acl": "console-view" },
+                "admin": { "acl": "console-admin", "step_up": true, "confirm": true }
+            },
+            "ticket_key_path": "/var/run/luci-rs-broker-keys/console.key"
+        }
+    }"#;
+
+    fn console_with(field: &str, value: Value) -> Result<PluginManifest, PluginError> {
+        let mut m: Value = serde_json::from_str(CONSOLE).expect("json");
+        match value {
+            Value::Null => {
+                m["kind"].as_object_mut().expect("kind").remove(field);
+            }
+            value => m["kind"][field] = value,
+        }
+        PluginRegistry::parse_str("console.json", &m.to_string())
+    }
+
+    #[test]
+    fn websocket_plugin_fields_are_read_and_optional() {
+        let full = PluginRegistry::parse_str("console.json", CONSOLE).expect("parse");
+        let PluginKind::Socket {
+            ref ws_profiles,
+            require_step_up,
+            ..
+        } = full.kind
+        else {
+            panic!("not a socket plugin");
+        };
+        assert!(require_step_up);
+        assert_eq!(
+            ws_profiles["view"],
+            WsProfileSpec {
+                acl: "console-view".into(),
+                step_up: false,
+                confirm: false
+            }
+        );
+        assert!(ws_profiles["admin"].step_up && ws_profiles["admin"].confirm);
+        // What the browser is told is the manifest again.
+        let text = serde_json::to_string(&full).expect("encode");
+        assert_eq!(PluginRegistry::parse_str("x", &text).expect("parse"), full);
+
+        // A manifest from before these fields.
+        let old = r#"{ "id": "native-demo", "title": "Demo", "route": "admin/services/demo",
+            "app_id": "luci-app-demo",
+            "kind": { "type": "socket", "socket_path": "/var/run/luci-rs-plugins/d.sock" } }"#;
+        let old = PluginRegistry::parse_str("demo.json", old).expect("parse");
+        assert_eq!(
+            serde_json::to_value(&old.kind).expect("encode"),
+            serde_json::json!({
+                "type": "socket", "socket_path": "/var/run/luci-rs-plugins/d.sock",
+                "require_step_up": false, "ws_acl_groups": [], "ws_profiles": {}
+            })
+        );
+        let mut reg = PluginRegistry::default();
+        reg.insert(full);
+        reg.insert(old);
+        let told: Vec<_> = reg
+            .summaries()
+            .into_iter()
+            .map(|p| (p.id, p.is_socket, p.has_ws, p.has_static_ui))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("native-console".into(), true, true, true),
+                ("native-demo".into(), true, false, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn websocket_plugin_paths_stay_in_their_directories() {
+        use serde_json::json;
+        for (field, bad) in [
+            ("ws_socket", "/var/run/ubus/ubus.sock"),
+            ("ws_socket", "/var/run/luci-rs-plugins/../ubus/ubus.sock"),
+            ("ticket_key_path", "/var/run/luci-rs-broker/console.key"),
+            ("ticket_key_path", "/var/run/luci-rs-broker-keys"),
+            (
+                "ticket_key_path",
+                "/var/run/luci-rs-broker-keys/../luci-rs-broker/x.key",
+            ),
+            ("ticket_key_path", "/var/run/luci-rs-broker-keys/sub/x.key"),
+            ("ticket_key_path", "/var/run/luci-rs-broker-keys-x/x.key"),
+            ("ticket_key_path", "console.key"),
+            ("static_dir", "/usr/share/luci-rs/apps/other/www"),
+            ("static_dir", "/usr/share/luci-rs/apps/native-console"),
+            ("static_dir", "/usr/share/luci-rs/apps/native-console/etc"),
+            (
+                "static_dir",
+                "/usr/share/luci-rs/apps/native-console/www/../../other/www",
+            ),
+            ("static_dir", "/etc"),
+            ("static_dir", ""),
+        ] {
+            assert!(
+                console_with(field, json!(bad)).is_err(),
+                "{field} = {bad:?}"
+            );
+        }
+        assert!(console_with(
+            "static_dir",
+            json!("/usr/share/luci-rs/apps/native-console/www/en")
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_websocket_is_refused_without_a_key_or_rules() {
+        use serde_json::json;
+        assert!(console_with("ticket_key_path", Value::Null).is_err());
+        assert!(console_with("ws_profiles", Value::Null).is_ok());
+        assert!(console_with("ws_acl_groups", Value::Null).is_ok());
+        for bad in [
+            json!({ "x/y": { "acl": "a" } }),
+            json!({ "x": { "acl": "" } }),
+            json!({ "x": { "acl": "../a" } }),
+            json!({ "x": {} }),
+            (0..=MAX_WS_PROFILES)
+                .map(|i| (format!("p{i}"), json!({ "acl": "a" })))
+                .collect(),
+        ] {
+            assert!(console_with("ws_profiles", bad.clone()).is_err(), "{bad}");
+        }
+        assert!(console_with("ws_acl_groups", json!(["a b"])).is_err());
+        let mut m: Value = serde_json::from_str(CONSOLE).expect("json");
+        m["kind"]["ws_profiles"] = json!({});
+        m["kind"]["ws_acl_groups"] = json!([]);
+        assert!(PluginRegistry::parse_str("console.json", &m.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_static_dir_behind_a_link_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("luci-rs-sdk-www-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let apps = base.join("apps");
+        let own = apps.join("native-console");
+        let elsewhere = base.join("elsewhere/www");
+        fs::create_dir_all(own.join("www")).expect("mkdir");
+        fs::create_dir_all(&elsewhere).expect("mkdir");
+        let roots = PluginRoots {
+            apps: apps.clone(),
+            ..PluginRoots::default()
+        };
+        let www = own.join("www").display().to_string();
+        let text = CONSOLE.replace("/usr/share/luci-rs/apps/native-console/www", &www);
+        let parse = || PluginRegistry::parse_str_with_roots("console.json", &text, &roots);
+        assert!(parse().is_ok());
+        assert_eq!(
+            resolve_static_dir(&apps, &www).expect("resolve"),
+            fs::canonicalize(own.join("www")).expect("canon")
+        );
+
+        // The directory itself, then one on the way to it.
+        fs::remove_dir(own.join("www")).expect("rmdir");
+        symlink(&elsewhere, own.join("www")).expect("symlink");
+        assert!(parse().is_err() && resolve_static_dir(&apps, &www).is_err());
+        fs::remove_dir_all(&own).expect("rm");
+        symlink(base.join("elsewhere"), &own).expect("symlink");
+        assert!(parse().is_err() && resolve_static_dir(&apps, &www).is_err());
+        // Not there yet: the manifest is good, but nothing is served.
+        fs::remove_file(&own).expect("rm");
+        assert!(parse().is_ok() && resolve_static_dir(&apps, &www).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Checks the manifest of another package against this version:
+    /// `LUCI_RS_PLUGIN_MANIFEST=<file> cargo test -p luci-rs-plugin-sdk -- --ignored`
+    #[test]
+    #[ignore = "needs LUCI_RS_PLUGIN_MANIFEST"]
+    fn manifest_of_another_package() {
+        let path = std::env::var("LUCI_RS_PLUGIN_MANIFEST").expect("LUCI_RS_PLUGIN_MANIFEST");
+        PluginRegistry::parse_file(Path::new(&path)).expect("a valid manifest");
     }
 }
