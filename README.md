@@ -113,6 +113,15 @@ flowchart LR
 
 The two are separate processes under separate accounts, but one executable, `/usr/libexec/luci-rs-bin`: both paths are links to it, and the name under which it starts selects the daemon, as with BusyBox. A router stores the libraries that both use only once.
 
+| Architecture | Package (`.apk`) | Installed | In a firmware image (SquashFS) |
+|---|---:|---:|---:|
+| `x86_64` | 2.5 MB | 5.3 MB | 2.0 MB |
+| `aarch64` | 2.4 MB | 4.6 MB | 1.9 MB |
+| `arm` (ARMv7) | 2.0 MB | 3.5 MB | 1.6 MB |
+| `mipsel` | 2.7 MB | 6.8 MB | 2.0 MB |
+
+Release 0.1.0-r16. A language package adds 12 to 15 KB, installed 24 to 41 KB.
+
 Supported OpenWrt 25.12 target families: **`x86_64`**, **`aarch64`**, **`arm`**, **`mips`/`mipsel`** (pure-Rust `tls-rustcrypto`), and **`riscv64`**.
 
 ---
