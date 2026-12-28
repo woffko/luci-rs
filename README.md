@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20MSRV%201.82-orange?logo=rust)](Cargo.toml)
 [![OpenWrt](https://img.shields.io/badge/OpenWrt-25.12%2B%20(apk)-00B5E2?logo=openwrt)](openwrt/luci-rs/Makefile)
 [![Gateway Safety](https://img.shields.io/badge/gateway-%23!%5Bforbid(unsafe__code)%5D-brightgreen)](crates/luci-rs-gateway/src/main.rs)
-[![License](https://img.shields.io/badge/License-GPL--2.0--only-blue)](Cargo.toml)
+[![License](https://img.shields.io/badge/License-GPL--2.0--only-blue)](LICENSE)
 
 `luci-rs` replaces `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, and legacy LuCI themes with a two-process Rust architecture that runs **unmodified OpenWrt 25.12 `luci-app-*` packages** inside per-app `null`-origin browser sandboxes—while delivering an OPNsense-inspired interface, instant full-text settings search, orthogonal light/dark/accent theming, one-click Port 443 takeover with rollback, and native OpenWrt ACME TLS integration.
 
@@ -189,4 +189,4 @@ cd docker && docker compose up --build
 
 ## License
 
-`GPL-2.0-only` — see [Cargo.toml](Cargo.toml) and [openwrt/luci-rs/Makefile](openwrt/luci-rs/Makefile).
+`GPL-2.0-only` — see [LICENSE](LICENSE) and [openwrt/luci-rs/Makefile](openwrt/luci-rs/Makefile).

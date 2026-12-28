@@ -20,14 +20,15 @@ Runtime dependencies declared by `openwrt/luci-rs/Makefile`:
 
 ### Using the OpenWrt 25.12 SDK
 
-`openwrt/luci-rs/Makefile` uses the standard OpenWrt `feeds/packages/lang/rust/rust-package.mk` integration and builds with `--locked` against the tracked `Cargo.lock`.
+`openwrt/luci-rs/Makefile` uses the standard OpenWrt `feeds/packages/lang/rust/rust-package.mk` integration (`PKG_LICENSE:=GPL-2.0-only`, `PKG_LICENSE_FILES:=LICENSE`, `PKG_BUILD_DEPENDS:=rust/host`, and `--locked` against the tracked `Cargo.lock`).
+
+- **From a local git checkout** (automatic when `openwrt/luci-rs` is symlinked into the SDK, or via `LUCI_RS_REPO=/path/to/luci-rs`):
 
 ```bash
-# 1. Point the SDK at the luci-rs recipe (symlink or copy)
+# 1. Point the SDK at the luci-rs recipe (symlink or src-link feed)
 ln -s /path/to/luci-rs/openwrt/luci-rs /path/to/openwrt-sdk/package/luci-rs
 
-# 2. Ensure the Rust feed is available in the SDK
-# (feeds/packages/lang/rust must exist in your SDK)
+# 2. Ensure feeds/packages/lang/rust is present in the SDK
 
 # 3. Build the .apk package
 make -C /path/to/openwrt-sdk \
@@ -36,6 +37,9 @@ make -C /path/to/openwrt-sdk \
   LUCI_RS_REPO=/path/to/luci-rs \
   V=s -j"$(nproc)"
 ```
+
+- **From a tagged GitHub release tarball** (standard standalone OpenWrt feed mode, or force with `LUCI_RS_FROM_TARBALL=1`):
+  When `openwrt/luci-rs/` is copied standalone into an OpenWrt package feed (no enclosing `Cargo.lock`), the Makefile automatically switches to `PKG_SOURCE`, `PKG_SOURCE_URL`, and `PKG_HASH` for release tag `v$(PKG_VERSION)`. For strictly offline buildbots, vendor crates with `cargo vendor` or pre-populate `DL_DIR/cargo`.
 
 The resulting package is written to:
 ```text

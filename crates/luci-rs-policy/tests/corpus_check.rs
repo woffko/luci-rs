@@ -81,32 +81,32 @@ fn real_world_app_patterns_and_isolation() {
         menus.insert(e);
     }
 
-    // 3. Custom app: luci-app-neuroguard (reads ubus + queries session.access)
+    // 3. Custom third-party app: luci-app-custom-guard (reads ubus + queries session.access)
     acls.merge_file(
         AclSet::parse_str(
-            "luci-app-neuroguard",
+            "luci-app-custom-guard",
             r#"{
-                "luci-app-neuroguard": {
+                "luci-app-custom-guard": {
                     "read": {
-                        "ubus": { "neuroguard": ["status", "clients"] },
-                        "uci": ["neuroguard"]
+                        "ubus": { "custom_guard": ["status", "clients"] },
+                        "uci": ["custom_guard"]
                     }
                 }
             }"#,
         )
-        .expect("neuroguard acl"),
+        .expect("custom-guard acl"),
     );
     for e in MenuIndex::parse_str(
-        "luci-app-neuroguard",
+        "luci-app-custom-guard",
         r#"{
-            "admin/services/neuroguard": {
-                "title": "NeuroGuard",
-                "action": { "type": "view", "path": "neuroguard/status" },
-                "depends": { "acl": ["luci-app-neuroguard"] }
+            "admin/services/custom-guard": {
+                "title": "CustomGuard",
+                "action": { "type": "view", "path": "custom-guard/status" },
+                "depends": { "acl": ["luci-app-custom-guard"] }
             }
         }"#,
     )
-    .expect("neuroguard menu")
+    .expect("custom-guard menu")
     {
         menus.insert(e);
     }
@@ -167,11 +167,11 @@ fn real_world_app_patterns_and_isolation() {
         Decision::Deny(_)
     ));
 
-    // NeuroGuard can query session.access (which broker further intersects with rpcd),
+    // CustomGuard can query session.access (which broker further intersects with rpcd),
     // but session.login/list/grant/destroy remain hard-denied.
     assert_eq!(
         fw.evaluate(
-            "luci-app-neuroguard",
+            "luci-app-custom-guard",
             &RpcCheck::Ubus {
                 object: "session".into(),
                 method: "access".into(),
@@ -181,7 +181,7 @@ fn real_world_app_patterns_and_isolation() {
     );
     assert!(matches!(
         fw.evaluate(
-            "luci-app-neuroguard",
+            "luci-app-custom-guard",
             &RpcCheck::Ubus {
                 object: "session".into(),
                 method: "list".into(),

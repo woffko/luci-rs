@@ -3,12 +3,19 @@
 # OpenWrt 25.12+ (apk) package Makefile for luci-rs (gateway + privileged broker).
 # Supports all 5 target architecture families: aarch64, x86_64, arm, mips/mipsel, riscv64.
 
-# This recipe lives in <repository>/openwrt/luci-rs and builds the sources of
-# the checkout it belongs to (also through a `src-link` feed, whose symbolic
-# link is resolved here). When the recipe directory is copied elsewhere, pass
-# the repository root: make package/luci-rs/compile LUCI_RS_REPO=/path/to/luci-rs
+# When built from a git checkout (directly or via a `src-link` feed),
+# automatically use the enclosing repository unless LUCI_RS_FROM_TARBALL=1 is set.
+# When copied standalone into an OpenWrt package feed, fetch the tagged release
+# tarball verified by PKG_HASH (or override with LUCI_RS_REPO=/path/to/luci-rs).
 LUCI_RS_RECIPE_DIR := $(dir $(realpath $(lastword $(MAKEFILE_LIST))))
-LUCI_RS_REPO ?= $(abspath $(LUCI_RS_RECIPE_DIR)/../..)
+LUCI_RS_AUTO_REPO := $(abspath $(LUCI_RS_RECIPE_DIR)/../..)
+ifeq ($(strip $(LUCI_RS_FROM_TARBALL)),)
+  ifeq ($(origin LUCI_RS_REPO),undefined)
+    ifneq ($(wildcard $(LUCI_RS_AUTO_REPO)/Cargo.lock),)
+      LUCI_RS_REPO := $(LUCI_RS_AUTO_REPO)
+    endif
+  endif
+endif
 
 include $(TOPDIR)/rules.mk
 
@@ -16,8 +23,16 @@ PKG_NAME:=luci-rs
 PKG_VERSION:=0.1.0
 PKG_RELEASE:=4
 
+ifeq ($(strip $(LUCI_RS_REPO)),)
+  PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
+  PKG_SOURCE_URL:=https://codeload.github.com/woffko/luci-rs/tar.gz/v$(PKG_VERSION)?
+  # Set to the release tarball's SHA-256 digest when tagging v$(PKG_VERSION).
+  PKG_HASH:=skip
+endif
+
 PKG_MAINTAINER:=woffko <woffko@users.noreply.github.com>
 PKG_LICENSE:=GPL-2.0-only
+PKG_LICENSE_FILES:=LICENSE
 
 PKG_BUILD_DEPENDS:=rust/host
 PKG_BUILD_PARALLEL:=1
@@ -29,10 +44,8 @@ include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
 # and audited ring on x86_64, aarch64, arm, and riscv64.
 ifneq ($(filter mips mipsel mips64 mips64el,$(ARCH)),)
   LUCI_RS_GW_CARGO_FLAGS:=--no-default-features --features tls-rustcrypto
-  LUCI_RS_EXTRA_DEPENDS:=+px5g-mbedtls
 else
   LUCI_RS_GW_CARGO_FLAGS:=--features tls-ring
-  LUCI_RS_EXTRA_DEPENDS:=
 endif
 
 # panic=unwind comes from the workspace Cargo.toml, so an unexpected panic in
@@ -44,34 +57,37 @@ define Package/luci-rs
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=1. Collections
-  TITLE:=Modern Rust WebUI gateway, sandbox runtime, and privileged broker for OpenWrt 25.12+
+  TITLE:=Privilege-separated Rust WebUI gateway and LuCI sandbox
   URL:=https://github.com/woffko/luci-rs
   USERID:=luci-rs:luci-rs
-  DEPENDS:=$(RUST_ARCH_DEPENDS) +luci-base +rpcd +rpcd-mod-file +rpcd-mod-ucode +rpcd-mod-luci +procd-ujail $(LUCI_RS_EXTRA_DEPENDS)
+  DEPENDS:=$(RUST_ARCH_DEPENDS) +luci-base +rpcd +rpcd-mod-file +rpcd-mod-ucode +rpcd-mod-luci +procd-ujail +(mips||mipsel||mips64||mips64el):px5g-mbedtls
 endef
 
 define Package/luci-rs/description
   Privilege-separated Rust WebUI engine for OpenWrt 25.12+ that runs unmodified
   luci-app-* packages inside null-origin browser sandboxes with a Per-App
-  Capability Firewall, zero unsafe-eval JS module wrapping, authenticated ttyd
-  WebSocket proxying, native Commands/OpenVPN replacements, and luci.main.accent
-  color theme compatibility. No ambient ubus access is granted to the web server.
+  Capability Firewall, zero unsafe-eval JS module wrapping, full-text settings
+  search, Port 443 cutover with automatic rollback, OpenWrt ACME TLS integration,
+  native Commands/OpenVPN replacements, and luci.main.accent theming. No ambient
+  ubus access is granted to the web server.
 endef
 
 define Package/luci-rs/conffiles
 /etc/config/luci-rs
 endef
 
-# Cargo.lock is tracked, so the default --locked of rust-package.mk pins every
-# dependency version.
+ifneq ($(strip $(LUCI_RS_REPO)),)
+# Local checkout build: copy workspace sources + LICENSE into PKG_BUILD_DIR.
+# Cargo.lock is tracked, so rust-package.mk's default --locked pins every crate.
 define Build/Prepare
 	[ -f "$(LUCI_RS_REPO)/Cargo.lock" ] || { \
 		echo "luci-rs: no Cargo.lock in LUCI_RS_REPO=$(LUCI_RS_REPO)" >&2; exit 1; }
 	$(INSTALL_DIR) $(PKG_BUILD_DIR)
-	$(CP) $(LUCI_RS_REPO)/Cargo.toml $(LUCI_RS_REPO)/Cargo.lock \
+	$(CP) $(LUCI_RS_REPO)/Cargo.toml $(LUCI_RS_REPO)/Cargo.lock $(LUCI_RS_REPO)/LICENSE \
 		$(LUCI_RS_REPO)/crates $(LUCI_RS_REPO)/frontend $(LUCI_RS_REPO)/examples \
 		$(PKG_BUILD_DIR)/
 endef
+endif
 
 # Build/Compile/Cargo takes the crate directory (relative to PKG_BUILD_DIR)
 # and extra `cargo install` arguments.
@@ -114,24 +130,12 @@ endef
 define Package/luci-rs/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
-fresh_install=0
-if [ -x /etc/uci-defaults/99-luci-rs ]; then
-	if [ ! -f /etc/luci-rs/.installed ]; then
-		fresh_install=1
-		mkdir -p /etc/luci-rs
-		/etc/uci-defaults/99-luci-rs && touch /etc/luci-rs/.installed
-	fi
-	rm -f /etc/uci-defaults/99-luci-rs
-fi
 if [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd running >/dev/null 2>&1; then
 	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
 fi
 for svc in luci-rs-broker luci-rs; do
 	[ -x "/etc/init.d/$${svc}" ] || continue
-	if [ "$$fresh_install" -eq 1 ]; then
-		"/etc/init.d/$${svc}" enabled >/dev/null 2>&1 || "/etc/init.d/$${svc}" enable >/dev/null 2>&1 || true
-		"/etc/init.d/$${svc}" restart >/dev/null 2>&1 || true
-	elif "/etc/init.d/$${svc}" enabled >/dev/null 2>&1; then
+	if "/etc/init.d/$${svc}" enabled >/dev/null 2>&1 || "/etc/init.d/$${svc}" running >/dev/null 2>&1; then
 		"/etc/init.d/$${svc}" restart >/dev/null 2>&1 || true
 	fi
 done
