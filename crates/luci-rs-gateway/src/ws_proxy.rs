@@ -12,9 +12,9 @@ use crate::security::{
     extract_session_cookie, is_valid_app_id, validate_same_origin, RequestScheme,
 };
 use crate::slots::SlotLimits;
-use axum::extract::ws::{Message as AxumMsg, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{close_code, CloseFrame, Message as AxumMsg, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
@@ -28,10 +28,13 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
+use tokio_tungstenite::WebSocketStream;
 use tracing::warn;
 
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time a browser has to take the end of a session and to answer it.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Sessions at the same time. An upgraded connection has left the connection
 /// limits of its listener. Only somebody who may use the terminal gets here,
 /// so a network has no share of its own.
@@ -170,7 +173,19 @@ pub async fn ws_app_handler<B: BrokerClient>(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|p| p.split(',').any(|s| s.trim() == "tty"));
 
-    let negotiated_subproto = requested_tty.then(|| "tty".to_owned());
+    // Before the protocol is switched: the page of ttyd would try again at once
+    // and without end if the connection opened and then broke.
+    let upstream = match connect_upstream(&upstream_url, &upstream_addrs, requested_tty).await {
+        Ok(upstream) => upstream,
+        Err(err) => {
+            warn!(app = %app_id, "no connection to ttyd: {err}");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"ok": false, "error": "ttyd is not running"})),
+            )
+                .into_response();
+        }
+    };
     // The size of a message is checked when it is complete, that of a frame
     // when its header arrives.
     let ws = ws
@@ -189,49 +204,42 @@ pub async fn ws_app_handler<B: BrokerClient>(
         // Held until the session has ended. If the upgrade fails, this
         // closure is dropped, and the place with it.
         let _slot = slot;
-        if let Err(err) = proxy_bidirectional(
-            client_socket,
-            &upstream_url,
-            &upstream_addrs,
-            negotiated_subproto,
-            state_for_ws,
-            cookie,
-        )
-        .await
-        {
-            warn!(app = %app_id, error = %err, "WebSocket proxy session ended");
-        }
+        proxy_bidirectional(client_socket, upstream, state_for_ws, cookie).await;
     })
 }
 
-async fn proxy_bidirectional<B: BrokerClient>(
-    client_ws: WebSocket,
-    upstream_url: &str,
-    upstream_addrs: &[SocketAddr],
-    subprotocol: Option<String>,
-    state: Arc<AppState<B>>,
-    cookie: String,
-) -> Result<(), String> {
-    let mut req = upstream_url
+async fn connect_upstream(
+    url: &str,
+    addrs: &[SocketAddr],
+    tty: bool,
+) -> Result<WebSocketStream<TcpStream>, String> {
+    let mut req = url
         .into_client_request()
         .map_err(|e| format!("invalid upstream ws url: {e}"))?;
-    if let Some(proto) = subprotocol {
-        if let Ok(val) = proto.parse() {
-            req.headers_mut().insert("Sec-WebSocket-Protocol", val);
-        }
+    if tty {
+        req.headers_mut()
+            .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("tty"));
     }
 
     let limits = WebSocketConfig::default()
         .max_message_size(Some(MAX_WS_FRAME_BYTES))
         .max_frame_size(Some(MAX_WS_FRAME_BYTES));
-    let (upstream_ws, _resp) = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
-        let tcp = TcpStream::connect(upstream_addrs).await?;
+    let (upstream, _resp) = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, async {
+        let tcp = TcpStream::connect(addrs).await?;
         tokio_tungstenite::client_async_with_config(req, tcp, Some(limits)).await
     })
     .await
     .map_err(|_| "upstream WebSocket connect timed out".to_owned())?
     .map_err(|e| format!("upstream connect failed: {e}"))?;
+    Ok(upstream)
+}
 
+async fn proxy_bidirectional<B: BrokerClient>(
+    client_ws: WebSocket,
+    upstream_ws: WebSocketStream<TcpStream>,
+    state: Arc<AppState<B>>,
+    cookie: String,
+) {
     let (mut client_tx, mut client_rx) = client_ws.split();
     let (mut up_tx, mut up_rx) = upstream_ws.split();
     let last_activity = Arc::new(Mutex::new(Instant::now()));
@@ -271,9 +279,10 @@ async fn proxy_bidirectional<B: BrokerClient>(
                 TungMsg::Binary(b) => AxumMsg::Binary(b),
                 TungMsg::Ping(p) => AxumMsg::Ping(p),
                 TungMsg::Pong(p) => AxumMsg::Pong(p),
-                TungMsg::Close(_) => {
-                    let _ = client_tx.send(AxumMsg::Close(None)).await;
-                    break;
+                // The page of ttyd starts a new shell by itself, unless the
+                // code says that the old one has ended as it should.
+                TungMsg::Close(close) => {
+                    return close.map(|c| close_frame(c.code.into(), c.reason.as_str()));
                 }
                 TungMsg::Frame(_) => continue,
             };
@@ -281,7 +290,7 @@ async fn proxy_bidirectional<B: BrokerClient>(
                 break;
             }
         }
-        let _ = client_tx.flush().await;
+        None
     };
 
     // Periodically verify the broker session is still alive and enforce idle timeout.
@@ -297,7 +306,7 @@ async fn proxy_bidirectional<B: BrokerClient>(
         loop {
             tick.tick().await;
             if act_w.lock().await.elapsed() >= state.config.ws_idle_timeout {
-                break;
+                return close_frame(close_code::NORMAL, "idle for too long");
             }
             let alive = state
                 .broker
@@ -308,17 +317,37 @@ async fn proxy_bidirectional<B: BrokerClient>(
                 .await
                 .is_ok_and(|r| r.ok);
             if !alive {
-                break;
+                return close_frame(close_code::POLICY, "session ended");
             }
         }
     };
 
-    tokio::select! {
-        _ = c_to_u => {},
-        _ = u_to_c => {},
-        _ = session_watchdog => {},
+    let close = tokio::select! {
+        () = c_to_u => None,
+        close = u_to_c => close,
+        close = session_watchdog => Some(close),
+    };
+    // ttyd learns of the end now, not when the browser has answered.
+    drop((up_tx, up_rx));
+    let farewell = async {
+        if let Some(close) = close {
+            let _ = client_tx.send(AxumMsg::Close(Some(close))).await;
+        }
+        // Also the answer to a browser that has closed. One that still sends
+        // is heard until it has answered: closing the connection before would
+        // reset it, and the last output would be lost.
+        if client_tx.close().await.is_ok() {
+            while let Some(Ok(_)) = client_rx.next().await {}
+        }
+    };
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, farewell).await;
+}
+
+fn close_frame(code: u16, reason: &str) -> CloseFrame {
+    CloseFrame {
+        code,
+        reason: reason.into(),
     }
-    Ok(())
 }
 
 #[cfg(test)]

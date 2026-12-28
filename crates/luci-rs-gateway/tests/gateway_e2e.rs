@@ -5,6 +5,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
+use luci_rs_broker::protocol::BrokerRequest;
 use luci_rs_broker::server::BrokerEngine;
 use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
 use luci_rs_gateway::broker_client::{BrokerClient, InProcessBrokerClient};
@@ -22,6 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tower::ServiceExt;
 
@@ -1286,6 +1289,100 @@ async fn round3_terminal_sessions_and_messages_are_bounded() {
     assert_eq!(env.state.ws_slots.in_use(), 4);
     gw.abort();
     ttyd_task.abort();
+}
+
+/// Round 4: the browser learns how a terminal session has ended. The page of
+/// ttyd opens a new shell at once unless the code is 1000, so without it an
+/// `exit` never ended the terminal.
+#[tokio::test]
+async fn round4_terminal_sessions_end_with_a_reason() {
+    // A mock ttyd whose shell knows one command.
+    let ttyd = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ttyd_addr = ttyd.local_addr().unwrap();
+    let ttyd_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = ttyd.accept().await {
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg == WsMsg::Text("exit".into()) {
+                    ws.send(WsMsg::Binary(b"logout".to_vec().into()))
+                        .await
+                        .unwrap();
+                    let code = CloseCode::Normal;
+                    let reason = "".into();
+                    let _ = ws.close(Some(CloseFrame { code, reason })).await;
+                }
+            }
+        }
+    });
+    let with_idle_time = |name, idle| {
+        let mut env = setup_env(name, format!("ws://{ttyd_addr}/ws"));
+        let state = Arc::get_mut(&mut env.state).expect("state is not shared yet");
+        state.config.ws_idle_timeout = idle;
+        state.config.ws_session_check_interval = Duration::from_millis(50);
+        env
+    };
+    let env = with_idle_time("ws-r4-end", Duration::from_secs(60));
+    let (addr, cookie, gw) = start_ws_gateway(&env).await;
+    let told = |next: Option<Result<WsMsg, _>>| match next {
+        Some(Ok(WsMsg::Close(Some(close)))) => (u16::from(close.code), close.reason.to_string()),
+        other => panic!("{other:?}"),
+    };
+
+    let mut ws = open_terminal(addr, &cookie).await.expect("session");
+    ws.send(WsMsg::Text("exit".into())).await.unwrap();
+    assert_eq!(
+        ws.next().await.unwrap().unwrap(),
+        WsMsg::Binary(b"logout".to_vec().into())
+    );
+    assert_eq!(told(ws.next().await), (1000, String::new()));
+
+    // One that nobody uses.
+    let idle = with_idle_time("ws-r4-idle", Duration::from_millis(200));
+    let (idle_addr, idle_cookie, idle_gw) = start_ws_gateway(&idle).await;
+    let mut ws = open_terminal(idle_addr, &idle_cookie)
+        .await
+        .expect("session");
+    assert_eq!(
+        told(ws.next().await),
+        (1000, "idle for too long".to_owned())
+    );
+
+    // One that the browser closes gets its answer.
+    let mut ws = open_terminal(addr, &cookie).await.expect("session");
+    ws.close(None).await.unwrap();
+    let answer = ws.next().await;
+    assert!(
+        matches!(answer, Some(Ok(WsMsg::Close(_))) | None),
+        "{answer:?}"
+    );
+
+    // And one whose web session is over.
+    let mut ws = open_terminal(addr, &cookie).await.expect("session");
+    let info = BrokerRequest::SessionInfo {
+        cookie: cookie.clone(),
+        touch: false,
+    };
+    let info = env.state.broker.send(info).await.unwrap().result.unwrap();
+    let csrf = info["csrf"].as_str().unwrap().to_owned();
+    let logout = BrokerRequest::Logout { cookie, csrf };
+    assert!(env.state.broker.send(logout).await.unwrap().ok);
+    assert_eq!(told(ws.next().await), (1008, "session ended".to_owned()));
+
+    // Without ttyd there is no session at all.
+    ttyd_task.abort();
+    let _ = ttyd_task.await;
+    let (_, cookie, second_gw) = start_ws_gateway(&env).await;
+    assert_eq!(open_terminal(addr, &cookie).await.err(), Some(502));
+    let all_free = async {
+        while env.state.ws_slots.in_use() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let all_free = tokio::time::timeout(Duration::from_secs(5), all_free).await;
+    all_free.expect("a place is not given back");
+    gw.abort();
+    idle_gw.abort();
+    second_gw.abort();
 }
 
 /// Optional real-world JS wrapper verification: set `LUCI_RS_JS_CORPUS_DIRS` to
