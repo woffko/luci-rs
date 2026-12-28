@@ -180,15 +180,30 @@ fn html_escape_attr(s: &str) -> String {
     out
 }
 
-/// Safely serves a static file under `<www_root>/luci-static/<rel_path>` with
-/// canonicalized path containment and strict MIME typing. Small files come
-/// from `cache`; large ones are streamed from disk, a few at a time for each
-/// `client`.
+/// Serves a file of LuCI: `<www_root>/luci-static/<rel_path>`.
 pub fn serve_luci_static(
     cache: &StaticCache,
     client: IpAddr,
     www_root: &Path,
     rel_path: &str,
+) -> Response {
+    let root = www_root.join("luci-static");
+    serve_file_below(cache, client, &root, rel_path, "public, max-age=300", |m| {
+        static_document_csp(m, rel_path.trim_start_matches('/'))
+    })
+}
+
+/// Serves `<root>/<rel_path>` and nothing outside `root`, whatever the links
+/// in it say. Small files come from `cache`; large ones are streamed from
+/// disk, a few at a time for each `client`. `csp` gives the policy for a type
+/// of document.
+pub fn serve_file_below(
+    cache: &StaticCache,
+    client: IpAddr,
+    root: &Path,
+    rel_path: &str,
+    cache_control: &'static str,
+    csp: impl Fn(&str) -> Option<&'static str>,
 ) -> Response {
     let trimmed = rel_path.trim_start_matches('/');
     if trimmed.is_empty()
@@ -202,8 +217,7 @@ pub fn serve_luci_static(
         return (StatusCode::BAD_REQUEST, "invalid static path").into_response();
     }
 
-    let static_root = www_root.join("luci-static");
-    let Ok(root_canon) = fs::canonicalize(&static_root) else {
+    let Ok(root_canon) = fs::canonicalize(root) else {
         return (StatusCode::NOT_FOUND, "static root not found").into_response();
     };
     let Ok(file_canon) = fs::canonicalize(root_canon.join(trimmed)) else {
@@ -233,11 +247,11 @@ pub fn serve_luci_static(
     let mime = guess_mime(&file_canon);
     let headers = [
         (header::CONTENT_TYPE, mime),
-        (header::CACHE_CONTROL, "public, max-age=300"),
+        (header::CACHE_CONTROL, cache_control),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
     let finish = |mut resp: Response| {
-        if let Some(csp) = static_document_csp(mime, trimmed) {
+        if let Some(csp) = csp(mime) {
             resp.headers_mut().insert(
                 header::CONTENT_SECURITY_POLICY,
                 header::HeaderValue::from_static(csp),

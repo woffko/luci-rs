@@ -1,11 +1,12 @@
-//! Authenticated WebSocket reverse proxy (`/ws/app/{app_id}`) for `luci-app-ttyd`
-//! and future WebSocket-enabled LuCI apps.
+//! Authenticated WebSocket reverse proxy (`/ws/app/{app_id}`) for `luci-app-ttyd`.
+//! The WebSockets of plugins share the address: see [`crate::plugin_ws`].
 //!
 //! Verifies `HttpOnly` session cookie, mandatory `Origin` header (anti-CSWSH),
 //! and broker ACL authorization (`BrokerRequest::AuthorizeWs`) BEFORE switching protocols.
 //! The upstream is on this device: the proxy speaks plain `ws://`.
 
 use crate::broker_client::BrokerClient;
+use crate::plugin_ws;
 use crate::routes::{peer_ip_from_ext, AppState};
 use crate::security::{
     extract_session_cookie, is_valid_app_id, validate_same_origin, RequestScheme,
@@ -102,6 +103,17 @@ pub async fn ws_app_handler<B: BrokerClient>(
         )
             .into_response();
     };
+
+    let plugin_socket = state
+        .plugins
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&app_id)
+        .and_then(|m| m.kind.ws_socket().map(str::to_owned));
+    if let Some(socket) = plugin_socket {
+        let client = peer_ip_from_ext(&ext);
+        return plugin_ws::open(state, app_id, &socket, cookie, client, ws).await;
+    }
 
     let auth = match state
         .broker

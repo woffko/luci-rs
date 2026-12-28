@@ -7,7 +7,7 @@
 
 use crate::assets::{
     discover_status_cards, render_nav_stub, render_sandbox_html, render_unknown_page,
-    serve_embedded_asset, serve_luci_static, StaticCache, SHELL_DOCUMENT,
+    serve_embedded_asset, serve_file_below, serve_luci_static, StaticCache, SHELL_DOCUMENT,
 };
 use crate::broker_client::BrokerClient;
 use crate::budget::{BodyBudget, BodyBudgetConfig};
@@ -22,6 +22,7 @@ use crate::security::{
     build_clear_cookie, build_session_cookie, ct_eq, extract_request_host, extract_session_cookie,
     is_valid_app_id, sandbox_csp_for_request, shell_csp_for_host, sibling_origins,
     validate_host_header, validate_same_origin, DownloadTicketStore, RequestScheme,
+    PLUGIN_PAGE_CSP,
 };
 use crate::shared_buf::{FileStamp, SharedBuffers};
 use crate::slots::ClientSlots;
@@ -270,6 +271,8 @@ pub fn build_router_with_budget<B: BrokerClient>(
         )
         .route("/api/download/{ticket}", get(api_download_stream::<B>))
         .route("/ws/app/{app_id}", get(ws_app_handler::<B>))
+        .route("/app/{plugin_id}/", get(plugin_index::<B>))
+        .route("/app/{plugin_id}/{*path}", get(plugin_file::<B>))
         .layer(middleware::from_fn(session_read));
 
     let login = Router::new()
@@ -311,6 +314,10 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route(
             "/api/plugins/{plugin_id}/action",
             post(api_plugin_action::<B>),
+        )
+        .route(
+            "/api/plugins/{plugin_id}/ws-ticket",
+            post(api_plugin_ws_ticket::<B>),
         )
         .route(
             "/api/app/{app_id}/download-ticket",
@@ -2510,7 +2517,12 @@ async fn api_plugin_manifest<B: BrokerClient>(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&plugin_id)
-        .cloned();
+        .map(|m| {
+            let mut told = json!(m);
+            told["has_ws"] = json!(m.kind.ws_socket().is_some());
+            told["has_static_ui"] = json!(m.kind.static_dir().is_some());
+            told
+        });
     match manifest {
         Some(m) => (
             StatusCode::OK,
@@ -2520,6 +2532,132 @@ async fn api_plugin_manifest<B: BrokerClient>(
             .into_response(),
         None => api_error(StatusCode::NOT_FOUND, "plugin not found"),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct PluginTicketBody {
+    #[serde(default)]
+    requested_profile: Option<String>,
+    #[serde(default)]
+    confirm_id: Option<String>,
+}
+
+/// A signed ticket for one WebSocket session of a plugin. The broker decides
+/// and signs; the gateway hands the answer on and could not make one.
+async fn api_plugin_ws_ticket<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(plugin_id): Path<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    scheme: RequestScheme,
+    ext: Extensions,
+    Json(body): Json<PluginTicketBody>,
+) -> Response {
+    if !is_valid_app_id(&plugin_id) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid plugin_id");
+    }
+    if !validate_same_origin(&headers, &uri, scheme, &state.config.allowed_hosts, true) {
+        return api_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
+    }
+    let (Some(cookie), Some(csrf)) = (extract_session_cookie(&headers), extract_csrf(&headers))
+    else {
+        return api_error(StatusCode::UNAUTHORIZED, "missing session or CSRF token");
+    };
+    let request = BrokerRequest::IssuePluginWsTicket {
+        cookie,
+        csrf,
+        plugin_id,
+        requested_profile: body.requested_profile,
+        confirm_id: body.confirm_id,
+        client_ip: client_ip_from_ext(&ext),
+    };
+    match state.broker.send(request).await {
+        Ok(answer) => broker_json_response(answer),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn plugin_index<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path(plugin_id): Path<String>,
+    headers: HeaderMap,
+    ext: Extensions,
+) -> Response {
+    plugin_page(&state, &plugin_id, "index.html", &headers, &ext).await
+}
+
+async fn plugin_file<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    Path((plugin_id, path)): Path<(String, String)>,
+    headers: HeaderMap,
+    ext: Extensions,
+) -> Response {
+    plugin_page(&state, &plugin_id, &path, &headers, &ext).await
+}
+
+/// One file of the pages that a plugin brings along.
+async fn plugin_page<B: BrokerClient>(
+    state: &AppState<B>,
+    plugin_id: &str,
+    path: &str,
+    headers: &HeaderMap,
+    ext: &Extensions,
+) -> Response {
+    let mut resp = match plugin_page_dir(state, plugin_id, headers).await {
+        Ok(dir) => {
+            let client = peer_ip_from_ext(ext);
+            let resp =
+                serve_file_below(&state.static_cache, client, &dir, path, "no-store", |_| {
+                    None
+                });
+            match resp.status() {
+                // "../" and the like, or a link that leads out of the
+                // directory. There is nothing of that name.
+                StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN => {
+                    api_error(StatusCode::NOT_FOUND, "file not found")
+                }
+                _ => resp,
+            }
+        }
+        Err(resp) => resp,
+    };
+    // Every answer, so that no text of an error becomes a page with rights.
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(PLUGIN_PAGE_CSP),
+    );
+    resp
+}
+
+/// The directory with the pages of a plugin, for a live session.
+async fn plugin_page_dir<B: BrokerClient>(
+    state: &AppState<B>,
+    plugin_id: &str,
+    headers: &HeaderMap,
+) -> Result<std::path::PathBuf, Response> {
+    let Some(cookie) = extract_session_cookie(headers) else {
+        return Err(api_error(StatusCode::UNAUTHORIZED, "not authenticated"));
+    };
+    let question = BrokerRequest::SessionInfo {
+        cookie,
+        touch: false,
+    };
+    match state.broker.send(question).await {
+        Ok(info) if info.ok => {}
+        Ok(info) => return Err(broker_json_response(info)),
+        Err(e) => return Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())),
+    }
+    let dir = state
+        .plugins
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(plugin_id)
+        .and_then(|m| m.kind.static_dir().map(str::to_owned))
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "the plugin has no pages"))?;
+    luci_rs_plugin_sdk::resolve_static_dir(&state.config.plugins_dir, &dir).map_err(|e| {
+        tracing::warn!(plugin = %plugin_id, "{e}");
+        api_error(StatusCode::NOT_FOUND, "the pages of the plugin are missing")
+    })
 }
 
 #[derive(Debug, Deserialize)]

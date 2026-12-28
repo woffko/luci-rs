@@ -14,6 +14,7 @@ pub mod budget;
 pub mod config;
 pub mod gate;
 pub mod js_wrap;
+pub mod plugin_ws;
 pub mod routes;
 pub mod search;
 pub mod security;

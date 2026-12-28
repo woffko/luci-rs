@@ -1,0 +1,520 @@
+//! What the gateway does for a plugin with pages and a WebSocket: it serves
+//! the pages, asks the broker for tickets and carries frames between the
+//! browser and the daemon of the plugin.
+#![forbid(unsafe_code)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use futures_util::{SinkExt, StreamExt};
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
+use luci_rs_gateway::broker_client::{BoxFuture, BrokerClient, BrokerClientError};
+use luci_rs_gateway::config::GatewayConfig;
+use luci_rs_gateway::routes::{build_router, AppState};
+use luci_rs_gateway::security::RequestScheme;
+use serde_json::{json, Value};
+use std::fs;
+use std::net::SocketAddr;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+
+const WAIT: Duration = Duration::from_secs(5);
+const OPEN: &[u8] = b"\x04{\"op\":\"open_session\",\"ticket\":\"a.b\"}";
+const COOKIE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// A broker with one session, which can be ended.
+#[derive(Debug, Clone, Default)]
+struct OneSession {
+    ended: Arc<AtomicBool>,
+    asked: Arc<Mutex<Vec<BrokerRequest>>>,
+}
+
+impl BrokerClient for OneSession {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> BoxFuture<'a, Result<BrokerResponse, BrokerClientError>> {
+        self.asked.lock().unwrap().push(req.clone());
+        let live = !self.ended.load(Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(match req {
+                BrokerRequest::SessionInfo { cookie, .. } if live && cookie == COOKIE => {
+                    BrokerResponse::ok(json!({"username": "root", "csrf": "token"}))
+                }
+                BrokerRequest::SessionInfo { .. } => BrokerResponse::err(401, "session expired"),
+                BrokerRequest::IssuePluginWsTicket { confirm_id, .. } => match confirm_id {
+                    Some(_) => BrokerResponse::ok(json!({"ticket": "a.b"})),
+                    None => {
+                        let mut resp = BrokerResponse::err(428, "enter your password again");
+                        resp.result = Some(json!({"step_up_required": true}));
+                        resp
+                    }
+                },
+                other => panic!("{other:?}"),
+            })
+        })
+    }
+}
+
+impl OneSession {
+    /// How often it was told that somebody is there.
+    fn touched(&self) -> usize {
+        let asked = self.asked.lock().unwrap();
+        let touch =
+            |r: &&BrokerRequest| matches!(r, BrokerRequest::SessionInfo { touch: true, .. });
+        asked.iter().filter(touch).count()
+    }
+}
+
+struct Fixture {
+    dir: PathBuf,
+    addr: SocketAddr,
+    broker: OneSession,
+    state: Arc<AppState<OneSession>>,
+    daemon: UnixListener,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+type Browser = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+impl Fixture {
+    async fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("lrs-gpw-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let www = dir.join("apps/native-console/www");
+        fs::create_dir_all(www.join("lib")).unwrap();
+        fs::create_dir_all(dir.join("sockets")).unwrap();
+        let socket = dir.join("sockets/console.sock");
+        let kind = |id: &str| {
+            json!({
+                "type": "socket", "socket_path": socket, "ws_socket": socket,
+                "static_dir": dir.join("apps").join(id).join("www"),
+                "ticket_key_path": "/var/run/luci-rs-broker-keys/console.key",
+                "ws_profiles": { "view": { "acl": "console-view" } }
+            })
+        };
+        let bare = json!({"type": "socket", "socket_path": socket});
+        for (id, kind) in [
+            ("native-console", kind("native-console")),
+            ("native-gone", kind("native-gone")),
+            ("native-bare", bare),
+        ] {
+            let manifest = json!({
+                "id": id, "title": id, "app_id": id,
+                "route": format!("admin/services/{id}"), "kind": kind,
+            });
+            fs::write(dir.join(format!("apps/{id}.json")), manifest.to_string()).unwrap();
+        }
+        fs::write(www.join("index.html"), "<!doctype html>console").unwrap();
+        fs::write(www.join("lib/app.js"), "// app").unwrap();
+        fs::write(dir.join("secret.txt"), "secret").unwrap();
+        fs::write(dir.join("apps/native-console/notes.txt"), "secret").unwrap();
+        symlink(dir.join("secret.txt"), www.join("link.txt")).unwrap();
+
+        let config = GatewayConfig {
+            plugins_dir: dir.join("apps"),
+            plugin_socket_root: dir.join("sockets"),
+            secure_cookies: false,
+            ws_session_check_interval: Duration::from_millis(100),
+            ..GatewayConfig::default()
+        };
+        let broker = OneSession::default();
+        let state = Arc::new(AppState::new(config, broker.clone(), None));
+        let router = build_router(Arc::clone(&state)).layer(axum::Extension(RequestScheme::Http));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let service = router.into_make_service_with_connect_info::<SocketAddr>();
+            let _ = axum::serve(listener, service).await;
+        });
+        let daemon = UnixListener::bind(socket).unwrap();
+        Self {
+            dir,
+            addr,
+            broker,
+            state,
+            daemon,
+            server,
+        }
+    }
+
+    /// One request as it stands, without a client that tidies the path up.
+    async fn http(&self, head: &str, body: &str) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(self.addr).await.unwrap();
+        let request = format!(
+            "{head}\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            self.addr,
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        timeout(WAIT, stream.read_to_string(&mut answer))
+            .await
+            .unwrap()
+            .unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let status = head[9..12].parse().unwrap();
+        (status, head.to_ascii_lowercase(), body.to_owned())
+    }
+
+    async fn page(&self, path: &str) -> (u16, String, String) {
+        let head = format!("GET {path} HTTP/1.1\r\nCookie: luci_rs_sid={COOKIE}");
+        self.http(&head, "").await
+    }
+
+    async fn connect(&self, plugin: &str, cookie: &str, origin: &str) -> Result<Browser, u16> {
+        let url = format!("ws://{}/ws/app/{plugin}", self.addr);
+        let mut req = url.into_client_request().unwrap();
+        let h = req.headers_mut();
+        h.insert("Origin", origin.parse().unwrap());
+        h.insert("Cookie", format!("luci_rs_sid={cookie}").parse().unwrap());
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(WsError::Http(resp)) => Err(resp.status().as_u16()),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A browser and the end of the daemon, before the first frame.
+    async fn pair(&self) -> (Browser, UnixStream) {
+        let origin = format!("http://{}", self.addr);
+        let browser = self.connect("native-console", COOKIE, &origin).await;
+        let (daemon, _) = timeout(WAIT, self.daemon.accept()).await.unwrap().unwrap();
+        (browser.unwrap(), daemon)
+    }
+
+    /// The same with a session that is open.
+    async fn session(&self) -> (Browser, UnixStream) {
+        let (mut browser, mut daemon) = self.pair().await;
+        say(&mut browser, OPEN).await;
+        assert_eq!(take(&mut daemon).await[0], 0x04);
+        (browser, daemon)
+    }
+}
+
+async fn say(browser: &mut Browser, frame: &[u8]) {
+    let frame = Message::Binary(frame.to_vec().into());
+    browser.send(frame).await.unwrap();
+}
+
+async fn take(daemon: &mut UnixStream) -> Vec<u8> {
+    let read = async {
+        let mut frame = vec![0; daemon.read_u32().await.unwrap() as usize];
+        daemon.read_exact(&mut frame).await.unwrap();
+        frame
+    };
+    timeout(WAIT, read).await.unwrap()
+}
+
+/// The daemon's end sees that nobody is there, and nothing before that.
+async fn left(daemon: &mut UnixStream) {
+    let n = timeout(WAIT, daemon.read(&mut [0; 16])).await.unwrap();
+    assert!(matches!(n, Ok(0) | Err(_)), "{n:?}");
+}
+
+async fn give(daemon: &mut UnixStream, frame: &[u8]) {
+    daemon.write_u32(frame.len() as u32).await.unwrap();
+    daemon.write_all(frame).await.unwrap();
+}
+
+async fn hear(browser: &mut Browser) -> Vec<u8> {
+    match timeout(WAIT, browser.next()).await.unwrap() {
+        Some(Ok(Message::Binary(frame))) => frame.to_vec(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Code and reason that the browser is told at the end.
+async fn told(browser: &mut Browser) -> (u16, String) {
+    match timeout(WAIT, browser.next()).await.unwrap() {
+        Some(Ok(Message::Close(Some(close)))) => (close.code.into(), close.reason.to_string()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pages_are_for_a_session_and_stay_in_their_directory() {
+    let f = Fixture::new("pages").await;
+    for path in [
+        "/app/native-console/",
+        "/app/native-console/index.html?mode=luci-rs",
+    ] {
+        let (status, head, body) = f.page(path).await;
+        assert_eq!((status, body.as_str()), (200, "<!doctype html>console"));
+        for line in [
+            "content-type: text/html",
+            "cache-control: no-store",
+            "x-content-type-options: nosniff",
+            "referrer-policy: no-referrer",
+            "content-security-policy: default-src 'none'; script-src 'self'; style-src 'self' \
+             'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; \
+             frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
+        ] {
+            assert_eq!(head.matches(line).count(), 1, "{path}: {line}\n{head}");
+        }
+        assert!(!head.contains("x-frame-options: deny"), "{head}");
+    }
+    let (status, head, _) = f.page("/app/native-console/lib/app.js").await;
+    assert!(
+        status == 200 && head.contains("content-type: application/javascript"),
+        "{head}"
+    );
+
+    for path in [
+        "/app/native-console/missing.js",
+        "/app/native-console/lib",
+        "/app/native-console/link.txt",
+        "/app/native-console/../notes.txt",
+        "/app/native-console/..%2fnotes.txt",
+        "/app/native-console/%2e%2e/notes.txt",
+        "/app/native-console/lib/../../notes.txt",
+        "/app/native-console/%2fetc/passwd",
+        "/app/native-gone/index.html",
+        "/app/native-bare/index.html",
+        "/app/other/index.html",
+        "/app/..%2f..%2f/secret.txt",
+    ] {
+        let (status, _, body) = f.page(path).await;
+        assert_eq!(status, 404, "{path}: {body}");
+        assert!(!body.contains("secret"), "{path}");
+    }
+    let (status, head, body) = f.http("GET /app/native-console/ HTTP/1.1", "").await;
+    assert!(status == 401 && !body.contains("console"), "{body}");
+    assert!(head.contains("content-security-policy: default-src 'none'"));
+    f.broker.ended.store(true, Ordering::SeqCst);
+    assert_eq!(f.page("/app/native-console/").await.0, 401);
+}
+
+#[tokio::test]
+async fn the_shell_learns_what_a_plugin_has() {
+    let f = Fixture::new("told").await;
+    for (id, has) in [("native-console", true), ("native-bare", false)] {
+        let (status, _, body) = f.page(&format!("/api/plugins/{id}/manifest")).await;
+        let told: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(told["result"]["has_ws"], has, "{body}");
+        assert_eq!(told["result"]["has_static_ui"], has, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_is_asked_for_from_the_same_origin_only() {
+    let f = Fixture::new("ticket").await;
+    let ask = |origin: &str, extra: &str| {
+        format!(
+            "POST /api/plugins/native-console/ws-ticket HTTP/1.1\r\nOrigin: {origin}\r\n\
+             Content-Type: application/json{extra}"
+        )
+    };
+    let own = format!("http://{}", f.addr);
+    let proof = format!("\r\nCookie: luci_rs_sid={COOKIE}\r\nX-CSRF-Token: token");
+    let plain = r#"{"requested_profile":"view","confirm_id":null}"#;
+    let confirmed = r#"{"requested_profile":"view","confirm_id":"c1"}"#;
+
+    let (status, _, body) = f.http(&ask(&own, &proof), plain).await;
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status, 428);
+    assert_eq!(answer["result"]["step_up_required"], true, "{body}");
+    let (status, head, body) = f.http(&ask(&own, &proof), confirmed).await;
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((status, &answer["result"]["ticket"]), (200, &json!("a.b")));
+    assert!(head.contains("cache-control: no-store"), "{head}");
+    let last = f.broker.asked.lock().unwrap().pop();
+    let Some(BrokerRequest::IssuePluginWsTicket {
+        cookie,
+        csrf,
+        plugin_id,
+        requested_profile,
+        confirm_id,
+        client_ip,
+    }) = last
+    else {
+        panic!("{last:?}");
+    };
+    assert_eq!(
+        [&cookie, &csrf, &plugin_id, &client_ip],
+        [COOKIE, "token", "native-console", "127.0.0.1"]
+    );
+    assert_eq!(requested_profile.as_deref(), Some("view"));
+    assert_eq!(confirm_id.as_deref(), Some("c1"));
+
+    let asked = |f: &Fixture| {
+        let asked = f.broker.asked.lock().unwrap();
+        let ticket = |r: &&BrokerRequest| matches!(r, BrokerRequest::IssuePluginWsTicket { .. });
+        asked.iter().filter(ticket).count()
+    };
+    let before = asked(&f);
+    let foreign = f.http(&ask("http://192.0.2.1", &proof), confirmed).await;
+    assert_eq!(foreign.0, 403);
+    let no_csrf = format!("\r\nCookie: luci_rs_sid={COOKIE}");
+    for missing in ["", no_csrf.as_str()] {
+        let (status, ..) = f.http(&ask(&own, missing), confirmed).await;
+        assert!(status == 401 || status == 403, "{status}");
+    }
+    assert_eq!(asked(&f), before);
+}
+
+#[tokio::test]
+async fn frames_go_both_ways_and_only_the_allowed_ones() {
+    let f = Fixture::new("frames").await;
+    let (mut browser, mut daemon) = f.pair().await;
+    say(&mut browser, OPEN).await;
+    let opened = take(&mut daemon).await;
+    assert_eq!(opened[0], 0x04);
+    let message: Value = serde_json::from_slice(&opened[1..]).unwrap();
+    assert_eq!(message, json!({"op": "open_session", "ticket": "a.b"}));
+
+    let mut largest = vec![0x41; 64 * 1024 + 1];
+    largest[0] = 0x00;
+    for frame in [
+        b"\x00ls\n".as_slice(),
+        b"\x01{\"cols\":80,\"rows\":24}",
+        b"\x02\x01",
+        &largest,
+        b"\x04{\"op\":\"kill_session\"}",
+    ] {
+        say(&mut browser, frame).await;
+        assert_eq!(take(&mut daemon).await, frame);
+    }
+    // To the browser: not the tags that only it may send.
+    for frame in [b"\x01{}".as_slice(), b"\x02\x01", b"\x07x"] {
+        give(&mut daemon, frame).await;
+    }
+    for frame in [
+        largest.as_slice(),
+        b"\x03{\"event\":\"ready\"}",
+        b"\x04{\"op\":\"session_opened\"}",
+        b"\x00",
+    ] {
+        give(&mut daemon, frame).await;
+        assert_eq!(hear(&mut browser).await, frame);
+    }
+    // The last words arrive before the end.
+    give(&mut daemon, b"\x00bye").await;
+    drop(daemon);
+    assert_eq!(hear(&mut browser).await, b"\x00bye");
+    assert_eq!(told(&mut browser).await, (1000, String::new()));
+}
+
+#[tokio::test]
+async fn what_a_browser_must_not_send_ends_the_session() {
+    let f = Fixture::new("refuse").await;
+    let revoke = b"\x04{\"op\":\"revoke_session\",\"signed_revoke\":\"a.b\"}".as_slice();
+    // Before the session is open, then after it.
+    for frame in [
+        b"\x00ls\n".as_slice(),
+        b"\x04{\"op\":\"kill_session\"}",
+        revoke,
+    ] {
+        let (mut browser, mut daemon) = f.pair().await;
+        say(&mut browser, frame).await;
+        assert_eq!(told(&mut browser).await.0, 1008, "{frame:?}");
+        left(&mut daemon).await;
+    }
+    for frame in [revoke, OPEN, b"\x03{}", b"\x09", b""] {
+        let (mut browser, mut daemon) = f.session().await;
+        say(&mut browser, frame).await;
+        assert_eq!(told(&mut browser).await.0, 1008, "{frame:?}");
+        left(&mut daemon).await;
+    }
+    let (mut browser, mut daemon) = f.session().await;
+    browser.send(Message::Text("ls".into())).await.unwrap();
+    assert_eq!(told(&mut browser).await.0, 1003);
+    left(&mut daemon).await;
+    // One byte too long.
+    let (mut browser, mut daemon) = f.session().await;
+    let long = Message::Binary(vec![0; 64 * 1024 + 2].into());
+    let _ = browser.send(long).await;
+    left(&mut daemon).await;
+    // A daemon that breaks the rules.
+    for length in [0u32, 64 * 1024 + 2] {
+        let (mut browser, mut daemon) = f.session().await;
+        daemon.write_u32(length).await.unwrap();
+        assert_eq!(told(&mut browser).await.0, 1011, "{length}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_ends_with_the_web_session() {
+    let f = Fixture::new("ends").await;
+    let (mut browser, mut daemon) = f.session().await;
+    // Nobody types, so nobody is reported as being there.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    give(&mut daemon, b"\x00output").await;
+    assert_eq!(hear(&mut browser).await, b"\x00output");
+    assert_eq!(f.broker.touched(), 1);
+    // Typing is told once, not for every key.
+    for _ in 0..20 {
+        say(&mut browser, b"\x00x").await;
+        assert_eq!(take(&mut daemon).await, b"\x00x");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.broker.touched(), 2);
+
+    // Ended while a session is open, and between the upgrade and the ticket.
+    let (mut late, mut late_daemon) = f.pair().await;
+    f.broker.ended.store(true, Ordering::SeqCst);
+    say(&mut late, OPEN).await;
+    let ended = (1008, "session ended".to_owned());
+    assert_eq!(told(&mut late).await, ended);
+    left(&mut late_daemon).await;
+    assert_eq!(told(&mut browser).await, ended);
+    left(&mut daemon).await;
+}
+
+#[tokio::test]
+async fn a_refusal_comes_before_the_upgrade() {
+    let f = Fixture::new("before").await;
+    let own = format!("http://{}", f.addr);
+    let status = |r: Result<Browser, u16>| r.err();
+    let foreign = f
+        .connect("native-console", COOKIE, "http://192.0.2.1")
+        .await;
+    assert_eq!(status(foreign), Some(403));
+    let stranger = f.connect("native-console", "nobody", &own).await;
+    assert_eq!(status(stranger), Some(401));
+    // The place is given back when the browser goes away.
+    let (browser, mut daemon) = f.session().await;
+    assert_eq!(f.state.ws_slots.in_use(), 1);
+    drop(browser);
+    left(&mut daemon).await;
+    let free = async {
+        while f.state.ws_slots.in_use() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(WAIT, free).await.unwrap();
+    // Four for one address, like the other terminals.
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        open.push(f.session().await);
+    }
+    let fifth = f.connect("native-console", COOKIE, &own).await;
+    assert_eq!(status(fifth), Some(503));
+    drop(open);
+    timeout(WAIT, async {
+        while f.state.ws_slots.in_use() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The daemon is not running.
+    fs::remove_file(f.dir.join("sockets/console.sock")).unwrap();
+    let nobody = f.connect("native-console", COOKIE, &own).await;
+    assert_eq!(status(nobody), Some(502));
+    assert_eq!(f.state.ws_slots.in_use(), 0);
+}

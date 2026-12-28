@@ -343,6 +343,11 @@ pub fn shell_csp() -> &'static str {
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
 }
 
+/// Policy of the pages that a plugin brings along (`/app/<id>/`). They run in
+/// the origin of the shell, so this only keeps foreign code out of them: it is
+/// no sandbox, and a plugin's own scripts have the rights of the shell.
+pub const PLUGIN_PAGE_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'";
+
 /// The HTTPS ports between which the Web Server page moves this server:
 /// the standard port when it replaces uhttpd, 8443 next to it.
 pub const SWITCH_HTTPS_PORTS: [u16; 2] = [443, 8443];
