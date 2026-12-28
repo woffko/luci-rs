@@ -6,7 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
-use luci_rs_broker::server::BrokerEngine;
+use luci_rs_broker::server::{serve_until, BrokerEngine};
 use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
 use luci_rs_plugin_sdk::{PluginRegistry, PluginRoots};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
@@ -16,13 +16,14 @@ use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
+use tokio::sync::Notify;
 
 const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 const TICKET: &str = "luci-rs-plugin-ws-ticket-v1\n";
@@ -35,6 +36,9 @@ struct FakeRpcd {
     /// Status of every `session.access`, and of renewing a session.
     broken: Arc<Mutex<Option<i32>>>,
     logins: Arc<AtomicUsize>,
+    /// While set, an answer about a group waits: it tells the first that it was
+    /// asked and goes on when the second says so.
+    slow: Arc<Mutex<Option<[Arc<Notify>; 2]>>>,
 }
 
 impl UbusTransport for FakeRpcd {
@@ -63,7 +67,13 @@ impl UbusTransport for FakeRpcd {
             _ => Ok(json!({})),
         };
         let call = format!("{object}.{method}");
+        let slow = self.slow.lock().unwrap().clone();
+        let slow = slow.filter(|_| text("scope") == "access-group");
         Box::pin(async move {
+            if let Some([asked, go_on]) = slow {
+                asked.notify_one();
+                go_on.notified().await;
+            }
             match answer {
                 Ok(v) => Ok(v.as_object().cloned().unwrap_or_default()),
                 Err(code) => Err(UbusError::Status(StatusError {
@@ -79,7 +89,7 @@ impl UbusTransport for FakeRpcd {
 struct Fixture {
     dir: PathBuf,
     rpcd: FakeRpcd,
-    eng: BrokerEngine<FakeRpcd>,
+    eng: Arc<BrokerEngine<FakeRpcd>>,
 }
 
 struct Login {
@@ -96,6 +106,15 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new(name: &str) -> Self {
+        Self::with(name, None, |eng| eng).await
+    }
+
+    /// `owner` is who has to own a key.
+    async fn with(
+        name: &str,
+        owner: Option<u32>,
+        adjust: fn(BrokerEngine<FakeRpcd>) -> BrokerEngine<FakeRpcd>,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("lrs-pw-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for sub in ["apps", "sockets", "keys"] {
@@ -108,7 +127,8 @@ impl Fixture {
             &MenuIndex::default(),
             PolicyMode::Enforcing,
         );
-        let eng = BrokerEngine::new(rpcd.clone(), firewall, "/nonexistent/staging", None);
+        let eng = BrokerEngine::new(rpcd.clone(), firewall, "/nonexistent/staging", owner);
+        let eng = Arc::new(adjust(eng));
         let f = Self { dir, rpcd, eng };
         f.write_key(KEY);
         f.install(json!({
@@ -117,6 +137,7 @@ impl Fixture {
             "ws_profiles": {
                 "view": { "acl": "console-view" },
                 "admin": { "acl": "console-admin", "step_up": true, "confirm": true },
+                "guest": { "acl": "console-guest", "confirm": true },
                 "lab": { "acl": "console-lab", "step_up": true }
             }
         }))
@@ -150,6 +171,10 @@ impl Fixture {
             "route": "admin/services/console", "kind": kind,
         });
         fs::write(self.dir.join("apps/console.json"), manifest.to_string()).unwrap();
+        self.reload().await;
+    }
+
+    async fn reload(&self) {
         let roots = PluginRoots {
             apps: self.dir.join("apps"),
             sockets: self.dir.join("sockets"),
@@ -365,6 +390,52 @@ async fn password_and_confirmation_are_asked_for_as_the_profile_says() {
     // Once.
     let used = f.ask(&me, Some("admin"), Some(&id)).await;
     assert!(used.requires_confirm);
+
+    // Not for another profile.
+    f.rpcd.groups.lock().unwrap().insert("console-guest");
+    let id = f.ask(&me, Some("guest"), None).await.confirm_id.unwrap();
+    assert!(f.eng.handle(approve(&me, &id)).await.ok);
+    let other = f.ask(&me, Some("admin"), Some(&id)).await;
+    assert_eq!((other.status, other.result), (403, None));
+}
+
+#[tokio::test]
+async fn a_password_counts_for_a_limited_time() {
+    let limit = Duration::from_millis(300);
+    let f = Fixture::with("stale", None, |eng| {
+        eng.with_step_up_fresh(Duration::from_millis(300))
+    })
+    .await;
+    let me = f.login().await;
+    f.rpcd.groups.lock().unwrap().insert("console-lab");
+    assert!(f.enter_password(&me, "pw").await.ok);
+    let entered = Instant::now();
+    let soon = f.ask(&me, Some("lab"), None).await;
+    assert!(soon.ok || entered.elapsed() >= limit, "{soon:?}");
+    tokio::time::sleep(limit + Duration::from_millis(50)).await;
+    assert!(wants_password(&f.ask(&me, Some("lab"), None).await));
+    assert_eq!(
+        ticket(&f.ask(&me, Some("view"), None).await)["step_up"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn no_ticket_for_a_session_that_ended_while_rpcd_was_asked() {
+    let f = Fixture::new("late").await;
+    let me = f.login().await;
+    let (asked, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *f.rpcd.slow.lock().unwrap() = Some([Arc::clone(&asked), Arc::clone(&go_on)]);
+    let leave = async {
+        asked.notified().await;
+        *f.rpcd.slow.lock().unwrap() = None;
+        let cookie = me.cookie.clone();
+        assert!(f.eng.handle(BrokerRequest::Logout { cookie }).await.ok);
+        go_on.notify_one();
+    };
+    let (resp, ()) = tokio::join!(f.ask(&me, Some("view"), None), leave);
+    assert_eq!(resp.status, 401, "{resp:?}");
+    assert!(resp.result.is_none());
 }
 
 #[tokio::test]
@@ -405,6 +476,30 @@ async fn without_a_good_key_there_is_no_ticket_and_no_question() {
     ticket(&f.ask(&me, Some("view"), None).await);
 }
 
+#[tokio::test]
+async fn a_key_of_somebody_else_or_of_the_gateway_signs_nothing() {
+    let probe = std::env::temp_dir().join(format!("lrs-pw-uid-{}", std::process::id()));
+    fs::write(&probe, "").unwrap();
+    let uid = fs::metadata(&probe).unwrap().uid();
+    fs::remove_file(&probe).unwrap();
+    let f = Fixture::with("owner", Some(uid + 1), |eng| eng).await;
+    let me = f.login().await;
+    assert_eq!(f.ask(&me, Some("view"), None).await.status, 503);
+
+    let f = Fixture::with("group", Some(uid), |eng| eng).await;
+    let me = f.login().await;
+    ticket(&f.ask(&me, Some("view"), None).await);
+    let f = Fixture::with("gateway", Some(uid), |eng| {
+        let gid = fs::metadata(
+            std::env::temp_dir().join(format!("lrs-pw-gateway-{}", std::process::id())),
+        );
+        eng.with_gateway_gid(Some(gid.unwrap().gid()))
+    })
+    .await;
+    let me = f.login().await;
+    assert_eq!(f.ask(&me, Some("view"), None).await.status, 503);
+}
+
 /// The daemon: takes one notice per connection and answers each.
 fn listen(f: &Fixture) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
     let _ = fs::remove_file(f.socket());
@@ -417,13 +512,13 @@ fn listen(f: &Fixture) -> tokio::sync::mpsc::UnboundedReceiver<Value> {
             assert_eq!(frame[0], 0x04);
             let message: Value = serde_json::from_slice(&frame[1..]).unwrap();
             assert_eq!(message["op"], "revoke_session");
+            let signed = message["signed_revoke"].as_str().unwrap();
+            tx.send(open(REVOKE, signed)).unwrap();
             let answer = b"\x04{\"op\":\"revoked\"}";
             stream.write_u32(answer.len() as u32).await.unwrap();
             stream.write_all(answer).await.unwrap();
             // One frame, and nothing after it.
             assert_eq!(stream.read(&mut [0; 8]).await.unwrap(), 0);
-            let signed = message["signed_revoke"].as_str().unwrap();
-            tx.send(open(REVOKE, signed)).unwrap();
         }
     });
     rx
@@ -472,6 +567,66 @@ async fn the_daemon_is_told_when_a_session_ends_whatever_ends_it() {
     assert!(f.eng.handle(logout).await.ok);
     let more = tokio::time::timeout(Duration::from_millis(200), notices.recv()).await;
     assert!(more.is_err(), "{more:?}");
+}
+
+#[tokio::test]
+async fn the_daemon_is_told_when_the_broker_stops() {
+    let f = Fixture::new("stop").await;
+    let mut notices = listen(&f);
+    let sessions = [f.login().await, f.login().await];
+    let stop = Arc::new(Notify::new());
+    let stopped = Arc::clone(&stop);
+    let socket = f.dir.join("broker.sock");
+    let served = serve_until(&socket, vec![], None, Arc::clone(&f.eng), async move {
+        stopped.notified().await;
+    });
+    stop.notify_one();
+    served.await.unwrap();
+    // Before it returned, not some time later.
+    let told: HashSet<String> = [notices.try_recv(), notices.try_recv()]
+        .map(|n| n.unwrap()["session_id"].as_str().unwrap().to_owned())
+        .into();
+    assert_eq!(told, sessions.map(|s| s.mgmt_id).into());
+
+    // A daemon that does not answer holds the stop up for a short time only.
+    let f = Fixture::new("stop-deaf").await;
+    let _listener = UnixListener::bind(f.socket()).unwrap();
+    for _ in 0..12 {
+        f.login().await;
+    }
+    let start = Instant::now();
+    let socket = f.dir.join("broker.sock");
+    let served = serve_until(&socket, vec![], None, Arc::clone(&f.eng), async {});
+    served.await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(4));
+}
+
+#[tokio::test]
+async fn a_plugin_that_is_taken_out_loses_its_sessions() {
+    let f = Fixture::new("gone").await;
+    let mut notices = listen(&f);
+    let me = f.login().await;
+    let soon = Duration::from_millis(200);
+    // The same again changes nothing.
+    f.reload().await;
+    assert!(tokio::time::timeout(soon, notices.recv()).await.is_err());
+    fs::remove_file(f.dir.join("apps/console.json")).unwrap();
+    f.reload().await;
+    let wait = Duration::from_secs(5);
+    let notice = tokio::time::timeout(wait, notices.recv()).await.unwrap();
+    assert_eq!(notice.unwrap()["session_id"], *me.mgmt_id);
+}
+
+#[tokio::test]
+async fn a_notice_does_not_leave_the_directory_of_the_sockets() {
+    let f = Fixture::new("link").await;
+    let outside = f.dir.join("outside.sock");
+    let listener = UnixListener::bind(&outside).unwrap();
+    symlink(&outside, f.socket()).unwrap();
+    let cookie = f.login().await.cookie;
+    assert!(f.eng.handle(BrokerRequest::Logout { cookie }).await.ok);
+    let came = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+    assert!(came.is_err(), "{came:?}");
 }
 
 #[tokio::test]

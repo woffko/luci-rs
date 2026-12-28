@@ -16,12 +16,15 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 /// How long an entered password counts as entered just now.
-const STEP_UP_FRESH: Duration = Duration::from_secs(120);
+pub(super) const STEP_UP_FRESH: Duration = Duration::from_secs(120);
 /// Time a plugin's daemon has for one notice.
 const NOTICE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Time for all notices together when the broker stops. procd waits for 5 s.
+const LAST_NOTICES_TIMEOUT: Duration = Duration::from_secs(2);
 /// Tag of a control message in the stream to a plugin's daemon.
 const TAG_CONTROL: u8 = 0x04;
 /// Longest answer to a notice that is looked at.
@@ -32,6 +35,18 @@ const MAX_NOTICE_ANSWER: u32 = 4096;
 pub(super) struct Plugins {
     registry: PluginRegistry,
     roots: PluginRoots,
+}
+
+/// Where the daemon of a plugin takes notices, and the key that signs them.
+fn notice_address(kind: &PluginKind) -> Option<(&str, &str)> {
+    match kind {
+        PluginKind::Socket {
+            ws_socket: Some(socket),
+            ticket_key_path: Some(key_path),
+            ..
+        } => Some((socket, key_path)),
+        _ => None,
+    }
 }
 
 /// 128 random bits, never used twice.
@@ -50,9 +65,18 @@ fn unix_now() -> u64 {
 
 impl<T: UbusTransport> BrokerEngine<T> {
     /// Takes over the plugins found at the start or at a reload. `roots` are
-    /// the directories the registry was loaded with.
+    /// the directories the registry was loaded with. The daemon of a plugin
+    /// that is no longer there hears nothing after this, so its sessions end.
     pub async fn reload_plugins(&self, registry: PluginRegistry, roots: PluginRoots) {
-        *self.plugins.write().await = Plugins { registry, roots };
+        let mut plugins = self.plugins.write().await;
+        let old = std::mem::replace(&mut *plugins, Plugins { registry, roots });
+        let live = self.sessions.lock().await.ids();
+        for plugin in old.registry.iter() {
+            let now = plugins.registry.get(&plugin.id);
+            if now.and_then(|p| notice_address(&p.kind)) != notice_address(&plugin.kind) {
+                self.notify(&plugin.id, &plugin.kind, &old.roots, &live);
+            }
+        }
     }
 
     /// Signs a ticket for one WebSocket session of a plugin, if the operator
@@ -145,7 +169,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 return BrokerResponse::err(503, "the plugin is not ready; see the system log");
             }
         };
-        let step_up = sess.verified_within(STEP_UP_FRESH, Instant::now());
+        let step_up = sess.verified_within(self.step_up_fresh, Instant::now());
         if spec.step_up && !step_up {
             let mut resp = BrokerResponse::err(428, "enter your password again to continue");
             resp.result = Some(json!({"step_up_required": true}));
@@ -166,6 +190,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             }
         }
 
+        // It may have ended while rpcd was asked. The daemon has had its notice
+        // then and gets no other one.
+        if !self.sessions.lock().await.contains(cookie) {
+            return BrokerResponse::err(401, "session expired or invalid");
+        }
         let signed = new_token_id().map_err(|e| e.to_string()).and_then(|jti| {
             let ticket = Ticket {
                 plugin_id,
@@ -211,36 +240,60 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
         let plugins = self.plugins.read().await;
         for plugin in plugins.registry.iter() {
-            let PluginKind::Socket {
-                ws_socket: Some(socket),
-                ticket_key_path: Some(key_path),
-                ..
-            } = &plugin.kind
-            else {
-                continue;
-            };
-            let (owner, gateway_gid) = (self.staging_expected_uid, self.gateway_gid);
-            let sockets = plugins.roots.sockets.clone();
-            let (id, socket, key_path) = (plugin.id.clone(), socket.clone(), key_path.clone());
-            let ended = ended.clone();
-            tokio::spawn(async move {
-                let key = match PluginKey::read(Path::new(&key_path), owner, gateway_gid) {
-                    Ok(key) => key,
-                    // The daemon makes the key when it starts: without a key
-                    // there is no session to end.
-                    Err(e) => {
-                        warn!(plugin = %id, "no notice of ended sessions: {key_path}: {e}");
-                        return;
-                    }
-                };
-                for session_id in &ended {
-                    let told = send_revocation(&key, &id, session_id, &sockets, &socket);
-                    if let Err(e) = told.await {
-                        warn!(plugin = %id, "the plugin was not told that a session ended: {e}");
-                    }
-                }
-            });
+            self.notify(&plugin.id, &plugin.kind, &plugins.roots, &ended);
         }
+    }
+
+    /// The broker stops, and with it every web session: the next one does not
+    /// know them and could not tell anybody.
+    pub(super) async fn end_all_sessions(&self) {
+        self.sessions.lock().await.end_all();
+        self.announce_ended_sessions().await;
+        let mut notices = std::mem::take(&mut *self.lock_notices());
+        let all = async { while notices.join_next().await.is_some() {} };
+        if tokio::time::timeout(LAST_NOTICES_TIMEOUT, all)
+            .await
+            .is_err()
+        {
+            warn!("not every plugin was told that the web sessions ended");
+        }
+    }
+
+    fn lock_notices(&self) -> std::sync::MutexGuard<'_, JoinSet<()>> {
+        self.notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Tells the daemon of one plugin, beside the caller, that these sessions
+    /// have ended.
+    fn notify(&self, id: &str, kind: &PluginKind, roots: &PluginRoots, ended: &[String]) {
+        let Some((socket, key_path)) = notice_address(kind) else {
+            return;
+        };
+        let (owner, gateway_gid) = (self.staging_expected_uid, self.gateway_gid);
+        let sockets = roots.sockets.clone();
+        let (id, socket, key_path) = (id.to_owned(), socket.to_owned(), key_path.to_owned());
+        let ended = ended.to_vec();
+        let mut notices = self.lock_notices();
+        while notices.try_join_next().is_some() {}
+        notices.spawn(async move {
+            let key = match PluginKey::read(Path::new(&key_path), owner, gateway_gid) {
+                Ok(key) => key,
+                // The daemon makes the key when it starts: without a key
+                // there is no session to end.
+                Err(e) => {
+                    warn!(plugin = %id, "no notice of ended sessions: {key_path}: {e}");
+                    return;
+                }
+            };
+            for session_id in &ended {
+                let told = send_revocation(&key, &id, session_id, &sockets, &socket);
+                if let Err(e) = told.await {
+                    warn!(plugin = %id, "the plugin was not told that a session ended: {e}");
+                }
+            }
+        });
     }
 }
 

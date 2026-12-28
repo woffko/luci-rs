@@ -116,6 +116,17 @@ impl SessionStore {
         Some(session.rpcd_sid)
     }
 
+    /// Ends every session, because the broker stops.
+    pub fn end_all(&mut self) {
+        self.ended
+            .extend(self.sessions.drain().map(|(_, s)| s.mgmt_id));
+    }
+
+    /// `mgmt_id` of every session in the store.
+    pub fn ids(&self) -> Vec<String> {
+        self.sessions.values().map(|s| s.mgmt_id.clone()).collect()
+    }
+
     /// The sessions that have ended since the last call, whatever ended them.
     pub fn take_ended(&mut self) -> Vec<String> {
         std::mem::take(&mut self.ended)

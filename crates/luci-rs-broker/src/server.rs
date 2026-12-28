@@ -639,6 +639,9 @@ pub struct BrokerEngine<T: UbusTransport> {
     confirms: Mutex<ConfirmStore>,
     firewall: RwLock<CapabilityFirewall>,
     plugins: RwLock<plugin_ws::Plugins>,
+    /// Notices to the daemons of plugins that are under way.
+    notices: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    step_up_fresh: Duration,
     /// Allowed root-owned staging directory for uploads and `InspectBackup`.
     staging_dir: PathBuf,
     staging_expected_uid: Option<u32>,
@@ -664,6 +667,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
             confirms: Mutex::new(ConfirmStore::default()),
             firewall: RwLock::new(firewall),
             plugins: RwLock::default(),
+            notices: std::sync::Mutex::default(),
+            step_up_fresh: plugin_ws::STEP_UP_FRESH,
             staging_dir: staging_dir.into(),
             staging_expected_uid,
             cutover_in_progress: Arc::new(AtomicBool::new(false)),
@@ -677,6 +682,13 @@ impl<T: UbusTransport> BrokerEngine<T> {
     #[must_use]
     pub fn with_gateway_gid(mut self, gid: Option<u32>) -> Self {
         self.gateway_gid = gid;
+        self
+    }
+
+    /// How long an entered password counts for a ticket of a plugin.
+    #[must_use]
+    pub fn with_step_up_fresh(mut self, limit: Duration) -> Self {
+        self.step_up_fresh = limit;
         self
     }
 
@@ -4138,6 +4150,18 @@ pub async fn serve<T: UbusTransport>(
     socket_gid: Option<u32>,
     engine: Arc<BrokerEngine<T>>,
 ) -> std::io::Result<()> {
+    let stop = shutdown_signal();
+    serve_until(socket_path, allowed_peer_uids, socket_gid, engine, stop).await
+}
+
+/// [`serve`] until `stop` is done instead of until a signal.
+pub async fn serve_until<T: UbusTransport>(
+    socket_path: &Path,
+    allowed_peer_uids: Vec<u32>,
+    socket_gid: Option<u32>,
+    engine: Arc<BrokerEngine<T>>,
+    stop: impl std::future::Future<Output = ()>,
+) -> std::io::Result<()> {
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -4172,10 +4196,11 @@ pub async fn serve<T: UbusTransport>(
 
     let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_CONNS));
     let allowed = Arc::new(allowed_peer_uids);
+    tokio::pin!(stop);
 
     loop {
         tokio::select! {
-            _ = shutdown_signal() => {
+            () = &mut stop => {
                 info!("luci-rs-broker shutting down");
                 break;
             }
@@ -4206,6 +4231,7 @@ pub async fn serve<T: UbusTransport>(
 
     renew_task.abort();
     let _ = fs::remove_file(socket_path);
+    engine.end_all_sessions().await;
     Ok(())
 }
 
