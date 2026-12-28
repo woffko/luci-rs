@@ -16,11 +16,14 @@ use std::fmt;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use zeroize::Zeroizing;
 
 /// A ticket or notice is of no use after this many seconds.
 pub const TTL_SECS: u64 = 30;
 const VERSION: u8 = 1;
 const KEY_BYTES: std::ops::RangeInclusive<usize> = 32..=1024;
+/// Line ends that may follow a key of the full length.
+const LINE_END_BYTES: usize = 2;
 
 /// The two purposes. One can never stand for the other.
 const TICKET: &[u8] = b"luci-rs-plugin-ws-ticket-v1\n";
@@ -58,7 +61,7 @@ struct Payload<'a, T> {
     claims: &'a T,
 }
 
-pub struct PluginKey(Vec<u8>);
+pub struct PluginKey(Zeroizing<Vec<u8>>);
 
 impl fmt::Debug for PluginKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -77,18 +80,21 @@ impl PluginKey {
         if mode & 0o027 != 0 || (mode & 0o040 != 0 && gateway_gid == Some(meta.gid())) {
             return Err(format!("the mode {:o} is too open", mode & 0o777));
         }
-        let mut key = Vec::new();
-        // One byte more than allowed, to see that there is more.
-        file.take(*KEY_BYTES.end() as u64 + 1)
+        // One byte more than allowed, to see that there is more. The buffer
+        // never grows, which would leave a copy of the key behind.
+        let longest = KEY_BYTES.end() + LINE_END_BYTES;
+        let mut key = Zeroizing::new(Vec::with_capacity(longest + 1));
+        file.take(longest as u64 + 1)
             .read_to_end(&mut key)
             .map_err(|e| e.to_string())?;
-        if key.len() > *KEY_BYTES.end() {
-            return Err("the key is too long".into());
-        }
+        let cut = key.len() > longest;
         while matches!(key.last(), Some(b'\n' | b'\r')) {
             key.pop();
         }
-        if !KEY_BYTES.contains(&key.len()) {
+        if cut || key.len() > *KEY_BYTES.end() {
+            return Err("the key is too long".into());
+        }
+        if key.len() < *KEY_BYTES.start() {
             return Err("the key is too short".into());
         }
         Ok(Self(key))
@@ -147,7 +153,7 @@ mod tests {
     /// The macs were computed with Python's `hmac` over the same payloads.
     #[test]
     fn tokens_have_the_agreed_form() {
-        let key = PluginKey(vec![0x42; 32]);
+        let key = PluginKey(vec![0x42; 32].into());
         let ticket = Ticket {
             plugin_id: "native-console",
             session_id: "s1",
@@ -201,7 +207,7 @@ mod tests {
         let (uid, gid) = (meta.uid(), meta.gid());
         let read = |owner, gateway| PluginKey::read(&path, owner, gateway);
 
-        assert_eq!(read(Some(uid), Some(gid + 1)).unwrap().0, [7; 32]);
+        assert_eq!(*read(Some(uid), Some(gid + 1)).unwrap().0, [7; 32]);
         // The gateway's group, another owner.
         assert!(read(Some(uid), Some(gid)).is_err());
         assert!(read(Some(uid + 1), None).is_err());
@@ -216,7 +222,7 @@ mod tests {
         // without it.
         write(b"0123456789abcdef0123456789abcdef\r\n", 0o600);
         assert_eq!(
-            read(None, None).unwrap().0,
+            *read(None, None).unwrap().0,
             b"0123456789abcdef0123456789abcdef"
         );
         write(
@@ -228,6 +234,15 @@ mod tests {
         assert!(read(None, None).is_ok());
         write(&[7; 1025], 0o600);
         assert!(read(None, None).is_err());
+        for end in ["\n", "\r\n"] {
+            write(&[&[7; 1024], end.as_bytes()].concat(), 0o600);
+            assert_eq!(read(None, None).unwrap().0.len(), 1024, "{end:?}");
+        }
+        // More than a line end, whatever it is.
+        for end in ["7\n", "\n\n\n", "\n\n\n7"] {
+            write(&[&[7; 1024], end.as_bytes()].concat(), 0o600);
+            assert!(read(None, None).is_err(), "{end:?}");
+        }
 
         // A link, a directory, nothing.
         write(&[7; 32], 0o600);

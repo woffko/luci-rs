@@ -101,7 +101,7 @@ The gateway connects as user and group `luci-rs`, the broker as root. The group 
 The daemon or its init script makes the key, for example 32 random bytes as hex. `luci-rs` does not create `/var/run/luci-rs-broker-keys`, and it is gone after a restart of the device: the init script of each plugin creates it if it is missing, as `0711 root:root`. The broker reads the file anew for every ticket and accepts it only if it
 
 - is a regular file, not a link, and belongs to root,
-- has at most 1024 bytes, and at least 32 without the line ends at the end of the file,
+- has 32 to 1024 bytes, not counting a line end at the end of the file,
 - gives no rights to others, is not writable by the group, and does not belong to the group `luci-rs` with group read rights.
 
 So a daemon that does not run as root gets its key as `0640 root:<own group>`. The directory is shared by all plugins and is not part of the gateway's jail. Do not take it over for the group of one plugin.
