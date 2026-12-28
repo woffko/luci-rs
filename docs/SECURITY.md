@@ -49,6 +49,7 @@ Out of scope:
 ### 2.4. Hardened File, Upload, Download & Exec Handling
 - **No-symlink writes & reads:** Staging, commits, downloads, and ACME installs canonicalize parent paths, enforce `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, lock `(dev, ino)` across streamed chunks, and strip SUID/SGID/exec bits (`mode & 0o666`).
 - **Backup archive inspection:** `/api/app/<id>/inspect-backup` can refuse path traversal, absolute paths, devices, FIFOs, unsafe symlinks/hardlinks, and gzip bombs. No page uses it yet: restoring a backup on the page of stock LuCI is not checked by it, see [Known Limits](#known-limits).
+- **Mode of `file.write`:** Only the permission bits go to `rpcd`, never SUID, SGID or sticky. Below `/etc/luci-uploads/`, where every view may write, the bits for execution are taken out as well.
 - **Bounded command execution:** Direct `exec` without invoking a shell (`env_clear()`, fixed `PATH`), `process_group(0)`, output and wall-clock caps, concurrency limits, and process-group `SIGKILL` on timeout or client disconnect.
 
 ### 2.5. Plugins with Pages and WebSocket Sessions

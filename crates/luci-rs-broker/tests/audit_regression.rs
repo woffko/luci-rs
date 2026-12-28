@@ -2216,3 +2216,102 @@ async fn round3_an_administrator_with_a_live_session_stays_known() {
     assert_eq!(login_from(&eng, admin, "pw").await.0, 200);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Round 4 (B1): every view may write into `/etc/luci-uploads`, and older
+/// versions of rpcd create a file with the mode as it is in the call.
+#[tokio::test]
+async fn round4_file_write_makes_no_setuid_file_and_no_program_of_an_upload() {
+    let t = Fixture::new("r4-mode", allow_all, |_| {
+        json!({
+            "luci-base": { "write": { "file": { "/etc/luci-uploads/*": ["write"] } } },
+            "luci-app-files": { "write": { "file": { "/*": ["write"] } } },
+        })
+    })
+    .await;
+    t.link("/etc", "conf");
+    let upload = "/etc/luci-uploads/luci-rs-test";
+    let (elsewhere, linked) = (t.p("script.sh"), t.p("conf/luci-uploads/luci-rs-test"));
+    // The type of a regular file in front, as `file.stat` reports the mode.
+    let from_stat = 0o100_755;
+    for (app, path, mode, sent) in [
+        ("luci-app-any", upload, 0o4755, 0o644),
+        ("luci-app-any", upload, 0o2755, 0o644),
+        ("luci-app-any", upload, 0o755, 0o644),
+        ("luci-app-any", upload, 0o600, 0o600),
+        ("luci-app-files", &linked, 0o4755, 0o644),
+        ("luci-app-files", "/etc//luci-uploads/x", 0o777, 0o666),
+        ("luci-app-files", &elsewhere, 0o7755, 0o755),
+        ("luci-app-files", &elsewhere, from_stat, 0o755),
+        ("luci-app-files", &elsewhere, 0o600, 0o600),
+        ("luci-app-files", &elsewhere, u32::MAX, 0o777),
+    ] {
+        let params = json!({ "path": path, "data": "x", "mode": mode });
+        let r = t.rpc(app, "write", params, None).await;
+        assert_eq!(r.status, 200, "{path} {mode:o}: {r:?}");
+        let last = t.sent("write").pop().unwrap();
+        assert_eq!(last["mode"], json!(sent), "{path} {mode:o}");
+    }
+
+    // No mode, as LuCI's rpc layer leaves it out, stays no mode.
+    let count = t.sent("write").len();
+    let null = json!({ "path": upload, "data": "x", "mode": null });
+    assert_eq!(t.rpc("luci-app-any", "write", null, None).await.status, 200);
+    assert_eq!(t.sent("write")[count]["mode"], Value::Null);
+    // What rpcd would read as a number with every bit set, and what is none.
+    for mode in [json!(-1), json!(i32::MIN), json!(493.5), json!("0755")] {
+        for path in [upload, &elsewhere] {
+            let params = json!({ "path": path, "data": "x", "mode": mode });
+            let r = t.rpc("luci-app-files", "write", params, None).await;
+            assert_eq!(r.status, 400, "{path} {mode}: {r:?}");
+        }
+    }
+    assert_eq!(t.sent("write").len(), count + 1);
+
+    // The operator confirms the call that rpcd then gets.
+    let params = json!({ "path": "/etc/rc.local", "data": "x", "mode": 0o4755 });
+    let write = |id| t.rpc("luci-app-files", "write", params.clone(), id);
+    let id = write(None).await.confirm_id.expect("confirm_id");
+    assert!(approve(&t.eng, &t.cookie, &t.csrf, &id).await);
+    let r = write(Some(id)).await;
+    assert_eq!(r.status, 200, "{r:?}");
+    assert_eq!(t.sent("write").pop().unwrap()["mode"], json!(0o755));
+}
+
+/// Round 4: ubusd takes `rpc-sys*` for every object that begins like that, so
+/// the name got past the checks that look for `rpc-sys`.
+#[tokio::test]
+async fn round4_an_object_name_is_no_pattern() {
+    let nothing = |_: &str| json!({});
+    let t = Fixture::in_mode(
+        PolicyMode::AdminUnrestricted,
+        "r4-pattern",
+        allow_all,
+        nothing,
+    )
+    .await;
+    let call = |object: &str, method: &str, params: Value| {
+        t.eng.handle(BrokerRequest::AppRpc {
+            cookie: t.cookie.clone(),
+            csrf: t.csrf.clone(),
+            app_id: "luci-app-any".into(),
+            object: object.into(),
+            method: method.into(),
+            params: obj(params),
+            confirm_id: None,
+        })
+    };
+    assert_eq!(call("rpc-sys", "factory", json!({})).await.status, 428);
+    assert_eq!(call("session", "list", json!({})).await.status, 403);
+    let before = t.calls.lock().unwrap().len();
+    let write = json!({ "path": "/etc/passwd", "data": "x", "mode": 0o4755 });
+    for (object, method, params) in [
+        ("rpc-sys*", "factory", json!({})),
+        ("session*", "list", json!({})),
+        ("fil*", "write", write),
+        ("*", "call", json!({})),
+    ] {
+        let r = call(object, method, params).await;
+        assert_eq!(r.status, 400, "{object}: {r:?}");
+    }
+    assert_eq!(t.calls.lock().unwrap().len(), before);
+}

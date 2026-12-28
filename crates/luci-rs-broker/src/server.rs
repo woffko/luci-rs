@@ -282,6 +282,31 @@ fn validate_file_exec_env(params: &Map<String, Value>) -> Result<(), &'static st
     Ok(())
 }
 
+/// The directory of the file upload field of LuCI. Every view may write there,
+/// without a confirmation.
+const UPLOAD_DIR: &str = "/etc/luci-uploads/";
+
+/// Brings the `mode` of a `file.write` into the range that may go to rpcd. Not
+/// every version of rpcd takes the setuid bits out itself, and none stops a
+/// view from making a program of a file in [`UPLOAD_DIR`].
+///
+/// A type of file in front of the permissions, as `file.stat` reports it, goes
+/// as well, so that a view can write a file back with the mode it had.
+fn sanitize_write_mode(
+    params: &mut Map<String, Value>,
+    in_upload_dir: bool,
+) -> Result<(), &'static str> {
+    // LuCI's rpc layer sends `null` for an argument that was not given.
+    let Some(mode) = params.get_mut("mode").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let bits = mode
+        .as_u64()
+        .ok_or("the mode of file.write must be a number and not negative")?;
+    *mode = Value::from(bits & if in_upload_dir { 0o666 } else { 0o777 });
+    Ok(())
+}
+
 /// Adds to a request for confirmation what the broker itself knows about the
 /// action, for the dialog of the Trusted Shell. Any other response is
 /// returned unchanged.
@@ -2442,6 +2467,13 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::ok(json!({"access": rpcd_ok}));
         }
 
+        // ubusd takes a name that ends with `*` for a pattern and answers with
+        // the objects that begin like it. The checks below compare names, so
+        // `rpc-sys*` would be another object for them than `rpc-sys`.
+        if object.ends_with('*') {
+            return BrokerResponse::err(400, "invalid ubus object name");
+        }
+
         let mut audit_violation: Option<Violation> = None;
         let mut checks = extract_rpc_checks(object, method, &params);
         // `file.exec` names a program, not a path. `authorize_exec` is the
@@ -2529,6 +2561,17 @@ impl<T: UbusTransport> BrokerEngine<T> {
                     });
                 }
                 landing = Some(target);
+            }
+        }
+
+        // Before the confirmation: it holds for the call as rpcd gets it.
+        if object == "file" && method == "write" {
+            let in_upload_dir = checks.iter().any(|check| {
+                matches!(check, RpcCheck::File { path, .. }
+                    if canonical_clean_path(path).is_some_and(|p| p.starts_with(UPLOAD_DIR)))
+            });
+            if let Err(msg) = sanitize_write_mode(&mut params, in_upload_dir) {
+                return BrokerResponse::err(400, msg);
             }
         }
 
