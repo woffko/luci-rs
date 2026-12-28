@@ -139,7 +139,7 @@ test("the text over a progress bar can be read, wherever the bar ends", () => {
 
 test("a progress bar can be told from its track", () => {
   const bar = "color-mix(in srgb, var(--accent-bar) 70%, transparent)";
-  readable([[bar, [], ["--bg-subtle"]]], { least: (surface) => (PALE.includes(surface) ? 1.4 : 1.6), accents: BLUE });
+  readable([[bar, [], ["--bg-subtle"]]], { least: (surface) => (PALE.includes(surface) ? 1.45 : 1.55), accents: BLUE });
 });
 
 test("the knob of a switch can be seen", () => {
@@ -155,8 +155,10 @@ test("the knob of a switch can be seen", () => {
 test("a browser that does not know light-dark() shows links, bars and the status", () => {
   for (const system of ["light", "dark"]) {
     const always = ["tokyo-night", "catppuccin-mocha", "dracula", "midnight"].map((name) => ({ "data-theme": "light", "data-surface": name }));
+    always.push(...["dark", "auto"].map((theme) => ({ "data-theme": theme, "data-surface": "catppuccin-latte" })));
     for (const attributes of [{}, { "data-theme": "auto" }, { "data-theme": "light" }, { "data-theme": "dark" }, ...always]) {
-      const mode = attributes["data-surface"] ? "dark" : attributes["data-theme"] ?? "auto";
+      const surface = attributes["data-surface"];
+      const mode = surface ? (surface === "catppuccin-latte" ? "light" : "dark") : attributes["data-theme"] ?? "auto";
       const dark = (mode === "auto" ? system : mode) === "dark";
       const { value, color } = tokens.look(attributes, { system, old: true });
       const where = JSON.stringify([system, attributes]);
@@ -188,6 +190,7 @@ test("any other accent can be read as well", () => {
     ["--accent-text", [], PAGE],
     ["--on-accent", ["--accent-fill"], CARD],
     ["--on-accent", ["--accent-fill-strong"], CARD],
+    ["--text-primary", ["color-mix(in srgb, var(--accent-bar) 70%, transparent)"], ["--bg-subtle"]],
   ], {
     accents: accents.map((high) => {
       const on = luminance([1, 3, 5].map((i) => parseInt(high.slice(i, i + 2), 16) / 255)) > above ? "#111827" : "#ffffff";

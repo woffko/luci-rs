@@ -446,7 +446,7 @@
   --danger-fill: #ab1b1b;
   --accent-y: 0.07;
   --accent-l: 0.775;
-  --bar-l: 0.65;
+  --bar-l: 0.68;
   --bar-y: 0.17;
   --accent-fill: var(--accent-text);
   --on-accent: var(--bg-surface);
@@ -464,16 +464,19 @@
 }
 /* The text of these is further from black and white. */
 :root:is([data-surface="tokyo-night"], [data-surface="catppuccin-mocha"], [data-surface="catppuccin-latte"], [data-surface="nord"], [data-surface="gruvbox"], [data-surface="solarized"], [data-surface="everforest"], [data-surface="rose-pine"], [data-surface="atom-one"]) {
-  --bar-l: 0.75;
+  --bar-l: 0.76;
   --bar-y: 0.14;
 }
 :root:is([data-surface="nord"], [data-surface="solarized"]) {
-  --bar-l: 0.65;
+  --bar-l: 0.71;
   --bar-y: 0.2;
 }
 :root:is([data-surface="gruvbox"], [data-surface="atom-one"]) {
-  --bar-l: 0.69;
+  --bar-l: 0.72;
   --bar-y: 0.17;
+}
+:root:is([data-surface="sand"]) {
+  --bar-l: 0.57;
 }
 :root:is([data-surface="rose-pine"]) {
   --bar-y: 0.2;
@@ -499,6 +502,12 @@
       --warn-color: #f7ab45;
       --danger-color: #f87575;
     }
+  }
+  /* Always light, whatever mode is chosen. */
+  :root[data-surface="catppuccin-latte"] {
+    --ok-color: #0b6a2e;
+    --warn-color: #8e4c02;
+    --danger-color: #b01c1c;
   }
 }
 
