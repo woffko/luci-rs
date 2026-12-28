@@ -91,21 +91,37 @@ for (const [name, sessionStorage] of [
 
 // ---- links to other hosts ---------------------------------------------------
 
-const PRIMARY = { coexist: false, live_coexist: false, live_https_port: 443, http_port: 80 };
-const COEXIST = { coexist: true, live_coexist: true, live_https_port: 8443, http_port: 80 };
+const PRIMARY = { coexist: false, live_coexist: false, live_https_port: 443, live_http_port: 80, http_port: 80 };
+const COEXIST = { coexist: true, live_coexist: true, live_https_port: 8443, live_http_port: 80, http_port: 80 };
 
-async function link(url, { mode = PRIMARY, href = DEMO } = {}) {
-  const sh = startShell({ href, api: (p) => (p === "/api/server/mode" ? { status: 200, json: { ok: true, result: mode } } : undefined) });
-  await flush();
+const outside = (sh) => sh.opened.filter((o) => o[0] === "open").map((o) => o[1]);
+async function follow(sh, url) {
   sh.send({ type: "nav.external", url });
   await flush();
-  return sh.opened.filter((o) => o[0] === "open").map((o) => o[1]);
 }
+/** The addresses that open for a link: the same whether the start names the
+ * mode or, with a gateway of an earlier release, the shell has to ask. */
+async function link(url, { mode = PRIMARY, href = DEMO } = {}) {
+  const opened = [];
+  for (const api of [undefined, (p) => (p === "/api/bootstrap" ? unnamed() : undefined)]) {
+    const sh = startShell({ href, mode, api });
+    await flush();
+    await follow(sh, url);
+    opened.push(outside(sh));
+  }
+  assert.deepEqual(opened[0], opened[1], url);
+  return opened[0];
+}
+const unnamed = () => {
+  const { server, ...result } = defaultApi("/api/bootstrap").json.result;
+  assert.ok(server);
+  return { status: 200, json: { ok: true, result } };
+};
 
 test("R3-S3 a port that only leads back to the shell is no outside address", async () => {
   assert.deepEqual(await link("http://router.lan/luci-static/x.html"), []);
   assert.deepEqual(await link("http://ROUTER.lan:80/"), []);
-  assert.deepEqual(await link("http://router.lan:8080/", { mode: { ...PRIMARY, http_port: 8080 } }), []);
+  assert.deepEqual(await link("http://router.lan:8080/", { mode: { ...PRIMARY, live_http_port: 8080 } }), []);
   assert.deepEqual(await link("https://router.lan/", { href: DEMO.replace("https:", "http:") }), []);
 });
 
@@ -121,6 +137,43 @@ test("R3-S3 services on other ports, and stock LuCI next to luci-rs, still open"
   ]) {
     assert.deepEqual(await link(url, options), [url]);
   }
+});
+
+test("Round 4 (S2) the mode of the device is known before a page can ask for an address", async () => {
+  // An account that may not read the settings gets no answer to the question.
+  const refused = { status: 502, json: { ok: false, status: 502, error: "broker away" } };
+  const sh = startShell({
+    href: DEMO,
+    mode: { ...PRIMARY, live_http_port: 8080 },
+    api: (p) => (p === "/api/server/mode" ? refused : undefined),
+  });
+  await flush();
+  await follow(sh, "http://router.lan:8080/");
+  await follow(sh, "https://router.lan:443/");
+  assert.deepEqual(outside(sh), []);
+  await follow(sh, "http://router.lan:9091/");
+  assert.deepEqual(outside(sh), ["http://router.lan:9091/"]);
+});
+
+test("Round 4 (S2) while the mode is not known, no address of the router opens", async () => {
+  const slow = deferred();
+  const sh = startShell({ href: DEMO, api: (p) => (p === "/api/bootstrap" ? unnamed() : p === "/api/server/mode" ? slow.promise : undefined) });
+  await flush();
+  const own = ["http://router.lan/", "http://router.lan:9091/", "https://router.lan:8443/"];
+  for (const url of own) await follow(sh, url);
+  assert.deepEqual(outside(sh), []);
+  await follow(sh, "http://192.0.2.7/");
+  assert.deepEqual(outside(sh), ["http://192.0.2.7/"]);
+  slow.resolve({ status: 200, json: { ok: true, result: PRIMARY } });
+  await flush();
+  for (const url of own) await follow(sh, url);
+  assert.deepEqual(outside(sh).slice(1), own.slice(1), "the port 80 is that of the shell");
+
+  // No answer is no permission either.
+  const none = startShell({ href: DEMO, api: (p) => (p === "/api/bootstrap" ? unnamed() : p === "/api/server/mode" ? { status: 502 } : undefined) });
+  await flush();
+  for (const url of own) await follow(none, url);
+  assert.deepEqual(outside(none), []);
 });
 
 // ---- text that is not what it looks like ------------------------------------

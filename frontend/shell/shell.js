@@ -187,6 +187,8 @@
     channelRemounts: [],
     // route -> { node, trail: [ancestor nodes..., node] }
     routeIndex: new Map(),
+    // The mode and the two ports below are those of the device, not a guess.
+    serverModeKnown: false,
     serverMode: {
       coexist: true,
       httpsPort: 8443,
@@ -1684,6 +1686,8 @@
   function isThisInterface(url) {
     if (url.origin === window.location.origin) return true;
     if (url.hostname !== window.location.hostname) return false;
+    // Before the device has named its ports, any of them may be its own.
+    if (!state.serverModeKnown) return true;
     const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
     const mode = state.serverMode;
     return port === mode.httpsPort || (!mode.coexist && port === mode.httpPort);
@@ -2048,7 +2052,7 @@
     state.serverMode = {
       coexist: liveCoexist,
       httpsPort: livePort,
-      httpPort: Number(r.http_port || 80),
+      httpPort: Number(r.live_http_port || r.http_port || 80),
       redirectHttps: r.redirect_https !== false,
       listenAddr: String(r.listen_addr || "0.0.0.0"),
       policyMode: String(r.policy_mode || "enforcing"),
@@ -2057,6 +2061,7 @@
       uhttpdInstalled: Boolean(r.uhttpd_installed),
       uhttpdRunning: Boolean(r.uhttpd_running),
     };
+    state.serverModeKnown = true;
     return "";
   }
 
@@ -4283,12 +4288,21 @@
       }
     }
 
+    // Before a page can ask for an address, see isThisInterface(). A gateway
+    // of an earlier release does not say it here.
+    const { coexist, https_port: httpsPort, http_port: httpPort } = data.server || {};
+    if (typeof coexist === "boolean" && Number.isInteger(httpsPort) && Number.isInteger(httpPort)) {
+      Object.assign(state.serverMode, { coexist, httpsPort, httpPort });
+      state.serverModeKnown = true;
+    } else {
+      refreshServerMode();
+    }
+
     renderNavTree();
     applyMenuLayout();
     renderThemeControls();
     showShell();
     refreshPending();
-    refreshServerMode();
 
     // An address without a page opens the Dashboard, here as in openRoute().
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
