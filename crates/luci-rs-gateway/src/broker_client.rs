@@ -34,7 +34,7 @@ const BROKER_IO_TIMEOUT: Duration = Duration::from_secs(140);
 const MAX_BROKER_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
 
 /// Requests the gateway sends to the broker at the same time: 18 of sessions
-/// and 8 of [`Strangers`]. The broker drops connections beyond its own limit
+/// and 10 of [`Strangers`]. The broker drops connections beyond its own limit
 /// (32), which would turn a burst of one page (several dozen parallel reads)
 /// into random failures; requests above these numbers wait for a free place
 /// instead.
@@ -143,6 +143,8 @@ struct Strangers {
     /// Without a cookie: whether the broker is there, and the language of the
     /// log-in page. One of each is asked for all who want to know.
     open: Lane,
+    /// What a certificate authority asks for.
+    challenges: Lane,
 }
 
 #[derive(Debug)]
@@ -265,6 +267,7 @@ impl UnixBrokerClient {
                 cookies: Lane::new(STRANGER_PLACES),
                 log_ins: Lane::new(LOG_IN_PLACES),
                 open: Lane::new(STRANGER_PLACES),
+                challenges: Lane::new(STRANGER_PLACES),
             }),
             known: Arc::default(),
             commands: Arc::new(Semaphore::new(MAX_RUNNING_COMMANDS)),
@@ -345,6 +348,9 @@ impl UnixBrokerClient {
             Some(session) if self.known.knows(session) => None,
             Some(_) => Some(&self.strangers.cookies),
             None if matches!(req, BrokerRequest::Login { .. }) => Some(&self.strangers.log_ins),
+            None if matches!(req, BrokerRequest::AcmeChallenge { .. }) => {
+                Some(&self.strangers.challenges)
+            }
             None => Some(&self.strangers.open),
         }
     }

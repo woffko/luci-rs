@@ -16,7 +16,9 @@ use luci_rs_gateway::broker_client::{
 };
 use luci_rs_gateway::budget::{BodyBudgetConfig, BODY_COST_FACTOR};
 use luci_rs_gateway::config::GatewayConfig;
-use luci_rs_gateway::routes::{build_router, build_router_with_budget, AppState};
+use luci_rs_gateway::routes::{
+    build_plain_http_router, build_router, build_router_with_budget, AppState,
+};
 use luci_rs_gateway::serve::{serve_accept_loop, serve_listener, ConnLimits, PeerConn};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::UbusError;
@@ -3381,11 +3383,12 @@ async fn round4_strangers_hold_up_neither_a_session_nor_each_other() {
     let socket = env.dir.join("s/b.sock");
     let (hold, held) = tokio::sync::watch::channel::<fn(&str) -> bool>(|_| false);
     let load = slow_broker(&socket, &session, held);
-    let app = build_router(Arc::new(AppState::new(
+    let state = Arc::new(AppState::new(
         env.state.config.clone(),
         UnixBrokerClient::new(&socket),
         None,
-    )));
+    ));
+    let app = build_router(Arc::clone(&state));
     let from = |ip: &str, mut req: Request<Body>| {
         let peer = SocketAddr::new(ip.parse().unwrap(), 40000);
         req.extensions_mut().insert(ConnectInfo(peer));
@@ -3465,6 +3468,29 @@ async fn round4_strangers_hold_up_neither_a_session_nor_each_other() {
     hold.send_replace(|_| false);
     for task in flood {
         assert_eq!(soon(task).await, 401);
+    }
+
+    // Challenges on port 80, which may come from the whole internet.
+    hold.send_replace(|op| op == "acme-challenge");
+    let port_80 = build_plain_http_router(state, 443);
+    let challenge = |ip: &str| {
+        let mut req = get("/.well-known/acme-challenge/some-token", "");
+        let peer = SocketAddr::new(ip.parse().unwrap(), 40000);
+        req.extensions_mut().insert(ConnectInfo(peer));
+        let app = port_80.clone();
+        tokio::spawn(async move { app.oneshot(req).await.unwrap().status().as_u16() })
+    };
+    let flood: Vec<_> = (0..300).map(|_| challenge(flooder)).collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(soon(from(operator, get("/api/health", ""))).await, 200);
+    let authority = challenge("203.0.113.7");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!authority.is_finished(), "it has a place in the queue");
+    assert_eq!(load.now.load(Ordering::SeqCst), 2);
+    hold.send_replace(|_| false);
+    assert_eq!(soon(authority).await, 404, "the broker was asked");
+    for task in flood {
+        assert_ne!(soon(task).await, 0);
     }
     assert!(load.most.load(Ordering::SeqCst) <= 6, "{load:?}");
 }

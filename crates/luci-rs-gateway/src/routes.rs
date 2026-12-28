@@ -284,7 +284,6 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route("/cgi-bin/luci/", get(nav_stub::<B>))
         .route("/cgi-bin/luci/{*path}", get(nav_stub::<B>))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
-        .route(ACME_CHALLENGE, get(acme_challenge::<B>))
         .route("/api/health", get(api_health::<B>))
         .route("/api/ui/language", get(api_ui_language::<B>))
         .route("/api/i18n/{lang}", get(api_i18n::<B>))
@@ -381,7 +380,8 @@ pub fn build_router_with_budget<B: BrokerClient>(
             Arc::clone(&state),
             host_validation_middleware::<B>,
         ))
-        .with_state(state)
+        .with_state(Arc::clone(&state))
+        .merge(acme_router(state))
 }
 
 /// The path at which a certificate authority looks for the proof that the
@@ -427,17 +427,25 @@ async fn acme_challenge<B: BrokerClient>(
     }
 }
 
+/// The authority asks under the name in the certificate, which need not be one
+/// that the operator has allowed for the interface.
+fn acme_router<B: BrokerClient>(state: Arc<AppState<B>>) -> Router {
+    Router::new()
+        .route(ACME_CHALLENGE, get(acme_challenge::<B>))
+        .layer(middleware::from_fn(|req: Request, next: Next| async move {
+            on_behalf_of(peer_ip_from_ext(req.extensions()), next.run(req)).await
+        }))
+        .with_state(state)
+}
+
 /// What answers on port 80 while everything else is on HTTPS: the challenge of
-/// a certificate authority, whatever name it was sent to, and redirects.
+/// a certificate authority, and redirects.
 pub fn build_plain_http_router<B: BrokerClient>(
     state: Arc<AppState<B>>,
     https_port: u16,
 ) -> Router {
     let redirect = build_redirect_router(https_port, state.config.allowed_hosts.clone());
-    Router::new()
-        .route(ACME_CHALLENGE, get(acme_challenge::<B>))
-        .with_state(state)
-        .merge(redirect)
+    acme_router(state).merge(redirect)
 }
 
 /// Builds a hardened HTTP `:80` -> HTTPS redirector that validates `Host` BEFORE

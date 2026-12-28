@@ -187,10 +187,10 @@ Each listener (`serve.rs`) has 128 places, at most 32 for one address:
 - An HTTP/2 ping goes out every 20 s and may take 90 s: during a download it waits behind the data on its way, which takes long on a slow line.
 - Not covered: a flood of connections from ever new addresses.
 
-The broker takes 32 requests at a time. The gateway (`broker_client.rs`) sends at most 26 and lets the others wait:
+The broker takes 32 requests at a time. The gateway (`broker_client.rs`) sends at most 28 and lets the others wait:
 
 - **18 places are for sessions**: requests with a cookie that the broker has confirmed since the gateway started and not refused since. This decides who waits for whom and nothing about rights.
-- **8 places are for everybody else**: two for unknown cookies, four for log-ins, and two for what is asked without a cookie (`/api/health` and the language of the log-in page, one question at a time for all who ask, and the challenge of a certificate authority). The broker has two log-ins of one address in progress and refuses its next one at once, so those of one client never fill the four. Nobody holds one place while waiting for another, so neither made-up cookies nor log-ins hold up a session or each other.
+- **10 places are for everybody else**: two for unknown cookies, four for log-ins, two for the challenges of a certificate authority, and two for what is asked without a cookie (`/api/health` and the language of the log-in page, one question at a time for all who ask). The broker has two log-ins of one address in progress and refuses its next one at once, so those of one client never fill the four. Nobody holds one place while waiting for another, so neither made-up cookies nor log-ins hold up a session or each other.
 - A place is taken until the broker has answered, also when the client has left in the meantime. The broker is told: it ends a command (but not the package manager) and makes no session of a log-in.
 - Of unknown cookies and of log-ins, 256 each may wait, for 10 s. When the queue is full, whoever has most requests in it gives one up, by the rule for connections above, and gets a 503.
 

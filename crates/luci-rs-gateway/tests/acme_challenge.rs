@@ -62,13 +62,12 @@ async fn the_challenge_is_answered_and_everything_else_goes_to_https() {
     let whole = build_router(state);
     let path = format!("/.well-known/acme-challenge/{TOKEN}");
 
-    // The authority uses the name in the certificate, whatever the operator
-    // has allowed for the interface.
-    let (status, _, body) = get(&port_80, "router.example.org", &path).await;
-    assert_eq!((status, body), (StatusCode::OK, format!("{TOKEN}.thumb")));
-    let (status, _, body) = get(&whole, "router.lan", &path).await;
-    assert_eq!((status, body), (StatusCode::OK, format!("{TOKEN}.thumb")));
+    // Port 80 has the whole interface when it does not redirect.
     for app in [&port_80, &whole] {
+        // The authority uses the name in the certificate, whatever the
+        // operator has allowed for the interface.
+        let (status, _, body) = get(app, "router.example.org", &path).await;
+        assert_eq!((status, body), (StatusCode::OK, format!("{TOKEN}.thumb")));
         let (status, ..) = get(app, "router.lan", "/.well-known/acme-challenge/other").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -88,6 +87,8 @@ async fn the_challenge_is_answered_and_everything_else_goes_to_https() {
     let (status, to, _) = get(&port_80, "router.lan", "/admin?x=1").await;
     assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
     assert_eq!(to, "https://router.lan/admin?x=1");
-    let (status, ..) = get(&port_80, "evil.example", "/").await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for app in [&port_80, &whole] {
+        let (status, ..) = get(app, "evil.example", "/").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }
