@@ -72,7 +72,6 @@ pub struct AppState<B: BrokerClient> {
     pub broker: B,
     pub menu: RwLock<MenuIndex>,
     pub search: RwLock<SearchIndex>,
-    pub excluded_routes: RwLock<HashSet<String>>,
     pub plugins: RwLock<PluginRegistry>,
     pub languages: RwLock<Vec<String>>,
     language_stamp: RwLock<Option<SystemTime>>,
@@ -109,7 +108,6 @@ impl<B: BrokerClient> AppState<B> {
             broker,
             menu: RwLock::new(menu),
             search: RwLock::new(search),
-            excluded_routes: RwLock::new(HashSet::new()),
             plugins: RwLock::new(plugins),
             languages: RwLock::new(languages),
             language_stamp: RwLock::new(stamp),
@@ -1056,6 +1054,33 @@ async fn api_ui_language<B: BrokerClient>(
         .into_response()
 }
 
+/// The routes that a session does not get to see. The broker evaluates the
+/// menu `depends` (fs, uci, acl): `excluded` holds for every session, `denied`
+/// is what the ACL groups of this one do not cover. Without this answer there
+/// is no menu, else a session would see what it has no right to.
+async fn hidden_routes<B: BrokerClient>(
+    state: &AppState<B>,
+    cookie: String,
+) -> Result<HashSet<String>, Response> {
+    let question = BrokerRequest::FilterMenuRoutes { cookie };
+    let answer = match state.broker.send(question).await {
+        Ok(r) if r.ok => r.result.unwrap_or_default(),
+        Ok(r) => return Err(broker_json_response(r)),
+        Err(e) => return Err(api_error(StatusCode::BAD_GATEWAY, e.to_string())),
+    };
+    let mut hidden = HashSet::new();
+    for key in ["excluded", "denied"] {
+        let Some(routes) = answer.get(key).and_then(Value::as_array) else {
+            return Err(api_error(
+                StatusCode::BAD_GATEWAY,
+                "malformed broker menu answer",
+            ));
+        };
+        hidden.extend(routes.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
+    Ok(hidden)
+}
+
 async fn api_bootstrap<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
@@ -1078,56 +1103,16 @@ async fn api_bootstrap<B: BrokerClient>(
         return broker_json_response(theme_resp);
     }
 
-    // The broker evaluates the menu `depends` (fs, uci, acl). `excluded` holds
-    // for every session; `denied` is what this session's ACL groups do not
-    // cover.
-    let mut hidden_routes = std::collections::HashSet::new();
-    if let Ok(resp) = state
-        .broker
-        .send(BrokerRequest::FilterMenuRoutes {
-            cookie: cookie.clone(),
-        })
-        .await
-    {
-        if resp.ok {
-            let list = |key: &str| -> Vec<String> {
-                resp.result
-                    .as_ref()
-                    .and_then(|r| r.get(key))
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let excluded_routes: HashSet<String> = list("excluded").into_iter().collect();
-            hidden_routes.extend(list("denied"));
-            hidden_routes.extend(excluded_routes.iter().cloned());
-            // Only overwrite cached exclusions on a successful broker response.
-            *state
-                .excluded_routes
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = excluded_routes;
-        }
-    } else {
-        hidden_routes.extend(
-            state
-                .excluded_routes
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .cloned(),
-        );
-    }
+    let hidden = match hidden_routes(&state, cookie).await {
+        Ok(hidden) => hidden,
+        Err(resp) => return resp,
+    };
 
     let menu_tree = state
         .menu
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .build_tree_excluding("admin", &hidden_routes);
+        .build_tree_excluding("admin", &hidden);
     let ui = ui_language(&state, &headers, SESSION_LANGUAGE_WAIT).await;
     let i18n = state.load_catalog(&ui.lang).to_client_map();
     let status_cards = discover_status_cards(&state.config.www_root);
@@ -1144,6 +1129,11 @@ async fn api_bootstrap<B: BrokerClient>(
                 "language_setting": ui.setting,
                 "i18n": i18n,
                 "theme": theme_resp.result,
+                "server": {
+                    "coexist": state.config.coexist,
+                    "https_port": live_https_port(&state.config),
+                    "http_port": live_http_port(&state.config),
+                },
             }
         })),
     )
@@ -1171,28 +1161,13 @@ async fn api_search<B: BrokerClient>(
     let Some(cookie) = extract_session_cookie(&headers) else {
         return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
     };
-    // Evaluate per-session route visibility so restricted accounts never see
-    // ACL-denied admin routes or setting titles in search results. Only this
-    // answer counts: `excluded_routes` is as old as the last page load of any
-    // session, and a page that has become available since was not found.
-    let mut hidden = HashSet::new();
-    match state
-        .broker
-        .send(BrokerRequest::FilterMenuRoutes { cookie })
-        .await
-    {
-        Ok(r) if r.ok => {
-            if let Some(res) = r.result.as_ref() {
-                for key in ["excluded", "denied"] {
-                    if let Some(arr) = res.get(key).and_then(Value::as_array) {
-                        hidden.extend(arr.iter().filter_map(Value::as_str).map(str::to_owned));
-                    }
-                }
-            }
-        }
-        Ok(r) => return broker_json_response(r),
-        Err(e) => return api_error(StatusCode::BAD_GATEWAY, e.to_string()),
-    }
+    // Restricted accounts never see ACL-denied admin routes or setting titles
+    // in search results. What the session was shown at the last page load does
+    // not count: a page that has become available since was not found.
+    let hidden = match hidden_routes(&state, cookie).await {
+        Ok(hidden) => hidden,
+        Err(resp) => return resp,
+    };
 
     let catalog = if !sq.lang.is_empty()
         && sq.lang != "en"
@@ -1285,6 +1260,17 @@ async fn api_get_theme<B: BrokerClient>(
     }
 }
 
+/// The ports of this process, whatever is set for the next start. A listener
+/// that is off counts with the usual port of the mode.
+fn live_https_port(config: &GatewayConfig) -> u16 {
+    let usual = if config.coexist { 8443 } else { 443 };
+    config.listen_https.map_or(usual, |a| a.port())
+}
+
+fn live_http_port(config: &GatewayConfig) -> u16 {
+    config.listen_http.map_or(80, |a| a.port())
+}
+
 async fn api_get_server_mode<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     headers: HeaderMap,
@@ -1292,12 +1278,7 @@ async fn api_get_server_mode<B: BrokerClient>(
     let Some(cookie) = extract_session_cookie(&headers) else {
         return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
     };
-    let live_coexist = state.config.coexist;
-    let live_https_port = state
-        .config
-        .listen_https
-        .map(|a| a.port())
-        .unwrap_or(if live_coexist { 8443 } else { 443 });
+    let config = &state.config;
     match state
         .broker
         .send(BrokerRequest::GetServerMode { cookie })
@@ -1306,8 +1287,9 @@ async fn api_get_server_mode<B: BrokerClient>(
         Ok(mut r) => {
             if r.ok {
                 if let Some(obj) = r.result.as_mut().and_then(Value::as_object_mut) {
-                    obj.insert("live_coexist".into(), Value::Bool(live_coexist));
-                    obj.insert("live_https_port".into(), json!(live_https_port));
+                    obj.insert("live_coexist".into(), json!(config.coexist));
+                    obj.insert("live_https_port".into(), json!(live_https_port(config)));
+                    obj.insert("live_http_port".into(), json!(live_http_port(config)));
                 }
             }
             broker_json_response(r)

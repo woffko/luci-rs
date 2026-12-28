@@ -3487,3 +3487,111 @@ async fn round4_all_who_ask_for_the_health_share_one_question() {
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(asked.load(Ordering::SeqCst), 4);
 }
+
+/// A broker client that has no list of the routes a session may see.
+#[derive(Debug)]
+struct NoMenuBroker {
+    via: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
+    answer: fn() -> Result<BrokerResponse, BrokerClientError>,
+}
+
+impl BrokerClient for NoMenuBroker {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> luci_rs_gateway::broker_client::BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>
+    {
+        Box::pin(async move {
+            if matches!(req, BrokerRequest::FilterMenuRoutes { .. }) {
+                return (self.answer)();
+            }
+            self.via.broker.send(req).await
+        })
+    }
+}
+
+/// Round 4 (G7): without the broker's word on what a session may see, the
+/// shell got the menu with everything in it.
+#[tokio::test]
+async fn round4_no_menu_without_the_rights_of_the_session() {
+    let env = setup("r4-menu");
+    let (cookie, _) = login(&env).await;
+    let answers: [(fn() -> _, u16); 5] = [
+        (|| Ok(BrokerResponse::err(500, "menu check failed")), 500),
+        (
+            || Ok(BrokerResponse::err(401, "session expired or invalid")),
+            401,
+        ),
+        (|| Err(BrokerClientError::Timeout), 502),
+        (|| Ok(BrokerResponse::ok(json!({ "excluded": [] }))), 502),
+        (
+            || {
+                let denied = json!({ "excluded": [], "denied": ["admin/services/demo"] });
+                Ok(BrokerResponse::ok(denied))
+            },
+            200,
+        ),
+    ];
+    for (answer, status) in answers {
+        let broker = NoMenuBroker {
+            via: Arc::clone(&env.state),
+            answer,
+        };
+        let state = AppState::new(env.state.config.clone(), broker, None);
+        let app = build_router(Arc::new(state));
+        for uri in ["/api/bootstrap", "/api/search?q=demo"] {
+            let req = Request::builder()
+                .uri(uri)
+                .header(header::HOST, "router.lan")
+                .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status().as_u16(), status, "{uri}");
+            let told = body_json(resp).await;
+            assert_eq!(told["ok"], json!(status == 200), "{uri}");
+            let menu = told["result"]["menu"].to_string();
+            assert!(!menu.contains("services/demo\""), "{uri}: {menu}");
+        }
+    }
+}
+
+/// Round 4 (S2): the shell learns with the menu where this server listens, so
+/// that it can tell an address of its own from others before a page runs.
+#[tokio::test]
+async fn round4_the_shell_is_told_the_ports_in_use() {
+    let env = setup("r4-ports");
+    let (cookie, _) = login(&env).await;
+    let addr = |port: u16| Some(SocketAddr::from(([0, 0, 0, 0], port)));
+    for (coexist, https, http, ports) in [
+        (true, addr(8443), None, (8443, 80)),
+        (false, addr(443), addr(80), (443, 80)),
+        (false, addr(4443), addr(8080), (4443, 8080)),
+    ] {
+        let mut config = env.state.config.clone();
+        (config.coexist, config.listen_https, config.listen_http) = (coexist, https, http);
+        let broker = SilentBroker {
+            via: Arc::clone(&env.state),
+            silent: |_| false,
+        };
+        let app = build_router(Arc::new(AppState::new(config, broker, None)));
+        let result = |uri: &str| {
+            let req = Request::builder()
+                .uri(uri)
+                .header(header::HOST, "router.lan")
+                .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+                .body(Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move { body_json(app.oneshot(req).await.unwrap()).await["result"].take() }
+        };
+        assert_eq!(
+            result("/api/bootstrap").await["server"],
+            json!({ "coexist": coexist, "https_port": ports.0, "http_port": ports.1 })
+        );
+        let mode = result("/api/server/mode").await;
+        assert_eq!(mode["live_coexist"], json!(coexist));
+        assert_eq!(mode["live_https_port"], json!(ports.0));
+        assert_eq!(mode["live_http_port"], json!(ports.1));
+    }
+}
