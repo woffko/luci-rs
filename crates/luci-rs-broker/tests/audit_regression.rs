@@ -2,7 +2,7 @@
 //! (`docs/AUDIT_REPORT.md`). Each test asserts the fixed behaviour.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use luci_rs_broker::protocol::BrokerRequest;
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
 use luci_rs_broker::server::BrokerEngine;
 use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
@@ -394,18 +394,34 @@ async fn high03_confirmation_is_broker_held_bound_and_single_use() {
     assert_eq!(replay.status, 428);
     assert_eq!(reboots(&calls), 1);
 
+    // Somebody without the token of the session cannot end it (R4-G3).
+    for token in ["", "wrong"] {
+        let logout = BrokerRequest::Logout {
+            cookie: cookie.clone(),
+            csrf: token.into(),
+        };
+        assert_eq!(eng.handle(logout).await.status, 403);
+    }
+
     // 8. Logout drops the session's pending confirmations.
     let pending = eng.handle(rpc("reboot", json!({}), None)).await;
     let id = pending.confirm_id.expect("confirm_id");
     assert!(approve(&eng, &cookie, &csrf, &id).await);
     eng.handle(BrokerRequest::Logout {
         cookie: cookie.clone(),
+        csrf: csrf.clone(),
     })
     .await;
     assert_eq!(
         eng.handle(rpc("reboot", json!({}), Some(id))).await.status,
         401
     );
+    // There is nothing left to end, and that is what the caller wants.
+    let again = BrokerRequest::Logout {
+        cookie: cookie.clone(),
+        csrf: "whatever".into(),
+    };
+    assert!(eng.handle(again).await.ok);
     assert_eq!(reboots(&calls), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -671,6 +687,7 @@ async fn low02_staged_uploads_are_swept() {
     assert_eq!(staged(&dir).len(), 3);
     eng.handle(BrokerRequest::Logout {
         cookie: cookie.clone(),
+        csrf: csrf.clone(),
     })
     .await;
     assert_eq!(staged(&dir).len(), 2, "{:?}", staged(&dir));
@@ -2137,16 +2154,19 @@ async fn round3_command_output_always_fits_the_answer() {
 }
 
 async fn login_from(eng: &BrokerEngine<FakeUbus>, ip: &str, password: &str) -> (u16, String) {
-    let r = eng
-        .handle(BrokerRequest::Login {
-            username: "operator".into(),
-            password: password.into(),
-            client_ip: ip.into(),
-            user_agent: "regression".into(),
-        })
-        .await;
+    let r = login_answer(eng, ip, password).await;
     let cookie = r.result.as_ref().and_then(|v| v["cookie"].as_str());
     (r.status, cookie.unwrap_or_default().to_owned())
+}
+
+async fn login_answer(eng: &BrokerEngine<FakeUbus>, ip: &str, password: &str) -> BrokerResponse {
+    eng.handle(BrokerRequest::Login {
+        username: "operator".into(),
+        password: password.into(),
+        client_ip: ip.into(),
+        user_agent: "regression".into(),
+    })
+    .await
 }
 
 /// Five wrong passwords a minute from one host of the LAN kept everybody else
@@ -2182,9 +2202,11 @@ async fn round3_an_administrator_with_a_live_session_stays_known() {
     assert_eq!(login_from(&eng, admin, "pw").await.0, 200);
     for n in 0..300 {
         let ip = format!("10.0.{}.{}", n / 250, n % 250 + 1);
-        let (status, cookie) = login_from(&eng, &ip, "pw").await;
-        assert_eq!(status, 200, "{ip}");
-        eng.handle(BrokerRequest::Logout { cookie }).await;
+        let session = login_answer(&eng, &ip, "pw").await.result.expect("login");
+        let text = |key: &str| session[key].as_str().unwrap().to_owned();
+        let (cookie, csrf) = (text("cookie"), text("csrf"));
+        let left = eng.handle(BrokerRequest::Logout { cookie, csrf }).await;
+        assert!(left.ok, "{ip}: {left:?}");
     }
     for n in 0..40 {
         let ip = format!("198.51.100.{n}");

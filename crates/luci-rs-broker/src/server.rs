@@ -840,7 +840,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 self.handle_login(&username, &password, &client_ip, &user_agent)
                     .await
             }
-            BrokerRequest::Logout { cookie } => self.handle_logout(&cookie).await,
+            BrokerRequest::Logout { cookie, csrf } => self.handle_logout(&cookie, &csrf).await,
             BrokerRequest::SessionInfo { cookie, touch } => {
                 self.handle_session_info(&cookie, touch).await
             }
@@ -2224,10 +2224,16 @@ impl<T: UbusTransport> BrokerEngine<T> {
             .remember_client(client_ip, &live, now);
     }
 
-    async fn handle_logout(&self, cookie: &str) -> BrokerResponse {
+    /// Ends the session, if there is one: else what the caller wants is so
+    /// already.
+    async fn handle_logout(&self, cookie: &str, csrf: &str) -> BrokerResponse {
         let sid = {
             let mut store = self.sessions.lock().await;
-            store.destroy(cookie)
+            let (sess, expired_sid) = store.get(cookie, false, Instant::now());
+            if sess.is_some_and(|s| !ct_eq(s.csrf.as_bytes(), csrf.as_bytes())) {
+                return BrokerResponse::err(403, "invalid CSRF token");
+            }
+            expired_sid.or_else(|| store.destroy(cookie))
         };
         if let Some(sid) = sid {
             rpcd_destroy(&self.ubus, &sid).await;
@@ -4665,6 +4671,7 @@ mod tests {
         let out = eng
             .handle(BrokerRequest::Logout {
                 cookie: cookie.clone(),
+                csrf: csrf.clone(),
             })
             .await;
         assert!(out.ok);

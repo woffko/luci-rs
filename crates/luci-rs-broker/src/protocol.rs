@@ -20,6 +20,8 @@ pub enum BrokerRequest {
     },
     Logout {
         cookie: String,
+        /// Has to be the token of the session, if there still is one.
+        csrf: String,
     },
     SessionInfo {
         cookie: String,

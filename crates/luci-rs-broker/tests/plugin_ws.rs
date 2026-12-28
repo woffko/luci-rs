@@ -122,6 +122,15 @@ struct Login {
     mgmt_id: String,
 }
 
+impl Login {
+    fn logout(&self) -> BrokerRequest {
+        BrokerRequest::Logout {
+            cookie: self.cookie.clone(),
+            csrf: self.csrf.clone(),
+        }
+    }
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
@@ -541,8 +550,7 @@ async fn no_ticket_for_a_session_that_ended_while_rpcd_was_asked() {
     let leave = async {
         asked.notified().await;
         *f.rpcd.slow.lock().unwrap() = None;
-        let cookie = me.cookie.clone();
-        assert!(f.eng.handle(BrokerRequest::Logout { cookie }).await.ok);
+        assert!(f.eng.handle(me.logout()).await.ok);
         go_on.notify_one();
     };
     let (resp, ()) = tokio::join!(f.ask(&me, Some("view"), None), leave);
@@ -652,9 +660,7 @@ async fn the_daemon_is_told_when_a_session_ends_whatever_ends_it() {
     let wait = Duration::from_secs(5);
 
     let first = f.login().await;
-    let logout = BrokerRequest::Logout {
-        cookie: first.cookie.clone(),
-    };
+    let logout = first.logout();
     assert!(f.eng.handle(logout.clone()).await.ok);
     let notice = tokio::time::timeout(wait, notices.recv()).await.unwrap();
     let notice = notice.unwrap();
@@ -794,9 +800,7 @@ async fn a_session_that_ends_during_a_reload_is_not_forgotten() {
     let me = f.login().await;
     let [asked, go_on] = [(); 2].map(|()| Arc::new(Notify::new()));
     *f.rpcd.slow_destroy.lock().unwrap() = Some([asked.clone(), go_on.clone()]);
-    let logout = f.eng.handle(BrokerRequest::Logout {
-        cookie: me.cookie.clone(),
-    });
+    let logout = f.eng.handle(me.logout());
     let reload = async {
         asked.notified().await;
         fs::remove_file(f.dir.join("apps/console.json")).unwrap();
@@ -815,8 +819,8 @@ async fn a_notice_does_not_leave_the_directory_of_the_sockets() {
     let outside = f.dir.join("outside.sock");
     let listener = UnixListener::bind(&outside).unwrap();
     symlink(&outside, f.socket()).unwrap();
-    let cookie = f.login().await.cookie;
-    assert!(f.eng.handle(BrokerRequest::Logout { cookie }).await.ok);
+    let me = f.login().await;
+    assert!(f.eng.handle(me.logout()).await.ok);
     let came = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
     assert!(came.is_err(), "{came:?}");
 }
@@ -828,7 +832,6 @@ async fn a_daemon_that_does_not_answer_holds_no_logout_up() {
     let _listener = UnixListener::bind(f.socket()).unwrap();
     let me = f.login().await;
     let start = Instant::now();
-    let logout = BrokerRequest::Logout { cookie: me.cookie };
-    assert!(f.eng.handle(logout).await.ok);
+    assert!(f.eng.handle(me.logout()).await.ok);
     assert!(start.elapsed() < Duration::from_millis(250));
 }

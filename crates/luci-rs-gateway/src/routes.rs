@@ -19,7 +19,7 @@ use crate::gate::{
 use crate::js_wrap::{ModuleWrapper, WrapError};
 use crate::search::SearchIndex;
 use crate::security::{
-    build_clear_cookie, build_session_cookie, ct_eq, extract_request_host, extract_session_cookie,
+    build_clear_cookie, build_session_cookie, extract_request_host, extract_session_cookie,
     is_valid_app_id, sandbox_csp_for_request, shell_csp_for_host, sibling_origins,
     validate_host_header, validate_same_origin, DownloadTicketStore, RequestScheme,
     PLUGIN_PAGE_CSP,
@@ -830,35 +830,16 @@ async fn api_logout<B: BrokerClient>(
         return api_error(StatusCode::FORBIDDEN, "cross-origin logout blocked");
     }
     if let Some(cookie) = extract_session_cookie(&headers) {
-        // Require a valid CSRF token when destroying an active session so a
-        // cross-port same-site page cannot trigger Logout CSRF.
+        // The broker compares the token with the one of the session, so that
+        // no page of another port signs the operator out.
         let Some(csrf) = extract_csrf(&headers) else {
             return api_error(StatusCode::UNAUTHORIZED, "missing CSRF token");
         };
-        if let Ok(info) = state
-            .broker
-            .send(BrokerRequest::SessionInfo {
-                cookie: cookie.clone(),
-                touch: false,
-            })
-            .await
-        {
-            if info.ok {
-                let expected = info
-                    .result
-                    .as_ref()
-                    .and_then(|r| r.get("csrf"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !ct_eq(expected.as_bytes(), csrf.as_bytes()) {
-                    return api_error(StatusCode::FORBIDDEN, "invalid CSRF token");
-                }
-            }
-        }
         let answer = state
             .broker
             .send(BrokerRequest::Logout {
                 cookie: cookie.clone(),
+                csrf,
             })
             .await;
         // Whatever the answer is, the next request asks the broker again.

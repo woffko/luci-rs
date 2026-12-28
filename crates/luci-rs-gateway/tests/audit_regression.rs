@@ -1592,8 +1592,10 @@ async fn round3_the_gate_follows_the_brokers_sessions() {
     // too long, password changed): the broker refuses the next call, and from
     // then on nothing is read.
     let end = |session: &(String, String)| {
-        let cookie = session.0.clone();
-        env.state.broker.send(BrokerRequest::Logout { cookie })
+        let (cookie, csrf) = session.clone();
+        env.state
+            .broker
+            .send(BrokerRequest::Logout { cookie, csrf })
     };
     end(&second).await.unwrap();
     let resp = send(rpc, &second, &call).await;
@@ -2669,6 +2671,80 @@ async fn round2_logout_with_a_wrong_csrf_token_keeps_the_session() {
     let resp = app.clone().oneshot(logout(csrf.clone())).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(!session_alive().await);
+}
+
+/// A broker that does not answer one kind of request.
+#[derive(Debug)]
+struct SilentBroker {
+    via: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
+    silent: fn(&BrokerRequest) -> bool,
+}
+
+impl BrokerClient for SilentBroker {
+    fn send<'a>(
+        &'a self,
+        req: BrokerRequest,
+    ) -> luci_rs_gateway::broker_client::BoxFuture<'a, Result<BrokerResponse, BrokerClientError>>
+    {
+        Box::pin(async move {
+            if (self.silent)(&req) {
+                return Err(BrokerClientError::Timeout);
+            }
+            self.via.broker.send(req).await
+        })
+    }
+}
+
+/// Round 4 (G3): when the broker did not answer the question for the session,
+/// the log-out went on without a look at the token.
+#[tokio::test]
+async fn round4_logout_needs_the_token_also_when_the_broker_is_slow() {
+    let env = setup("r4-logout");
+    let (cookie, csrf) = login(&env).await;
+    let logout = |silent: fn(&BrokerRequest) -> bool, token: &str| {
+        let broker = SilentBroker {
+            via: Arc::clone(&env.state),
+            silent,
+        };
+        let state = AppState::new(env.state.config.clone(), broker, None);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/auth/logout")
+            .header(header::HOST, "router.lan")
+            .header(header::ORIGIN, "https://router.lan")
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .header("x-csrf-token", token)
+            .body(Body::empty())
+            .unwrap();
+        async move {
+            let resp = build_router(Arc::new(state))
+                .oneshot(request)
+                .await
+                .unwrap();
+            let cleared = resp.headers().contains_key(header::SET_COOKIE);
+            (resp.status(), cleared)
+        }
+    };
+    let alive = || async {
+        let info = BrokerRequest::SessionInfo {
+            cookie: cookie.clone(),
+            touch: false,
+        };
+        env.state.broker.send(info).await.unwrap().ok
+    };
+    let no_info = |r: &BrokerRequest| matches!(r, BrokerRequest::SessionInfo { .. });
+    let wrong = "0".repeat(csrf.len());
+    assert_eq!(
+        logout(no_info, &wrong).await,
+        (StatusCode::FORBIDDEN, false)
+    );
+    assert!(alive().await);
+    // Without an answer the session may live on, and so does the cookie.
+    let down = |_: &BrokerRequest| true;
+    assert_eq!(logout(down, &csrf).await, (StatusCode::BAD_GATEWAY, false));
+    assert!(alive().await);
+    assert_eq!(logout(no_info, &csrf).await, (StatusCode::OK, true));
+    assert!(!alive().await);
 }
 
 /// Round 2 (gateway F10): the state-changing routes added with the native
