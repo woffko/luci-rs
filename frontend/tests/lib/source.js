@@ -204,6 +204,10 @@ function unknownPage() {
   };
 }
 
+/** Policy of the pages of a plugin (`/app/<id>/`). */
+const pluginPageCsp = () =>
+  literalAfter(`${GATEWAY}/security.rs`, /const PLUGIN_PAGE_CSP: &str =/, "PLUGIN_PAGE_CSP");
+
 /** Policy of a static file that a browser shows as a document, or null; `file`
  * is its path below /luci-static/. The rules of static_document_csp(). */
 function staticDocumentCsp(type, file) {
@@ -287,6 +291,7 @@ module.exports = {
   hookLuciRuntime,
   mimeOf,
   navStub,
+  pluginPageCsp,
   sandboxCsp,
   sandboxHtml,
   shellCsp,

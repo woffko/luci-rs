@@ -572,6 +572,12 @@ const ROUTES = Object.entries({
     if (s) this.sessions.delete(s.cookie);
     return new Reply(200, { ok: true }, { "set-cookie": `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0` });
   },
+  "POST /api/auth/verify"(r) {
+    const bad = this.guard(r, true);
+    if (bad) return bad;
+    if ((r.json || {}).password !== this.state.password) return reply.fail(401, "invalid password");
+    return reply.ok({ verified: true });
+  },
   "GET /api/auth/session"(r) {
     const s = this.session(r);
     return s ? reply.ok({ username: s.username, mgmt_id: s.mgmt_id, csrf: s.csrf, remaining_secs: 1800 }) : reply.fail(401, "not authenticated");

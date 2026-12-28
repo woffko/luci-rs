@@ -203,10 +203,16 @@ function makeDocument() {
 }
 
 /** The window of the page frame. `received` holds what the shell sent to the
- * page, at the window or over the page's port. */
+ * page, at the window or over the page's port; `origins` the origins that the
+ * messages at the window were meant for. */
 function makeFrameWindow() {
   const received = [];
-  return { received, port: null, postMessage: (m) => received.push(structuredClone(m)) };
+  const origins = [];
+  const postMessage = (m, origin) => {
+    received.push(structuredClone(m));
+    origins.push(origin);
+  };
+  return { received, origins, port: null, postMessage };
 }
 
 /** The shell's end of the channel a page makes (`new MessageChannel()` in
@@ -370,8 +376,8 @@ function startShell(options = {}) {
     // ---- the page in the frame ----
 
     /** A message at the shell's window, from the document in the frame. */
-    post(data, ports = [], source = frame().contentWindow) {
-      dispatch("message", { source, data: structuredClone(data), ports });
+    post(data, ports = [], source = frame().contentWindow, origin = "null") {
+      dispatch("message", { source, origin, data: structuredClone(data), ports });
     },
     /** Sends a message as the page of the frame does; returns { id, reply() },
      * where reply() is the shell's answer once there is one. The channel is
@@ -444,6 +450,7 @@ const MENU = [
       nativePage("admin/services/luci-rs", "Web Server", "luci-rs-admin", "luci-rs"),
       nativePage("admin/services/uhttpd", "uHTTPd", "luci-app-uhttpd", "uhttpd-notice"),
       nativePage("admin/services/wol", "WoL", "luci-app-wol", "plugin:wol"),
+      nativePage("admin/services/console", "Console", "native-console", "plugin:native-console"),
     ],
   },
 ];

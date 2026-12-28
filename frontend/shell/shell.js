@@ -199,6 +199,8 @@
   // loads again. `csrf` is the token the request belongs to: a late answer to
   // a request of an earlier session ends nothing.
   function endsSession(status, error, csrf) {
+    // The answer to a password that was entered again, not to the session.
+    if (error === "invalid password") return false;
     const renewed = status === 403 && error === "invalid CSRF token";
     if (status !== 401 && !renewed) return false;
     if (csrf && csrf === state.csrf) {
@@ -310,6 +312,7 @@
   }
 
   function syncThemeToSandbox() {
+    syncThemeToPlugin();
     if (!state.channelPort) return;
     state.channelPort.postMessage({
       type: "theme.sync",
@@ -765,6 +768,10 @@
     viewAbort.abort();
     viewAbort = new AbortController();
     cancelAllShellConfirms();
+    if (pluginPage) {
+      pluginPage.frame.remove();
+      pluginPage = null;
+    }
     if (state.channelPort) {
       state.channelPort.onmessage = null;
       state.channelPort.close();
@@ -1201,6 +1208,11 @@
     }
     const m = res.json.result;
     const appId = m.app_id;
+    if (m.has_static_ui) {
+      host.classList.add("hidden");
+      openPluginPage(pluginId, _(m.title));
+      return;
+    }
 
     if (m.description) {
       host.appendChild(
@@ -1320,6 +1332,97 @@
         host.appendChild(el("div", { class: "card" }, [el("h3", {}, _(sec.title)), row]));
       }
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Pages that a plugin brings along (`static_dir`, `/app/<id>/`)
+  // -------------------------------------------------------------------------
+  // The open one, `{ title, frame, asking }`, or null. It is not a sandbox: it
+  // has the origin of the shell and all the rights of the session. The shell
+  // asks two things for it when the broker wants them before it signs a ticket
+  // (`/api/plugins/<id>/ws-ticket`): the password once more, and a
+  // confirmation.
+  let pluginPage = null;
+
+  function openPluginPage(id, title) {
+    const frame = el("iframe", {
+      class: "sandbox-frame",
+      sandbox: "allow-scripts allow-same-origin",
+      referrerpolicy: "no-referrer",
+      title,
+    });
+    pluginPage = { title, frame, asking: false };
+    // Each time: the page may load itself again.
+    frame.addEventListener("load", () => {
+      if (!pluginPage || pluginPage.frame !== frame) return;
+      syncThemeToPlugin();
+      tellPlugin({ type: "luci-rs:csrf", csrf: state.csrf });
+    });
+    frame.src = `/app/${encodeURIComponent(id)}/index.html?mode=luci-rs`;
+    $("stage").appendChild(frame);
+  }
+
+  function tellPlugin(message) {
+    pluginPage.frame.contentWindow.postMessage(message, window.location.origin);
+  }
+
+  function syncThemeToPlugin() {
+    if (pluginPage) tellPlugin({ type: "luci-rs:theme", mode: state.theme.mode, surface: state.theme.surface });
+  }
+
+  // A question of the page. It gets one answer in every case, and there is one
+  // question at a time.
+  async function handlePluginMessage(msg) {
+    const page = pluginPage;
+    const ask =
+      msg.type === "luci-rs:plugin:step-up-required" ? askPluginPassword
+      : msg.type === "luci-rs:plugin:confirm-required" ? askPluginConfirm
+      : null;
+    if (!ask) return;
+    const profile = typeof msg.profile === "string" ? msg.profile.slice(0, 64) : "";
+    const alive = () => pluginPage === page;
+    let answer = null;
+    if (!page.asking) {
+      page.asking = true;
+      answer = await ask(page.title, profile, msg.confirm_id, alive);
+      page.asking = false;
+    }
+    if (alive()) tellPlugin(answer || { type: "luci-rs:plugin:cancelled", profile });
+  }
+
+  async function askPluginPassword(title, profile, _confirmId, alive) {
+    let message = format(_("%s needs your password again to open a session (%s)."), title, profile);
+    for (;;) {
+      const password = await requestShellPassword(_("Enter your password again"), message, alive);
+      if (!password) return null;
+      const res = await apiFetch("/api/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+      if (!alive()) return null;
+      if (res.ok) return { type: "luci-rs:plugin:step-up-verified", profile };
+      if (res.status !== 401) {
+        showPolicyBanner(format(_("%s: %s"), title, failure(res)));
+        return null;
+      }
+      message = _("The password is wrong. Please try again.");
+    }
+  }
+
+  async function askPluginConfirm(title, profile, confirmId, alive) {
+    if (typeof confirmId !== "string") return null;
+    const message = format(_("%s is about to open a session with special rights on this device."), title);
+    if (!(await requestShellConfirm(_("Confirm Privileged Action"), message, { plugin: title, profile }, alive))) return null;
+    const res = await apiFetch("/api/confirm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm_id: confirmId }),
+    });
+    if (!alive()) return null;
+    if (res.ok) return { type: "luci-rs:plugin:confirmed", profile, confirm_id: confirmId };
+    showPolicyBanner(format(_("%s: %s"), title, failure(res)));
+    return null;
   }
 
   const trimRoute = (route) => String(route || "").replace(/^\/+|\/+$/g, "");
@@ -1533,11 +1636,20 @@
   // request of a page the operator has left is answered "no" without a
   // dialog: its handler may still be running when the next page is up.
   function requestShellConfirm(title, message, detailObj, alive) {
-    if (confirmQueue.length >= MAX_CONFIRM_QUEUE || (typeof alive === "function" && !alive())) {
+    return requestShellDialog({ title, message, detailObj, alive });
+  }
+
+  // The same dialog with a field for the password: what was entered, or false.
+  function requestShellPassword(title, message, alive) {
+    return requestShellDialog({ title, message, alive, password: true });
+  }
+
+  function requestShellDialog(item) {
+    if (confirmQueue.length >= MAX_CONFIRM_QUEUE || (typeof item.alive === "function" && !item.alive())) {
       return Promise.resolve(false);
     }
     return new Promise((resolve) => {
-      confirmQueue.push({ title, message, detailObj, resolve, alive });
+      confirmQueue.push({ ...item, resolve });
       showNextShellConfirm();
     });
   }
@@ -1564,24 +1676,31 @@
       next.message || _("A sandboxed app requested a high-risk router operation.")
     );
     $("confirm-detail").textContent = plainText(
-      typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj, null, 2)
+      typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj ?? null, null, 2)
     );
+    const password = $("confirm-password");
+    password.value = "";
+    $("confirm-detail").classList.toggle("hidden", Boolean(next.password));
+    $("confirm-password-row").classList.toggle("hidden", !next.password);
     backdrop.classList.remove("hidden");
 
     const okBtn = $("confirm-ok");
+    okBtn.className = next.password ? "btn-primary" : "btn-danger";
     okBtn.disabled = true;
     const armTimer = setTimeout(() => {
       okBtn.disabled = false;
     }, CONFIRM_ARM_MS);
     // Enter and Space go to "Cancel" unless the operator moves the focus.
     if (!confirmReturnFocus) confirmReturnFocus = document.activeElement;
-    $("confirm-cancel").focus();
+    (next.password ? password : $("confirm-cancel")).focus();
 
     let settled = false;
     const cleanup = (val) => {
       if (settled) return;
       settled = true;
       clearTimeout(armTimer);
+      password.value = "";
+      password.onkeydown = null;
       okBtn.disabled = false;
       activeConfirmCancel = null;
       backdrop.classList.add("hidden");
@@ -1598,7 +1717,11 @@
     okBtn.onclick = (ev) => {
       // The second click of a double click is not an answer.
       if (okBtn.disabled || (ev && ev.detail > 1)) return;
-      cleanup(true);
+      if (!next.password) cleanup(true);
+      else if (password.value) cleanup(password.value);
+    };
+    password.onkeydown = (ev) => {
+      if (ev.key === "Enter" && !ev.repeat && !ev.isComposing) okBtn.click();
     };
     $("confirm-cancel").onclick = () => cleanup(false);
   }
@@ -3094,6 +3217,10 @@
   const RPC_BATCH_CHUNK = 32;
   const stagesChanges = (call) => call.object === "uci" && call.method !== "get" && call.method !== "changes";
   window.addEventListener("message", (ev) => {
+    if (pluginPage && ev.source === pluginPage.frame.contentWindow) {
+      if (ev.origin === window.location.origin && ev.data && typeof ev.data === "object") handlePluginMessage(ev.data);
+      return;
+    }
     const frame = $("sandbox-frame");
     if (!frame || ev.source !== frame.contentWindow || !state.channelAppId) return;
     const msg = ev.data;

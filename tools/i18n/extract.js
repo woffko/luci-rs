@@ -140,7 +140,7 @@ function javascript(source, add, warn) {
     if (/^(?:class|className|style|querySelector|querySelectorAll|key)$/.test(prev)) continue;
     if (/^(?:use strict|open:\w+|allow-scripts [\w -]+|content-type: .*)$/.test(value)) continue;
     if (/^(?:btn-|lrs-badge |sandbox-frame |HTTP \$|backup-\$|\\n--- stderr ---|(?:add|remove)  \$|\$\{(?:rk|s\.listenAddr)\})/.test(value)) continue;
-    if (["Enter", "Escape", "invalid CSRF token", "luci-rs: no page at"].includes(value)) continue;
+    if (["Enter", "Escape", "invalid CSRF token", "invalid password", "luci-rs: no page at"].includes(value)) continue;
     if (value === "aria-label" && list[i - 1]?.raw === ",") continue;
     const text = shown.has(token) ? value.replace(/\$\{[^}]*\}/g, "") : value;
     if (visible(text, shown.has(token))) warn(token.line, value);
