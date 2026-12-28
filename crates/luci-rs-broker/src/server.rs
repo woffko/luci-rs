@@ -1337,7 +1337,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         rpcd_sid: &str,
         configs: &[&str],
     ) -> Result<(), Box<BrokerResponse>> {
-        let staged = self.staged_configs(rpcd_sid).await?;
+        let (staged, _) = self.staged_configs(rpcd_sid).await?;
         for config in configs {
             if staged.iter().any(|c| c == config) {
                 return Err(Box::new(BrokerResponse::err(
@@ -2596,8 +2596,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }))
     }
 
-    /// Names of the configs with staged changes in the rpcd session.
-    async fn staged_configs(&self, rpcd_sid: &str) -> Result<Vec<String>, Box<BrokerResponse>> {
+    /// Changed configs and whether this apply includes the UI language.
+    async fn staged_configs(
+        &self,
+        rpcd_sid: &str,
+    ) -> Result<(Vec<String>, bool), Box<BrokerResponse>> {
         let mut args = Map::new();
         args.insert(
             "ubus_rpc_session".into(),
@@ -2608,11 +2611,23 @@ impl<T: UbusTransport> BrokerEngine<T> {
             .call("uci", "changes", args, Duration::from_secs(5))
             .await
         {
-            Ok(map) => Ok(map
-                .get("changes")
-                .and_then(Value::as_object)
-                .map(|c| c.keys().cloned().collect())
-                .unwrap_or_default()),
+            Ok(map) => {
+                let changes = map.get("changes").and_then(Value::as_object);
+                let configs = changes
+                    .map(|c| c.keys().cloned().collect())
+                    .unwrap_or_default();
+                let language = changes
+                    .and_then(|m| m.get("luci"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| {
+                        list.iter().any(|change| {
+                            change[1] == "main"
+                                && (change[2] == "lang"
+                                    || (change[0] == "remove" && change[2].is_null()))
+                        })
+                    });
+                Ok((configs, language))
+            }
             Err(e) => Err(Box::new(BrokerResponse::err(502, e.to_string()))),
         }
     }
@@ -2677,7 +2692,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if let Err(resp) = self.authorize_uci_op(&sess.rpcd_sid, app_id, "apply").await {
             return *resp;
         }
-        let configs = match self.staged_configs(&sess.rpcd_sid).await {
+        let (configs, language) = match self.staged_configs(&sess.rpcd_sid).await {
             Ok(c) => c,
             Err(resp) => return *resp,
         };
@@ -2728,6 +2743,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         );
         BrokerResponse::ok(json!({
             "applied": true,
+            "language_staged": language,
             "rollback": rollback,
             "rollback_secs": if rollback { UCI_ROLLBACK_SECS } else { 0 },
             "configs": configs,
@@ -2772,7 +2788,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         {
             return *resp;
         }
-        let configs = match self.staged_configs(&sess.rpcd_sid).await {
+        let (configs, _) = match self.staged_configs(&sess.rpcd_sid).await {
             Ok(c) => c,
             Err(resp) => return *resp,
         };

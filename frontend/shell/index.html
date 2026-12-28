@@ -21,26 +21,26 @@
         </div>
         <div>
           <h1>luci-rs</h1>
-          <p class="muted">OpenWrt 25.12 Appliance Console</p>
+          <p class="muted" data-i18n>OpenWrt 25.12 Appliance Console</p>
         </div>
       </div>
       <div id="login-error" class="banner banner-danger hidden" role="alert"></div>
       <label class="field">
-        <span>Username</span>
+        <span data-i18n>Username</span>
         <input id="login-user" name="username" type="text" value="root" autocomplete="username" required>
       </label>
       <label class="field">
-        <span>Password</span>
+        <span data-i18n>Password</span>
         <input id="login-pass" name="password" type="password" autocomplete="current-password">
       </label>
-      <button id="login-submit" type="submit" class="btn-primary btn-full">Sign in</button>
+      <button id="login-submit" type="submit" class="btn-primary btn-full" data-i18n>Sign in</button>
     </form>
   </div>
 
   <!-- Authenticated Trusted App Shell -->
   <div id="app-shell" class="shell hidden">
     <div id="nav-catcher" class="nav-catcher hidden"></div>
-    <aside id="sidebar" class="sidebar" aria-label="Main navigation">
+    <aside id="sidebar" class="sidebar" data-i18n-aria-label aria-label="Main navigation">
       <div class="sidebar-header">
         <div class="brand">
           <div class="brand-emblem brand-emblem-sm" aria-hidden="true">
@@ -58,43 +58,43 @@
       </div>
       <div class="sidebar-search-wrap">
         <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input id="sidebar-search" class="sidebar-search-input" type="search" placeholder="Search settings…" autocomplete="off" aria-label="Search settings">
-        <button id="cmdk-open" class="search-kbd-btn" type="button" title="Open full-text search (Ctrl+K)"><kbd>Ctrl+K</kbd></button>
-        <div id="sidebar-search-results" class="sidebar-search-results hidden" role="listbox" aria-label="Search results"></div>
+        <input id="sidebar-search" class="sidebar-search-input" type="search" data-i18n-placeholder placeholder="Search settings…" autocomplete="off" data-i18n-aria-label aria-label="Search settings">
+        <button id="cmdk-open" class="search-kbd-btn" type="button" data-i18n-title title="Open full-text search (Ctrl+K)"><kbd>Ctrl+K</kbd></button>
+        <div id="sidebar-search-results" class="sidebar-search-results hidden" role="listbox" data-i18n-aria-label aria-label="Search results"></div>
       </div>
       <nav id="nav-tree" class="nav-tree"></nav>
       <div class="sidebar-footer">
-        <button id="nav-search-btn" class="nav-search-btn" type="button" title="Search settings" aria-label="Search settings">
+        <button id="nav-search-btn" class="nav-search-btn" type="button" data-i18n-title title="Search settings" data-i18n-aria-label aria-label="Search settings">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         </button>
         <div class="user-chip">
           <span id="user-avatar" class="user-avatar">R</span>
           <span id="user-label" class="user-name">root</span>
         </div>
-        <button id="logout-btn" class="sidebar-logout" type="button" title="Sign out">Log out</button>
+        <button id="logout-btn" class="sidebar-logout" type="button" data-i18n-title title="Sign out" data-i18n>Log out</button>
       </div>
     </aside>
 
     <div class="workspace">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="mobile-menu-btn" class="btn-ghost btn-icon" type="button" aria-label="Menu">☰</button>
-          <div id="breadcrumb" class="breadcrumb">Overview</div>
+          <button id="mobile-menu-btn" class="btn-ghost btn-icon" type="button" data-i18n-aria-label aria-label="Menu">☰</button>
+          <div id="breadcrumb" class="breadcrumb" data-i18n>Overview</div>
         </div>
         <div class="topbar-right">
           <button id="pending-btn" class="btn-pill hidden" type="button">
-            <span>Changes</span>
+            <span data-i18n>Changes</span>
             <span id="pending-count" class="badge">0</span>
           </button>
-          <button id="theme-btn" class="topbar-chip" type="button" title="Theme &amp; Accent Colors">
+          <button id="theme-btn" class="topbar-chip" type="button" data-i18n-title title="Theme &amp; Accent Colors">
             <span class="swatch-dot"></span>
-            <span>Theme</span>
+            <span data-i18n>Theme</span>
           </button>
         </div>
       </header>
 
       <div id="policy-banner" class="banner banner-warn hidden" role="status"></div>
-      <nav id="route-tabs" class="route-tabs hidden" aria-label="Page sections"></nav>
+      <nav id="route-tabs" class="route-tabs hidden" data-i18n-aria-label aria-label="Page sections"></nav>
 
       <main id="stage" class="stage">
         <div id="overview-host" class="overview hidden"></div>
@@ -103,75 +103,75 @@
           class="sandbox-frame hidden"
           sandbox="allow-scripts allow-forms allow-downloads allow-modals"
           referrerpolicy="no-referrer"
-          title="Sandboxed LuCI Application"
+          data-i18n-title title="Sandboxed LuCI Application"
         ></iframe>
       </main>
     </div>
   </div>
 
   <!-- Theme & luci.main.accent Popover -->
-  <div id="theme-popover" class="popover hidden" role="dialog" aria-label="Theme and Accent">
-    <div class="popover-title">Appearance &amp; Color Accent</div>
+  <div id="theme-popover" class="popover hidden" role="dialog" data-i18n-aria-label aria-label="Theme and Accent">
+    <div class="popover-title" data-i18n>Appearance &amp; Color Accent</div>
     <div id="theme-error" class="banner banner-danger hidden" role="alert"></div>
     <div class="popover-section">
-      <label class="popover-label">Mode</label>
+      <label class="popover-label" data-i18n>Mode</label>
       <div class="seg-group" id="mode-group">
-        <button type="button" data-mode="auto">Auto</button>
-        <button type="button" data-mode="light">Light</button>
-        <button type="button" data-mode="dark">Dark</button>
+        <button type="button" data-mode="auto" data-i18n data-i18n-context="theme mode">Auto</button>
+        <button type="button" data-mode="light" data-i18n data-i18n-context="theme mode">Light</button>
+        <button type="button" data-mode="dark" data-i18n data-i18n-context="theme mode">Dark</button>
       </div>
     </div>
     <div class="popover-section">
-      <label class="popover-label">Menu</label>
+      <label class="popover-label" data-i18n>Menu</label>
       <div class="seg-group seg-group-2" id="menu-group">
-        <button type="button" data-menu="sidebar" title="Menu at the side">Sidebar</button>
-        <button type="button" data-menu="classic" title="Menu bar across the top with drop-down lists, as in LuCI">Classic</button>
+        <button type="button" data-menu="sidebar" data-i18n-title title="Menu at the side" data-i18n>Sidebar</button>
+        <button type="button" data-menu="classic" data-i18n-title title="Menu bar across the top with drop-down lists, as in LuCI" data-i18n>Classic</button>
       </div>
     </div>
     <div class="popover-section">
-      <label class="popover-label">Surface</label>
+      <label class="popover-label" data-i18n data-i18n-context="theme palette">Surface</label>
       <select id="surface-select" class="input-select">
-        <option value="neutral">Neutral Slate</option>
-        <option value="sand">Warm Sand</option>
-        <option value="tokyo-night">Tokyo Night</option>
-        <option value="catppuccin-mocha">Catppuccin Mocha</option>
+        <option value="neutral" data-i18n>Neutral Slate</option>
+        <option value="sand" data-i18n>Warm Sand</option>
+        <option value="tokyo-night" data-i18n>Tokyo Night</option>
+        <option value="catppuccin-mocha" data-i18n>Catppuccin Mocha</option>
       </select>
     </div>
     <div class="popover-section">
-      <label class="popover-label">Accent (<code>luci.main.accent</code>)</label>
+      <label class="popover-label"><span data-i18n data-i18n-context="theme color">Accent</span> (<code>luci.main.accent</code>)</label>
       <div id="accent-swatches" class="swatches"></div>
       <div class="custom-hex-row">
-        <input id="custom-hex-picker" type="color" value="#0069d6" aria-label="Custom accent color">
+        <input id="custom-hex-picker" type="color" value="#0069d6" data-i18n-aria-label aria-label="Custom accent color">
         <input id="custom-hex-input" type="text" placeholder="#0069d6" maxlength="7">
-        <button id="custom-hex-apply" type="button" class="btn-sm btn-primary">Apply</button>
+        <button id="custom-hex-apply" type="button" class="btn-sm btn-primary" data-i18n data-i18n-context="button">Apply</button>
       </div>
     </div>
     <div class="popover-section">
       <label class="toggle-row">
         <input id="ha-accent-toggle" type="checkbox">
-        <span>Tint header by HA cluster role</span>
+        <span data-i18n>Tint header by HA cluster role</span>
       </label>
     </div>
   </div>
 
   <!-- Pending UCI Changes Drawer -->
-  <div id="pending-drawer" class="drawer hidden" role="dialog" aria-label="Pending UCI Changes">
+  <div id="pending-drawer" class="drawer hidden" role="dialog" data-i18n-aria-label aria-label="Pending UCI Changes">
     <div class="drawer-head">
-      <strong>Pending UCI Changes</strong>
+      <strong data-i18n>Pending UCI Changes</strong>
       <button id="pending-close" class="btn-ghost btn-sm" type="button">✕</button>
     </div>
     <div id="pending-body" class="drawer-body"></div>
     <div id="pending-status" class="drawer-status hidden" role="status" aria-live="polite"></div>
     <div class="drawer-foot">
-      <button id="pending-revert" class="btn-ghost" type="button">Revert All</button>
-      <button id="pending-apply" class="btn-primary" type="button">Save &amp; Apply</button>
+      <button id="pending-revert" class="btn-ghost" type="button" data-i18n>Revert All</button>
+      <button id="pending-apply" class="btn-primary" type="button" data-i18n>Save &amp; Apply</button>
     </div>
   </div>
 
   <!-- Ctrl+K Full-Text Command & Settings Search Palette -->
   <div id="cmdk-backdrop" class="modal-backdrop hidden">
-    <div class="cmdk-dialog" role="dialog" aria-label="Full-text settings search">
-      <input id="cmdk-input" type="search" placeholder="Search any setting, option, or page (e.g. SYN-flood, NTP, port 443, timezone)..." autocomplete="off">
+    <div class="cmdk-dialog" role="dialog" data-i18n-aria-label aria-label="Full-text settings search">
+      <input id="cmdk-input" type="search" data-i18n-placeholder placeholder="Search any setting, option, or page (e.g. SYN-flood, NTP, port 443, timezone)..." autocomplete="off">
       <div id="cmdk-results" class="cmdk-results"></div>
     </div>
   </div>
@@ -179,12 +179,12 @@
   <!-- Out-of-iframe Privileged Action Confirmation Modal -->
   <div id="confirm-backdrop" class="modal-backdrop hidden">
     <div class="confirm-dialog" role="alertdialog" aria-modal="true">
-      <h3 id="confirm-title">Confirm Privileged Action</h3>
+      <h3 id="confirm-title" data-i18n>Confirm Privileged Action</h3>
       <p id="confirm-message" class="muted"></p>
       <pre id="confirm-detail" class="confirm-detail"></pre>
       <div class="confirm-actions">
-        <button id="confirm-cancel" class="btn-ghost" type="button">Cancel</button>
-        <button id="confirm-ok" class="btn-danger" type="button">Confirm Action</button>
+        <button id="confirm-cancel" class="btn-ghost" type="button" data-i18n>Cancel</button>
+        <button id="confirm-ok" class="btn-danger" type="button" data-i18n>Confirm Action</button>
       </div>
     </div>
   </div>
@@ -192,14 +192,15 @@
   <!-- Port Cutover / Automatic Redirect Overlay -->
   <div id="redirect-backdrop" class="modal-backdrop hidden">
     <div class="confirm-dialog" role="status" aria-live="polite">
-      <h3 id="redirect-title">Switching WebUI Port…</h3>
+      <h3 id="redirect-title" data-i18n>Switching WebUI Port…</h3>
       <p id="redirect-message" class="muted"></p>
       <div class="confirm-actions">
-        <a id="redirect-link" class="btn-primary" href="/">Open new address now</a>
+        <a id="redirect-link" class="btn-primary" href="/" data-i18n>Open new address now</a>
       </div>
     </div>
   </div>
 
+  <script src="/assets/common/i18n.js"></script>
   <script src="/assets/shell/shell.js"></script>
 </body>
 </html>

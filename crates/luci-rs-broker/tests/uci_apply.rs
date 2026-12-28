@@ -55,7 +55,12 @@ impl UbusTransport for FakeRpcd {
             ("uci", "changes") => {
                 let mut changes = Map::new();
                 for cfg in self.staged.lock().unwrap().iter() {
-                    changes.insert(cfg.clone(), json!([["set", "s", "o", "v"]]));
+                    let ops = if cfg == "luci" {
+                        json!([["set", "main", "lang", "de"]])
+                    } else {
+                        json!([["set", "s", "o", "v"]])
+                    };
+                    changes.insert(cfg.clone(), ops);
                 }
                 Ok(obj(json!({ "changes": changes })))
             }
@@ -178,6 +183,7 @@ async fn apply_with_rollback_is_confirmed_by_a_second_request() {
     assert_eq!(res["applied"], json!(true));
     assert_eq!(res["rollback"], json!(true));
     assert_eq!(res["rollback_secs"], json!(90));
+    assert_eq!(res["language_staged"], false);
 
     // rpcd got one apply with rollback and a timeout, and no commit.
     let seen = uci_calls(&calls);
@@ -416,4 +422,19 @@ async fn round3_dashboard_can_apply_the_staged_answer() {
         .await;
     assert!(r.ok, "{r:?}");
     assert_eq!(r.result.unwrap()["applied"], json!(true));
+}
+
+#[tokio::test]
+async fn apply_reports_a_language_write_in_the_staged_session() {
+    let (eng, _) = engine("language", &["luci"]);
+    let (cookie, csrf) = login(&eng).await;
+    let reply = eng
+        .handle(BrokerRequest::UciApply {
+            cookie,
+            csrf,
+            app_id: "luci-rs-shell".into(),
+            rollback: true,
+        })
+        .await;
+    assert_eq!(reply.result.unwrap()["language_staged"], true);
 }

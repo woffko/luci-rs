@@ -1418,6 +1418,7 @@ fn executes_real_luci_base_under_v8_no_eval_when_env_set() {
     );
 
     let payload = serde_json::to_string(&json!({
+        "i18n": luci_rs_gateway::assets::I18N_JS,
         "shim": luci_rs_gateway::assets::SANDBOX_SHIM_JS,
         "cbi": cbi_js,
         "luci": luci_js,
@@ -1572,6 +1573,7 @@ fn executes_real_luci_base_under_v8_no_eval_when_env_set() {
               // Load REAL cbi.js + luci.js + our shim.js (ALL with zero eval calls!)
               vm.runInContext(bundle.cbi, ctx, { filename: "cbi.js" });
               vm.runInContext(bundle.luci, ctx, { filename: "luci.js" });
+              vm.runInContext(bundle.i18n, ctx, { filename: "i18n.js" });
               vm.runInContext(bundle.shim, ctx, { filename: "shim.js" });
 
               // Require REAL wrapped rpc.js, uci.js, fs.js, and validation.js via overridden `L.require`!

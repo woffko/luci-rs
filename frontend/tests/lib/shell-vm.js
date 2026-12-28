@@ -339,6 +339,7 @@ function startShell(options = {}) {
   else context.sessionStorage = session;
   window.window = window;
   vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "frontend/common/i18n.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(SHELL_JS, "utf8"), context, { filename: SHELL_JS });
 
   const $ = (id) => document.getElementById(id);

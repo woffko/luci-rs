@@ -2810,6 +2810,8 @@ async fn round3_page_address_must_name_a_view_of_its_app() {
     ] {
         let (status, _, html) = get(app_id, route, view).await;
         assert_eq!(status, StatusCode::OK, "{app_id} {route} {view}");
+        assert!(html.contains("/assets/common/i18n.js?v="));
+        assert!(html.find("common/i18n.js") < html.find("sandbox/shim.js"));
         assert!(html.contains("/assets/sandbox/shim.js?v="), "{app_id}");
     }
 
@@ -2934,6 +2936,8 @@ async fn round3_frame_addresses_without_a_page_get_the_stub() {
         assert!(csp.contains("frame-ancestors 'self'"), "{uri}: {csp}");
     }
     let (csp, html) = get("/", "document").await;
+    assert!(html.contains("/assets/common/i18n.js?v="));
+    assert!(html.find("common/i18n.js") < html.find("shell/shell.js"));
     assert!(html.contains("/assets/shell/shell.js?v="));
     assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
 }

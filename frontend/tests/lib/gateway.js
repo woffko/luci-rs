@@ -594,7 +594,7 @@ const ROUTES = Object.entries({
     const s = this.state;
     return new Reply(200, {
       ok: true,
-      result: { menu: s.menu, status_cards: s.statusCards, lang: s.lang, available_languages: [], i18n: s.i18n, theme: s.themeless ? null : s.theme },
+      result: { menu: s.menu, status_cards: s.statusCards, lang: s.lang, language_setting: s.setting || "auto", available_languages: [], i18n: s.i18n, theme: s.themeless ? null : s.theme },
     });
   },
   "GET /api/search"(r) {
@@ -602,7 +602,12 @@ const ROUTES = Object.entries({
     const hits = typeof this.state.search === "function" ? this.state.search(r.query.q) : this.state.search || [];
     return new Reply(200, { ok: true, result: { query: r.query.q, total_docs: 10, hits } });
   },
-  "GET /api/i18n/:lang": (r) => new Reply(200, { ok: true, lang: r.params.lang, entries: {} }),
+  "GET /api/ui/language"() {
+    return new Reply(200, { ok: true, lang: this.state.lang, setting: this.state.setting || "auto" });
+  },
+  "GET /api/i18n/:lang"(r) {
+    return new Reply(200, { ok: true, lang: r.params.lang, entries: this.state.i18n });
+  },
   "GET /api/theme"(r) {
     if (!this.session(r)) return reply.fail(401, "not authenticated");
     return this.state.themeless ? reply.fail(502, "rpcd did not answer with the settings") : reply.ok(this.state.theme);

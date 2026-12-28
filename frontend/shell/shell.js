@@ -10,6 +10,50 @@
 (() => {
   "use strict";
 
+  const { _, N_, format, setCatalog } = globalThis.LuciI18n;
+  // Save the English source once. Login and bootstrap can select different
+  // catalogs, and overwriting a label must never overwrite its lookup key.
+  const labels = [];
+  for (const attr of ["", "placeholder", "title", "aria-label"]) {
+    const selector = attr ? "[data-i18n-" + attr + "]" : "[data-i18n]";
+    for (const node of document.querySelectorAll(selector)) {
+      const text = attr ? node.getAttribute(attr) : node.textContent;
+      labels.push({ node, attr, text, context: node.dataset.i18nContext });
+    }
+  }
+
+  function localize(lang, entries) {
+    setCatalog(lang, entries);
+    for (const { node, attr, text, context } of labels) {
+      const value = _(text, context);
+      if (attr) node.setAttribute(attr, value);
+      else node.textContent = value;
+    }
+  }
+
+  // The form is already usable. Never let a late response change the language
+  // of a newly opened session or move focus away from the inputs.
+  async function localizeLogin(start) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 300);
+    try {
+      const opts = { signal: ctrl.signal, cache: "no-store" };
+      const choice = await fetch("/api/ui/language", opts);
+      if (!choice.ok) return;
+      const { ok, lang } = await choice.json();
+      if (!ok || !/^[a-z0-9-]{2,16}$/.test(lang)) return;
+      const response = await fetch("/api/i18n/" + lang, opts);
+      if (!response.ok) return;
+      const map = await response.json();
+      if (ctrl.signal.aborted || startSeq !== start || state.csrf || !map.ok || map.lang !== lang) return;
+      localize(lang, map.entries);
+    } catch {
+      // The English form remains available offline.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const PRESET_SWATCHES = [
     ["blue", "#0069d6"],
     ["sky", "#23a8e0"],
@@ -159,7 +203,7 @@
     if (status !== 401 && !renewed) return false;
     if (csrf && csrf === state.csrf) {
       if (renewed) loadShellAgain();
-      else showLogin("Session expired. Please sign in again.");
+      else showLogin(_("Session expired. Please sign in again."));
     }
     return true;
   }
@@ -177,15 +221,15 @@
       leaveView();
       window.location.reload();
     } else {
-      showLogin("The session of this tab was replaced by another one. Please sign in again.");
+      showLogin(_("The session of this tab was replaced by another one. Please sign in again."));
     }
   }
 
-  const NO_ANSWER = "The device did not answer. Check the connection and try again.";
+  const noAnswer = () => _("The device did not answer. Check the connection and try again.");
   // Why a request failed, for the middle of a sentence.
   function whyFailed(res) {
-    if (!res.status) return "the device did not answer";
-    return (res.json && res.json.error) || `HTTP ${res.status}`;
+    if (!res.status) return _("the device did not answer");
+    return (res.json && res.json.error && _(res.json.error)) || `HTTP ${res.status}`;
   }
 
   // Never rejects: a request without an answer (network down, server
@@ -206,13 +250,13 @@
         headers,
       });
       text = await resp.text();
-    } catch (_) {
-      return { status: 0, ok: false, json: { ok: false, error: NO_ANSWER } };
+    } catch {
+      return { status: 0, ok: false, json: { ok: false, error: noAnswer() } };
     }
     let json = null;
     try {
       json = text ? JSON.parse(text) : null;
-    } catch (_) {
+    } catch {
       json = { ok: false, error: text || resp.statusText };
     }
     endsSession(resp.status, json && json.error, csrf);
@@ -370,8 +414,9 @@
       const page = {
         route: n.route,
         appId: n.app_id,
-        title: n.title,
-        trail: nodeTrail.map((t) => t.title || t.segment).join(" / "),
+        title: _(n.title || ""),
+        trail: nodeTrail.map((t) => _(t.title || t.segment)).join(" / "),
+        englishTrail: nodeTrail.map((t) => t.title || t.segment).join(" / "),
         action: n.action,
       };
       if (isPage(n)) {
@@ -512,7 +557,7 @@
           openOverview();
         },
       },
-      [makeSvgIcon("overview"), el("span", {}, "Dashboard")]
+      [makeSvgIcon("overview"), el("span", {}, _("Dashboard"))]
     );
     container.appendChild(overviewBtn);
 
@@ -564,7 +609,7 @@
         [
           el("span", { class: "nav-group-left" }, [
             makeSvgIcon(iconKey),
-            el("span", {}, section.title || section.segment),
+            el("span", {}, _(section.title || section.segment)),
           ]),
           makeSvgIcon("chevron", "nav-chevron"),
         ]
@@ -584,7 +629,7 @@
                 openRoute(item.target);
               },
             },
-            item.title
+            _(item.title)
           )
         );
       }
@@ -670,7 +715,7 @@
                 "aria-selected": activeTab === tab ? "true" : "false",
                 onclick: () => openRoute(tab.target),
               },
-              tab.title
+              _(tab.title)
             )
           );
         }
@@ -692,7 +737,7 @@
     fresh.className = hidden ? "sandbox-frame hidden" : "sandbox-frame";
     fresh.setAttribute("sandbox", "allow-scripts allow-forms allow-downloads allow-modals");
     fresh.setAttribute("referrerpolicy", "no-referrer");
-    fresh.setAttribute("title", "Sandboxed LuCI Application");
+    fresh.setAttribute("title", _("Sandboxed LuCI Application"));
     if (oldFrame && oldFrame.parentNode) {
       oldFrame.parentNode.replaceChild(fresh, oldFrame);
     }
@@ -757,7 +802,7 @@
     const recent = state.channelRemounts.filter((at) => now - at < REMOUNT_WINDOW_MS);
     if (recent.length >= REMOUNT_LIMIT) {
       unmountSandbox();
-      showPolicyBanner("This page kept reloading itself and was stopped. Open it again from the menu.");
+      showPolicyBanner(_("This page kept reloading itself and was stopped. Open it again from the menu."));
       return;
     }
     // The keyboard stays with the page, as when a frame loads a new document.
@@ -784,7 +829,7 @@
     state.activeArgs = [];
     state.activeAppId = "luci-mod-status-index";
     showPolicyBanner(null);
-    renderBreadcrumb(["Dashboard", "Overview"]);
+    renderBreadcrumb([_("Dashboard"), _("Overview")]);
     renderRouteTabs(null);
     if (window.location.hash && window.location.hash !== "#/") {
       history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -811,11 +856,11 @@
     host.textContent = "";
     host.appendChild(
       el("div", { class: "card" }, [
-        el("h3", {}, "System Overview"),
+        el("h3", {}, _("System Overview")),
         el(
           "p",
           { class: "muted" },
-          `Signed in as ${state.username || "root"} · ${state.flatRoutes.length} installed LuCI routes.`
+          format(N_(state.flatRoutes.length, "Signed in as %s · %d installed LuCI route.", "Signed in as %s · %d installed LuCI routes."), state.username || "root", state.flatRoutes.length)
         ),
       ])
     );
@@ -829,7 +874,7 @@
   // HTTP 200 and `ok: false`.
   function failure(res) {
     if (res.ok && res.json && res.json.ok) return "";
-    return (res.json && res.json.error) || `HTTP ${res.status}`;
+    return (res.json && res.json.error && _(res.json.error)) || `HTTP ${res.status}`;
   }
 
   // Reads with ubus: `{ result, error }`. What does not exist, for example a
@@ -851,9 +896,9 @@
     const error = cancelled ? "" : failure(res);
     if (cancelled) {
       // Without a token the session is over, which the log-in form says.
-      if (!alive() && state.csrf) showPolicyBanner(`${what}: not carried out, because the page was left first.`);
+      if (!alive() && state.csrf) showPolicyBanner(format(_("%s: not carried out, because the page was left first."), what));
     } else if (error) {
-      if (!endsSession(res.status, error, null)) showPolicyBanner(`${what}: ${error}`);
+      if (!endsSession(res.status, error, null)) showPolicyBanner(format(_("%s: %s"), what, error));
     } else if (alive()) {
       showPolicyBanner(null);
     }
@@ -886,13 +931,13 @@
     if (!cmds.length) {
       host.appendChild(
         el("div", { class: "card" }, [
-          el("h3", {}, "Custom Commands"),
+          el("h3", {}, _("Custom Commands")),
           el(
             "p",
             { class: "muted" },
             read.error
-              ? `The custom commands could not be read: ${read.error}`
-              : "No custom commands configured in UCI (`luci.@command[*]`)."
+              ? format(_("The custom commands could not be read: %s"), read.error)
+              : _("No custom commands configured in UCI (`luci.@command[*]`).")
           ),
         ])
       );
@@ -901,7 +946,7 @@
 
     for (const [secId, spec] of cmds) {
       const argInput = spec.param === "1"
-        ? el("input", { type: "text", placeholder: "Arguments...", class: "input-select" })
+        ? el("input", { type: "text", placeholder: _("Arguments..."), class: "input-select" })
         : null;
       const runBtn = el(
         "button",
@@ -920,32 +965,32 @@
                   body: JSON.stringify({ section_id: secId, extra_args: extra, confirm_id: confirmId }),
                 }),
               {
-                title: `Run Custom Command: ${spec.name || secId}`,
-                message: "This executes the configured command on the router via luci-rs-broker.",
+                title: format(_("Run Custom Command: %s"), spec.name || secId),
+                message: _("This executes the configured command on the router via luci-rs-broker."),
                 detail: { section: secId, args: extra },
               },
               null,
               alive
             );
             if (!alive()) {
-              writeDone(`Command ${spec.name || secId}`, { res: out, cancelled }, alive);
+              writeDone(format(_("Command %s"), spec.name || secId), { res: out, cancelled }, alive);
               return;
             }
             if (cancelled) return;
             if (out.ok && out.json && out.json.ok && out.json.result) {
               const r = out.json.result;
               statusBanner.textContent =
-                `Exit code: ${r.exitcode} (${r.command})` + (r.truncated ? " — the output was too long and is cut." : "");
+                format(r.truncated ? _("Exit code: %d (%s) — the output was too long and is cut.") : _("Exit code: %d (%s)"), r.exitcode, r.command);
               statusBanner.classList.remove("hidden");
               outputPre.textContent = (r.stdout || "") + (r.stderr ? `\n--- stderr ---\n${r.stderr}` : "");
               outputPre.classList.remove("hidden");
             } else {
-              statusBanner.textContent = (out.json && out.json.error) || "Command execution failed";
+              statusBanner.textContent = (out.json && out.json.error && _(out.json.error)) || _("Command execution failed");
               statusBanner.classList.remove("hidden");
             }
           },
         },
-        "Run"
+        _("Run", "command button")
       );
 
       host.appendChild(
@@ -983,7 +1028,7 @@
       nativeWrite(what, "luci-app-openvpn", object, method, params, alive);
 
     const listCard = el("div", { class: "card", style: "grid-column: 1 / -1" }, [
-      el("h3", {}, "OpenVPN Instances (Native luci-rs — zero Lua)"),
+      el("h3", {}, _("OpenVPN Instances (Native luci-rs — zero Lua)")),
     ]);
 
     const entries = Object.entries(instances).filter(([, v]) => v && v[".type"] === "openvpn");
@@ -993,8 +1038,8 @@
           "p",
           { class: "muted" },
           instRead.error
-            ? `The OpenVPN instances could not be read: ${instRead.error}`
-            : "No OpenVPN instances configured yet."
+            ? format(_("The OpenVPN instances could not be read: %s"), instRead.error)
+            : _("No OpenVPN instances configured yet.")
         )
       );
     } else {
@@ -1006,7 +1051,7 @@
             type: "button",
             class: enabled ? "btn-ghost btn-sm" : "btn-primary btn-sm",
             onclick: async () => {
-              const done = await write(`${enabled ? "Disable" : "Enable"} ${name}`, "uci", "set", {
+              const done = await write(format(enabled ? _("Disable %s") : _("Enable %s"), name), "uci", "set", {
                 config: "openvpn",
                 section: name,
                 values: { enabled: enabled ? "0" : "1" },
@@ -1014,22 +1059,22 @@
               if (done && alive()) openNativeOpenVpn();
             },
           },
-          enabled ? "Disable" : "Enable"
+          enabled ? _("Disable", "service button") : _("Enable", "service button")
         );
         const restartBtn = el(
           "button",
           {
             type: "button",
             class: "btn-ghost btn-sm",
-            onclick: () => write("Restart OpenVPN", "rc", "init", { name: "openvpn", action: "restart" }),
+            onclick: () => write(_("Restart OpenVPN"), "rc", "init", { name: "openvpn", action: "restart" }),
           },
-          "Restart Service"
+          _("Restart Service")
         );
         listCard.appendChild(
           el("div", { style: "display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border-subtle)" }, [
             el("div", {}, [
               el("strong", {}, name),
-              el("div", { class: "muted" }, cfg.config ? `Config: ${cfg.config}` : `Dev: ${cfg.dev || "tun"} · Port: ${cfg.port || "1194"}`),
+              el("div", { class: "muted" }, cfg.config ? format(_("Config: %s"), cfg.config) : format(_("Dev: %s · Port: %s"), cfg.dev || "tun", cfg.port || "1194")),
             ]),
             el("div", { style: "display:flex;gap:8px" }, [toggleBtn, restartBtn]),
           ])
@@ -1039,11 +1084,11 @@
     host.appendChild(listCard);
 
     // Upload `.ovpn` file card
-    const nameInput = el("input", { type: "text", placeholder: "instance_name (a-z, 0-9, _-)", class: "input-select" });
+    const nameInput = el("input", { type: "text", placeholder: _("instance_name (a-z, 0-9, _-)"), class: "input-select" });
     const fileInput = el("input", { type: "file", accept: ".ovpn,.conf" });
     const uploadMsg = el("div", { class: "muted", style: "margin-top:8px" }, "");
     const uploadCard = el("div", { class: "card" }, [
-      el("h3", {}, "Upload .ovpn Configuration"),
+      el("h3", {}, _("Upload .ovpn Configuration")),
       el("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
         nameInput,
         fileInput,
@@ -1056,7 +1101,7 @@
               const name = nameInput.value.trim();
               const file = fileInput.files && fileInput.files[0];
               if (!/^[a-zA-Z0-9_-]+$/.test(name) || !file) {
-                uploadMsg.textContent = "Provide a valid instance name and .ovpn file.";
+                uploadMsg.textContent = _("Provide a valid instance name and .ovpn file.");
                 return;
               }
               const dest = `/etc/openvpn/${name}.ovpn`;
@@ -1070,15 +1115,15 @@
                   return apiFetch("/api/app/luci-app-openvpn/upload", { method: "POST", body: fd });
                 },
                 {
-                  title: "Confirm file upload (luci-app-openvpn)",
-                  message: "Writing this file requires confirmation.",
+                  title: _("Confirm file upload (luci-app-openvpn)"),
+                  message: _("Writing this file requires confirmation."),
                   detail: { path: dest, bytes: file.size },
                 },
                 null,
                 alive
               );
-              if (!writeDone(`Upload of ${dest}`, uploaded, alive)) return;
-              const added = await write(`${dest} is uploaded, but its instance was not created`, "uci", "add", {
+              if (!writeDone(format(_("Upload of %s"), dest), uploaded, alive)) return;
+              const added = await write(format(_("%s is uploaded, but its instance was not created"), dest), "uci", "add", {
                 config: "openvpn",
                 type: "openvpn",
                 name,
@@ -1087,7 +1132,7 @@
               if (added && alive()) openNativeOpenVpn();
             },
           },
-          "Upload & Create Instance"
+          _("Upload & Create Instance")
         ),
         uploadMsg,
       ]),
@@ -1097,14 +1142,14 @@
     // Create from OpenWrt recipe card
     const recipeNames = Object.entries(recipes);
     if (recipeNames.length) {
-      const rNameInput = el("input", { type: "text", placeholder: "new_instance", class: "input-select" });
+      const rNameInput = el("input", { type: "text", placeholder: _("new_instance"), class: "input-select" });
       const rSel = el("select", { class: "input-select" });
       for (const [rk, rv] of recipeNames) {
         rSel.appendChild(el("option", { value: rk }, `${rk} — ${(rv && rv._description) || ""}`));
       }
       host.appendChild(
         el("div", { class: "card" }, [
-          el("h3", {}, "Create from Recipe"),
+          el("h3", {}, _("Create from Recipe")),
           el("div", { style: "display:flex;flex-direction:column;gap:8px" }, [
             rNameInput,
             rSel,
@@ -1121,7 +1166,7 @@
                     if (k.startsWith(".") || k.startsWith("_")) delete tpl[k];
                   }
                   tpl.enabled = "0";
-                  const added = await write(`Create ${n}`, "uci", "add", {
+                  const added = await write(format(_("Create %s"), n), "uci", "add", {
                     config: "openvpn",
                     type: "openvpn",
                     name: n,
@@ -1130,7 +1175,7 @@
                   if (added && alive()) openNativeOpenVpn();
                 },
               },
-              "Create Instance"
+              _("Create Instance")
             ),
           ]),
         ])
@@ -1151,7 +1196,7 @@
     const res = await apiFetch(`/api/plugins/${encodeURIComponent(pluginId)}/manifest`);
     if (!alive()) return;
     if (!res.ok || !res.json || !res.json.ok || !res.json.result) {
-      host.appendChild(el("div", { class: "card" }, `Failed to load native plugin manifest: ${failure(res)}`));
+      host.appendChild(el("div", { class: "card" }, format(_("Failed to load native plugin manifest: %s"), failure(res))));
       return;
     }
     const m = res.json.result;
@@ -1160,35 +1205,35 @@
     if (m.description) {
       host.appendChild(
         el("div", { class: "card", style: "grid-column: 1 / -1" }, [
-          el("h3", {}, m.title),
-          el("p", { class: "muted" }, m.description),
+          el("h3", {}, _(m.title)),
+          el("p", { class: "muted" }, _(m.description)),
         ])
       );
     }
 
     for (const sec of (m.sections || [])) {
       if (sec.kind === "ubus-summary") {
-        const card = el("div", { class: "card" }, [el("h3", {}, sec.title)]);
+        const card = el("div", { class: "card" }, [el("h3", {}, _(sec.title))]);
         const read = await nativeRead(appId, sec.ubus_object, sec.ubus_method, sec.params);
         if (!alive()) return;
         const data = read.result;
-        if (read.error) card.appendChild(el("p", { class: "muted" }, `This could not be read: ${read.error}`));
+        if (read.error) card.appendChild(el("p", { class: "muted" }, format(_("This could not be read: %s"), read.error)));
         for (const f of read.error ? [] : sec.fields || []) {
           card.appendChild(
             el("div", { style: "display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-subtle)" }, [
-              el("span", { class: "muted" }, f.label),
+              el("span", { class: "muted" }, _(f.label)),
               el("strong", {}, String(data[f.key] ?? "—")),
             ])
           );
         }
         host.appendChild(card);
       } else if (sec.kind === "uci-form") {
-        const card = el("div", { class: "card" }, [el("h3", {}, sec.title)]);
+        const card = el("div", { class: "card" }, [el("h3", {}, _(sec.title))]);
         const read = await nativeRead(appId, "uci", "get", { config: sec.config, section: sec.section });
         if (!alive()) return;
         if (read.error) {
           // No form: saving it would replace the unknown values with blanks.
-          card.appendChild(el("p", { class: "muted" }, `The settings could not be read: ${read.error}`));
+          card.appendChild(el("p", { class: "muted" }, format(_("The settings could not be read: %s"), read.error)));
           host.appendChild(card);
           continue;
         }
@@ -1203,19 +1248,19 @@
           } else if (f.field_type === "select") {
             ctrl = el("select", { class: "input-select" });
             for (const opt of (f.options || [])) {
-              const o = el("option", { value: opt }, opt);
+              const o = el("option", { value: opt }, _(opt));
               if (opt === cur) o.selected = true;
               ctrl.appendChild(o);
             }
           } else {
             ctrl = el("input", {
               type: f.field_type === "secret" ? "password" : f.field_type === "number" ? "number" : "text",
-              placeholder: f.placeholder || "",
+              placeholder: _(f.placeholder || ""),
               value: f.field_type === "secret" ? "" : String(cur),
             });
           }
           inputs[f.option] = { ctrl, type: f.field_type };
-          card.appendChild(el("label", { class: "field", style: "margin-bottom:10px" }, [el("span", {}, f.label), ctrl]));
+          card.appendChild(el("label", { class: "field", style: "margin-bottom:10px" }, [el("span", {}, _(f.label)), ctrl]));
         }
         card.appendChild(
           el(
@@ -1230,7 +1275,7 @@
                   else if (info.type !== "secret" || info.ctrl.value) nextVals[k] = info.ctrl.value;
                 }
                 await nativeWrite(
-                  sec.title,
+                  _(sec.title),
                   appId,
                   "uci",
                   "set",
@@ -1239,7 +1284,7 @@
                 );
               },
             },
-            "Stage Changes"
+            _("Stage Changes")
           )
         );
         host.appendChild(card);
@@ -1254,11 +1299,11 @@
                 class: b.danger ? "btn-danger btn-sm" : "btn-primary btn-sm",
                 onclick: async () => {
                   if (b.confirm) {
-                    const ok = await requestShellConfirm(b.label, `Execute ${b.ubus_object}.${b.ubus_method}?`, b.params || {}, alive);
+                    const ok = await requestShellConfirm(_(b.label), format(_("Execute %s.%s?"), b.ubus_object, b.ubus_method), b.params || {}, alive);
                     if (!ok) return;
                   }
                   await nativeWrite(
-                    b.label,
+                    _(b.label),
                     appId,
                     b.ubus_object,
                     b.ubus_method,
@@ -1268,11 +1313,11 @@
                   );
                 },
               },
-              b.label
+              _(b.label)
             )
           );
         }
-        host.appendChild(el("div", { class: "card" }, [el("h3", {}, sec.title), row]));
+        host.appendChild(el("div", { class: "card" }, [el("h3", {}, _(sec.title)), row]));
       }
     }
   }
@@ -1330,7 +1375,7 @@
   // interface.
   function showPageUnavailable(route) {
     console.warn("luci-rs: no page at", JSON.stringify(String(route).slice(0, 160)));
-    showPolicyBanner("This page is not available on this device.");
+    showPolicyBanner(_("This page is not available on this device."));
   }
 
   // Where an address of stock LuCI leads: the path of a page, "overview" for
@@ -1401,7 +1446,7 @@
     let url;
     try {
       url = new URL(String(raw));
-    } catch (_) {
+    } catch {
       return;
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") return;
@@ -1514,9 +1559,9 @@
     confirmOpen = true;
 
     const backdrop = $("confirm-backdrop");
-    $("confirm-title").textContent = plainText(next.title || "Confirm Privileged Action");
+    $("confirm-title").textContent = plainText(next.title || _("Confirm Privileged Action"));
     $("confirm-message").textContent = plainText(
-      next.message || "A sandboxed app requested a high-risk router operation."
+      next.message || _("A sandboxed app requested a high-risk router operation.")
     );
     $("confirm-detail").textContent = plainText(
       typeof next.detailObj === "string" ? next.detailObj : JSON.stringify(next.detailObj, null, 2)
@@ -1596,7 +1641,7 @@
     const gone = () => typeof alive === "function" && !alive();
     const left = { res: { status: 0, ok: false, json: null }, cancelled: true };
     if (gone()) return left;
-    let expired = "";
+    let expired = false;
     let res = await send(null);
     for (;;) {
       if (!needsConfirm(res)) return { res, cancelled: false };
@@ -1605,9 +1650,10 @@
         // What the broker says about the action wins over what the caller
         // said, and comes first: it is what the confirmation is bound to.
         const said = brokerFields(res.json);
+        const message = res.json.error ? _(res.json.error) : prompt.message;
         const yes = await requestShellConfirm(
           prompt.title,
-          expired + (res.json.error || prompt.message),
+          expired ? format(_("The confirmation expired before it was used. %s"), message) : message,
           { ...said, ...prompt.detail, ...said },
           alive
         );
@@ -1631,7 +1677,7 @@
       // The confirmation was too late. The broker has described the request
       // anew, and the operator reads it anew.
       accepted = null;
-      expired = "The confirmation expired before it was used. ";
+      expired = true;
     }
   }
 
@@ -1674,8 +1720,8 @@
           body: JSON.stringify({ object, method, params: callParams, confirm_id: confirmId }),
         }),
       {
-        title: `Confirm ${appId} action`,
-        message: "This privileged action requires confirmation.",
+        title: format(_("Confirm %s action"), appId),
+        message: _("This privileged action requires confirmation."),
         detail: { app: appId, object, method, params: callParams },
       },
       accepted,
@@ -1687,7 +1733,7 @@
   // shown on the Web Server page must come from the device, not from defaults.
   async function refreshServerMode() {
     const { ok, json } = await apiFetch("/api/server/mode");
-    if (!ok || !json || !json.ok || !json.result) return (json && json.error) || "no answer";
+    if (!ok || !json || !json.ok || !json.result) return (json && json.error && _(json.error)) || _("no answer");
     const r = json.result;
     const liveCoexist = typeof r.live_coexist === "boolean" ? r.live_coexist : Boolean(r.coexist);
     const livePort = Number(r.live_https_port || r.https_port || (liveCoexist ? 8443 : 443));
@@ -1710,7 +1756,7 @@
     const { ok, json } = await apiFetch("/api/server/tls");
     const known = Boolean(ok && json && json.ok && json.result);
     state.tlsStatus = known ? json.result : null;
-    return known ? "" : (json && json.error) || "no answer";
+    return known ? "" : (json && json.error && _(json.error)) || _("no answer");
   }
 
   function buildTargetOriginUrl(targetPort) {
@@ -1739,10 +1785,10 @@
       }
     };
     const prompt = {
-      title: replaceLuci ? "Replace LuCI on port 443?" : "Restore LuCI coexistence on port 8443?",
+      title: replaceLuci ? _("Replace LuCI on port 443?") : _("Restore LuCI coexistence on port 8443?"),
       message: replaceLuci
-        ? "uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443."
-        : "luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically.",
+        ? _("uhttpd will be stopped and disabled, luci-rs will take over HTTPS :443 (and HTTP :80 -> :443 redirect), and your browser will redirect automatically. If port 443 fails to bind, luci-rs rolls back to :8443.")
+        : _("luci-rs will move back to HTTPS :8443, uhttpd will be re-enabled on :80/:443, and your browser will redirect automatically."),
       detail: {
         action: replaceLuci ? "replace_luci_on_443" : "restore_coexist_8443",
         target_https_port: targetPort,
@@ -1775,12 +1821,12 @@
     );
     if (btn) btn.disabled = false;
     if (cancelled) {
-      writeDone("Switch of the server port", { res, cancelled }, alive);
+      writeDone(_("Switch of the server port"), { res, cancelled }, alive);
       return;
     }
 
     if (!res.ok || !res.json || !res.json.ok) {
-      fail((res.json && res.json.error) || "Failed to switch server port");
+      fail((res.json && res.json.error && _(res.json.error)) || _("Failed to switch server port"));
       return;
     }
 
@@ -1790,13 +1836,13 @@
     const healthUrl = `${targetUrl.split("#")[0]}api/health`;
 
     $("redirect-title").textContent = replaceLuci
-      ? "Replacing LuCI on port 443…"
-      : "Restoring coexistence on port 8443…";
+      ? _("Replacing LuCI on port 443…")
+      : _("Restoring coexistence on port 8443…");
     $("redirect-message").textContent =
-      `Waiting for luci-rs on ${targetUrl} and redirecting automatically (your session stays signed in)…`;
+      format(_("Waiting for luci-rs on %s and redirecting automatically (your session stays signed in)…"), targetUrl);
     const link = $("redirect-link");
     link.href = targetUrl;
-    link.textContent = `Open ${targetUrl} now`;
+    link.textContent = format(_("Open %s now"), targetUrl);
     $("redirect-backdrop").classList.remove("hidden");
 
     // The broker answers before it moves the server, so the outcome is read
@@ -1822,8 +1868,7 @@
       finished = true;
       $("redirect-backdrop").classList.add("hidden");
       fail(
-        "The switch did not take effect: luci-rs still answers on this address in the previous mode. " +
-          "The system log (luci-rs-broker) names the reason."
+        _("The switch did not take effect: luci-rs still answers on this address in the previous mode. The system log (luci-rs-broker) names the reason.")
       );
       refreshServerMode();
     };
@@ -1865,7 +1910,7 @@
       if (!r.ok) return null;
       const j = await r.json();
       return j && typeof j.coexist === "boolean" ? j : null;
-    } catch (_) {
+    } catch {
       return null;
     } finally {
       clearTimeout(timer);
@@ -1883,7 +1928,7 @@
       el(
         "div",
         { class: "lrs-page" },
-        el("div", { class: "lrs-card" }, el("span", { class: "muted" }, "Loading luci-rs Web Server settings…"))
+        el("div", { class: "lrs-card" }, el("span", { class: "muted" }, _("Loading luci-rs Web Server settings…")))
       )
     );
 
@@ -1899,9 +1944,9 @@
       host.appendChild(
         el("div", { class: "lrs-page" }, [
           el("section", { class: "lrs-card" }, [
-            el("div", { class: "banner banner-danger", role: "alert" }, `The settings could not be read: ${modeProblem}`),
+            el("div", { class: "banner banner-danger", role: "alert" }, format(_("The settings could not be read: %s"), modeProblem)),
             el("div", { class: "lrs-actions" }, [
-              el("button", { type: "button", class: "btn-primary", onclick: openNativeLuciRsSettings }, "Try again"),
+              el("button", { type: "button", class: "btn-primary", onclick: openNativeLuciRsSettings }, _("Try again")),
             ]),
           ]),
         ])
@@ -1926,41 +1971,41 @@
         class: s.coexist ? "btn-primary" : "btn-ghost",
         onclick: () => triggerServerModeSwitch(modeErr, switchBtn),
       },
-      s.coexist ? "Replace LuCI on port 443" : "Restore LuCI coexistence (port 8443)"
+      s.coexist ? _("Replace LuCI on port 443") : _("Restore LuCI coexistence (port 8443)")
     );
     topGrid.appendChild(
       el("section", { class: "lrs-card" }, [
         el("div", { class: "lrs-card-head" }, [
-          el("h3", {}, "Web Server & Port Mode"),
+          el("h3", {}, _("Web Server & Port Mode")),
           el(
             "span",
             { class: s.coexist ? "lrs-badge" : "lrs-badge lrs-badge-ok" },
-            s.coexist ? `Coexistence (:${s.httpsPort})` : `Primary (:${s.httpsPort})`
+            format(s.coexist ? _("Coexistence (:%d)") : _("Primary (:%d)"), s.httpsPort)
           ),
         ]),
         el("div", { class: "lrs-kv" }, [
           el("div", { class: "lrs-kv-row" }, [
-            el("span", { class: "muted" }, "Active HTTPS port"),
+            el("span", { class: "muted" }, _("Active HTTPS port")),
             el("code", {}, `${s.listenAddr}:${s.httpsPort}`),
           ]),
           el("div", { class: "lrs-kv-row" }, [
-            el("span", { class: "muted" }, "HTTP redirect"),
+            el("span", { class: "muted" }, _("HTTP redirect")),
             el(
               "span",
               {},
               s.coexist
-                ? "Handled by uHTTPd"
+                ? _("Handled by uHTTPd")
                 : s.redirectHttps
-                ? `Port ${s.httpPort} → HTTPS ${s.httpsPort}`
-                : "Disabled"
+                ? format(_("Port %d → HTTPS %d"), s.httpPort, s.httpsPort)
+                : _("Disabled")
             ),
           ]),
           el("div", { class: "lrs-kv-row" }, [
-            el("span", { class: "muted" }, "Legacy LuCI (uHTTPd)"),
+            el("span", { class: "muted" }, _("Legacy LuCI (uHTTPd)")),
             el(
               "span",
               { class: s.uhttpdRunning ? "lrs-badge lrs-badge-ok" : "lrs-badge" },
-              !s.uhttpdInstalled ? "Not installed" : s.uhttpdRunning ? "Running" : "Stopped"
+              !s.uhttpdInstalled ? _("Not installed") : s.uhttpdRunning ? _("Running") : _("Stopped")
             ),
           ]),
         ]),
@@ -1968,8 +2013,8 @@
           "p",
           { class: "server-desc muted" },
           s.coexist
-            ? "Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound."
-            : "Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed)."
+            ? _("Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound.")
+            : _("Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed).")
         ),
         modeErr,
         el("div", { class: "lrs-actions" }, [switchBtn]),
@@ -2005,10 +2050,10 @@
         null,
         alive
       );
-      if (!alive()) writeDone("TLS certificate", { res, cancelled }, alive);
+      if (!alive()) writeDone(_("TLS certificate"), { res, cancelled }, alive);
       if (cancelled) return;
       if (!res.ok || !res.json || !res.json.ok) {
-        tlsErr.textContent = (res.json && res.json.error) || "TLS update failed";
+        tlsErr.textContent = (res.json && res.json.error && _(res.json.error)) || _("TLS update failed");
         tlsErr.classList.remove("hidden");
         return;
       }
@@ -2016,9 +2061,9 @@
       const loaded = r.reloaded !== false;
       const problems = [];
       if (!loaded) {
-        problems.push("The web server could not be told to load the certificate. It uses the one from before until it is restarted.");
+        problems.push(_("The web server could not be told to load the certificate. It uses the one from before until it is restarted."));
       }
-      if (r.warning) problems.push(String(r.warning));
+      if (r.warning) problems.push(_(String(r.warning)));
       if (problems.length) {
         // Not followed by a new drawing of the page, which would remove it.
         tlsErr.textContent = problems.join(" ");
@@ -2027,10 +2072,10 @@
       }
       tlsOk.textContent =
         source === "acme"
-          ? `ACME certificate for ${domain} installed and reloaded. Future renewals sync automatically.`
+          ? format(_("ACME certificate for %s installed and reloaded. Future renewals sync automatically."), domain)
           : source === "self-signed"
-          ? "Self-signed certificate regenerated and reloaded."
-          : "TLS certificate reloaded from disk.";
+          ? _("Self-signed certificate regenerated and reloaded.")
+          : _("TLS certificate reloaded from disk.");
       tlsOk.classList.remove("hidden");
       setTimeout(() => {
         if (alive()) openNativeLuciRsSettings();
@@ -2039,31 +2084,31 @@
 
     const acmeCerts = Array.isArray(t.acme_certs) ? t.acme_certs : [];
     const tlsBadgeText = t.acme_domain
-      ? `ACME: ${t.acme_domain}`
+      ? format(_("ACME: %s"), t.acme_domain)
       : t.tls_source === "custom"
-      ? "Custom PEM"
-      : "Self-signed";
+      ? _("Custom PEM")
+      : _("Self-signed");
 
     const tlsChildren = [
       el("div", { class: "lrs-card-head" }, [
-        el("h3", {}, "TLS Certificate & ACME"),
+        el("h3", {}, _("TLS Certificate & ACME")),
         el("span", { class: t.acme_domain ? "lrs-badge lrs-badge-ok" : "lrs-badge" }, tlsBadgeText),
       ]),
       el("div", { class: "lrs-kv" }, [
         el("div", { class: "lrs-kv-row" }, [
-          el("span", { class: "muted" }, "Certificate file"),
+          el("span", { class: "muted" }, _("Certificate file")),
           el("code", {}, t.tls_cert || "/etc/luci-rs/cert.pem"),
         ]),
         el("div", { class: "lrs-kv-row" }, [
-          el("span", { class: "muted" }, "SHA-256 fingerprint"),
+          el("span", { class: "muted" }, _("SHA-256 fingerprint")),
           el("code", {}, t.fingerprint ? `${t.fingerprint.slice(0, 24)}…` : "—"),
         ]),
         el("div", { class: "lrs-kv-row" }, [
-          el("span", { class: "muted" }, "OpenWrt ACME package"),
+          el("span", { class: "muted" }, _("OpenWrt ACME package")),
           el(
             "span",
             { class: t.acme_installed ? "lrs-badge lrs-badge-ok" : "lrs-badge" },
-            t.acme_installed ? "Installed" : "Not installed"
+            t.acme_installed ? _("Installed") : _("Not installed")
           ),
         ]),
       ]),
@@ -2075,7 +2120,7 @@
           "select",
           { class: "input-select" },
           acmeCerts.map((c) => {
-            const label = `${c.domain} — ${c.ready ? (c.active ? "Active" : "Ready") : "Not issued yet"}`;
+            const label = c.domain + " — " + (c.ready ? (c.active ? _("Active") : _("Ready")) : _("Not issued yet"));
             const opt = el("option", { value: c.domain }, label);
             if (c.active) opt.selected = true;
             return opt;
@@ -2091,12 +2136,12 @@
               runTlsAction(
                 "acme",
                 domain,
-                "Install ACME TLS certificate?",
-                `Copy the issued ACME certificate for ${domain} into /etc/luci-rs and hot-reload luci-rs TLS (auto-renewals will sync via /etc/hotplug.d/acme/99-luci-rs).`
+                _("Install ACME TLS certificate?"),
+                format(_("Copy the issued ACME certificate for %s into /etc/luci-rs and hot-reload luci-rs TLS (auto-renewals will sync via /etc/hotplug.d/acme/99-luci-rs)."), domain)
               );
             },
           },
-          "Install ACME Certificate"
+          _("Install ACME Certificate")
         );
         const syncInstallState = () => {
           const cur = acmeCerts.find((c) => c.domain === sel.value);
@@ -2107,12 +2152,12 @@
 
         tlsChildren.push(
           el("div", { class: "lrs-field" }, [
-            el("label", {}, "Discovered ACME Certificates"),
+            el("label", {}, _("Discovered ACME Certificates")),
             sel,
             el(
               "small",
               {},
-              "Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal."
+              _("Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal.")
             ),
           ]),
           el("div", { class: "lrs-actions" }, [
@@ -2125,7 +2170,7 @@
                     class: "btn-ghost btn-sm",
                     onclick: () => openRoute("admin/services/acme"),
                   },
-                  "Open Services › ACME"
+                  _("Open Services › ACME")
                 )
               : null,
           ])
@@ -2135,7 +2180,7 @@
           el(
             "p",
             { class: "server-desc muted" },
-            "OpenWrt ACME is installed, but no issued certificates were found yet. Configure and issue a domain certificate in Services › ACME, then install it here with one click."
+            _("OpenWrt ACME is installed, but no issued certificates were found yet. Configure and issue a domain certificate in Services › ACME, then install it here with one click.")
           ),
           resolveRouteEntry("admin/services/acme")
             ? el("div", { class: "lrs-actions" }, [
@@ -2146,7 +2191,7 @@
                     class: "btn-primary btn-sm",
                     onclick: () => openRoute("admin/services/acme"),
                   },
-                  "Configure in Services › ACME"
+                  _("Configure in Services › ACME")
                 ),
               ])
             : null
@@ -2157,7 +2202,7 @@
         el(
           "p",
           { class: "server-desc muted" },
-          "Install OpenWrt's acme + luci-app-acme packages to manage Let's Encrypt certificates here, or place your own PEM files in /etc/luci-rs/cert.pem and /etc/luci-rs/key.pem."
+          _("Install OpenWrt's acme + luci-app-acme packages to manage Let's Encrypt certificates here, or place your own PEM files in /etc/luci-rs/cert.pem and /etc/luci-rs/key.pem.")
         )
       );
     }
@@ -2169,9 +2214,9 @@
           type: "button",
           class: "btn-ghost btn-sm",
           onclick: () =>
-            runTlsAction("reload", null, "Reload the TLS certificate?", "Loads the certificate files of luci-rs again."),
+            runTlsAction("reload", null, _("Reload the TLS certificate?"), _("Loads the certificate files of luci-rs again.")),
         },
-        "Reload TLS from Disk"
+        _("Reload TLS from Disk")
       ),
     ];
     if (t.acme_domain || t.tls_source !== "self-signed") {
@@ -2185,11 +2230,11 @@
               runTlsAction(
                 "self-signed",
                 null,
-                "Revert to self-signed TLS certificate?",
-                "Disconnects ACME sync for luci-rs, generates a new self-signed certificate in /etc/luci-rs, and reloads TLS."
+                _("Revert to self-signed TLS certificate?"),
+                _("Disconnects ACME sync for luci-rs, generates a new self-signed certificate in /etc/luci-rs, and reloads TLS.")
               ),
           },
-          "Revert to Self-Signed"
+          _("Revert to Self-Signed")
         )
       );
     }
@@ -2200,8 +2245,8 @@
         { class: "lrs-card" },
         tlsProblem
           ? [
-              el("div", { class: "lrs-card-head" }, [el("h3", {}, "TLS Certificate & ACME")]),
-              el("p", { class: "server-desc muted" }, `The state of the certificate is not available: ${tlsProblem}`),
+              el("div", { class: "lrs-card-head" }, [el("h3", {}, _("TLS Certificate & ACME"))]),
+              el("p", { class: "server-desc muted" }, format(_("The state of the certificate is not available: %s"), tlsProblem)),
             ]
           : tlsChildren
       )
@@ -2213,9 +2258,9 @@
     const cfgOk = el("div", { class: "banner banner-ok hidden", role: "status" });
     const listenInput = el("input", { type: "text", value: s.listenAddr, placeholder: "0.0.0.0" });
     const policySelect = el("select", {}, [
-      el("option", { value: "enforcing" }, "Enforcing — strict per-app Capability Firewall (Recommended)"),
-      el("option", { value: "learning" }, "Learning — allow & log ACL suggestions"),
-      el("option", { value: "admin-unrestricted" }, "Admin Unrestricted — operator rpcd ACL only"),
+      el("option", { value: "enforcing" }, _("Enforcing — strict per-app Capability Firewall (Recommended)")),
+      el("option", { value: "learning" }, _("Learning — allow & log ACL suggestions")),
+      el("option", { value: "admin-unrestricted" }, _("Admin Unrestricted — operator rpcd ACL only")),
     ]);
     policySelect.value = s.policyMode || "enforcing";
     const ttydInput = el("input", {
@@ -2225,7 +2270,7 @@
     });
     const hostsInput = el(
       "textarea",
-      { placeholder: "One hostname or IP per line (leave empty to allow any valid Host header)" },
+      { placeholder: _("One hostname or IP per line (leave empty to allow any valid Host header)") },
       (s.allowedHosts || []).join("\n")
     );
 
@@ -2253,11 +2298,10 @@
           let refusal = "";
           if (hosts.length && !hosts.map(bare).includes(here)) {
             refusal =
-              `The allowed hosts must include the name this page is open under (${here}). ` +
-              "Without it the gateway would refuse this browser's next request.";
+              format(_("The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."), here);
           } else if (loopback(bare(listenInput.value)) && !loopback(here)) {
             refusal =
-              "A loopback listen address would make the interface unreachable from this browser.";
+              _("A loopback listen address would make the interface unreachable from this browser.");
           }
           if (refusal) {
             cfgErr.textContent = refusal;
@@ -2281,63 +2325,63 @@
                 body: JSON.stringify({ ...settings, confirm_id: confirmId }),
               }),
             {
-              title: "Save luci-rs Server Settings?",
+              title: _("Save luci-rs Server Settings?"),
               message:
-                "Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway.",
+                _("Updates /etc/config/luci-rs. Changing listen address, allowed hosts, or ttyd upstream restarts the luci-rs gateway."),
               detail: settings,
             },
             null,
             alive
           );
           saveCfgBtn.disabled = false;
-          if (!alive()) writeDone("Web Server settings", { res, cancelled }, alive);
+          if (!alive()) writeDone(_("Web Server settings"), { res, cancelled }, alive);
           if (cancelled) return;
           if (!res.ok || !res.json || !res.json.ok) {
-            cfgErr.textContent = (res.json && res.json.error) || "Failed to save settings";
+            cfgErr.textContent = (res.json && res.json.error && _(res.json.error)) || _("Failed to save settings");
             cfgErr.classList.remove("hidden");
             return;
           }
           const r = res.json.result || {};
           cfgOk.textContent = r.restarting_gateway
-            ? "Settings saved. Gateway is restarting to apply listener changes…"
-            : "Settings saved and applied.";
+            ? _("Settings saved. Gateway is restarting to apply listener changes…")
+            : _("Settings saved and applied.");
           cfgOk.classList.remove("hidden");
           refreshServerMode();
         },
       },
-      "Save Server Settings"
+      _("Save Server Settings")
     );
 
     page.appendChild(
       el("section", { class: "lrs-card" }, [
         el("div", { class: "lrs-card-head" }, [
-          el("h3", {}, "Listener, Security Policy & Terminal"),
+          el("h3", {}, _("Listener, Security Policy & Terminal")),
           el("span", { class: "lrs-badge" }, "/etc/config/luci-rs"),
         ]),
         el("div", { class: "lrs-form" }, [
           el("label", { class: "lrs-field" }, [
-            "Listen address",
+            _("Listen address"),
             listenInput,
             el(
               "small",
               {},
-              "0.0.0.0 (all IPv4), :: (IPv4+IPv6), or a specific LAN IP to keep the WebUI off WAN."
+              _("0.0.0.0 (all IPv4), :: (IPv4+IPv6), or a specific LAN IP to keep the WebUI off WAN.")
             ),
           ]),
           el("label", { class: "lrs-field" }, [
-            "Capability Firewall policy mode",
+            _("Capability Firewall policy mode"),
             policySelect,
-            el("small", {}, "Applies immediately on broker reload without dropping active sessions."),
+            el("small", {}, _("Applies immediately on broker reload without dropping active sessions.")),
           ]),
           el("label", { class: "lrs-field" }, [
-            "ttyd WebSocket upstream",
+            _("ttyd WebSocket upstream"),
             ttydInput,
-            el("small", {}, "Local ttyd endpoint used by Services › Terminal and /ws/app/luci-app-ttyd."),
+            el("small", {}, _("Local ttyd endpoint used by Services › Terminal and /ws/app/luci-app-ttyd.")),
           ]),
           el("label", { class: "lrs-field" }, [
-            "Allowed Host headers (optional)",
+            _("Allowed Host headers (optional)"),
             hostsInput,
-            el("small", {}, "Restricts accepted Host/:authority values and adds them to generated TLS SANs."),
+            el("small", {}, _("Restricts accepted Host/:authority values and adds them to generated TLS SANs.")),
           ]),
         ]),
         cfgErr,
@@ -2351,7 +2395,7 @@
               class: "btn-ghost",
               onclick: openThemePopover,
             },
-            "Appearance & Color Accent…"
+            _("Appearance & Color Accent…")
           ),
         ]),
       ])
@@ -2364,16 +2408,16 @@
         el("td", {}, [
           el("strong", {}, item.username || "—"),
           item.current
-            ? el("span", { class: "lrs-badge lrs-badge-ok", style: "margin-left:8px" }, "Current")
+            ? el("span", { class: "lrs-badge lrs-badge-ok", style: "margin-left:8px" }, _("Current", "session"))
             : null,
         ]),
         el("td", {}, el("code", {}, item.client_ip || "—")),
-        el("td", { class: "muted" }, `${mins} min left`),
+        el("td", { class: "muted" }, format(N_(mins, "%d min left", "%d min left"), mins)),
         el(
           "td",
           { style: "text-align:right" },
           item.current
-            ? el("span", { class: "muted" }, "This browser")
+            ? el("span", { class: "muted" }, _("This browser"))
             : el(
                 "button",
                 {
@@ -2385,11 +2429,11 @@
                       headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ mgmt_id: item.mgmt_id }),
                     });
-                    const done = writeDone("Revoke session", { res, cancelled: false }, alive);
+                    const done = writeDone(_("Revoke session"), { res, cancelled: false }, alive);
                     if (done && alive()) openNativeLuciRsSettings();
                   },
                 },
-                "Revoke"
+                _("Revoke", "session button")
               )
         ),
       ]);
@@ -2397,8 +2441,8 @@
     page.appendChild(
       el("section", { class: "lrs-card" }, [
         el("div", { class: "lrs-card-head" }, [
-          el("h3", {}, "Active WebUI Sessions"),
-          el("span", { class: "lrs-badge" }, `${sessions.length} active`),
+          el("h3", {}, _("Active WebUI Sessions")),
+          el("span", { class: "lrs-badge" }, format(N_(sessions.length, "%d active", "%d active", "sessions"), sessions.length)),
         ]),
         sessions.length
           ? el("table", { class: "lrs-table" }, [
@@ -2406,15 +2450,15 @@
                 "thead",
                 {},
                 el("tr", {}, [
-                  el("th", {}, "Account"),
-                  el("th", {}, "Client IP"),
-                  el("th", {}, "Remaining"),
-                  el("th", { style: "text-align:right" }, "Action"),
+                  el("th", {}, _("Account")),
+                  el("th", {}, _("Client IP")),
+                  el("th", {}, _("Remaining", "session time")),
+                  el("th", { style: "text-align:right" }, _("Action", "table heading")),
                 ])
               ),
               el("tbody", {}, sessRows),
             ])
-          : el("p", { class: "muted" }, "No active sessions reported."),
+          : el("p", { class: "muted" }, _("No active sessions reported.")),
       ])
     );
 
@@ -2440,7 +2484,7 @@
           class: "btn-primary",
           onclick: () => openRoute("admin/services/luci-rs"),
         },
-        "Open Web Server (luci-rs) Settings"
+        _("Open Web Server (luci-rs) Settings")
       ),
     ];
     if (s.coexist && s.uhttpdRunning) {
@@ -2459,7 +2503,7 @@
               mountSandbox("luci-app-uhttpd", params);
             },
           },
-          "Open legacy uHTTPd settings anyway"
+          _("Open legacy uHTTPd settings anyway")
         )
       );
     }
@@ -2468,24 +2512,24 @@
       el("div", { class: "lrs-notice-box" }, [
         el("section", { class: "lrs-card" }, [
           el("div", { class: "lrs-card-head" }, [
-            el("h3", {}, "Legacy LuCI Web Server (uHTTPd)"),
+            el("h3", {}, _("Legacy LuCI Web Server (uHTTPd)")),
             el(
               "span",
               { class: s.uhttpdRunning ? "lrs-badge lrs-badge-warn" : "lrs-badge" },
-              s.uhttpdRunning ? "Running (Coexistence)" : "Stopped (Replaced by luci-rs)"
+              s.uhttpdRunning ? "Running (Coexistence)" : _("Stopped (Replaced by luci-rs)")
             ),
           ]),
           el(
             "p",
             {},
-            "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
+            _("You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration.")
           ),
           el(
             "p",
             { class: "muted" },
             s.coexist
-              ? "luci-rs is currently running alongside uHTTPd. To switch luci-rs to port 443, install an ACME certificate, or adjust listener settings, use Services › Web Server (luci-rs)."
-              : "uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs)."
+              ? _("luci-rs is currently running alongside uHTTPd. To switch luci-rs to port 443, install an ACME certificate, or adjust listener settings, use Services › Web Server (luci-rs).")
+              : _("uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs).")
           ),
           el("div", { class: "lrs-actions" }, actions),
         ]),
@@ -2531,7 +2575,7 @@
     const body = $("pending-body");
     body.textContent = "";
     if (!count) {
-      body.textContent = "No pending changes.";
+      body.textContent = _("No pending changes.");
     }
     for (const [config, list] of Object.entries(changes)) {
       if (!Array.isArray(list) || !list.length) continue;
@@ -2543,7 +2587,7 @@
       if (apps.length) {
         const by = document.createElement("span");
         by.className = "pending-apps";
-        by.textContent = `changed by ${apps.join(", ")}`;
+        by.textContent = format(_("changed by %s"), apps.join(", "));
         head.appendChild(by);
       }
       box.appendChild(head);
@@ -2611,17 +2655,28 @@
     }
   }
 
+  // The committed setting is public. Re-read it only after confirmation,
+  // never during the rollback period. Reload keeps the current route hash.
+  async function checkAppliedLanguage(session, result) {
+    if (!session || session !== state.csrf || result?.language_staged === false) return;
+    if (result?.configs && !result.configs.includes("luci")) return;
+    const { ok, json } = await apiFetch("/api/ui/language", { cache: "no-store" });
+    if (session === state.csrf && ok && json?.ok && json.setting && json.setting !== state.languageSetting) {
+      window.location.reload();
+    }
+  }
+
   // `sentAt`: when the apply was sent. `unknown`: the text for an apply whose
   // answer was lost, when no confirmation goes through either.
-  function startConfirmLoop(rollbackSecs, sentAt, unknown) {
+  function startConfirmLoop(rollbackSecs, sentAt, unknown, result) {
     const session = state.csrf;
     applyState.phase = "confirming";
     applyState.deadline = Date.now() + rollbackSecs * 1000;
     const tick = setInterval(() => {
       if (applyState.phase !== "confirming") return;
       const left = Math.max(0, Math.ceil((applyState.deadline - Date.now()) / 1000));
-      const doing = unknown ? "No answer yet, checking whether the changes were applied" : "Applying configuration changes";
-      setPendingStatus("", `${doing}… ${left}s`);
+      const doing = unknown ? _("No answer yet, checking whether the changes were applied… %ds") : _("Applying configuration changes… %ds");
+      setPendingStatus("", format(doing, left));
     }, 500);
     applyState.promise = (async () => {
       await sleep(APPLY_HOLDOFF_MS);
@@ -2646,12 +2701,13 @@
         applyState.phase = "idle";
         setPendingStatus("", "");
         // Unless somebody has signed in again by now.
-        if (!state.csrf) showLogin("Session expired during apply confirmation. Please sign in again.");
+        if (!state.csrf) showLogin(_("Session expired during apply confirmation. Please sign in again."));
         return false;
       }
       if (outcome === "confirmed") {
         applyState.phase = "confirmed";
-        setPendingStatus("ok", "Configuration changes applied.");
+        setPendingStatus("ok", _("Configuration changes applied."));
+        checkAppliedLanguage(session, result);
         refreshTheme();
       } else if (unknown) {
         applyState.phase = "idle";
@@ -2662,9 +2718,7 @@
         applyState.phase = "rolled-back";
         setPendingStatus(
           "warn",
-          "The device could not be reached in time after applying the changes, so the " +
-            "previous configuration was restored. The changes are still pending: edit them, " +
-            "apply again, or revert."
+          _("The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert.")
         );
         openPendingDrawer();
       }
@@ -2677,12 +2731,13 @@
   // Starts an apply on behalf of `appId`. Returns the API response.
   async function uciApply(appId, rollback) {
     if (applyRuns()) {
-      return { ok: false, status: 409, json: { ok: false, error: "an apply is already in progress" } };
+      return { ok: false, status: 409, json: { ok: false, error: _("an apply is already in progress") } };
     }
-    setPendingStatus("", "Starting configuration apply…");
+    setPendingStatus("", _("Starting configuration apply…"));
     applyState.starting = true;
     $("pending-apply").disabled = true;
     $("pending-revert").disabled = true;
+    const session = state.csrf;
     const sentAt = Date.now();
     let res;
     try {
@@ -2703,8 +2758,8 @@
     // restore the previous configuration unless somebody confirms.
     if (res.status === 0 || res.status === 502 || res.status === 504) {
       const unknown =
-        `It is not known whether the changes were applied: ${whyFailed(res)}. ` +
-        "Changes that are still listed here are not in force: apply them again or revert them.";
+        format(_("It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."), whyFailed(res));
+
       if (rollback && (await startConfirmLoop(90, sentAt, unknown))) {
         return { ok: true, status: 200, json: { ok: true, result: { applied: true, rollback: true } } };
       }
@@ -2717,15 +2772,16 @@
     }
     if (!result) {
       applyState.phase = "idle";
-      setPendingStatus("err", `Apply failed: ${(res.json && res.json.error) || res.status}`);
+      setPendingStatus("err", format(_("Apply failed: %s"), (res.json && res.json.error && _(res.json.error)) || res.status));
     } else if (!result.applied) {
       applyState.phase = "idle";
-      setPendingStatus("", "There are no changes to apply.");
+      setPendingStatus("", _("There are no changes to apply."));
     } else if (result.rollback) {
-      startConfirmLoop(Number(result.rollback_secs) || 90, sentAt);
+      startConfirmLoop(Number(result.rollback_secs) || 90, sentAt, null, result);
     } else {
       applyState.phase = "confirmed";
-      setPendingStatus("ok", "Configuration changes applied (without rollback).");
+      setPendingStatus("ok", _("Configuration changes applied (without rollback)."));
+      checkAppliedLanguage(session, result);
       refreshTheme();
     }
     refreshPending();
@@ -2737,7 +2793,7 @@
       return {
         ok: false,
         status: 409,
-        json: { ok: false, error: "cannot revert while an apply is being confirmed" },
+        json: { ok: false, error: _("cannot revert while an apply is being confirmed") },
       };
     }
     const res = await apiFetch("/api/uci/revert", {
@@ -2750,9 +2806,9 @@
       if (applyState.phase === "confirmed" || applyState.phase === "rolled-back") {
         applyState.phase = "idle";
       }
-      setPendingStatus("", "Pending changes were reverted.");
+      setPendingStatus("", _("Pending changes were reverted."));
     } else {
-      setPendingStatus("err", `Revert failed: ${(res.json && res.json.error) || res.status}`);
+      setPendingStatus("err", format(_("Revert failed: %s"), (res.json && res.json.error && _(res.json.error)) || res.status));
     }
     refreshPending();
     return res;
@@ -2857,7 +2913,7 @@
     // Also after a failure: the controls show again what is in force.
     renderThemeControls();
     const err = $("theme-error");
-    err.textContent = stored ? "" : `The change was not saved: ${whyFailed(res)}.`;
+    err.textContent = stored ? "" : format(_("The change was not saved: %s."), whyFailed(res));
     err.classList.toggle("hidden", stored);
     placeThemePopover();
   }
@@ -2933,7 +2989,7 @@
       const b = el("button", {
         type: "button",
         class: "swatch" + (state.theme.accent === name ? " active" : ""),
-        title: name,
+        title: _(name),
         onclick: () => persistTheme({ accent: name }),
       });
       b.style.background = hex;
@@ -2961,14 +3017,14 @@
     keys(prefix) {
       try {
         return Object.keys(sessionStorage).filter((k) => k.startsWith(prefix));
-      } catch (_) {
+      } catch {
         return [];
       }
     },
     get(key) {
       try {
         return sessionStorage.getItem(key);
-      } catch (_) {
+      } catch {
         return null;
       }
     },
@@ -2977,14 +3033,14 @@
       try {
         sessionStorage.setItem(key, value);
         return true;
-      } catch (_) {
+      } catch {
         return false;
       }
     },
     remove(key) {
       try {
         sessionStorage.removeItem(key);
-      } catch (_) {
+      } catch {
         // Nothing was kept.
       }
     },
@@ -3079,7 +3135,7 @@
     // Only on the screen of the page that asked.
     const tellIfBlocked = (status, violation) => {
       if (!alive() || status !== 403 || !violation) return;
-      showPolicyBanner(`Capability Firewall blocked ${appId}: ${violation.reason}`);
+      showPolicyBanner(format(_("Capability Firewall blocked %s: %s"), appId, _(violation.reason)));
     };
     // After a confirmation that was not given. When the page went away before
     // the operator could answer (one that loads itself again does not wait
@@ -3088,8 +3144,7 @@
     const tellIfGone = () => {
       if (alive()) return;
       showPolicyBanner(
-        `An action of ${appId} needed a confirmation, but its page was closed or loaded again first. ` +
-          "It was not carried out."
+        format(_("An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."), appId)
       );
     };
 
@@ -3105,7 +3160,7 @@
         );
         if (cancelled) {
           tellIfGone();
-          reply({ ok: false, status: 403, error: "Cancelled by operator" });
+          reply({ ok: false, status: 403, error: _("Cancelled by operator") });
           return;
         }
         if (res.status === 401) return;
@@ -3116,7 +3171,7 @@
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
           result: res.json ? res.json.result : null,
-          error: res.json ? res.json.error : "RPC error",
+          error: res.json?.error ? _(res.json.error) : _("RPC error"),
         });
         return;
       }
@@ -3164,7 +3219,7 @@
                     id: slice[i].id,
                     ok: false,
                     status: res.status || 502,
-                    error: (res.json && res.json.error) || "RPC batch failed",
+                    error: (res.json && res.json.error && _(res.json.error)) || _("RPC batch failed"),
                   }
             );
           }
@@ -3181,7 +3236,7 @@
         if (needConfirm.length > 1) {
           const summaryLines = needConfirm.map((i, idx) => {
             const c = calls[i];
-            const reason = rawResults[i].error || "Requires confirmation";
+            const reason = rawResults[i].error ? _(rawResults[i].error) : _("Requires confirmation");
             // As JSON: a file name may hold a line break and look like the
             // next entry of the list.
             const said = Object.entries(brokerFields(rawResults[i])).map(([k, v]) => `\n   ${k}: ${JSON.stringify(v)}`);
@@ -3189,8 +3244,8 @@
             return `${idx + 1}. ${c.object}.${c.method} — ${reason}${said.join("")}\n   ${shown}`;
           });
           batchAccepted = await requestShellConfirm(
-            `Confirm ${appId} actions (${needConfirm.length})`,
-            `Review all ${needConfirm.length} privileged actions before confirming:`,
+            format(N_(needConfirm.length, "Confirm %s action (%d)", "Confirm %s actions (%d)"), appId, needConfirm.length),
+            format(N_(needConfirm.length, "Review the %d privileged action before confirming:", "Review all %d privileged actions before confirming:"), needConfirm.length),
             summaryLines.join("\n\n"),
             alive
           );
@@ -3217,7 +3272,7 @@
               // A "no" to a call that is not what the list showed any more
               // ends the rest as well.
               batchAccepted = false;
-              item = { id: item.id, ok: false, status: 403, error: "Cancelled by operator" };
+              item = { id: item.id, ok: false, status: 403, error: _("Cancelled by operator") };
             } else {
               const j = single.res.json || {};
               item = {
@@ -3235,7 +3290,7 @@
             ok: Boolean(item.ok),
             status: item.status,
             result: item.result === undefined ? null : item.result,
-            error: item.error === undefined ? null : item.error,
+            error: item.error == null ? null : _(item.error),
             audit_violation: item.audit_violation,
           });
         }
@@ -3268,7 +3323,7 @@
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
           result: res.json ? res.json.result : null,
-          error: res.json ? res.json.error : "exec failed",
+          error: res.json?.error ? _(res.json.error) : _("exec failed"),
         });
         return;
       }
@@ -3291,11 +3346,11 @@
         if (!alive()) return;
         if (!out || out.code !== 0 || !out.stdout_b64) {
           const why =
-            (res.json && res.json.audit_violation && res.json.audit_violation.reason) ||
-            (res.json && res.json.error) ||
+            (res.json && res.json.audit_violation && _(res.json.audit_violation.reason)) ||
+            (res.json && res.json.error && _(res.json.error)) ||
             (out && String(out.stderr || "").trim().slice(0, 200)) ||
             `HTTP ${res.status}`;
-          showPolicyBanner(`The configuration backup could not be created: ${why}`);
+          showPolicyBanner(format(_("The configuration backup could not be created: %s"), why));
           reply({ ok: false, status: res.status, error: why });
           return;
         }
@@ -3331,13 +3386,13 @@
           });
         };
         const { res, cancelled } = await withBrokerConfirm(doUpload, {
-          title: `Confirm sensitive file upload (${appId})`,
-          message: "Overwriting this file requires confirmation.",
+          title: format(_("Confirm sensitive file upload (%s)"), appId),
+          message: _("Overwriting this file requires confirmation."),
           detail: { app: appId, path: msg.filename, bytes: msg.buffer.byteLength },
         }, null, alive);
         if (cancelled) {
           tellIfGone();
-          reply({ ok: false, status: 403, error: "Cancelled by operator" });
+          reply({ ok: false, status: 403, error: _("Cancelled by operator") });
           return;
         }
         if (res.status === 401) return;
@@ -3345,7 +3400,7 @@
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
           result: res.json ? res.json.result : null,
-          error: res.json ? res.json.error : "upload failed",
+          error: res.json?.error ? _(res.json.error) : _("upload failed"),
         });
         return;
       }
@@ -3366,9 +3421,9 @@
           a.remove();
           reply({ ok: true });
         } else {
-          const why = (res.json && res.json.error) || `HTTP ${res.status}`;
+          const why = (res.json && res.json.error && _(res.json.error)) || `HTTP ${res.status}`;
           // A page that sent a form does not learn that nothing will come.
-          showPolicyBanner(`${String(msg.path).slice(0, 200)} could not be downloaded: ${why}`);
+          showPolicyBanner(format(_("%s could not be downloaded: %s"), String(msg.path).slice(0, 200), why));
           reply({ ok: false, error: why });
         }
         return;
@@ -3390,7 +3445,7 @@
         const ticket = res.json && res.json.ok && res.json.result && res.json.result.ticket;
         if (!ticket) {
           const status = (res.json && res.json.status) || (res.status === 200 ? 403 : res.status);
-          reply({ ok: false, status, error: (res.json && res.json.error) || "Read denied" });
+          reply({ ok: false, status, error: (res.json && res.json.error && _(res.json.error)) || _("Read denied") });
           return;
         }
         const resp = await fetch(`/api/download/${encodeURIComponent(ticket)}`, {
@@ -3399,11 +3454,11 @@
         });
         if (endsSession(resp.status, null, csrf)) return;
         if (!resp.ok) {
-          reply({ ok: false, status: resp.status, error: "Read failed" });
+          reply({ ok: false, status: resp.status, error: _("Read failed") });
           return;
         }
         if (Number(resp.headers.get("content-length") || 0) > READ_DIRECT_LIMIT) {
-          reply({ ok: false, status: 413, error: "File too large to read into a page" });
+          reply({ ok: false, status: 413, error: _("File too large to read into a page") });
           return;
         }
         // A pseudo file (/proc, /sys) comes without a length, so the limit is
@@ -3417,7 +3472,7 @@
           total += value.byteLength;
           if (total > READ_DIRECT_LIMIT) {
             reader.cancel().catch(() => {});
-            reply({ ok: false, status: 413, error: "File too large to read into a page" });
+            reply({ ok: false, status: 413, error: _("File too large to read into a page") });
             return;
           }
           chunks.push(value);
@@ -3495,7 +3550,7 @@
           // The page keeps its own copy, so a refusal costs it nothing before
           // it is opened again.
           if (fits && pageStore.set(prefix + key, value)) reply({ ok: true });
-          else reply({ ok: false, error: "storage limit" });
+          else reply({ ok: false, error: _("storage limit") });
         } else if (msg.op === "remove") {
           pageStore.remove(prefix + key);
           reply({ ok: true });
@@ -3541,7 +3596,7 @@
           status: res.status,
           applied: Boolean(result && result.applied),
           rollback: Boolean(result && result.rollback),
-          error: res.json ? res.json.error : "apply failed",
+          error: res.json?.error ? _(res.json.error) : _("apply failed"),
         });
         return;
       }
@@ -3552,7 +3607,7 @@
       if (msg.type === "uci.revert") {
         const res = await uciRevert(appId);
         if (res.status === 401) return;
-        reply({ ok: res.ok, status: res.status, error: res.json ? res.json.error : "revert failed" });
+        reply({ ok: res.ok, status: res.status, error: res.json?.error ? _(res.json.error) : _("revert failed") });
         return;
       }
     } catch (err) {
@@ -3598,7 +3653,7 @@
     container.textContent = "";
     if (!hits.length) {
       container.appendChild(
-        el("div", { class: "search-empty" }, rawQuery ? `No settings found for "${rawQuery}"` : "Type to search settings, options, or pages…")
+        el("div", { class: "search-empty" }, rawQuery ? format(_("No settings found for \"%s\""), rawQuery) : _("Type to search settings, options, or pages…"))
       );
       return;
     }
@@ -3639,17 +3694,17 @@
         kind: "action",
         target: "open:server",
         app_id: "luci-rs",
-        title: "Web Server & Port 443",
-        trail: "luci-rs / Web Server (Port 443)",
-        snippets: ["Replace LuCI on port 443", "Coexistence port 8443"],
+        title: _("Web Server & Port 443"),
+        trail: "luci-rs / " + _("Web Server (Port 443)"),
+        snippets: [_("Replace LuCI on port 443"), _("Coexistence port 8443")],
       },
       {
         kind: "action",
         target: "open:theme",
         app_id: "luci-rs",
-        title: "Appearance & Color Accent",
-        trail: "luci-rs / Appearance & Theme",
-        snippets: ["Dark / Light", "Tokyo Night", "luci.main.accent"],
+        title: _("Appearance & Color Accent"),
+        trail: "luci-rs / " + _("Appearance & Theme"),
+        snippets: [_("Dark / Light"), _("Tokyo Night"), "luci.main.accent"],
       },
     ].filter((hit) => hit.target !== "open:server" || resolveRouteEntry("admin/services/luci-rs"));
     const routes = state.flatRoutes.slice(0, 12).map((r) => ({
@@ -3677,7 +3732,7 @@
     // Fallback to local route title filtering if backend is unreachable
     const qlc = q.toLowerCase();
     return state.flatRoutes
-      .filter((r) => r.trail.toLowerCase().includes(qlc) || r.route.toLowerCase().includes(qlc))
+      .filter((r) => r.trail.toLowerCase().includes(qlc) || r.englishTrail.toLowerCase().includes(qlc) || r.route.toLowerCase().includes(qlc))
       .slice(0, 15)
       .map((r) => ({
         kind: "route",
@@ -3786,13 +3841,14 @@
   function startFailed(res) {
     if (res.status === 401) {
       showLogin(null);
+      localizeLogin(startSeq);
       return;
     }
     const why = res.status
-      ? `The interface could not start: ${(res.json && res.json.error) || `HTTP ${res.status}`}.`
-      : "The device did not answer.";
+      ? format(_("The interface could not start: %s."), whyFailed(res))
+      : _("The device did not answer.");
     const again = !res.status || res.status >= 500;
-    showLogin(again ? `${why} Trying again…` : why);
+    showLogin(again ? format(_("%s Trying again…"), why) : why);
     if (again) startTimer = setTimeout(bootstrap, START_RETRY_MS);
   }
 
@@ -3817,14 +3873,16 @@
       return;
     }
     const data = boot.json.result;
+    state.lang = data.lang || "en";
+    state.i18n = data.i18n || {};
+    state.languageSetting = data.language_setting || "auto";
+    localize(state.lang, state.i18n);
     state.navTree = data.menu || [];
     state.flatRoutes = [];
     state.hiddenPages = new Map();
     state.routeIndex = new Map();
     flattenNav(state.navTree);
     state.statusCards = data.status_cards || [];
-    state.lang = data.lang || "en";
-    state.i18n = data.i18n || {};
     state.themeKnown = Boolean(data.theme);
     if (data.theme) {
       state.theme = themeFrom(data.theme);
@@ -3879,7 +3937,7 @@
       $("login-pass").value = "";
       await bootstrap();
     } else {
-      showLogin((res.json && res.json.error) || "Authentication failed");
+      showLogin((res.json && res.json.error && _(res.json.error)) || _("Authentication failed"));
     }
   });
 
@@ -3894,7 +3952,7 @@
       showLogin(null);
     } else if (state.csrf) {
       $("sidebar").classList.remove("open");
-      showPolicyBanner(`The log-out was not confirmed (${whyFailed(res)}). The session may still be open: log out again.`);
+      showPolicyBanner(format(_("The log-out was not confirmed (%s). The session may still be open: log out again."), whyFailed(res)));
     }
   });
 

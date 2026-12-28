@@ -32,7 +32,7 @@
 
   let seq = 1;
   const pending = new Map();
-  let i18nMap = {};
+  const { _, N_, format, setCatalog } = globalThis.LuciI18n;
 
   // The channel to the shell. This document makes it and hands the far end
   // over with `sandbox.ready`; it ends with this document. A document that
@@ -63,7 +63,7 @@
   window.addEventListener("message", (ev) => {
     if (ev.source !== window.parent || !ev.data || ev.data.type !== "reply" || ev.data.nonce !== NONCE) return;
     const mount = document.getElementById("view");
-    if (mount) mount.textContent = "The interface was updated. Reload this browser tab.";
+    if (mount) mount.textContent = _("The interface was updated. Reload this browser tab.");
   });
 
   // Live theme sync + RPC replies from Trusted App Shell
@@ -146,7 +146,7 @@
   for (const prop of ["localStorage", "sessionStorage"]) {
     try {
       void window[prop];
-    } catch (_) {
+    } catch {
       Object.defineProperty(window, prop, {
         configurable: true,
         value: makeStorageProxy(prop === "localStorage" ? "local" : "session"),
@@ -168,7 +168,7 @@
     let url;
     try {
       url = new URL(href, PAGE_BASE);
-    } catch (_) {
+    } catch {
       return null;
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
@@ -210,7 +210,7 @@
 
   try {
     void document.cookie;
-  } catch (_) {
+  } catch {
     const jar = new Map();
     Object.defineProperty(document, "cookie", {
       configurable: true,
@@ -223,59 +223,6 @@
         if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
       },
     });
-  }
-
-  // 2. SuperFastHash matching OpenWrt `.lmo` catalog keys
-  function sfhHash(str) {
-    const bytes = new TextEncoder().encode(str.trim().replace(/\s+/g, " "));
-    if (!bytes.length) return "00000000";
-    let hash = bytes.length >>> 0;
-    const rem = bytes.length & 3;
-    const chunks = bytes.length >>> 2;
-    let i = 0;
-    for (let c = 0; c < chunks; c++) {
-      const low = bytes[i] | (bytes[i + 1] << 8);
-      const high = bytes[i + 2] | (bytes[i + 3] << 8);
-      hash = (hash + low) >>> 0;
-      const tmp = (((high << 11) ^ hash) >>> 0);
-      hash = (((hash << 16) ^ tmp) >>> 0);
-      hash = (hash + (hash >>> 11)) >>> 0;
-      i += 4;
-    }
-    if (rem === 3) {
-      const low = bytes[i] | (bytes[i + 1] << 8);
-      const last = bytes[i + 2] > 127 ? bytes[i + 2] - 256 : bytes[i + 2];
-      hash = (hash + low) >>> 0;
-      hash = (hash ^ (hash << 16)) >>> 0;
-      hash = (hash ^ ((last << 18) >>> 0)) >>> 0;
-      hash = (hash + (hash >>> 11)) >>> 0;
-    } else if (rem === 2) {
-      const low = bytes[i] | (bytes[i + 1] << 8);
-      hash = (hash + low) >>> 0;
-      hash = (hash ^ (hash << 11)) >>> 0;
-      hash = (hash + (hash >>> 17)) >>> 0;
-    } else if (rem === 1) {
-      const last = bytes[i] > 127 ? bytes[i] - 256 : bytes[i];
-      hash = (hash + (last >>> 0)) >>> 0;
-      hash = (hash ^ (hash << 10)) >>> 0;
-      hash = (hash + (hash >>> 1)) >>> 0;
-    }
-    hash = (hash ^ (hash << 3)) >>> 0;
-    hash = (hash + (hash >>> 5)) >>> 0;
-    hash = (hash ^ (hash << 4)) >>> 0;
-    hash = (hash + (hash >>> 17)) >>> 0;
-    hash = (hash ^ (hash << 25)) >>> 0;
-    hash = (hash + (hash >>> 6)) >>> 0;
-    return hash.toString(16).padStart(8, "0");
-  }
-
-  function translate(key, ctx) {
-    const k = ctx ? `${ctx}\x01${key}` : String(key);
-    return i18nMap[sfhHash(k)] || String(key);
-  }
-  function translatePlural(n, singular, plural, ctx) {
-    const base = Number(n) === 1 ? singular : plural;
-    return translate(base, ctx);
   }
 
   // 3. Bridge adapter for JSON-RPC 2.0 `/ubus`, `/cgi-bin/cgi-{exec,upload,download}`
@@ -299,7 +246,7 @@
     }
     const st = (brokerReply && brokerReply.status) || 500;
     if (st === 401) {
-      return { jsonrpc: "2.0", id, error: { code: -32002, message: "Access denied" } };
+      return { jsonrpc: "2.0", id, error: { code: -32002, message: _("Access denied") } };
     }
     if (st === 403) {
       return { jsonrpc: "2.0", id, result: [6] }; // UBUS_STATUS_PERMISSION_DENIED
@@ -310,7 +257,7 @@
     return {
       jsonrpc: "2.0",
       id,
-      error: { code: -32000, message: (brokerReply && brokerReply.error) || "RPC failed" },
+      error: { code: -32000, message: (brokerReply && brokerReply.error) || _("RPC failed") },
     };
   }
 
@@ -318,8 +265,8 @@
     let parsed;
     try {
       parsed = typeof rawBody === "string" ? JSON.parse(rawBody) : rawBody;
-    } catch (_) {
-      return { status: 400, text: JSON.stringify({ error: { code: -32700, message: "Parse error" } }) };
+    } catch {
+      return { status: 400, text: JSON.stringify({ error: { code: -32700, message: _("Parse error") } }) };
     }
 
     const isBatch = Array.isArray(parsed);
@@ -361,7 +308,7 @@
     const out = meta.map((m) => {
       if (m.kind === "list") return { jsonrpc: "2.0", id: m.id, result: {} };
       if (m.kind === "call") return mapBrokerToJsonRpc(m.id, brokerResults[m.batchIdx]);
-      return { jsonrpc: "2.0", id: m.id, error: { code: -32600, message: "Invalid Request" } };
+      return { jsonrpc: "2.0", id: m.id, error: { code: -32600, message: _("Invalid Request") } };
     });
 
     return {
@@ -418,7 +365,7 @@
       const raw = (eq < 0 ? "" : pair.slice(eq + 1)).replace(/\+/g, " ");
       try {
         return decodeURIComponent(raw);
-      } catch (_) {
+      } catch {
         return unescape(raw);
       }
     }
@@ -449,7 +396,7 @@
       const u = new URL(String(url || ""), window.location.href);
       const own = u.protocol === window.location.protocol && u.host === window.location.host;
       return own ? u.pathname : null;
-    } catch (_) {
+    } catch {
       return null;
     }
   }
@@ -467,7 +414,7 @@
     const rollback = action === "apply_rollback";
     const res = await postBridge({ type: "uci.apply", rollback });
     if (!res || !res.ok) {
-      return plain((res && res.status) || 500, (res && res.error) || "apply failed");
+      return plain((res && res.status) || 500, (res && res.error) || _("apply failed"));
     }
     if (!res.applied) return plain(204, "");
     if (!rollback) return plain(204, "");
@@ -566,7 +513,7 @@
       const chmod = String(body.get("chmod") || body.get("mode") || "");
       const file = body.get("filedata") || body.get("file");
       if (!filename || !(file instanceof Blob)) {
-        return { status: 400, contentType: "application/json", text: JSON.stringify({ error: "missing filedata" }) };
+        return { status: 400, contentType: "application/json", text: JSON.stringify({ error: _("missing filedata") }) };
       }
       const buf = await file.arrayBuffer();
       const res = await postBridge(
@@ -576,7 +523,7 @@
       return {
         status: res.ok ? 200 : (res.status || 500),
         contentType: "application/json; charset=utf-8",
-        text: JSON.stringify(res.ok ? (res.result || {}) : { error: res.error || "upload failed" }),
+        text: JSON.stringify(res.ok ? (res.result || {}) : { error: res.error || _("upload failed") }),
       };
     }
 
@@ -667,7 +614,7 @@
         if (st.responseType === "json") {
           try {
             return JSON.parse(st.responseText);
-          } catch (_) {
+          } catch {
             return null;
           }
         }
@@ -678,7 +625,7 @@
               st.responseText,
               mime.includes("xml") ? "application/xml" : "text/html"
             );
-          } catch (_) {
+          } catch {
             return null;
           }
         }
@@ -716,9 +663,9 @@
         handleBridgeHttp(st.method, st.url, body)
           .then((res) => {
             if (st.aborted) return;
-            if (!res) throw new Error("no response");
+            if (!res) throw new Error(_("no response"));
             st.status = res.status;
-            st.statusText = res.status === 200 ? "OK" : "Error";
+            st.statusText = res.status === 200 ? "OK" : _("Error");
             st.contentType = res.contentType || "application/json";
             st.bytes = res.bytes || null;
             const wantBinary = st.responseType === "blob" || st.responseType === "arraybuffer";
@@ -833,7 +780,7 @@
   function instantiateFactory(key, from) {
     if (moduleInstances.has(key)) return Promise.resolve(moduleInstances.get(key));
     const def = definedFactories.get(key);
-    if (!def) return Promise.reject(new Error(`Module '${key}' not defined`));
+    if (!def) return Promise.reject(new Error(format(_("Module '%s' not defined"), key)));
 
     const chain = from.concat([key]);
     return Promise.all(def.deps.map((d) => loadLuciClass(d, chain))).then((resolvedDeps) => {
@@ -863,7 +810,7 @@
     const key = normKey(spec);
     if (moduleInstances.has(key)) return Promise.resolve(moduleInstances.get(key));
     if (from.includes(key)) {
-      return Promise.reject(new Error(`Circular dependency: ${key}`));
+      return Promise.reject(new Error(format(_("Circular dependency: %s"), key)));
     }
     if (loadingScripts.has(key)) return loadingScripts.get(key);
     if (definedFactories.has(key)) {
@@ -882,10 +829,10 @@
         } else if (moduleInstances.has(key)) {
           resolve(moduleInstances.get(key));
         } else {
-          reject(new Error(`Module '${spec}' did not call __luci_rs_define`));
+          reject(new Error(format(_("Module '%s' did not call __luci_rs_define"), spec)));
         }
       };
-      script.onerror = () => reject(new Error(`Failed to load /sandbox/mod/${depToModPath(spec)}`));
+      script.onerror = () => reject(new Error(format(_("Failed to load /sandbox/mod/%s"), depToModPath(spec))));
       document.head.appendChild(script);
     });
     loadingScripts.set(key, p);
@@ -955,7 +902,7 @@
             if (args[i] !== undefined) payload[expected[i]] = args[i];
           }
           const res = await postBridge({ type: "rpc.call", object: options.object, method: options.method, params: payload });
-          if (!res.ok) throw new Error(res.error || "RPC error");
+          if (!res.ok) throw new Error(res.error || _("RPC error"));
           let data = res.result;
           if (options.expect) {
             const keys = Object.keys(options.expect);
@@ -977,13 +924,13 @@
       render() { return E("div", {}); },
     });
 
-    window._ = translate;
-    window.N_ = translatePlural;
+    window._ = _;
+    window.N_ = N_;
     window.E = E;
     window.L = {
       env,
       Class: BaseClass,
-      tr: translate,
+      tr: _,
       rpc: rpcFallback,
       view: viewFallback,
       dom: { create: E, content(node, ch) { node.textContent = ""; if (ch instanceof Node) node.appendChild(ch); } },
@@ -1036,8 +983,8 @@
     // Instantiate official OpenWrt `LuCI` runtime
     const L = new window.LuCI(env);
     window.L = L;
-    window._ = translate;
-    window.N_ = translatePlural;
+    window._ = _;
+    window.N_ = N_;
     if (L.dom && typeof L.dom.create === "function") {
       window.E = L.dom.create.bind(L.dom);
     }
@@ -1158,7 +1105,7 @@
     if (!root || typeof MutationObserver !== "function") return;
     for (const [name, field] of LEASE_COLUMNS) {
       leaseColumns.set(columnKey(name), field);
-      leaseColumns.set(columnKey(translate(name)), field);
+      leaseColumns.set(columnKey(_(name)), field);
     }
     try {
       for (const cell of root.querySelectorAll(CELL_SELECTOR)) markCell(cell);
@@ -1221,11 +1168,11 @@
       const open = document.createElement("button");
       open.type = "button";
       open.className = "btn cbi-button";
-      open.textContent = translate("Appearance of luci-rs…");
+      open.textContent = _("Appearance of luci-rs…");
       open.addEventListener("click", () => port.postMessage({ type: "theme.open" }));
       const note = document.createElement("div");
       note.className = "cbi-value-description luci-rs-design-note";
-      note.append(translate("Only for the classic LuCI interface."), " ", open);
+      note.append(_("Only for the classic LuCI interface."), " ", open);
       field.appendChild(note);
     };
     explain();
@@ -1294,7 +1241,9 @@
     }
 
     const ready = await openChannel();
-    if (ready && ready.i18n) i18nMap = ready.i18n;
+    setCatalog(ready?.lang || LANG, ready?.i18n);
+    const loading = document.querySelector("#view > .notice");
+    if (loading) loading.textContent = format(_("Loading %s…"), APP_ID);
     if (ready) restoreStorage(ready.storage);
     storageIsBack();
 
@@ -1314,7 +1263,7 @@
     const mount = document.getElementById("view");
     watchCells(document.body);
     if (!VIEW_PATH) {
-      mount.textContent = `App '${APP_ID}' mounted (${ROUTE}).`;
+      mount.textContent = format(_("App '%s' mounted (%s)."), APP_ID, ROUTE);
       return;
     }
 
@@ -1328,7 +1277,7 @@
       mount.textContent = "";
       mount.appendChild(
         window.E("div", { class: "alert-message error" }, [
-          window.E("strong", {}, `Failed to load view/${VIEW_PATH}: `),
+          window.E("strong", {}, format(_("Failed to load view/%s:"), VIEW_PATH) + " "),
           String(err && err.message ? err.message : err),
         ])
       );

@@ -44,7 +44,8 @@ function argumentsAt(list, i) {
 }
 
 function javascript(source, add, warn) {
-  const list = tokens(source);
+  // These are column identifiers looked up in both languages by watchCells().
+  const list = tokens(source.replace(/const LEASE_COLUMNS = \[[\s\S]*?\n  \];/, s => s.replace(/[^\n]/g, " ")));
   const marked = new Set();
   for (const [i, token] of list.entries()) {
     const plural = token.raw === "N_";
@@ -72,6 +73,10 @@ function javascript(source, add, warn) {
     const prev = list[i - 2]?.raw;
     if (/^(?:class|className|style|querySelector|querySelectorAll|key)$/.test(prev)) continue;
     if (/^(?:use strict|open:\w+|allow-scripts [\w -]+|content-type: .*)$/.test(value)) continue;
+    if (/^(?:btn-|lrs-badge |sandbox-frame |HTTP \$|backup-\$|(?:add|remove)  \$|\$\{(?:rk|s\.listenAddr)\})/.test(value)) continue;
+    if (["Enter", "Escape", "invalid CSRF token", "luci-rs: no page at"].includes(value)) continue;
+    if (list[i - 1]?.raw === "," && list[i - 2]?.raw === '"placeholder"') continue;
+    if (value === "aria-label" && list[i - 1]?.raw === ",") continue;
     const display = /^(?:textContent|innerText|title|placeholder|message)$/.test(prev) ||
       /^(?:showPolicyBanner|showLogin|alert|confirm|createTextNode)$/.test(prev) ||
       (prev === "}" && list[i - 1]?.raw === "," && list[i + 1]?.raw === ")") ||
@@ -80,7 +85,7 @@ function javascript(source, add, warn) {
   }
 }
 
-const exceptions = new Set(["luci-rs", "LuCI", "OpenWrt", "uHTTPd", "luci-rs — OpenWrt", "Ctrl+K", "root", "R"]);
+const exceptions = new Set(["luci-rs", "LuCI", "OpenWrt", "uHTTPd", "luci-rs — OpenWrt", "Ctrl+K", "root", "R", "luci.main.accent", "%s / %s (%d%%)"]);
 
 function visible(value, display) {
   if (exceptions.has(value) || !/[a-z]/i.test(value)) return false;

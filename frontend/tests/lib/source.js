@@ -94,7 +94,8 @@ function contentTag(file) {
 function shellHtml() {
   const html = fs.readFileSync(path.join(ROOT, "frontend/shell/index.html"), "utf8");
   if (!/pub static SHELL_DOCUMENT\b/.test(rust(`${GATEWAY}/assets.rs`))) return html;
-  return html.replace('/assets/shell/shell.js"', `/assets/shell/shell.js?v=${contentTag("frontend/shell/shell.js")}"`);
+  return html.replace('/assets/common/i18n.js"', '/assets/common/i18n.js?v=' + contentTag("frontend/common/i18n.js") + '"')
+    .replace('/assets/shell/shell.js"', `/assets/shell/shell.js?v=${contentTag("frontend/shell/shell.js")}"`);
 }
 
 /** Which addresses the page frame may ask for, as the handlers of `routes.rs`
@@ -174,6 +175,7 @@ function sandboxHtml({ app, route, view, nonce, hasLuciBase }) {
     nonce: escapeAttr(nonce),
     has_base: hasLuciBase ? "1" : "0",
     luci_tag: luciTag,
+    i18n_tag: contentTag("frontend/common/i18n.js"),
     shim_tag: contentTag("frontend/sandbox/shim.js"),
   };
   return html.replace(/\{(\w+)\}/g, (all, name) => {
@@ -216,12 +218,11 @@ function staticDocumentCsp(type, file) {
 }
 
 /** A catalog as `/api/bootstrap` sends it (`i18n`), from { text: translation }.
- * The key is the hash LuCI files a text under, by the function of shim.js. */
+ * The key is the hash LuCI files a text under, using the shared runtime. */
 function catalog(translations) {
-  const rel = "frontend/sandbox/shim.js";
-  const m = /\n {2}function sfhHash\(str\) \{[\s\S]*?\n {2}\}\n/.exec(rust(rel));
-  if (!m) throw missing("sfhHash()", rel);
-  const hash = new Function(`${m[0]}; return sfhHash;`)();
+  const ctx = { TextEncoder };
+  require("node:vm").runInNewContext(rust("frontend/common/i18n.js"), ctx);
+  const { hash } = ctx.LuciI18n;
   return Object.fromEntries(Object.entries(translations).map(([text, own]) => [hash(text), own]));
 }
 

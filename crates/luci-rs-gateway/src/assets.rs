@@ -16,6 +16,7 @@ use std::sync::{Arc, LazyLock};
 
 pub const SHELL_HTML: &str = include_str!("../../../frontend/shell/index.html");
 pub const SHELL_CSS: &str = include_str!("../../../frontend/shell/shell.css");
+pub const I18N_JS: &str = include_str!("../../../frontend/common/i18n.js");
 pub const SHELL_JS: &str = include_str!("../../../frontend/shell/shell.js");
 pub const SANDBOX_SHIM_JS: &str = include_str!("../../../frontend/sandbox/shim.js");
 pub const SANDBOX_NAV_JS: &str = include_str!("../../../frontend/sandbox/nav.js");
@@ -25,14 +26,20 @@ pub const COMPAT_CSS: &str = include_str!("../../../frontend/themes/luci-rs-comp
 /// The shell and the bootstrap of the page documents speak one protocol. Their
 /// addresses carry a tag of their content, so that after an upgrade a browser
 /// does not pair a new one with a cached old one.
+static I18N_TAG: LazyLock<String> = LazyLock::new(|| content_tag(I18N_JS));
 static SHIM_TAG: LazyLock<String> = LazyLock::new(|| content_tag(SANDBOX_SHIM_JS));
 
 /// The shell document with the tagged address of its script.
 pub static SHELL_DOCUMENT: LazyLock<String> = LazyLock::new(|| {
-    SHELL_HTML.replace(
-        "/assets/shell/shell.js\"",
-        &format!("/assets/shell/shell.js?v={}\"", content_tag(SHELL_JS)),
-    )
+    SHELL_HTML
+        .replace(
+            "/assets/common/i18n.js\"",
+            &format!("/assets/common/i18n.js?v={}\"", *I18N_TAG),
+        )
+        .replace(
+            "/assets/shell/shell.js\"",
+            &format!("/assets/shell/shell.js?v={}\"", content_tag(SHELL_JS)),
+        )
 });
 
 fn content_tag(text: &str) -> String {
@@ -93,6 +100,7 @@ impl StaticCache {
 pub fn serve_embedded_asset(path: &str) -> Response {
     let (content_type, body) = match path.trim_start_matches('/') {
         "shell/shell.css" => ("text/css; charset=utf-8", SHELL_CSS),
+        "common/i18n.js" => ("application/javascript; charset=utf-8", I18N_JS),
         "shell/shell.js" => ("application/javascript; charset=utf-8", SHELL_JS),
         "sandbox/shim.js" => ("application/javascript; charset=utf-8", SANDBOX_SHIM_JS),
         "sandbox/nav.js" => ("application/javascript; charset=utf-8", SANDBOX_NAV_JS),
@@ -141,6 +149,7 @@ pub fn render_sandbox_html(
 </head>
 <body data-app="{app}" data-route="{route}" data-view="{view}" data-nonce="{nonce}" data-luci-base="{has_base}">
   <div id="maincontent"><div id="tabmenu"><ul class="tabs" hidden></ul></div><div id="view"><div class="alert-message notice">Loading {app}…</div></div></div>
+  <script src="/assets/common/i18n.js?v={i18n_tag}"></script>
   <script src="/assets/sandbox/shim.js?v={shim_tag}"></script>
 {luci_tag}</body>
 </html>
@@ -151,6 +160,7 @@ pub fn render_sandbox_html(
         nonce = html_escape_attr(nonce),
         has_base = if has_luci_base { "1" } else { "0" },
         luci_tag = luci_tag,
+        i18n_tag = I18N_TAG.as_str(),
         shim_tag = SHIM_TAG.as_str(),
     )
 }
