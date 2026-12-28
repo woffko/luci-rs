@@ -106,7 +106,10 @@ function makeDocument() {
           return Boolean(on);
         },
       };
-      if (this.tagName === "IFRAME") this.contentWindow = makeFrameWindow();
+      if (this.tagName === "IFRAME") {
+        this.contentWindow = makeFrameWindow();
+        this.contentDocument = {};
+      }
     }
     get className() {
       return Array.from(this.classes).join(" ");

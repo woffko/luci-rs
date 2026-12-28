@@ -27,6 +27,12 @@ async function open(api = () => undefined) {
     frame,
     win,
     say: (msg, origin = ORIGIN) => sh.post(msg, [], win, origin),
+    /** The page loads itself again. */
+    async reload() {
+      frame.contentDocument = {};
+      await frame.dispatch("load");
+      await flush();
+    },
     /** What the shell has said since the last call. */
     heard: () => win.received.splice(0),
   };
@@ -38,9 +44,9 @@ async function enter(sh, password) {
   assert.equal(sh.$("confirm-password").value, "", "the field starts empty");
   sh.$("confirm-password").value = password;
   sh.$("confirm-password").onkeydown({ key: "Enter" });
-  assert.equal(sh.$("confirm-password").value, "", "the password does not stay in the document");
   await flush();
 }
+const gone = (sh) => assert.equal(sh.$("confirm-password").value, "", "the password does not stay in the document");
 
 test("a plugin with pages fills the view and learns the theme and the token", async () => {
   const { sh, frame, win, heard } = await open();
@@ -69,29 +75,72 @@ test("the password is asked for in the shell until it is right", async () => {
   assert.equal(sh.hidden("app-shell"), false, "a wrong password does not end the session");
   assert.deepEqual(heard(), []);
   assert.match((await sh.waitDialog()).message, /wrong/);
+  gone(sh);
   await enter(sh, "right");
+  gone(sh);
+  assert.equal(sh.dialog(), null);
   assert.deepEqual(heard(), [{ type: "luci-rs:plugin:step-up-verified", profile: "admin" }]);
   assert.deepEqual(sh.posts("/api/auth/verify").map((r) => r.body), [{ password: "wrong" }, { password: "right" }]);
 
-  // An empty field is no answer, "Cancel" is one.
   say(PASSWORD);
   await sh.waitDialog();
-  sh.accept();
-  assert.ok(sh.dialog());
   sh.$("confirm-password").value = "right";
   sh.decline();
   await flush();
   assert.deepEqual(heard(), [CANCELLED]);
-  assert.equal(sh.$("confirm-password").value, "");
+  gone(sh);
   assert.equal(sh.posts("/api/auth/verify").length, 2);
 });
 
+test("an account without a password answers with an empty field", async () => {
+  const { sh, say, heard } = await open((p, b) =>
+    p === "/api/auth/verify" ? (b.password === "" ? ok({ verified: true }) : fail(401, "invalid password")) : undefined
+  );
+  say(PASSWORD);
+  await enter(sh, "");
+  assert.deepEqual(heard(), [{ type: "luci-rs:plugin:step-up-verified", profile: "admin" }]);
+});
+
+test("the dialog stays while the password is looked at", async () => {
+  const held = [deferred(), deferred()];
+  let n = 0;
+  const { sh, say, heard } = await open((p) => (p === "/api/auth/verify" ? held[n++].promise : undefined));
+  say(PASSWORD);
+  await enter(sh, "right");
+  assert.ok(sh.dialog(), "still there");
+  assert.ok(sh.$("confirm-password").disabled && sh.$("confirm-ok").disabled);
+  sh.$("confirm-ok").onclick();
+  held[0].resolve(ok({ verified: true }));
+  await flush();
+  assert.equal(sh.dialog(), null);
+  assert.equal(sh.$("confirm-password").disabled, false);
+  assert.equal(heard().length, 1);
+  assert.equal(sh.posts("/api/auth/verify").length, 1);
+
+  // Given up before the answer: that is what counts.
+  say(PASSWORD);
+  await enter(sh, "right");
+  sh.decline();
+  await flush();
+  assert.deepEqual(heard(), [CANCELLED]);
+  held[1].resolve(ok({ verified: true }));
+  await flush();
+  assert.deepEqual(heard(), []);
+});
+
 test("a verification that is not possible ends the question", async () => {
-  const { sh, say, heard } = await open((p) => (p === "/api/auth/verify" ? fail(429, "too many verification attempts") : undefined));
+  let answer = fail(429, "too many verification attempts");
+  const { sh, say, heard } = await open((p) => (p === "/api/auth/verify" ? answer : undefined));
   say(PASSWORD);
   await enter(sh, "right");
   assert.deepEqual(heard(), [CANCELLED]);
   assert.match(sh.$("policy-banner").textContent, /too many verification attempts/);
+  // The reason is gone with the next attempt.
+  answer = ok({ verified: true });
+  say(PASSWORD);
+  await enter(sh, "right");
+  assert.equal(heard()[0].type, "luci-rs:plugin:step-up-verified");
+  assert.ok(sh.hidden("policy-banner"));
 });
 
 test("a session that ended is noticed at the password", async () => {
@@ -100,6 +149,53 @@ test("a session that ended is noticed at the password", async () => {
   await enter(sh, "right");
   assert.equal(sh.hidden("login-view"), false);
   assert.deepEqual(heard(), [], "its page is gone");
+});
+
+test("the page says when the session has ended", async () => {
+  let answer;
+  const { sh, say } = await open((p) => (p === "/api/auth/session" ? answer : undefined));
+  const ENDED = { type: "luci-rs:plugin:session-ended" };
+  // It is the same one: nothing happens.
+  say(ENDED);
+  await flush();
+  assert.equal(sh.hidden("app-shell"), false);
+  answer = fail(401, "session expired or invalid");
+  say(ENDED);
+  await flush();
+  assert.equal(sh.hidden("login-view"), false);
+
+  answer = undefined;
+  const other = await open((p) => (p === "/api/auth/session" ? answer : undefined));
+  answer = ok({ username: "root", csrf: "d".repeat(64) });
+  let loads = 0;
+  other.sh.location.reload = () => (loads += 1);
+  other.say(ENDED);
+  await flush();
+  assert.equal(loads, 1, "another session in this browser: the shell takes it over");
+});
+
+test("a question ends with the document that asked it", async () => {
+  const { sh, say, heard, reload } = await open();
+  await reload();
+  heard();
+  say(CONFIRM);
+  await sh.waitDialog();
+  await reload();
+  assert.equal(sh.dialog(), null);
+  assert.ok(!heard().some((m) => m.type.startsWith("luci-rs:plugin:")), "the new one has asked nothing");
+  assert.equal(sh.posts("/api/confirm").length, 0);
+  say({ ...CONFIRM, confirm_id: "c2" });
+  await sh.waitDialog();
+  sh.accept();
+  await flush();
+  assert.equal(heard()[0].confirm_id, "c2");
+
+  // Asked while it was loading: its load event does not end the question.
+  const early = await open();
+  early.say(CONFIRM);
+  await early.sh.waitDialog();
+  await early.frame.dispatch("load");
+  assert.ok(early.sh.dialog());
 });
 
 test("a confirmation is approved by the operator only", async () => {

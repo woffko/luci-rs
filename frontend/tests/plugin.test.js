@@ -96,6 +96,34 @@ browserTest("the page of a plugin fills the view and follows the theme", async (
   assert.equal(await h.page.$('iframe[src^="/app/"]'), null);
 });
 
+browserTest("a page with a session is not loaded again by the shell", async (h) => {
+  withConsole(h);
+  h.gw.state.pending = { luci: [["set", "main", "lang", "de"]] };
+  // The changes stay, so that they can be applied afterwards.
+  h.gw.on("POST /api/uci/revert", () => reply.ok({}));
+  await h.start("admin/services/console");
+  const frame = await pageOf(h);
+  await frame.evaluate(() => (window.session = "open"));
+  // Panels of the shell close when the operator goes on in the page.
+  await h.page.click("#theme-btn");
+  assert.ok(await h.visible("#theme-popover"));
+  await frame.click("body");
+  await h.until(async () => !(await h.visible("#theme-popover")), "the panel closes");
+  const pages = () => h.gw.calls("GET /app/native-console/index.html").length;
+  await h.page.click("#pending-btn");
+  await h.page.click("#pending-revert:enabled");
+  await h.gw.waitForCalls("POST /api/uci/revert");
+  await h.gw.waitForCalls("GET /api/uci/pending", 2);
+  // A new language does not reload the tab either.
+  Object.assign(h.gw.state, { lang: "de", setting: "de" });
+  if (!(await h.visible("#pending-apply"))) await h.page.click("#pending-btn");
+  await h.page.click("#pending-apply:enabled");
+  await h.until(async () => (await h.page.textContent("#pending-status")) === "Configuration changes applied.", "the apply is confirmed", 10000);
+  await h.until(async () => /language was changed/.test(await h.page.textContent("#policy-banner")), "the operator is told about the language");
+  assert.equal(pages(), 1);
+  assert.equal(await frame.evaluate(() => window.session), "open");
+});
+
 for (const [name, viewport] of [["desktop", undefined], ["phone", PHONE]]) {
   browserTest(`password and confirmation come from the shell (${name})`, viewport ? { viewport } : {}, async (h) => {
     withConsole(h);

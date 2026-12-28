@@ -1341,7 +1341,7 @@
   // has the origin of the shell and all the rights of the session. The shell
   // asks two things for it when the broker wants them before it signs a ticket
   // (`/api/plugins/<id>/ws-ticket`): the password once more, and a
-  // confirmation.
+  // confirmation. `asking` is the document in the frame whose question is open.
   let pluginPage = null;
 
   function openPluginPage(id, title) {
@@ -1351,10 +1351,15 @@
       referrerpolicy: "no-referrer",
       title,
     });
-    pluginPage = { title, frame, asking: false };
-    // Each time: the page may load itself again.
+    pluginPage = { title, frame, asking: null };
+    // Each time: the page may load itself again. A question it has asked before
+    // is nobody's then; one it asked while it was loading is its own.
     frame.addEventListener("load", () => {
       if (!pluginPage || pluginPage.frame !== frame) return;
+      if (pluginPage.asking && pluginPage.asking !== frame.contentDocument) {
+        pluginPage.asking = null;
+        cancelAllShellConfirms();
+      }
       syncThemeToPlugin();
       tellPlugin({ type: "luci-rs:csrf", csrf: state.csrf });
     });
@@ -1374,40 +1379,58 @@
   // question at a time.
   async function handlePluginMessage(msg) {
     const page = pluginPage;
+    if (msg.type === "luci-rs:plugin:session-ended") {
+      checkSession();
+      return;
+    }
     const ask =
       msg.type === "luci-rs:plugin:step-up-required" ? askPluginPassword
       : msg.type === "luci-rs:plugin:confirm-required" ? askPluginConfirm
       : null;
     if (!ask) return;
     const profile = typeof msg.profile === "string" ? msg.profile.slice(0, 64) : "";
-    const alive = () => pluginPage === page;
+    const doc = page.frame.contentDocument;
+    const alive = () => pluginPage === page && page.frame.contentDocument === doc;
     let answer = null;
     if (!page.asking) {
-      page.asking = true;
+      page.asking = doc;
+      showPolicyBanner(null);
       answer = await ask(page.title, profile, msg.confirm_id, alive);
-      page.asking = false;
+      if (page.asking === doc) page.asking = null;
     }
     if (alive()) tellPlugin(answer || { type: "luci-rs:plugin:cancelled", profile });
   }
 
+  // The requests of a plugin's page do not go through apiFetch(). It says when
+  // one was refused because the session has ended, or belongs to a log-in in
+  // another tab by now.
+  async function checkSession() {
+    const csrf = state.csrf;
+    const { ok, json } = await apiFetch("/api/auth/session", { cache: "no-store" });
+    if (ok && csrf && csrf === state.csrf && json?.result?.csrf && json.result.csrf !== csrf) loadShellAgain();
+  }
+
+  // rpcd is asked twice for one password; each time it has 5 s.
+  const VERIFY_TIMEOUT_MS = 15000;
   async function askPluginPassword(title, profile, _confirmId, alive) {
-    let message = format(_("%s needs your password again to open a session (%s)."), title, profile);
-    for (;;) {
-      const password = await requestShellPassword(_("Enter your password again"), message, alive);
-      if (!password) return null;
+    const message = format(_("%s needs your password again to open a session (%s)."), title, profile);
+    let failed = null;
+    const check = async (password) => {
       const res = await apiFetch("/api/auth/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password }),
+        signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS),
       });
-      if (!alive()) return null;
-      if (res.ok) return { type: "luci-rs:plugin:step-up-verified", profile };
-      if (res.status !== 401) {
-        showPolicyBanner(format(_("%s: %s"), title, failure(res)));
-        return null;
-      }
-      message = _("The password is wrong. Please try again.");
-    }
+      if (res.status === 401) return _("The password is wrong. Please try again.");
+      if (!res.ok) failed = res;
+      return null;
+    };
+    const entered = await requestShellPassword(_("Enter your password again"), message, alive, check);
+    if (!entered || !alive()) return null;
+    if (!failed) return { type: "luci-rs:plugin:step-up-verified", profile };
+    showPolicyBanner(format(_("%s: %s"), title, failure(failed)));
+    return null;
   }
 
   async function askPluginConfirm(title, profile, confirmId, alive) {
@@ -1639,9 +1662,13 @@
     return requestShellDialog({ title, message, detailObj, alive });
   }
 
-  // The same dialog with a field for the password: what was entered, or false.
-  function requestShellPassword(title, message, alive) {
-    return requestShellDialog({ title, message, alive, password: true });
+  // The same dialog with a field for the password. It stays while `check` looks
+  // at what was entered, so that nobody types it into the page behind. What
+  // `check` returns is the reason to ask again, or null. Resolves with false
+  // when the operator has given up. The field may be empty: an account of
+  // OpenWrt has no password until one is set.
+  function requestShellPassword(title, message, alive, check) {
+    return requestShellDialog({ title, message, alive, check });
   }
 
   function requestShellDialog(item) {
@@ -1680,19 +1707,19 @@
     );
     const password = $("confirm-password");
     password.value = "";
-    $("confirm-detail").classList.toggle("hidden", Boolean(next.password));
-    $("confirm-password-row").classList.toggle("hidden", !next.password);
+    $("confirm-detail").classList.toggle("hidden", Boolean(next.check));
+    $("confirm-password-row").classList.toggle("hidden", !next.check);
     backdrop.classList.remove("hidden");
 
     const okBtn = $("confirm-ok");
-    okBtn.className = next.password ? "btn-primary" : "btn-danger";
+    okBtn.className = next.check ? "btn-primary" : "btn-danger";
     okBtn.disabled = true;
     const armTimer = setTimeout(() => {
       okBtn.disabled = false;
     }, CONFIRM_ARM_MS);
     // Enter and Space go to "Cancel" unless the operator moves the focus.
     if (!confirmReturnFocus) confirmReturnFocus = document.activeElement;
-    (next.password ? password : $("confirm-cancel")).focus();
+    (next.check ? password : $("confirm-cancel")).focus();
 
     let settled = false;
     const cleanup = (val) => {
@@ -1701,7 +1728,7 @@
       clearTimeout(armTimer);
       password.value = "";
       password.onkeydown = null;
-      okBtn.disabled = false;
+      okBtn.disabled = password.disabled = false;
       activeConfirmCancel = null;
       backdrop.classList.add("hidden");
       okBtn.onclick = null;
@@ -1714,11 +1741,22 @@
       }, CONFIRM_NEXT_MS);
     };
     activeConfirmCancel = () => cleanup(false);
-    okBtn.onclick = (ev) => {
+    okBtn.onclick = async (ev) => {
       // The second click of a double click is not an answer.
       if (okBtn.disabled || (ev && ev.detail > 1)) return;
-      if (!next.password) cleanup(true);
-      else if (password.value) cleanup(password.value);
+      if (next.check) {
+        okBtn.disabled = password.disabled = true;
+        const again = await next.check(password.value);
+        if (settled) return;
+        if (again) {
+          $("confirm-message").textContent = plainText(again);
+          password.value = "";
+          okBtn.disabled = password.disabled = false;
+          password.focus();
+          return;
+        }
+      }
+      cleanup(true);
     };
     password.onkeydown = (ev) => {
       if (ev.key === "Enter" && !ev.repeat && !ev.isComposing) okBtn.click();
@@ -2790,8 +2828,9 @@
       if (session !== state.csrf) return;
       const known = ok && json?.ok && json.setting;
       if (known && json.lang !== state.lang) {
-        // Another page may hold input that a reload would lose.
-        if (activePath() === page) window.location.reload();
+        // Another page may hold input that a reload would lose, and that of a
+        // plugin a session.
+        if (activePath() === page && !pluginPage) window.location.reload();
         else showPolicyBanner(_("The language was changed. Reload this browser tab to see it."));
         return;
       }
@@ -4126,7 +4165,8 @@
     // The panel and the hits stay when the focus goes elsewhere: the colour
     // field may open a window of its own.
     const closeForFrame = (settled) => {
-      if (document.activeElement !== $("sandbox-frame")) return;
+      const at = document.activeElement;
+      if (at !== $("sandbox-frame") && !(pluginPage && at === pluginPage.frame)) return;
       $("sidebar-search-results").classList.add("hidden");
       if (!themePopoverOpen() || Date.now() >= themeKeepUntil) closeThemePopover();
       // Taken back during the event, the focus would be in both documents, and
@@ -4185,9 +4225,10 @@
   });
   // After an apply or a revert the open page shows stale values: load it again.
   // `alive` belongs to the page that was open at the click. Another one has
-  // read its values later, and may hold input or wait for an answer.
+  // read its values later, and may hold input or wait for an answer. That of a
+  // plugin may have a session, which would end with it.
   function reloadOpenPage(alive) {
-    if (state.csrf && alive() && state.activeRoute) openRoute(activePath());
+    if (state.csrf && alive() && state.activeRoute && !pluginPage) openRoute(activePath());
   }
   $("pending-revert").addEventListener("click", async () => {
     const alive = viewAlive();
