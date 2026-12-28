@@ -39,11 +39,17 @@ jobs:
       - name: Validate frontend JS syntax
         run: |
           # One file per call: node checks only the first one it is given.
-          for f in frontend/shell/*.js frontend/sandbox/*.js frontend/tests/*.js frontend/tests/lib/*.js; do
+          for f in $(git ls-files 'frontend/*.js' 'tools/i18n/*.js'); do
             node --check "$f"
           done
+      - name: Validate translations and test the catalog tools and runtime
+        run: |
+          node tools/i18n check
+          node --test tools/i18n/*.test.js
       - name: Frontend tests that need no browser
         run: node frontend/tests/run.js --no-browser
+      - name: Test translated screens when the runner provides Playwright
+        run: node frontend/tests/run.js i18n
       - name: Validate OpenWrt & Docker POSIX shell scripts
         run: |
           sh -n docker/entrypoint.sh
