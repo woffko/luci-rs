@@ -756,9 +756,10 @@ fn is_minimal_base_read(check: &RpcCheck) -> bool {
 /// target OpenWrt 25.12 + custom packages (still intersected with operator `rpcd` ACL).
 fn app_compat_overlay(app_id: &str, check: &RpcCheck) -> bool {
     match (app_id, check) {
-        ("luci-app-adblock" | "luci-app-banip", RpcCheck::Ubus { object, method }) => {
-            object == "log" && method == "read"
-        }
+        (
+            "luci-app-adblock" | "luci-app-banip" | "luci-app-travelmate",
+            RpcCheck::Ubus { object, method },
+        ) => object == "log" && method == "read",
         ("luci-app-clamav", RpcCheck::Ubus { object, method }) => {
             object == "luci" && method == "setInitAction"
         }
@@ -770,7 +771,7 @@ fn app_compat_overlay(app_id: &str, check: &RpcCheck) -> bool {
             },
         ) => config == "network",
         (
-            "luci-app-unbound",
+            "luci-app-unbound" | "luci-app-smartdns",
             RpcCheck::Uci {
                 config,
                 write: false,
@@ -1558,6 +1559,33 @@ mod tests {
                     "match": { "url": "x" } }),
         ] {
             assert!(!set(params.clone()), "{params}");
+        }
+    }
+
+    /// Stock LuCI merges the ACL groups of all packages into one session, and a
+    /// few pages live on what another package has asked for.
+    #[test]
+    fn pages_that_use_the_grants_of_other_packages_may_read_what_they_need() {
+        let fw = sample_firewall(PolicyMode::Enforcing);
+        let ubus = |object: &str, method: &str| RpcCheck::Ubus {
+            object: object.into(),
+            method: method.into(),
+        };
+        let uci = |config: &str, write| RpcCheck::Uci {
+            config: config.into(),
+            write,
+        };
+        for (app, check, allowed) in [
+            ("luci-app-travelmate", ubus("log", "read"), true),
+            ("luci-app-smartdns", uci("dhcp", false), true),
+            ("luci-app-smartdns", uci("dhcp", true), false),
+            ("luci-app-smartdns", uci("firewall", false), false),
+            ("luci-app-smartdns", ubus("log", "read"), false),
+            ("luci-app-wol", ubus("log", "read"), false),
+            ("luci-app-wol", uci("dhcp", false), false),
+        ] {
+            let decision = fw.evaluate(app, &check);
+            assert_eq!(decision.is_allowed(), allowed, "{app} {check:?}");
         }
     }
 
