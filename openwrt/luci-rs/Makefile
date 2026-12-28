@@ -19,7 +19,7 @@ PKG_RELEASE:=11
 PKG_MAINTAINER:=woffko <woffko@users.noreply.github.com>
 PKG_LICENSE:=GPL-2.0-only
 
-PKG_BUILD_DEPENDS:=rust/host
+PKG_BUILD_DEPENDS:=rust/host luci-base/host
 PKG_BUILD_PARALLEL:=1
 
 include $(INCLUDE_DIR)/package.mk
@@ -78,7 +78,25 @@ define Build/Compile
 	$(call Build/Compile/Cargo,crates/luci-rs-gateway,--bin luci-rs $(LUCI_RS_GW_CARGO_FLAGS))
 endef
 
+# Use the same directory-to-file aliases as luci.mk. Keep the catalogs
+# separate from LuCI's directory, which determines the installed languages.
+LUCI_RS_ALIAS.bn_BD:=bn
+LUCI_RS_ALIAS.nb_NO:=no
+LUCI_RS_ALIAS.pt_BR:=pt-br
+LUCI_RS_ALIAS.zh_Hans:=zh-cn
+LUCI_RS_ALIAS.zh_Hant:=zh-tw
+LUCI_RS_PO:=$(LUCI_RS_REPO)/openwrt/luci-rs/po
+LUCI_RS_LANGS:=$(notdir $(patsubst %/,%,$(dir $(wildcard $(LUCI_RS_PO)/*/luci-rs.po))))
+
+define Install/Catalogs
+	$(INSTALL_DIR) $(1)/usr/share/luci-rs/i18n
+	set -e; $(foreach lang,$(LUCI_RS_LANGS), \
+		po2lmo $(LUCI_RS_PO)/$(lang)/luci-rs.po \
+			$(1)/usr/share/luci-rs/i18n/luci-rs.$(firstword $(LUCI_RS_ALIAS.$(lang)) $(lang)).lmo;)
+endef
+
 define Package/luci-rs/install
+	$(call Install/Catalogs,$(1))
 	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/luci-rs $(1)/usr/bin/luci-rs
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/luci-rs-broker $(1)/usr/sbin/luci-rs-broker
