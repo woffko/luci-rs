@@ -2157,8 +2157,9 @@ impl<T: UbusTransport> BrokerEngine<T> {
                         *slot = Some(sections);
                     }
                 }
-                // There is no such config.
-                Err(UbusError::Status(_)) => {}
+                // There is no such config. (That rpcd itself was not found
+                // means nothing: it leaves the bus for a moment at a reload.)
+                Err(UbusError::Status(se)) if se.phase == Phase::Invoke => {}
                 // Not known: the menu would lack pages until it is loaded anew.
                 Err(e) => return menu_not_known(&e),
             }
@@ -2182,7 +2183,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 },
                 _ => Map::new(),
             },
-            Err(e) => return menu_not_known(&e),
+            Err(e) => {
+                if rpcd_renew(&self.ubus, &sess.rpcd_sid).await {
+                    return menu_not_known(&e);
+                }
+                // rpcd was started anew and knows no session of before.
+                let mut store = self.sessions.lock().await;
+                store.evict_by_rpcd_sid(&sess.rpcd_sid);
+                return BrokerResponse::err(401, "session expired or invalid");
+            }
         };
 
         // Looks at the file system, off the thread that serves everybody.

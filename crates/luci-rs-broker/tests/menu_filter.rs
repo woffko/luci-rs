@@ -12,9 +12,20 @@ use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// rpcd: the call named here is not answered in time.
+/// What a call to rpcd ends with that has no answer, or a bad one.
+#[derive(Clone, Copy, Debug)]
+enum Trouble {
+    Slow,
+    /// rpcd is not on the bus, as for a moment at each reload.
+    Away,
+    /// rpcd was started anew and does not know the session.
+    Forgotten,
+}
+
+/// rpcd: the call named here meets this trouble.
+type Troubled = (&'static str, &'static str, Trouble);
 #[derive(Clone, Default)]
-struct Rpcd(Arc<Mutex<Option<(&'static str, &'static str)>>>);
+struct Rpcd(Arc<Mutex<Option<Troubled>>>);
 
 impl UbusTransport for Rpcd {
     fn call<'a>(
@@ -24,10 +35,25 @@ impl UbusTransport for Rpcd {
         args: Map<String, Value>,
         _timeout: Duration,
     ) -> BoxFuture<'a, Result<Map<String, Value>, UbusError>> {
-        let slow = *self.0.lock().unwrap() == Some((object, method));
+        let status = |phase| {
+            Err(UbusError::Status(StatusError {
+                code: 4,
+                phase,
+                call: format!("{object}.{method}"),
+            }))
+        };
+        let trouble = *self.0.lock().unwrap();
+        let trouble = trouble.filter(|t| {
+            let session = (t.0, object) == ("session", "session");
+            (t.0, t.1) == (object, method) || session && matches!(t.2, Trouble::Forgotten)
+        });
         let text = |k: &str| args.get(k).and_then(Value::as_str);
         let answer = match (object, method) {
-            _ if slow => Err(UbusError::Timeout),
+            _ if trouble.is_some() => match trouble.unwrap().2 {
+                Trouble::Slow => Err(UbusError::Timeout),
+                Trouble::Away => status(Phase::Lookup),
+                Trouble::Forgotten => status(Phase::Invoke),
+            },
             ("session", "login") if text("password") == Some("pw") => {
                 Ok(json!({"ubus_rpc_session": "sid", "timeout": 301}))
             }
@@ -39,11 +65,7 @@ impl UbusTransport for Rpcd {
                 Ok(json!({"values": {"main": {".type": "demo", "enabled": "1"}}}))
             }
             // The package that brings this config is not installed.
-            ("uci", "get") => Err(UbusError::Status(StatusError {
-                code: 4,
-                phase: Phase::Invoke,
-                call: "uci.get".into(),
-            })),
+            ("uci", "get") => status(Phase::Invoke),
             _ => Ok(json!({})),
         };
         Box::pin(async move { answer.map(|v| v.as_object().cloned().unwrap()) })
@@ -90,11 +112,22 @@ async fn a_menu_that_cannot_be_checked_is_not_shown_without_its_pages() {
         "denied": ["admin/services/other"],
     });
     assert_eq!(ask().await.result, Some(known.clone()));
-    for call in [("session", "list"), ("uci", "get")] {
-        *rpcd.0.lock().unwrap() = Some(call);
+    for trouble in [
+        ("session", "list", Trouble::Slow),
+        ("session", "list", Trouble::Away),
+        ("uci", "get", Trouble::Slow),
+        ("uci", "get", Trouble::Away),
+    ] {
+        *rpcd.0.lock().unwrap() = Some(trouble);
         let answer = ask().await;
-        assert_eq!((answer.ok, answer.status), (false, 503), "{call:?}");
+        assert_eq!((answer.ok, answer.status), (false, 503), "{trouble:?}");
     }
     *rpcd.0.lock().unwrap() = None;
     assert_eq!(ask().await.result, Some(known));
+    // A session that rpcd does not know any more is over. "Not now" would keep
+    // the operator waiting for a menu that never comes.
+    *rpcd.0.lock().unwrap() = Some(("session", "list", Trouble::Forgotten));
+    assert_eq!(ask().await.status, 401);
+    *rpcd.0.lock().unwrap() = None;
+    assert_eq!(ask().await.status, 401, "it does not come back");
 }
