@@ -3,6 +3,7 @@
  * window, and they tell the operator what became of a click. */
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
+const { alias, buildMenu, entry, first, native, view } = require("./lib/fixtures");
 const { deferred, flush, need, startShell } = require("./lib/shell-vm");
 
 const ok = (result = {}) => ({ status: 200, json: { ok: true, status: 200, result } });
@@ -265,4 +266,63 @@ test("the settings that a second dialog shows are the ones that are sent", async
   await saving;
   assert.deepEqual(sent.map((b) => b.ttyd_upstream), Array(sent.length).fill("ws://127.0.0.1:7681/ws"));
   assert.ok(sent.at(-1).confirm_id);
+});
+
+const TTYD = "admin/services/ttyd";
+/** A device with `luci-app-ttyd`, with or without a plugin in its place. */
+const terminals = (plugin) => {
+  const target = plugin ? "admin/services/console" : TTYD;
+  const tabs = ["ttyd", "config"].map((name) => entry(name, "", alias(target, "luci-app-ttyd")));
+  const menu = buildMenu([
+    entry("system", "System", first, [entry("package-manager", "Software", view("package-manager", "luci-app-package-manager"))]),
+    entry("services", "Services", first, [
+      plugin
+        ? entry("ttyd", "", alias(target, "luci-app-ttyd"), tabs)
+        : entry("ttyd", "Terminal", native("ttyd-notice", "luci-app-ttyd"), tabs),
+      ...(plugin ? [entry("console", "Console", view("console/main", "console"))] : []),
+    ]),
+  ]);
+  return (p) => (p === "/api/bootstrap" ? ok({ menu, lang: "en", i18n: {}, status_cards: [] }) : undefined);
+};
+const entries = (sh) => sh.$("nav-tree").all((e) => e.tagName === "BUTTON" && /nav-item/.test(e.className)).map((e) => e.textContent);
+
+test("ttyd gets a warning in place of its page, and its settings stay reachable", async () => {
+  for (const route of [TTYD, `${TTYD}/ttyd`, `${TTYD}/config`]) {
+    const sh = await open(route, terminals(false));
+    assert.match(host(sh), /not secure/, route);
+    assert.match(host(sh), /luci-rs-terminal/);
+    assert.equal(sh.location.hash, `#/${TTYD}`);
+    assert.equal(sh.frameApp(), null);
+    assert.ok(sh.hidden("route-tabs"));
+    assert.ok(entries(sh).includes("Terminal"));
+    click(sh, "Open ttyd settings");
+    await flush();
+    assert.equal(sh.frameApp(), "luci-app-ttyd");
+    assert.equal(sh.frameParams().get("route"), `${TTYD}/config`);
+    assert.equal(sh.frameParams().get("view"), "ttyd/config");
+    assert.ok(sh.hidden("overview-host"));
+  }
+  const sh = await open(TTYD, terminals(false));
+  click(sh, "Open System");
+  await flush();
+  assert.equal(sh.frameApp(), "luci-app-package-manager");
+  // A device without the package manager's page has no button for it.
+  const plain = await open(TTYD, (p) =>
+    p === "/api/bootstrap"
+      ? ok({ menu: buildMenu([entry("services", "Services", first, [entry("ttyd", "Terminal", native("ttyd-notice", "luci-app-ttyd"))])]), lang: "en", i18n: {}, status_cards: [] })
+      : undefined
+  );
+  assert.match(host(plain), /not secure/);
+  assert.equal(find(plain, "BUTTON", "Open System"), undefined);
+});
+
+test("with a plugin in its place ttyd is in no menu, and its links open the plugin", async () => {
+  for (const route of [TTYD, `${TTYD}/ttyd`, `${TTYD}/config`]) {
+    const sh = await open(route, terminals(true));
+    assert.equal(sh.frameApp(), "console", route);
+    assert.equal(sh.location.hash, "#/admin/services/console");
+    assert.equal(banner(sh), null);
+    assert.ok(entries(sh).includes("Console"));
+    assert.ok(!entries(sh).includes("Terminal"), entries(sh).join());
+  }
 });

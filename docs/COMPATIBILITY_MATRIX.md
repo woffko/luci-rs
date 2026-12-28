@@ -12,7 +12,7 @@ This document maps how OpenWrt 25.12 LuCI applications (both official `openwrt/l
   - `admin/services/uhttpd` — native notice explaining that `uHTTPd` settings apply only to legacy LuCI, with a shortcut to `Services › Web Server (luci-rs)` and an optional coexistence escape hatch.
   - `admin/system/commands/dashboard` (`builtin-commands`) — replaces legacy `.ut`/`.uc` Custom Commands dashboard without Lua/ucode templates.
   - `admin/vpn/openvpn` (`builtin-openvpn`) — replaces OpenWrt 25.12's Lua CBI `luci-app-openvpn` view without Lua or `luci-compat`.
-- **Web terminals (`luci-app-ttyd`)**: stock `luci-app-ttyd` embeds an external-port `<iframe>` (`http://<host>:7681`), which browsers block as mixed content under HTTPS. An authenticated WS proxy (`/ws/app/luci-app-ttyd`) is present, and a dedicated standalone terminal plugin package (`luci-rs-terminal`) is planned separately to replace `ttyd` + `luci-app-ttyd` cleanly over Unix sockets without exposing TCP `:7681`.
+- **Web terminals (`luci-app-ttyd`)**: stock `luci-app-ttyd` embeds an external-port `<iframe>` (`http://<host>:7681`), which browsers block as mixed content under HTTPS. An authenticated WS proxy (`/ws/app/luci-app-ttyd`) is present. The separate plugin package `luci-rs-terminal` replaces `ttyd` + `luci-app-ttyd` over Unix sockets without exposing TCP `:7681`; while it is installed, the entry of `luci-app-ttyd` is not in the menu. Without it, a notice stands in for the page: it warns that the plugin is not secure, names `luci-rs-terminal` and links to the ttyd settings.
 
 ---
 
@@ -51,7 +51,7 @@ OpenWrt 25.12 LuCI apps depend on the following core `luci-base` modules (plus a
 | **Tier 2 (Sandbox + Native `cgi-io`)** | Pure JS `view` using `cgi-upload` / `cgi-download` / `cgi-exec` / `cgi-backup` | Same + Rust streaming endpoints `/api/app/<id>/{upload,download-ticket,exec}` |
 | **Tier 3 (Sandbox + Scoped Policy)** | Needs narrow `connect-src`, local `frame-src` (`map.html`), or WS proxy | Base sandbox + per-app `CspProfile` or authenticated `/ws/app/<id>` |
 | **Tier 4 (Privileged Admin Tool)** | Wide root-level `acl.d` (`file:*`, `rpcd`, `sysupgrade`) | Sandbox + strict symlink/path checks + **Trusted Shell confirmation (`HTTP 428`) on critical mutations** |
-| **Tier 5 (Legacy Non-JS / Native)** | Lua CBI (`.lua`/`.htm`), `.ut` template, or `luci-rs` native management | Built-in native view via `replaces` (`builtin-commands`, `builtin-openvpn`, `admin/services/luci-rs`, `admin/services/uhttpd`) |
+| **Tier 5 (Legacy Non-JS / Native)** | Lua CBI (`.lua`/`.htm`), `.ut` template, or `luci-rs` native management | Built-in native view via `replaces` (`builtin-commands`, `builtin-openvpn`, `admin/services/luci-rs`, `admin/services/uhttpd`, `admin/services/ttyd`) |
 
 ---
 
@@ -68,4 +68,4 @@ OpenWrt 25.12 LuCI apps depend on the following core `luci-base` modules (plus a
 | `luci-app-acl`, `luci-app-advanced-reboot`, `luci-app-filemanager`, `luci-app-package-manager` | Wide admin capabilities (`file:*`, `uci:rpcd`, `reboot`, `apk`, large batches) | **Tier 4** | Client-side batch chunking (`<= 32`) + out-of-iframe confirmation (`HTTP 428`) |
 | `luci-app-commands`, `luci-app-openvpn` | Legacy `.ut` dashboard / Lua CBI | **Tier 5** | Built-in native replacements (`builtin-commands`, `builtin-openvpn`) |
 | `luci-app-uhttpd` | Legacy `uHTTPd` settings | **Tier 5** | Replaced by native notice linking to `Services › Web Server (luci-rs)` |
-| `luci-app-ttyd` | External-port `:7681` iframe terminal | **Deferred** | Planned standalone Unix-socket plugin package (`luci-rs-terminal`) |
+| `luci-app-ttyd` | External-port `:7681` iframe terminal | **Tier 5** | Out of the menu with the plugin package `luci-rs-terminal`; a warning in its place without it |

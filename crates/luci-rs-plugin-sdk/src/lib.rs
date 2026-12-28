@@ -398,7 +398,9 @@ impl PluginRegistry {
             .collect()
     }
 
-    /// Registers every plugin's primary route and `replaces` entries into `MenuIndex`.
+    /// Registers every plugin's primary route and `replaces` entries into
+    /// `MenuIndex`. An entry a plugin replaces opens the plugin and leaves the
+    /// menu, unless pages of other packages are below it.
     pub fn apply_to_menu(&self, menu: &mut MenuIndex) {
         for p in self.plugins.values() {
             let native_path = format!("plugin:{}", p.id);
@@ -422,8 +424,14 @@ impl PluginRegistry {
             } else {
                 menu.register_replacement(&route, &p.id, &native_path);
             }
+        }
+        // After all of them are known: one plugin may replace the page of
+        // another.
+        for p in self.plugins.values() {
+            let native_path = format!("plugin:{}", p.id);
             for rep in &p.replaces {
                 menu.register_replacement(rep, &p.id, &native_path);
+                menu.supersede(rep, &p.route);
             }
         }
     }
@@ -695,6 +703,96 @@ mod tests {
                 plugin_id: "native-avahi".into(),
                 path: "plugin:native-avahi".into(),
             })
+        );
+    }
+
+    /// The page a plugin replaces leaves the menu with its tabs, and links to
+    /// it open the plugin, also when that page belongs to another plugin.
+    #[test]
+    fn a_replaced_page_leaves_the_menu() {
+        let manifest = |id: &str, route: &str, replaces: &str| {
+            format!(
+                r#"{{ "id": "{id}", "title": "{id}", "route": "{route}", "app_id": "{id}",
+                     "required_acl": ["{id}"], "replaces": [{replaces}],
+                     "kind": {{ "type": "declarative" }} }}"#
+            )
+        };
+        let menu_with = |manifests: &[String]| {
+            let mut reg = PluginRegistry::default();
+            for raw in manifests {
+                reg.insert(PluginRegistry::parse_str("m", raw).expect("parse"));
+            }
+            let mut menu = MenuIndex::default();
+            for e in MenuIndex::parse_str(
+                "luci-app-old",
+                r#"{
+                    "admin/services": { "title": "Services", "action": { "type": "firstchild" } },
+                    "admin/services/old": { "title": "Old", "action": { "type": "firstchild" } },
+                    "admin/services/old/tab": { "title": "Tab", "action": { "type": "view", "path": "old/tab" } }
+                }"#,
+            )
+            .expect("menu")
+            {
+                menu.insert(e);
+            }
+            reg.apply_to_menu(&mut menu);
+            menu
+        };
+        let listed = |menu: &MenuIndex| -> Vec<String> {
+            menu.build_tree("admin")[0]
+                .children
+                .iter()
+                .filter(|n| !n.title.is_empty())
+                .map(|n| n.route.clone())
+                .collect()
+        };
+        let none = Default::default();
+        let target = |menu: &MenuIndex, route: &str| menu.resolve_target(route, &none);
+
+        let old = "\"admin/services/old\"";
+        let menu = menu_with(&[manifest("new", "admin/services/new", old)]);
+        assert_eq!(listed(&menu), ["admin/services/new"]);
+        for route in ["admin/services/old", "admin/services/old/tab"] {
+            assert_eq!(target(&menu, route).as_deref(), Some("admin/services/new"));
+        }
+
+        // The page of another plugin, whichever of the two is read first.
+        for (first, second) in [("a", "b"), ("b", "a")] {
+            let menu = menu_with(&[
+                manifest(first, &format!("admin/services/{first}"), old),
+                manifest(
+                    second,
+                    &format!("admin/services/{second}"),
+                    &format!("\"admin/services/{first}\""),
+                ),
+            ]);
+            let kept = format!("admin/services/{second}");
+            assert_eq!(listed(&menu), [kept.as_str()]);
+            assert_eq!(target(&menu, "admin/services/old"), Some(kept));
+        }
+
+        // A section with a page of another package stays, and so does the page.
+        let mut menu = menu_with(&[]);
+        for e in MenuIndex::parse_str(
+            "luci-app-else",
+            r#"{ "admin/services/else": { "title": "Else", "action": { "type": "view", "path": "else" } } }"#,
+        )
+        .expect("menu")
+        {
+            menu.insert(e);
+        }
+        let mut reg = PluginRegistry::default();
+        let raw = manifest("new", "admin/services/new", "\"admin/services\"");
+        reg.insert(PluginRegistry::parse_str("m", &raw).expect("parse"));
+        reg.apply_to_menu(&mut menu);
+        assert!(menu.superseded_routes.is_empty());
+        assert_eq!(
+            listed(&menu),
+            [
+                "admin/services/new",
+                "admin/services/else",
+                "admin/services/old"
+            ]
         );
     }
 

@@ -406,6 +406,16 @@ fn parses_external_openwrt_corpus_when_env_set() {
         menus.resolve("admin/vpn/openvpn").and_then(|e| e.action),
         Some(luci_rs_policy::MenuAction::Native { .. })
     ));
+    // The notice takes the place of the page of ttyd and of both of its tabs.
+    if menus.entries.contains_key("admin/services/ttyd") {
+        for route in ["admin/services/ttyd/ttyd", "admin/services/ttyd/config"] {
+            assert_eq!(
+                menus.superseded_routes.get(route).map(String::as_str),
+                Some("admin/services/ttyd")
+            );
+        }
+        assert_eq!(menus.superseded_routes.len(), 2);
+    }
 
     eprintln!(
         "Corpus OK: {} menu.d files ({} routes), {} acl.d files ({} ACL groups), {} top-level admin sections, {} apps checked",

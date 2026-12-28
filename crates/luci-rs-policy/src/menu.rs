@@ -227,6 +227,9 @@ pub struct MenuIndex {
     pub entries: BTreeMap<String, MenuEntry>,
     pub app_acls: BTreeMap<String, BTreeSet<String>>,
     pub replaced_routes: BTreeMap<String, (String, String)>, // route -> (plugin_id, native_path)
+    /// Pages another page has taken the place of: route -> the route they now
+    /// lead to. No menu lists them; a link to one still finds its way.
+    pub superseded_routes: BTreeMap<String, String>,
 }
 
 impl MenuIndex {
@@ -377,11 +380,47 @@ impl MenuIndex {
             .insert(clean, (plugin_id.to_owned(), native_path.to_owned()));
     }
 
+    /// Takes the entry `route` and the pages below it out of the menu; links to
+    /// them lead to `target`. Returns `false` and changes nothing when there is
+    /// no such entry, when `target` is missing or itself leads into `route`, and
+    /// when another package has a page below it, which nobody would find any
+    /// more.
+    pub fn supersede(&mut self, route: &str, target: &str) -> bool {
+        let route = route.trim_matches('/');
+        let target = target.trim_matches('/');
+        let Some(app_id) = self.entries.get(route).map(|e| e.app_id.as_str()) else {
+            return false;
+        };
+        if !self.entries.contains_key(target) {
+            return false;
+        }
+        let mut leads_to = Some(target);
+        while let Some(page) = leads_to {
+            if is_within(page, route) {
+                return false;
+            }
+            leads_to = self.superseded_routes.get(page).map(String::as_str);
+        }
+        let mut pages = Vec::new();
+        for entry in self.entries.values() {
+            if is_within(&entry.route, route) {
+                if entry.app_id != app_id {
+                    return false;
+                }
+                pages.push(entry.route.clone());
+            }
+        }
+        for page in pages {
+            self.superseded_routes.insert(page, target.to_owned());
+        }
+        true
+    }
+
     /// Automatically activates built-in native replacements for non-JS legacy
     /// apps (`luci-app-commands` `.ut` dashboard, `luci-app-openvpn` Lua CBI),
     /// registers the native `Services -> Web Server (luci-rs)` settings page,
     /// and replaces `Services -> uHTTPd` with a clear notice pointing operators
-    /// to `luci-rs` settings.
+    /// to `luci-rs` settings. `luci-app-ttyd` gets a notice as well.
     pub fn register_builtin_native_modules(&mut self, acls: &crate::AclSet) {
         if self.entries.contains_key("admin/system/commands/dashboard") {
             self.register_replacement(
@@ -438,6 +477,23 @@ impl MenuIndex {
                 "builtin-uhttpd-notice",
                 "uhttpd-notice",
             );
+        }
+
+        // `luci-app-ttyd` shows a terminal that listens on a port of its own,
+        // without the sign-in, the rights and the encryption of luci-rs. A
+        // notice stands in for its pages, until a plugin that `replaces` them
+        // takes them out of the menu altogether.
+        if self.entries.contains_key(TTYD_ROUTE) {
+            self.register_replacement(TTYD_ROUTE, "builtin-ttyd-notice", "ttyd-notice");
+            let tabs: Vec<String> = self
+                .entries
+                .keys()
+                .filter(|r| *r != TTYD_ROUTE && is_within(r, TTYD_ROUTE))
+                .cloned()
+                .collect();
+            for tab in tabs {
+                self.supersede(&tab, TTYD_ROUTE);
+            }
         }
 
         if acls.group("luci-app-openvpn").is_some()
@@ -518,7 +574,7 @@ impl MenuIndex {
         let prefix = root_prefix.trim_matches('/');
         self.sorted_children(prefix, excluded_routes)
             .into_iter()
-            .filter(|e| !e.title.is_empty())
+            .filter(|e| self.is_listed(e))
             .map(|e| self.build_subtree(e, excluded_routes))
             .collect()
     }
@@ -554,8 +610,18 @@ impl MenuIndex {
         children
     }
 
+    /// An entry the menu shows: it has a title and no other page has taken its
+    /// place.
+    fn is_listed(&self, entry: &MenuEntry) -> bool {
+        !entry.title.is_empty() && !self.superseded_routes.contains_key(&entry.route)
+    }
+
     fn effective_action(&self, entry: &MenuEntry) -> Option<MenuAction> {
-        if let Some((plugin_id, native_path)) = self.replaced_routes.get(&entry.route) {
+        if let Some(target) = self.superseded_routes.get(&entry.route) {
+            Some(MenuAction::Alias {
+                path: target.clone(),
+            })
+        } else if let Some((plugin_id, native_path)) = self.replaced_routes.get(&entry.route) {
             Some(MenuAction::Native {
                 plugin_id: plugin_id.clone(),
                 path: native_path.clone(),
@@ -590,7 +656,7 @@ impl MenuIndex {
             MenuAction::FirstChild => self
                 .sorted_children(route, excluded_routes)
                 .into_iter()
-                .filter(|c| !c.title.is_empty() && !c.firstchild_ineligible)
+                .filter(|c| self.is_listed(c) && !c.firstchild_ineligible)
                 .find_map(|c| self.resolve_target_depth(&c.route, excluded_routes, depth + 1)),
             MenuAction::Template { .. } | MenuAction::Call { .. } | MenuAction::Function { .. } => {
                 None
@@ -603,7 +669,11 @@ impl MenuIndex {
             route: entry.route.clone(),
             segment: last_segment(&entry.route).to_owned(),
             app_id: entry.app_id.clone(),
-            title: entry.title.clone(),
+            title: if self.is_listed(entry) {
+                entry.title.clone()
+            } else {
+                String::new()
+            },
             order: entry.order,
             action: self.effective_action(entry),
             target: self.resolve_target(&entry.route, excluded_routes),
@@ -611,23 +681,34 @@ impl MenuIndex {
             children: self
                 .sorted_children(&entry.route, excluded_routes)
                 .into_iter()
-                .filter(|c| !c.title.is_empty() || self.is_hidden_page(c))
+                .filter(|c| self.is_listed(c) || self.is_hidden_page(c))
                 .map(|c| self.build_subtree(c, excluded_routes))
                 .collect(),
         }
     }
 
-    /// An entry no menu lists (it has no title) that still is a page: other
-    /// pages link to it, usually with an argument after its route
+    /// An entry no menu lists (it has no title, or another page has taken its
+    /// place) that still is a page: other pages link to it, usually with an
+    /// argument after its route
     /// (`admin/services/unbound/zone-details/<section>`). The client needs to
-    /// know it to follow such a link. It carries its empty title.
+    /// know it to follow such a link. It carries an empty title.
     fn is_hidden_page(&self, entry: &MenuEntry) -> bool {
-        entry.title.is_empty()
+        !self.is_listed(entry)
             && matches!(
                 self.effective_action(entry),
                 Some(MenuAction::View { .. } | MenuAction::Alias { .. })
             )
     }
+}
+
+/// The menu entry of `luci-app-ttyd`; its two tabs are below it.
+const TTYD_ROUTE: &str = "admin/services/ttyd";
+
+/// `true` for `base` itself and every route below it.
+fn is_within(route: &str, base: &str) -> bool {
+    route
+        .strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn last_segment(route: &str) -> &str {
@@ -900,6 +981,134 @@ mod tests {
         let titles: Vec<&str> = app.children.iter().map(|c| c.title.as_str()).collect();
         assert_eq!(titles, ["Overview", "Incidents", "No Order"]);
         assert_eq!(app.target.as_deref(), Some("admin/services/app/overview"));
+    }
+
+    /// `luci-app-ttyd` and a terminal of its own as their packages ship them.
+    fn terminals(with_other: bool) -> MenuIndex {
+        let mut idx = MenuIndex::default();
+        let ttyd = r#"{
+            "admin/services": { "title": "Services", "action": { "type": "firstchild" } },
+            "admin/services/ttyd": {
+                "title": "Terminal",
+                "action": { "type": "firstchild" },
+                "depends": { "acl": ["luci-app-ttyd"] }
+            },
+            "admin/services/ttyd/ttyd": {
+                "title": "Terminal", "order": 1,
+                "action": { "type": "view", "path": "ttyd/term" }
+            },
+            "admin/services/ttyd/config": {
+                "title": "Config", "order": 2,
+                "action": { "type": "view", "path": "ttyd/config" }
+            }
+        }"#;
+        let other = r#"{
+            "admin/services/other": {
+                "title": "Other",
+                "action": { "type": "view", "path": "other/console" },
+                "depends": { "acl": ["other"] }
+            }
+        }"#;
+        for e in MenuIndex::parse_str("luci-app-ttyd", ttyd).expect("ttyd") {
+            idx.insert(e);
+        }
+        if with_other {
+            for e in MenuIndex::parse_str("other", other).expect("other") {
+                idx.insert(e);
+            }
+        }
+        idx
+    }
+
+    const TTYD_PAGES: [&str; 3] = [
+        "admin/services/ttyd",
+        "admin/services/ttyd/ttyd",
+        "admin/services/ttyd/config",
+    ];
+
+    #[test]
+    fn a_notice_stands_in_for_ttyd_and_its_tabs() {
+        let mut idx = terminals(false);
+        idx.register_builtin_native_modules(&crate::AclSet::default());
+        let tree = idx.build_tree("admin");
+        let ttyd = tree[0]
+            .children
+            .iter()
+            .find(|n| n.route == TTYD_ROUTE)
+            .expect("ttyd");
+        assert_eq!(ttyd.title, "Terminal");
+        assert!(
+            matches!(&ttyd.action, Some(MenuAction::Native { path, .. }) if path == "ttyd-notice")
+        );
+        assert_eq!(ttyd.depends_acl, ["luci-app-ttyd"]);
+        assert!(!ttyd.children.is_empty());
+        assert!(ttyd.children.iter().all(|c| c.title.is_empty()));
+        for route in TTYD_PAGES {
+            assert_eq!(
+                idx.resolve_target(route, &HashSet::new()).as_deref(),
+                Some(TTYD_ROUTE)
+            );
+        }
+        // The notice opens the settings behind it.
+        assert!(idx.is_app_view("luci-app-ttyd", TTYD_PAGES[2], "ttyd/config"));
+    }
+
+    #[test]
+    fn a_superseded_entry_leaves_the_menu_and_its_links_work() {
+        let mut idx = terminals(true);
+        idx.register_builtin_native_modules(&crate::AclSet::default());
+        assert!(idx.supersede("/admin/services/ttyd/", "admin/services/other"));
+        let tree = idx.build_tree("admin");
+        let listed: Vec<&str> = tree[0]
+            .children
+            .iter()
+            .filter(|n| !n.title.is_empty())
+            .map(|n| n.route.as_str())
+            .collect();
+        assert!(listed.contains(&"admin/services/other"), "{listed:?}");
+        assert!(!listed.contains(&TTYD_ROUTE), "{listed:?}");
+        for route in TTYD_PAGES {
+            assert_eq!(
+                idx.resolve_target(route, &HashSet::new()).as_deref(),
+                Some("admin/services/other")
+            );
+        }
+        // Whoever may not open the new page is not led to it.
+        let denied = HashSet::from(["admin/services/other".to_owned()]);
+        assert_eq!(idx.resolve_target(TTYD_ROUTE, &denied), None);
+        // A section does not open the page that left the menu.
+        let mut only = terminals(true);
+        assert!(only.supersede("admin/services/ttyd", "admin/services/other"));
+        assert_eq!(
+            only.resolve_target("admin/services", &denied),
+            None,
+            "nothing listed is left"
+        );
+    }
+
+    #[test]
+    fn supersede_leaves_alone_what_others_need() {
+        let mut idx = terminals(true);
+        for (route, target) in [
+            // Pages of other packages are below it.
+            ("admin/services", "admin/services/other"),
+            ("admin/services/ttyd", "admin/services/ttyd"),
+            ("admin/services/ttyd", "admin/services/ttyd/config"),
+            ("admin/services/ttyd", "admin/services/missing"),
+            ("admin/services/tty", "admin/services/other"),
+        ] {
+            assert!(!idx.supersede(route, target), "{route} -> {target}");
+        }
+        assert!(idx.superseded_routes.is_empty());
+        // Two that name each other: the second one stays in the menu.
+        let mut both = terminals(true);
+        assert!(both.supersede("admin/services/ttyd", "admin/services/other"));
+        assert!(!both.supersede("admin/services/other", "admin/services/ttyd"));
+        assert!(!both.supersede("admin/services/other", "admin/services/ttyd/config"));
+        assert_eq!(both.superseded_routes.len(), TTYD_PAGES.len());
+        // The new page may be the parent of the old one.
+        assert!(idx.supersede("admin/services/ttyd/config", "admin/services/ttyd"));
+        assert_eq!(idx.superseded_routes.len(), 1);
     }
 
     #[test]

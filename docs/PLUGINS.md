@@ -57,7 +57,7 @@ The daemon must not trust the gateway. The gateway only carries the ticket; what
 
 For `POST /api/plugins/<id>/action` with `{"action": "…", "payload": …}` the gateway connects to `socket_path`, writes one line of JSON, `{"plugin_id", "action", "username", "readonly", "payload"}`, and reads one line, `{"ok": true, "result": …}` or `{"ok": false, "error": "…"}`, of at most 2 MiB within 15 s. With `readonly` the daemon must refuse everything that changes something. It is set unless the account has `write` on every group of `required_acl`; a group without a `write` section makes it `true` for everybody, root included.
 
-The route is a menu entry of its own. `replaces` does not hide the entry it names, it only makes that entry open the plugin. If the package also ships a page for stock LuCI, use the same route in both.
+The route is a menu entry of its own. An entry named in `replaces` leaves the menu and the search together with the pages below it, and links to them open the plugin. It stays in the menu, and opens the plugin, when a page of another package is below it or when the two pages name each other. The rights of the replaced page do not matter for this: an account that may not open the plugin sees neither of them. If the package also ships a page for stock LuCI, use the same route in both.
 
 ### Rights
 

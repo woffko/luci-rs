@@ -10,7 +10,7 @@ use luci_rs_lmo::Catalog;
 use luci_rs_policy::{MenuAction, MenuIndex, NavNode};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 
@@ -82,13 +82,23 @@ impl SearchIndex {
                     let is_navigable =
                         matches!(action, MenuAction::View { .. } | MenuAction::Native { .. });
                     if is_navigable && seen_routes.insert(node.route.clone()) {
-                        let (labels, identifiers_lc) = match action {
+                        let (labels, mut identifiers_lc) = match action {
                             MenuAction::View { path } => {
                                 index_view_file(root_canon.as_deref(), path)
                             }
                             MenuAction::Native { path, .. } => native_extra_terms(path),
                             _ => (Vec::new(), Vec::new()),
                         };
+                        // Whoever looks for an app that left the menu finds
+                        // the page that took its place.
+                        let gone: BTreeSet<&str> = menu
+                            .superseded_routes
+                            .iter()
+                            .filter(|(_, target)| **target == node.route)
+                            .filter_map(|(old, _)| menu.entries.get(old))
+                            .map(|old| old.app_id.as_str())
+                            .collect();
+                        identifiers_lc.extend(gone.into_iter().map(folded));
                         let trail = trail_parts.join(" / ");
                         docs.push(SearchDoc {
                             kind: "route",
@@ -906,6 +916,44 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A page that left the menu is not found any more; its name leads to the
+    /// one that took its place.
+    #[test]
+    fn a_superseded_app_is_found_as_the_page_in_its_place() {
+        let mut menu = MenuIndex::default();
+        let ttyd = r#"{
+            "admin/services": { "title": "Services", "action": { "type": "firstchild" } },
+            "admin/services/ttyd": { "title": "Terminal", "action": { "type": "firstchild" } },
+            "admin/services/ttyd/config": {
+                "title": "Config", "action": { "type": "view", "path": "ttyd/config" }
+            }
+        }"#;
+        let console = r#"{
+            "admin/services/console": {
+                "title": "Console", "action": { "type": "view", "path": "console/main" }
+            }
+        }"#;
+        for (app, raw) in [("luci-app-ttyd", ttyd), ("console", console)] {
+            for e in MenuIndex::parse_str(app, raw).expect("menu") {
+                menu.insert(e);
+            }
+        }
+        menu.register_builtin_native_modules(&luci_rs_policy::AclSet::default());
+        let found = |menu: &MenuIndex, query: &str| -> Vec<String> {
+            SearchIndex::build(menu, Path::new("/nonexistent"))
+                .query(query, None, &HashSet::new(), 10)
+                .into_iter()
+                .filter(|hit| hit.kind == "route")
+                .map(|hit| hit.target)
+                .collect()
+        };
+        assert_eq!(found(&menu, "ttyd"), ["admin/services/ttyd"]);
+        assert!(found(&menu, "console ttyd").is_empty());
+        assert!(menu.supersede("admin/services/ttyd", "admin/services/console"));
+        assert_eq!(found(&menu, "ttyd"), ["admin/services/console"]);
+        assert!(found(&menu, "terminal").is_empty());
     }
 
     #[test]

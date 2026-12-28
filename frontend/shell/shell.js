@@ -1686,7 +1686,7 @@
     highlightActiveNav();
 
     // Dispatch built-in native replacements (`replaces` for commands.ut, openvpn.lua,
-    // Web Server (luci-rs), uHTTPd notice, and declarative SDK plugins)
+    // Web Server (luci-rs), uHTTPd and ttyd notices, and declarative SDK plugins)
     if (entry.action && entry.action.type === "native") {
       if (entry.action.path === "commands") {
         openNativeCommands();
@@ -1702,6 +1702,10 @@
       }
       if (entry.action.path === "uhttpd-notice") {
         openNativeUhttpdNotice();
+        return;
+      }
+      if (entry.action.path === "ttyd-notice") {
+        openNativeTtydNotice();
         return;
       }
       if (entry.action.path && entry.action.path.startsWith("plugin:")) {
@@ -2630,7 +2634,7 @@
           el("label", { class: "lrs-field" }, [
             _("ttyd WebSocket upstream"),
             ttydInput,
-            el("small", {}, _("Local ttyd endpoint used by Services › Terminal and /ws/app/luci-app-ttyd.")),
+            el("small", {}, _("Local ttyd endpoint behind /ws/app/luci-app-ttyd.")),
           ]),
           el("label", { class: "lrs-field" }, [
             _("Allowed Host headers (optional)"),
@@ -2784,6 +2788,70 @@
             s.coexist
               ? _("luci-rs is currently running alongside uHTTPd. To switch luci-rs to port 443, install an ACME certificate, or adjust listener settings, use Services › Web Server (luci-rs).")
               : _("uHTTPd has been stopped and disabled because luci-rs is the primary WebUI on port 443. Manage ports, ACME TLS certificates, and security policy under Services › Web Server (luci-rs).")
+          ),
+          el("div", { class: "lrs-actions" }, actions),
+        ]),
+      ])
+    );
+  }
+
+  // Native Notice: Services -> Terminal of `luci-app-ttyd`. The gateway sends
+  // it only while no plugin replaces that page.
+  function openNativeTtydNotice() {
+    unmountSandbox();
+    const host = $("overview-host");
+    host.classList.remove("hidden");
+    host.textContent = "";
+    const actions = [];
+    const software = "admin/system/package-manager";
+    if (resolveRouteEntry(software)) {
+      actions.push(
+        el(
+          "button",
+          { type: "button", class: "btn-primary", onclick: () => openRoute(software) },
+          _("Open System › Software")
+        )
+      );
+    }
+    actions.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn-ghost",
+          onclick: () => {
+            const params = new URLSearchParams({
+              route: "admin/services/ttyd/config",
+              view: "ttyd/config",
+              lang: state.lang,
+            });
+            mountSandbox("luci-app-ttyd", params);
+          },
+        },
+        _("Open ttyd settings")
+      )
+    );
+    host.appendChild(
+      el("div", { class: "lrs-notice-box" }, [
+        el("section", { class: "lrs-card" }, [
+          el("div", { class: "lrs-card-head" }, [
+            el("h3", {}, _("Terminal for stock LuCI (ttyd)")),
+            el("span", { class: "lrs-badge lrs-badge-warn" }, _("Not secure")),
+          ]),
+          el(
+            "p",
+            {},
+            _("This is an old plugin made for stock LuCI, and it is not secure. It opens a port of its own on this device, does not use the sign-in and the access rights of luci-rs, and by default sends the password and everything you type over the network without encryption.")
+          ),
+          el(
+            "p",
+            {},
+            _("Use the luci-rs-terminal package instead. Its terminal runs inside luci-rs, with the same encryption, sign-in and access rights. Once it is installed, this menu entry disappears.")
+          ),
+          el(
+            "p",
+            { class: "muted" },
+            _("The ttyd service may still be running. To stop it, switch it off in its settings or remove the packages luci-app-ttyd and ttyd.")
           ),
           el("div", { class: "lrs-actions" }, actions),
         ]),

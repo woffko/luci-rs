@@ -10,6 +10,8 @@ function entry(segment, title, spec = {}, children = []) {
 const view = (path, app) => ({ action: { type: "view", path }, app });
 const native = (path, app) => ({ action: { type: "native", plugin_id: `builtin-${path}`, path }, app });
 const first = { action: { type: "firstchild" } };
+/** A page another one has taken the place of; its entry has no title. */
+const alias = (path, app) => ({ action: { type: "alias", path }, app });
 
 /** Turns `entry()` records into the tree `/api/bootstrap` sends. */
 function buildMenu(entries, parent = "admin", app = "luci-base") {
@@ -27,7 +29,7 @@ function buildMenu(entries, parent = "admin", app = "luci-base") {
       title: e.title || "",
       order: e.order === undefined ? (i + 1) * 10 : e.order,
       action: e.action || null,
-      target: renderable ? route : type === "firstchild" && next ? next.target : null,
+      target: renderable ? route : type === "alias" ? e.action.path : type === "firstchild" && next ? next.target : null,
       depends_acl: [],
       children,
     };
@@ -66,7 +68,10 @@ function defaultMenu() {
         entry("zones", "Zones", view("unbound/zones", "luci-app-unbound")),
         entry("zone-details", "", view("unbound/zone-details", "luci-app-unbound")),
       ]),
-      entry("ttyd", "Terminal", view("ttyd/term", "luci-app-ttyd")),
+      entry("ttyd", "Terminal", native("ttyd-notice", "luci-app-ttyd"), [
+        // The tabs behind the notice: in no menu, a link leads to the notice.
+        entry("config", "", alias("admin/services/ttyd", "luci-app-ttyd")),
+      ]),
       entry("uhttpd", "uHTTPd", native("uhttpd-notice", "luci-app-uhttpd")),
     ]),
     entry("network", "Network", first, [
@@ -88,10 +93,11 @@ function defaultMenu() {
 
 /** Pages the shell mounts although the menu it gets does not have them, as
  * [app, route, view]: the Dashboard, which stock LuCI reaches through a
- * template, and the page behind the uHTTPd notice. */
+ * template, and the pages behind the uHTTPd and the ttyd notice. */
 const UNLISTED_VIEWS = [
   ["luci-mod-status-index", "admin/status/overview", "status/index"],
   ["luci-app-uhttpd", "admin/services/uhttpd", "uhttpd/uhttpd"],
+  ["luci-app-ttyd", "admin/services/ttyd/config", "ttyd/config"],
 ];
 
 const PALETTE = { high: "#0069d6", medium: "#3387de", low: "#99c3ef", on_primary: "#ffffff" };
@@ -144,4 +150,4 @@ return view.extend({
 });
 `;
 
-module.exports = { UNLISTED_VIEWS, buildMenu, defaultMenu, defaultView, entry, first, native, serverMode, theme, tlsStatus, view };
+module.exports = { UNLISTED_VIEWS, alias, buildMenu, defaultMenu, defaultView, entry, first, native, serverMode, theme, tlsStatus, view };
