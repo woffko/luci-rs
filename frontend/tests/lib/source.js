@@ -113,8 +113,8 @@ function frameRules() {
   };
   const page = body("sandbox_app_handler");
   return {
-    homeStub: /\brender_nav_stub\(/.test(body("shell_index")),
-    emptyStub: /\brender_nav_stub\(/.test(page),
+    homeStub: /\bnav_stub\(/.test(body("shell_index")),
+    emptyStub: /\bnav_stub\(/.test(page),
     checksView: /\bis_app_view\(/.test(page),
   };
 }
@@ -150,18 +150,26 @@ function cspProfile(appId) {
 }
 
 /** Policy of the frame document of `appId`, as `sandbox_csp_for_request()`. */
-function sandboxCsp(appId, { host, scheme = "http", ttydPort = 7681, upgradesCard = false } = {}) {
+function sandboxCsp(appId, { host, port, scheme = "http", ttydPort = 7681, upgradesCard = false } = {}) {
   const rel = `${GATEWAY}/security.rs`;
   const flags = literalAfter(rel, /pub const SANDBOX_FLAGS: &str =/, "SANDBOX_FLAGS");
   const text = literalAfter(rel, /format!\(\s*(?="sandbox \{SANDBOX_FLAGS\})/, "the policy of sandbox_csp_for_request()");
   const { connect, frame } = cspProfile(appId);
   if (appId === "luci-mod-status-index" && upgradesCard) connect.push("https://downloads.openwrt.org");
   if (appId === "luci-app-ttyd" && host) frame.push(`${scheme}://${host}:${ttydPort}`);
-  return text
+  const own = ownSources({ host, port, scheme });
+  const csp = text
     .replace("{SANDBOX_FLAGS}", flags)
+    .replaceAll("{own}", own)
     .replace("{connect}", connect.join(" ") || "'none'")
-    .replace("{frame}", frame.join(" ") || "'none'");
+    .replace("{frame}", frame.join(" ").replace("'self'", own) || "'none'");
+  if (/[{}]/.test(csp)) throw missing("every part of the policy", rel);
+  return csp;
 }
+
+/** `own_sources()`: the origin of the request next to 'self'. */
+const ownSources = ({ host, port, scheme = "http" } = {}) =>
+  host ? `'self' ${scheme}://${host}${port ? `:${port}` : ""}` : "'self'";
 
 /** The frame document, as `render_sandbox_html()`. */
 function sandboxHtml({ app, route, view, nonce, hasLuciBase }) {
@@ -185,12 +193,13 @@ function sandboxHtml({ app, route, view, nonce, hasLuciBase }) {
 }
 
 /** The stub document behind `/cgi-bin/luci/...` with its policy. */
-function navStub() {
+function navStub(address) {
   const rel = `${GATEWAY}/assets.rs`;
   const at = /pub fn render_nav_stub\(\) -> Response \{/;
   return {
     html: literalAfter(rel, new RegExp(`${at.source}\\s*const HTML: &str =`), "the document of render_nav_stub()"),
-    csp: literalAfter(rel, new RegExp(`${at.source}[\\s\\S]*?header::CONTENT_SECURITY_POLICY,`), "the policy of render_nav_stub()"),
+    csp: literalAfter(rel, new RegExp(`${at.source}[\\s\\S]*?header::CONTENT_SECURITY_POLICY,`), "the policy of render_nav_stub()")
+      .replace("script-src 'self'", `script-src ${ownSources(address)}`),
   };
 }
 

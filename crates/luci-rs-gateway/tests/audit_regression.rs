@@ -772,7 +772,7 @@ async fn round2_csp_logout_csrf_and_search_acl_filtering() {
         .unwrap()
         .to_owned();
     assert!(
-        ttyd_csp.contains("frame-src 'self' https://router.lan:7681"),
+        ttyd_csp.contains("frame-src 'self' https://router.lan:8443 https://router.lan:7681"),
         "ttyd CSP: {ttyd_csp}"
     );
 
@@ -2450,7 +2450,10 @@ async fn round2_navigation_stub_and_static_documents() {
             .unwrap()
             .to_owned();
         assert!(csp.contains("default-src 'none'"), "{uri}: {csp}");
-        assert!(csp.contains("script-src 'self'"), "{uri}: {csp}");
+        assert!(
+            csp.contains("script-src 'self' https://router.lan;"),
+            "{uri}: {csp}"
+        );
         assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store", "{uri}");
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let html = String::from_utf8_lossy(&body);

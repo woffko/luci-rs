@@ -478,14 +478,14 @@ const html = (text, csp, frame, status = 200) =>
   });
 const script = (text) => reply.raw(200, text, { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=60" });
 function navStub() {
-  const stub = source.navStub();
+  const stub = source.navStub({ host: this.host, port: this.port });
   return html(stub.html, stub.csp);
 }
 
 // The routes of `routes.rs`, in its order. `this` is the mock.
 const ROUTES = Object.entries({
   "GET /"(r) {
-    if (source.frameRules().homeStub && r.headers["sec-fetch-dest"] === "iframe") return navStub();
+    if (source.frameRules().homeStub && r.headers["sec-fetch-dest"] === "iframe") return navStub.call(this);
     return html(source.shellHtml(), source.shellCsp(this.host), "DENY");
   },
   "GET /favicon.ico": () => reply.raw(204, ""),
@@ -512,13 +512,14 @@ const ROUTES = Object.entries({
     const app = r.params.app;
     const { route = "", view = "", nonce = "" } = r.query;
     const rules = source.frameRules();
-    if (rules.emptyStub && !route && !view && !nonce) return navStub();
+    if (rules.emptyStub && !route && !view && !nonce) return navStub.call(this);
     if (rules.checksView && !this.hasView(app, route, view)) {
       const page = source.unknownPage();
       return html(page.html, page.csp, null, 404);
     }
     const csp = source.sandboxCsp(app, {
       host: this.host,
+      port: this.port,
       upgradesCard: this.state.statusCards.includes("11_upgrades.js"),
     });
     const own = this.documents.get(app);

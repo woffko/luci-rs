@@ -28,6 +28,9 @@ test("the served documents and policies are found in the gateway's sources", () 
   assert.match(frame, /^sandbox allow-scripts/);
   assert.doesNotMatch(frame, /allow-same-origin|\{/);
   assert.match(frame, /connect-src 'none'/);
+  // WebKit does not take 'self' for the router there.
+  const own = source.sandboxCsp("luci-app-adblock", { host: "192.0.2.1", port: 8443, scheme: "https" });
+  for (const kind of ["script", "style", "img", "font", "frame"]) assert.ok(own.includes(`${kind}-src 'self' https://192.0.2.1:8443`), kind);
   const html = source.sandboxHtml({ app: 'a"<b>', route: "r", view: "v", nonce: "n", hasLuciBase: false });
   assert.match(html, /data-app="a&quot;&lt;b&gt;"/);
   assert.doesNotMatch(html, /\/sandbox\/luci\.js/);

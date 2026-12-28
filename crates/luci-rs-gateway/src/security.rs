@@ -147,7 +147,7 @@ pub fn parse_host_port(raw_host: &str, allowed_hosts: &[String]) -> Option<(Stri
             if let Ok(ip) = trimmed.parse::<IpAddr>() {
                 ip.to_string().eq_ignore_ascii_case(&host_bare)
             } else {
-                trimmed.eq_ignore_ascii_case(&host_bare)
+                without_final_dot(trimmed).eq_ignore_ascii_case(without_final_dot(&host_bare))
             }
         })
     {
@@ -161,7 +161,10 @@ pub fn parse_host_port(raw_host: &str, allowed_hosts: &[String]) -> Option<(Stri
     }
 }
 
+/// `_` is no letter of a host name on the internet, but the System page of LuCI
+/// takes one, and a browser opens `https://my_router.lan/`.
 fn is_valid_host_or_ipv4(h: &str) -> bool {
+    let h = without_final_dot(h);
     if h.is_empty() || h.len() > 253 {
         return false;
     }
@@ -178,12 +181,19 @@ fn is_valid_host_or_ipv4(h: &str) -> bool {
         }
         if !bytes
             .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         {
             return false;
         }
     }
     true
+}
+
+/// `router.lan.` is the full name of `router.lan`. To a browser the two are
+/// different origins, so the dot stays everywhere but in comparisons with
+/// configured names.
+fn without_final_dot(host: &str) -> &str {
+    host.strip_suffix('.').unwrap_or(host)
 }
 
 /// Extracts the request host authority from HTTP/1.1 `Host` header OR HTTP/2 `:authority` (URI).
@@ -203,6 +213,13 @@ pub enum RequestScheme {
 }
 
 impl RequestScheme {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+
     pub fn default_port(self) -> u16 {
         match self {
             Self::Http => 80,
@@ -378,6 +395,16 @@ pub fn shell_csp_for_host(host: Option<&str>) -> String {
     )
 }
 
+/// `'self'` and the origin of the request by name, for the policy of a document
+/// that has an opaque origin. `host` is a value [`parse_host_port`] returned.
+pub fn own_sources(host: &str, port: Option<u16>, scheme: RequestScheme) -> String {
+    let scheme = scheme.name();
+    match port {
+        Some(port) => format!("'self' {scheme}://{host}:{port}"),
+        None => format!("'self' {scheme}://{host}"),
+    }
+}
+
 /// Sandbox flags of app documents: scripts, forms and downloads as before;
 /// `allow-modals` for the `confirm()` / `alert()` dialogs some LuCI pages use
 /// (firmware reset, file browser, key regeneration), which the browser labels
@@ -387,10 +414,13 @@ pub const SANDBOX_FLAGS: &str = "allow-scripts allow-forms allow-downloads allow
 /// Strict per-app Content-Security-Policy for a `null`-origin sandboxed iframe
 /// (NO `'unsafe-eval'`, NO inline scripts; narrow `connect-src`/`frame-src` per `CspProfile`).
 pub fn sandbox_csp(app_id: &str) -> String {
-    sandbox_csp_for_request(app_id, None, RequestScheme::Https, None, false)
+    sandbox_csp_for_request(app_id, None, None, RequestScheme::Https, None, false)
 }
 
 /// Request-aware variant of [`sandbox_csp`]:
+/// - Names the origin of the request next to `'self'`. The document has an
+///   opaque origin, and WebKit (Safari, every browser on iOS) compares `'self'`
+///   with that one, so it would load neither scripts nor styles of the page.
 /// - When `luci-app-attendedsysupgrade`'s `11_upgrades.js` status card is
 ///   installed, permits `luci-mod-status-index` to query
 ///   `https://downloads.openwrt.org`.
@@ -400,11 +430,14 @@ pub fn sandbox_csp(app_id: &str) -> String {
 pub fn sandbox_csp_for_request(
     app_id: &str,
     request_host: Option<&str>,
+    request_port: Option<u16>,
     scheme: RequestScheme,
     ttyd_port: Option<u16>,
     allow_overview_upgrades: bool,
 ) -> String {
     let mut profile = CspProfile::for_app(app_id);
+    let host = request_host.filter(|host| validate_host_header(host, &[]).is_some());
+    let proto = scheme.name();
     if app_id == "luci-mod-status-index" && allow_overview_upgrades {
         let dl = "https://downloads.openwrt.org".to_owned();
         if !profile.connect_src.contains(&dl) {
@@ -412,17 +445,21 @@ pub fn sandbox_csp_for_request(
         }
     }
     if app_id == "luci-app-ttyd" {
-        if let (Some(host), Some(port)) = (request_host, ttyd_port) {
-            if port > 0 && validate_host_header(host, &[]).is_some() {
-                let proto = match scheme {
-                    RequestScheme::Https => "https",
-                    RequestScheme::Http => "http",
-                };
+        if let (Some(host), Some(port)) = (host, ttyd_port) {
+            if port > 0 {
                 let origin = format!("{proto}://{host}:{port}");
                 if !profile.frame_src.contains(&origin) {
                     profile.frame_src.push(origin);
                 }
             }
+        }
+    }
+    let own = host.map_or("'self'".to_owned(), |host| {
+        own_sources(host, request_port, scheme)
+    });
+    for source in &mut profile.frame_src {
+        if source == "'self'" {
+            source.clone_from(&own);
         }
     }
     let connect = if profile.connect_src.is_empty() {
@@ -440,7 +477,7 @@ pub fn sandbox_csp_for_request(
     // tab). Its flags must stay equal to the iframe's `sandbox` attribute and
     // must never contain `allow-same-origin`.
     format!(
-        "sandbox {SANDBOX_FLAGS}; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src {connect}; frame-src {frame}; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
+        "sandbox {SANDBOX_FLAGS}; default-src 'none'; script-src {own}; style-src {own} 'unsafe-inline'; img-src {own} data: blob:; font-src {own} data:; connect-src {connect}; frame-src {frame}; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
     )
 }
 
@@ -595,9 +632,24 @@ mod tests {
             None
         );
 
+        // What LuCI lets a device be called, and the full form of a name. The
+        // dot is a part of the origin that the browser sends.
+        let mine = ["my_router.lan".to_owned()];
+        for name in ["my_router.lan", "my_router.lan."] {
+            assert_eq!(validate_host_header(name, &mine), Some(name.into()));
+        }
+        assert_eq!(
+            validate_host_header("router.lan", &["router.lan.".into()]),
+            Some("router.lan".into())
+        );
+        assert_eq!(validate_host_header("other_router.lan", &mine), None);
+
         // Injection / open-redirect payloads must be rejected
         for bad in [
             "",
+            ".",
+            "router..lan",
+            "router.lan..",
             "evil.com/path",
             "router.lan@evil.com",
             "router.lan\r\nLocation: https://evil.com",
@@ -785,6 +837,39 @@ mod tests {
 
         let adblock = sandbox_csp("luci-app-adblock");
         assert!(adblock.contains("frame-src 'self'"));
+    }
+
+    /// WebKit compares `'self'` with the opaque origin of the document, so the
+    /// router has to be there by name as well, and nothing else.
+    #[test]
+    fn sandbox_csp_names_the_origin_of_the_request() {
+        let csp = |app: &str, host, port, scheme| {
+            sandbox_csp_for_request(app, host, port, scheme, None, false)
+        };
+        let page = csp(
+            "luci-app-adblock",
+            Some("router.lan"),
+            Some(8443),
+            RequestScheme::Https,
+        );
+        let own = "'self' https://router.lan:8443";
+        for directive in [
+            format!("script-src {own};"),
+            format!("style-src {own} 'unsafe-inline';"),
+            format!("img-src {own} data: blob:;"),
+            format!("font-src {own} data:;"),
+            format!("frame-src {own};"),
+            "connect-src 'none';".into(),
+            "frame-ancestors 'self';".into(),
+        ] {
+            assert!(page.contains(&directive), "{directive} in {page}");
+        }
+        let plain = csp("luci-app-kea", Some("[fd00::1]"), None, RequestScheme::Http);
+        assert!(plain.contains("script-src 'self' http://[fd00::1];"));
+        assert!(plain.contains("frame-src 'none';"));
+        // Never something that could add a source or a directive.
+        let odd = csp("luci-app-kea", Some("a; b"), Some(1), RequestScheme::Https);
+        assert_eq!(odd, sandbox_csp("luci-app-kea"));
     }
 
     #[test]

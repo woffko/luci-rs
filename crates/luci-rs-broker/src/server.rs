@@ -1637,7 +1637,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 continue;
             }
             let valid_ip = h.parse::<IpAddr>().is_ok();
-            let valid_dns = is_valid_acme_domain(h);
+            // As the gateway reads the `Host` of a request: LuCI lets a device
+            // have a `_` in its name, and a full name may end in a dot.
+            let name = h.strip_suffix('.').unwrap_or(h).replace('_', "u");
+            let valid_dns = is_valid_acme_domain(&name);
             if !valid_ip && !valid_dns {
                 return BrokerResponse::err(
                     400,

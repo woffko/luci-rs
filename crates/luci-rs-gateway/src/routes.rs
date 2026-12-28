@@ -21,9 +21,9 @@ use crate::plugin_ws;
 use crate::search::SearchIndex;
 use crate::security::{
     build_clear_cookie, build_session_cookie, extract_request_host, extract_session_cookie,
-    is_valid_app_id, sandbox_csp_for_request, shell_csp_for_host, sibling_origins,
-    validate_host_header, validate_same_origin, DownloadTicketStore, RequestScheme,
-    PLUGIN_PAGE_CSP,
+    is_valid_app_id, own_sources, parse_host_port, sandbox_csp_for_request, shell_csp_for_host,
+    sibling_origins, validate_host_header, validate_same_origin, DownloadTicketStore,
+    RequestScheme, PLUGIN_PAGE_CSP,
 };
 use crate::shared_answer::SharedAnswer;
 use crate::shared_buf::{FileStamp, SharedBuffers};
@@ -279,10 +279,10 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route("/sandbox/luci.js", get(sandbox_luci_runtime_handler::<B>))
         .route("/sandbox/app/{app_id}", get(sandbox_app_handler::<B>))
         // Where a page lands that sends its own frame to another LuCI page.
-        .route("/sandbox/app/{app_id}/{*rest}", get(nav_stub))
-        .route("/cgi-bin/luci", get(nav_stub))
-        .route("/cgi-bin/luci/", get(nav_stub))
-        .route("/cgi-bin/luci/{*path}", get(nav_stub))
+        .route("/sandbox/app/{app_id}/{*rest}", get(nav_stub::<B>))
+        .route("/cgi-bin/luci", get(nav_stub::<B>))
+        .route("/cgi-bin/luci/", get(nav_stub::<B>))
+        .route("/cgi-bin/luci/{*path}", get(nav_stub::<B>))
         .route("/sandbox/mod/{*path}", get(sandbox_mod_handler::<B>))
         .route("/api/health", get(api_health::<B>))
         .route("/api/ui/language", get(api_ui_language::<B>))
@@ -496,6 +496,7 @@ async fn shell_index<B: BrokerClient>(
     State(state): State<Arc<AppState<B>>>,
     uri: Uri,
     headers: HeaderMap,
+    scheme: RequestScheme,
 ) -> Response {
     // The interface never runs inside a frame. A page whose frame went to the
     // start page (LuCI does that after a restart) gets the stub, which asks
@@ -504,7 +505,7 @@ async fn shell_index<B: BrokerClient>(
         .get("sec-fetch-dest")
         .is_some_and(|v| v.as_bytes() == b"iframe")
     {
-        return render_nav_stub();
+        return nav_stub(State(state), uri, headers, scheme).await;
     }
     let host = extract_request_host(&headers, &uri)
         .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts));
@@ -530,8 +531,28 @@ async fn embedded_asset(Path(path): Path<String>) -> Response {
     serve_embedded_asset(&path)
 }
 
-async fn nav_stub() -> Response {
-    render_nav_stub()
+/// The stub is shown in the frame of a page, which gives it an opaque origin:
+/// see [`sandbox_csp_for_request`] for what WebKit makes of `'self'` there.
+async fn nav_stub<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    uri: Uri,
+    headers: HeaderMap,
+    scheme: RequestScheme,
+) -> Response {
+    let mut stub = render_nav_stub();
+    let own = extract_request_host(&headers, &uri)
+        .and_then(|raw| parse_host_port(raw, &state.config.allowed_hosts))
+        .map(|(host, port)| own_sources(&host, port, scheme));
+    let policy = stub.headers().get(header::CONTENT_SECURITY_POLICY);
+    let policy = policy.and_then(|csp| csp.to_str().ok());
+    let policy = policy.zip(own).and_then(|(csp, own)| {
+        HeaderValue::from_str(&csp.replace("script-src 'self'", &format!("script-src {own}"))).ok()
+    });
+    if let Some(policy) = policy {
+        stub.headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
+    }
+    stub
 }
 
 async fn sandbox_luci_runtime_handler<B: BrokerClient>(
@@ -614,7 +635,7 @@ async fn sandbox_app_handler<B: BrokerClient>(
     // Every page the shell mounts has these three. Without them the address is
     // one a page sent its own frame to ("collectd", "?x=y").
     if q.nonce.is_empty() && q.view.is_empty() && q.route.is_empty() {
-        return render_nav_stub();
+        return nav_stub(State(state), uri, headers, scheme).await;
     }
     if !is_valid_app_id(&app_id) {
         return api_error(StatusCode::BAD_REQUEST, "invalid app_id");
@@ -656,8 +677,9 @@ async fn sandbox_app_handler<B: BrokerClient>(
         .join("include")
         .join("11_upgrades.js")
         .is_file();
-    let req_host = extract_request_host(&headers, &uri)
-        .and_then(|raw| validate_host_header(raw, &state.config.allowed_hosts));
+    let (req_host, req_port) = extract_request_host(&headers, &uri)
+        .and_then(|raw| parse_host_port(raw, &state.config.allowed_hosts))
+        .unzip();
     let ttyd_port = parse_upstream_port(&state.config.ttyd_upstream).or(Some(7681));
     let html = render_sandbox_html(&app_id, &q.route, &q.view, &q.nonce, has_luci_base);
     let mut resp = (StatusCode::OK, html).into_response();
@@ -674,6 +696,7 @@ async fn sandbox_app_handler<B: BrokerClient>(
     let csp_str = sandbox_csp_for_request(
         &app_id,
         req_host.as_deref(),
+        req_port.flatten(),
         scheme,
         ttyd_port,
         has_upgrades_card,
