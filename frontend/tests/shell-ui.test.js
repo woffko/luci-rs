@@ -28,7 +28,10 @@ browserTest("a long host name is cut off and pushes nothing aside", { gateway: {
       if (menu === "sidebar" && viewport === PHONE) await h.page.click("#mobile-menu-btn");
       const where = `${menu}, ${viewport.width}`;
       assert.equal(await h.page.textContent("#brand-name"), name);
-      const [bar, text, badge] = [await h.box("#sidebar"), await h.box("#brand-name"), await h.box("#ha-badge")];
+      // In one go: the drawer of the phone may still be moving.
+      const [bar, text, badge] = await h.page.evaluate(() =>
+        ["sidebar", "brand-name", "ha-badge"].map((id) => document.getElementById(id).getBoundingClientRect().toJSON())
+      );
       assert.ok(text.right - text.left > 60, `${where}: the start can be read`);
       assert.ok(text.right <= badge.left, `${where}: the name ends at ${text.right}, the role starts at ${badge.left}`);
       assert.ok(badge.right <= bar.right, `${where}: the role ends at ${badge.right}, the menu at ${bar.right}`);
