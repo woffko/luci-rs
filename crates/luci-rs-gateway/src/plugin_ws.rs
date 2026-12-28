@@ -11,6 +11,7 @@
 //!   while the output of a program does not.
 
 use crate::broker_client::BrokerClient;
+use crate::budget::json_cost;
 use crate::routes::{api_error, broker_json_response, AppState};
 use axum::body::Bytes;
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -19,9 +20,11 @@ use axum::response::Response;
 use bytes::{Buf, BytesMut};
 use futures_util::{poll, SinkExt, StreamExt};
 use luci_rs_broker::protocol::BrokerRequest;
+use luci_rs_plugin_sdk::resolve_socket_path;
 use serde_json::{Map, Value};
 use std::future::Future;
 use std::net::IpAddr;
+use std::path::Path;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -30,7 +33,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
-use tokio::time::{sleep, sleep_until, timeout, Instant, MissedTickBehavior};
+use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant, MissedTickBehavior};
 use tracing::warn;
 
 /// A tag and 64 KiB of payload.
@@ -38,6 +41,14 @@ pub const MAX_FRAME_BYTES: usize = 64 * 1024 + 1;
 /// Longer messages are read to their end, so that the browser gets to know the
 /// reason; beyond this the connection just ends.
 const MAX_READ_BYTES: usize = 1024 * 1024;
+/// The frame that opens a session. The largest ticket, for 16 profiles with long
+/// names, takes 2.5 KiB of it; the rest is for fields of the plugin.
+const MAX_OPEN_BYTES: usize = 8 * 1024;
+/// The frame that ends a session.
+const MAX_KILL_BYTES: usize = 256;
+/// Memory for a parsed control message ([`json_cost`]): [`MAX_OPEN_BYTES`] of
+/// text with a few dozen fields, not thousands of tiny elements.
+const MAX_CONTROL_COST: usize = 64 * 1024;
 /// Input that waits for the daemon before the browser is no longer read.
 const MAX_WAITING_BYTES: usize = 1024 * 1024;
 
@@ -94,16 +105,7 @@ pub(crate) async fn open<B: BrokerClient>(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
         return resp;
     };
-    let connected = async {
-        let path =
-            luci_rs_plugin_sdk::resolve_socket_path(&state.config.plugin_socket_root, socket)
-                .map_err(|e| e.to_string())?;
-        timeout(CONNECT_TIMEOUT, UnixStream::connect(path))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())
-    };
-    let plugin = match connected.await {
+    let plugin = match connect(&state.config.plugin_socket_root, socket).await {
         Ok(stream) => stream,
         Err(e) => {
             warn!(plugin = %plugin_id, "no connection to the plugin: {e}");
@@ -122,6 +124,21 @@ pub(crate) async fn open<B: BrokerClient>(
                 warn!(plugin = %plugin_id, "plugin session closed: {}", end.reason);
             }
         })
+}
+
+/// Connects to a socket that a manifest names. The error is for the log only:
+/// it may hold a path.
+pub(crate) async fn connect(root: &Path, socket: &str) -> Result<UnixStream, String> {
+    let (root, socket) = (root.to_owned(), socket.to_owned());
+    let resolved = tokio::task::spawn_blocking(move || resolve_socket_path(&root, &socket));
+    let path = resolved
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    timeout(CONNECT_TIMEOUT, UnixStream::connect(path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 fn session_info(cookie: &str, touch: bool) -> BrokerRequest {
@@ -245,7 +262,11 @@ async fn bridge<B: BrokerClient>(
             } else if frame[0] == TAG_DATA {
                 typed.notify_one();
             } else if frame[0] == TAG_CONTROL {
-                killed.get_or_insert(heard);
+                if killed.is_some() {
+                    // Clicked twice. The daemon has been told.
+                    continue;
+                }
+                killed = Some(heard);
             }
             if taken {
                 waiting.extend_from_slice(&(frame.len() as u32).to_be_bytes());
@@ -340,27 +361,34 @@ async fn bridge<B: BrokerClient>(
     let farewell = async {
         if end.code == LEFT.code {
             // Sends the answer to a browser that has closed properly.
-            let _ = to_browser.close().await;
+            let _ = timeout(LEAVE_TIMEOUT, to_browser.close()).await;
             return;
         }
+        // The end of a long output takes its time on a slow line.
+        let limit = match end.code {
+            close_code::NORMAL => CLOSE_TIMEOUT.max(3 * ping_interval),
+            _ => CLOSE_TIMEOUT,
+        };
+        let started = Instant::now();
         let close = Message::Close(Some(CloseFrame {
             code: end.code,
             reason: end.reason.into(),
         }));
-        if to_browser.send(close).await.is_ok() {
+        if outflow.run(to_browser.send(close), limit).await {
             // Closing a connection that still brings something resets it, and
             // what is on its way to the browser is lost. So the browser is
-            // heard, no longer listened to, until it has answered.
-            while let Some(Ok(_)) = from_browser.next().await {}
+            // heard, no longer listened to, until it has answered. For one
+            // that has always kept up, nothing much is on its way.
+            let limit = if outflow.slow.load(Ordering::Relaxed) {
+                limit
+            } else {
+                CLOSE_TIMEOUT
+            };
+            let answer = async { while let Some(Ok(_)) = from_browser.next().await {} };
+            let _ = timeout_at(started + limit, answer).await;
         }
     };
-    // The end of a long output takes its time on a slow line.
-    let patience = match end.code {
-        close_code::ABNORMAL => LEAVE_TIMEOUT,
-        close_code::NORMAL => CLOSE_TIMEOUT.max(3 * ping_interval),
-        _ => CLOSE_TIMEOUT,
-    };
-    let _ = tokio::join!(last_input, timeout(patience, farewell));
+    tokio::join!(last_input, farewell);
     end
 }
 
@@ -371,6 +399,9 @@ struct Outflow {
     waits: AtomicBool,
     /// It has done so.
     moved: Notify,
+    /// It has had to be waited for at some time, so a lot of output may still
+    /// be on its way when the last of it is written.
+    slow: AtomicBool,
 }
 
 impl Outflow {
@@ -383,6 +414,7 @@ impl Outflow {
         if let Poll::Ready(done) = poll!(step.as_mut()) {
             return done.is_ok();
         }
+        self.slow.store(true, Ordering::Relaxed);
         self.waits.store(true, Ordering::Relaxed);
         let done = timeout(limit, step).await;
         self.waits.store(false, Ordering::Relaxed);
@@ -419,10 +451,19 @@ fn check_browser_frame(frame: Bytes, open: bool) -> Result<Bytes, &'static str> 
         Some(&(TAG_DATA | TAG_RESIZE | TAG_FLOW_CONTROL)) if open => Ok(frame),
         Some(&(TAG_DATA | TAG_RESIZE | TAG_FLOW_CONTROL)) => Err("the session is not open"),
         Some(&TAG_CONTROL) => {
+            let (wanted, limit) = if open {
+                ("kill_session", MAX_KILL_BYTES)
+            } else {
+                ("open_session", MAX_OPEN_BYTES)
+            };
+            if frame.len() > limit || json_cost(&frame[1..]) > MAX_CONTROL_COST {
+                return Err("control message too long");
+            }
             let message: Map<String, Value> =
                 serde_json::from_slice(&frame[1..]).map_err(|_| "malformed control message")?;
-            let wanted = if open { "kill_session" } else { "open_session" };
-            if message.get("op").and_then(Value::as_str) != Some(wanted) {
+            let op = message.get("op").and_then(Value::as_str);
+            // Nothing else belongs to the end of a session.
+            if op != Some(wanted) || (open && message.len() > 1) {
                 return Err("control message not allowed");
             }
             let mut out = vec![TAG_CONTROL];
@@ -467,6 +508,46 @@ mod tests {
         }
         for frame in [b"\x00ls\n".as_slice(), b"\x00", b"\x01{}", b"\x02\x01"] {
             assert_eq!(check(frame, true).unwrap(), frame);
+        }
+    }
+
+    /// Round 4 (G5): 64 KiB of tiny elements take a hundred times as much when
+    /// parsed, and a page could send them one after the other.
+    #[test]
+    fn a_control_message_is_small_and_simple() {
+        let control = |text: String| [&[TAG_CONTROL], text.as_bytes()].concat();
+        let open = |rest: &str| control(format!(r#"{{"op":"open_session",{rest}}}"#));
+        // A ticket for 16 profiles, all names as long as they may be, and what
+        // a plugin may want to say itself.
+        let ticket = "a".repeat(2_600);
+        let largest = open(&format!(
+            r#""ticket":"{ticket}","cols":500,"rows":200,"env":{{"TERM":"xterm","LANG":"C"}}"#
+        ));
+        let sent = check(&largest, false).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sent[1..]).unwrap(),
+            serde_json::from_slice::<Value>(&largest[1..]).unwrap()
+        );
+        let filled = |length: usize| {
+            let rest = length - open(r#""ticket":"""#).len();
+            open(&format!(r#""ticket":"{}""#, "a".repeat(rest)))
+        };
+        assert!(check(&filled(MAX_OPEN_BYTES), false).is_ok());
+        for bomb in [
+            filled(MAX_OPEN_BYTES + 1),
+            open(&format!(r#""x":[{}0]"#, r#"{"":0},"#.repeat(1_000))),
+            open(&format!(r#""x":[{}0]"#, "0,".repeat(1_000))),
+        ] {
+            assert_eq!(check(&bomb, false), Err("control message too long"));
+        }
+
+        let kill = |rest: &str| control(format!(r#"{{"op":"kill_session"{rest}}}"#));
+        assert!(check(&kill(&" ".repeat(MAX_KILL_BYTES - 22)), true).is_ok());
+        for (more, reason) in [
+            (" ".repeat(MAX_KILL_BYTES), "control message too long"),
+            (r#","x":1"#.into(), "control message not allowed"),
+        ] {
+            assert_eq!(check(&kill(&more), true), Err(reason));
         }
     }
 

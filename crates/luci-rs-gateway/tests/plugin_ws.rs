@@ -480,6 +480,33 @@ async fn what_a_browser_must_not_send_ends_the_session() {
     }
 }
 
+/// Round 4 (G5): every one of them was parsed and went on to the daemon.
+#[tokio::test]
+async fn the_end_of_a_session_is_asked_for_once() {
+    let f = Fixture::new("kill").await;
+    let kill = b"\x04{\"op\":\"kill_session\"}";
+    let (mut browser, mut daemon) = f.session().await;
+    // Somebody clicks twice. That is no reason to cut off the last output.
+    for _ in 0..3 {
+        say(&mut browser, kill).await;
+    }
+    say(&mut browser, b"\x00x").await;
+    assert_eq!(take(&mut daemon).await, kill);
+    assert_eq!(take(&mut daemon).await, b"\x00x");
+    give(&mut daemon, b"\x00bye").await;
+    drop(daemon);
+    assert_eq!(hear(&mut browser).await, b"\x00bye");
+    assert_eq!(told(&mut browser).await, (1000, String::new()));
+    // What it must not send ends the connection after that, too.
+    let large = [kill.as_slice(), &[b' '; 1000]].concat();
+    for frame in [large.as_slice(), OPEN] {
+        let (mut browser, _daemon) = f.session().await;
+        say(&mut browser, kill).await;
+        say(&mut browser, frame).await;
+        assert_eq!(told(&mut browser).await.0, 1008, "{frame:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_session_ends_with_the_web_session() {
     let f = Fixture::new("ends").await;
@@ -632,6 +659,78 @@ async fn a_slow_browser_gets_all_of_the_output() {
     };
     let ((), read) = tokio::join!(print, read_slowly(&mut browser, 25));
     assert_eq!(read, (200 * 64 * 1024, 1000));
+    f.all_ended().await;
+}
+
+/// Round 4 (G9): a browser that does not answer the end of a session kept its
+/// place for 90 s, whether it had kept up with the output or not.
+#[tokio::test]
+async fn a_browser_that_does_not_answer_the_end_gives_its_place_back() {
+    let f = Fixture::new("no-answer").await;
+    let (_silent, mut daemon) = f.session().await;
+    give(&mut daemon, b"\x00bye").await;
+    drop(daemon);
+    let (mut talks, daemon) = f.session().await;
+    drop(daemon);
+    let talk = async {
+        loop {
+            // Until the gateway closes the connection.
+            let _ = talks.send(Message::Binary(b"\x00x".to_vec().into())).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ended = async {
+        while f.state.ws_slots.in_use() != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        () = talk => unreachable!(),
+        ended = timeout(2 * WAIT, ended) => ended.expect("a session goes on"),
+    }
+}
+
+/// But the end of a long output takes as long as it takes.
+#[tokio::test]
+async fn a_browser_far_behind_gets_the_output_after_the_end() {
+    let f = Fixture::new("far-behind").await;
+    let (browser, mut daemon) = f.session().await;
+    let block = [&(64 * 1024u32).to_be_bytes()[..], &[0; 64 * 1024]].concat();
+    // Until everything is full.
+    let mut sent = 0;
+    let pause = Duration::from_millis(300);
+    while let Ok(n) = timeout(pause, daemon.write(&block[sent % block.len()..])).await {
+        sent += n.unwrap();
+    }
+    let rest = sent.next_multiple_of(block.len()) - sent;
+    let (mut to_gateway, mut from_gateway) = browser.split();
+    let print = async {
+        let rest = &block[block.len() - rest..];
+        daemon.write_all(rest).await.unwrap();
+        drop(daemon);
+    };
+    let read = async {
+        let mut bytes = 0;
+        loop {
+            match timeout(WAIT, from_gateway.next())
+                .await
+                .expect("nothing comes")
+            {
+                Some(Ok(Message::Binary(frame))) => bytes += frame.len(),
+                Some(Ok(Message::Close(Some(close)))) => return (bytes, u16::from(close.code)),
+                other => panic!("after {bytes} bytes: {other:?}"),
+            }
+            // The page has something to say meanwhile.
+            to_gateway
+                .send(Message::Binary(b"\x02\x00".to_vec().into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let ((), read) = tokio::join!(print, read);
+    assert_eq!(read, ((sent + rest) / block.len() * 64 * 1024, 1000));
+    drop((to_gateway, from_gateway));
     f.all_ended().await;
 }
 

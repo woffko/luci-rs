@@ -188,7 +188,8 @@ The payload is JSON:
 | `0x03` | State as JSON | no | yes |
 | `0x04` | Control as JSON with `op` | `open_session`, `kill_session` | yes |
 
-- The first message must be `0x04` with `{"op": "open_session", "ticket": "…", …}` and must come within 5 s. Later only `0x04` with `kill_session` is allowed.
+- The first message must be `0x04` with `{"op": "open_session", "ticket": "…", …}` and must come within 5 s. It has at most 8 KiB, tag included. A ticket takes up to 2.5 KiB of that; the rest is for a few dozen fields of the plugin, not for long lists.
+- Later only `0x04` with `{"op": "kill_session"}` is allowed, with no other key and in at most 256 bytes. The daemon gets the first one; the gateway drops any that follow.
 - The gateway reads a `0x04` payload and writes it anew. The daemon sees every key once.
 - A frame that a browser must not send ends the connection with close code 1008 and a reason, a text message with 1003. A message over 1 MiB just ends the connection.
 - Close code 1000 means that the connection to the daemon has ended, also when it has crashed; a daemon that ends a session as planned should say so in a state message (`0x03`) first. 1008 with `session ended` that the web session is over, 1011 that the daemon does not answer as described here.
