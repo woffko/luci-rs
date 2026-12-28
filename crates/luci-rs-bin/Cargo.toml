@@ -1,0 +1,19 @@
+[package]
+name = "luci-rs-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["tls-ring", "ephemeral-cert"]
+tls-ring = ["luci-rs-gateway/tls-ring"]
+ephemeral-cert = ["luci-rs-gateway/ephemeral-cert"]
+tls-rustcrypto = ["luci-rs-gateway/tls-rustcrypto"]
+
+[dependencies]
+luci-rs-broker = { path = "../luci-rs-broker" }
+luci-rs-gateway = { path = "../luci-rs-gateway", default-features = false }

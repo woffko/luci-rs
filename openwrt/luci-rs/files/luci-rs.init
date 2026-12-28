@@ -9,7 +9,9 @@ EXTRA_COMMANDS="sighup regen_cert"
 EXTRA_HELP="	sighup      Reload TLS certificate, menu.d, and i18n catalogs without restarting
 	regen_cert  Regenerate the self-signed TLS certificate in /etc/luci-rs and reload"
 
+# A link to PROG_FILE, which is the broker under another name.
 PROG=/usr/bin/luci-rs
+PROG_FILE=/usr/libexec/luci-rs-bin
 BROKER_SOCK=/var/run/luci-rs-broker/broker.sock
 # The only directory in which this script creates, replaces or re-owns files.
 TLS_DIR=/etc/luci-rs
@@ -359,6 +361,8 @@ start_service() {
 	# certificate is renamed into place and has to be visible to the running
 	# gateway at the next SIGHUP.
 	procd_add_jail luci-rs
+	# ujail mounts the program itself, at present the file behind the link.
+	procd_add_jail_mount "$PROG_FILE"
 	procd_add_jail_mount /www /usr/share/luci /usr/share/rpcd/acl.d /usr/lib/lua/luci/i18n /usr/share/luci-rs
 	[ -d "$TLS_DIR" ] && procd_add_jail_mount "$TLS_DIR"
 	add_tls_jail_mount "$tls_cert"

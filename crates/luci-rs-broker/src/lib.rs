@@ -11,6 +11,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 pub mod acme;
+pub mod cli;
 pub mod cmdline;
 pub mod confirm;
 pub mod cutover;

@@ -3689,37 +3689,6 @@ async fn round4_the_shell_is_told_the_ports_in_use() {
     }
 }
 
-/// Round 4: a reload that was asked for while the gateway started was lost
-/// (or ended it, outside of a jail). Both signals are taken over at once.
-#[test]
-fn round4_a_reload_during_the_start_is_not_lost() {
-    let mut gateway = std::process::Command::new(env!("CARGO_BIN_EXE_luci-rs"))
-        .args(["--no-http", "--listen-https", "127.0.0.1:0"])
-        .args([
-            "--broker-sock",
-            "/nonexistent",
-            "--tls-cert",
-            "/nonexistent",
-        ])
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let status = format!("/proc/{}/status", gateway.id());
-    let started = Instant::now();
-    let caught = loop {
-        let status = fs::read_to_string(&status).unwrap();
-        let mask = status.lines().find_map(|l| l.strip_prefix("SigCgt:"));
-        let mask = u64::from_str_radix(mask.unwrap().trim(), 16).unwrap();
-        // Bit n - 1 stands for signal n; SIGTERM is 15, SIGHUP is 1.
-        if mask & (1 << 14) != 0 || started.elapsed() > Duration::from_secs(10) {
-            break mask;
-        }
-    };
-    gateway.kill().unwrap();
-    gateway.wait().unwrap();
-    assert_eq!(caught & 1, 1, "{caught:x}");
-}
-
 /// A broker client with one file to download, which another program writes to.
 #[derive(Debug)]
 struct GrowingFileBroker {

@@ -5,7 +5,8 @@
 //! that the sequence can be tested without init scripts. The production host
 //! ([`SystemHost`]) identifies the owner of a listening port from `/proc`: a
 //! port counts as taken over only when its listening socket belongs to the
-//! luci-rs gateway executable, not merely when something accepts connections.
+//! luci-rs gateway, not merely when something accepts connections. The gateway
+//! and the broker are one executable: the name of the process tells them apart.
 
 use crate::fs_safe::run_bounded_command;
 use crate::ubus_bridge::BoxFuture;
@@ -17,8 +18,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-/// Installed path of the gateway executable.
+/// Name of the gateway process: that of the link under which it is started.
+pub const GATEWAY_NAME: &str = "luci-rs";
+/// The link. Inside the jail the executable itself is mounted there.
 pub const GATEWAY_EXE: &str = "/usr/bin/luci-rs";
+/// The executable of the gateway and of the broker.
+pub const MULTICALL_EXE: &str = "/usr/libexec/luci-rs-bin";
 
 /// The `luci-rs.main` listener settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,27 +402,27 @@ impl CutoverHost for InertHost {
 /// How a process is recognized as the luci-rs gateway.
 #[derive(Debug, Clone)]
 pub struct GatewayIdentity {
-    /// Path of the gateway executable.
-    pub exe: PathBuf,
+    /// Name of the process.
+    pub name: String,
+    /// Where its executable can be.
+    pub exes: Vec<PathBuf>,
     /// The dedicated (non-root) account the gateway runs as, when known.
     pub uid: Option<u32>,
 }
 
 impl GatewayIdentity {
-    /// A process is the gateway when its executable is the installed gateway
-    /// binary. Inside a procd jail the executable link can read differently
-    /// from outside, so a process of the dedicated gateway account whose
-    /// program name is the gateway's is accepted as well; only root can start
-    /// a process under that account.
+    /// A process is the gateway when it has the name of the gateway and its
+    /// executable is the installed one. The name is needed: the broker has the
+    /// same executable. Inside a procd jail the executable link can read
+    /// differently from outside, so the dedicated account of the gateway is
+    /// accepted in its place; only root can start a process under that account.
     fn matches(&self, exe: Option<&Path>, name: &str, uid: Option<u32>) -> bool {
-        if exe == Some(self.exe.as_path()) {
-            return true;
+        if name != self.name {
+            return false;
         }
-        let own_name = self.exe.file_name().and_then(|n| n.to_str());
-        match (self.uid, uid) {
-            (Some(want), Some(got)) => want != 0 && want == got && own_name == Some(name),
-            _ => false,
-        }
+        let installed = exe.is_some_and(|exe| self.exes.iter().any(|own| own == exe));
+        let own_account = uid.is_some_and(|uid| uid != 0 && self.uid == Some(uid));
+        installed || own_account
     }
 }
 
@@ -432,7 +437,8 @@ impl SystemHost {
     pub fn new(gateway_uid: Option<u32>) -> Self {
         Self {
             gateway: GatewayIdentity {
-                exe: PathBuf::from(GATEWAY_EXE),
+                name: GATEWAY_NAME.to_owned(),
+                exes: vec![MULTICALL_EXE.into(), GATEWAY_EXE.into()],
                 uid: gateway_uid,
             },
             uci: PathBuf::from("/sbin/uci"),
@@ -574,6 +580,28 @@ impl CutoverHost for SystemHost {
     }
 }
 
+/// The executable of a process, also when an upgrade has replaced the file.
+fn executable(proc_dir: &Path) -> Option<PathBuf> {
+    let exe = fs::read_link(proc_dir.join("exe")).ok()?;
+    let replaced = exe.to_str().and_then(|t| t.strip_suffix(" (deleted)"));
+    Some(replaced.map_or_else(|| exe.clone(), PathBuf::from))
+}
+
+/// The file name of the executable: the kernel cuts the name of a process to 15
+/// characters, and a program may change it. That of the multicall executable
+/// says nothing, there it is the name of the link that was started.
+fn process_name(proc_dir: &Path, exe: Option<&Path>) -> Option<String> {
+    let multicall = Path::new(MULTICALL_EXE).file_name();
+    exe.and_then(Path::file_name)
+        .filter(|name| Some(*name) != multicall)
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            let comm = fs::read_to_string(proc_dir.join("comm")).ok()?;
+            Some(comm.trim().to_owned()).filter(|name| !name.is_empty())
+        })
+}
+
 /// Lists all PIDs under `proc_root` matching the luci-rs gateway identity.
 pub fn gateway_pids_from_proc(proc_root: &Path, gateway: &GatewayIdentity) -> BTreeSet<u32> {
     let mut pids = BTreeSet::new();
@@ -592,24 +620,8 @@ pub fn gateway_pids_from_proc(proc_root: &Path, gateway: &GatewayIdentity) -> BT
             continue;
         };
         let proc_dir = proc_root.join(pid_str);
-        let exe: Option<PathBuf> = fs::read_link(proc_dir.join("exe")).ok().map(|p| {
-            match p.to_str().and_then(|t| t.strip_suffix(" (deleted)")) {
-                Some(stripped) => PathBuf::from(stripped),
-                None => p,
-            }
-        });
-        let name = exe
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
-            .map(str::to_owned)
-            .or_else(|| {
-                fs::read_to_string(proc_dir.join("comm"))
-                    .ok()
-                    .map(|c| c.trim().to_owned())
-                    .filter(|c| !c.is_empty())
-            })
-            .unwrap_or_default();
+        let exe = executable(&proc_dir);
+        let name = process_name(&proc_dir, exe.as_deref()).unwrap_or_default();
         let uid = fs::metadata(&proc_dir).ok().map(|m| m.uid());
         if gateway.matches(exe.as_deref(), &name, uid) {
             pids.insert(pid);
@@ -684,24 +696,8 @@ pub fn port_owner_from_proc(proc_root: &Path, port: u16, gateway: &GatewayIdenti
             continue;
         }
         let proc_dir = proc_root.join(pid);
-        let exe: Option<PathBuf> = fs::read_link(proc_dir.join("exe")).ok().map(|p| {
-            match p.to_str().and_then(|t| t.strip_suffix(" (deleted)")) {
-                Some(stripped) => PathBuf::from(stripped),
-                None => p,
-            }
-        });
-        let name = exe
-            .as_deref()
-            .and_then(Path::file_name)
-            .and_then(|n| n.to_str())
-            .map(str::to_owned)
-            .or_else(|| {
-                fs::read_to_string(proc_dir.join("comm"))
-                    .ok()
-                    .map(|c| c.trim().to_owned())
-                    .filter(|c| !c.is_empty())
-            })
-            .unwrap_or_else(|| format!("pid {pid}"));
+        let exe = executable(&proc_dir);
+        let name = process_name(&proc_dir, exe.as_deref()).unwrap_or_else(|| format!("pid {pid}"));
         let uid = fs::metadata(&proc_dir).ok().map(|m| m.uid());
         let owner = if gateway.matches(exe.as_deref(), &name, uid) {
             PortOwner::Gateway
@@ -1368,6 +1364,80 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The gateway and the broker are one executable under two names.
+    #[test]
+    fn the_broker_is_not_taken_for_the_gateway() {
+        let gateway = SystemHost::new(Some(6123)).gateway;
+        let matches = |exe: Option<&str>, name: &str, uid: u32| {
+            gateway.matches(exe.map(Path::new), name, Some(uid))
+        };
+        let jail = Some("/tmp/ujail-aBcDeF/usr/bin/luci-rs");
+        assert!(matches(Some(MULTICALL_EXE), "luci-rs", 6123));
+        assert!(matches(Some(GATEWAY_EXE), "luci-rs", 6123));
+        assert!(matches(None, "luci-rs", 6123));
+        assert!(matches(jail, "luci-rs", 6123));
+        // Before it has changed to its account.
+        assert!(matches(Some(MULTICALL_EXE), "luci-rs", 0));
+
+        assert!(!matches(Some(MULTICALL_EXE), "luci-rs-broker", 0));
+        assert!(!matches(Some(GATEWAY_EXE), "luci-rs-broker", 0));
+        assert!(!matches(None, "luci-rs-broker", 6123));
+        assert!(!matches(jail, "luci-rs-broker", 6123));
+        assert!(!matches(Some(MULTICALL_EXE), "luci-rs-bin", 0));
+        // The name alone is not enough, and root is not an account of its own.
+        assert!(!matches(Some("/tmp/luci-rs"), "luci-rs", 0));
+        assert!(!matches(None, "luci-rs", 1000));
+        let root = SystemHost::new(Some(0)).gateway;
+        assert!(!root.matches(None, "luci-rs", Some(0)));
+    }
+
+    /// The same, read from `/proc`: there the broker looks for the gateway that
+    /// a restart has to end, and must not wait for its own end.
+    #[test]
+    fn processes_of_one_executable_are_told_apart_by_their_names() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("luci-rs-proc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let table = "sl local rem st q tr retr uid timeout inode\n\
+                     0: 00000000:01BB 00000000:0000 0A 0:0 0:0 0 0 0 4711 1\n\
+                     1: 00000000:0050 00000000:0000 0A 0:0 0:0 0 0 0 4712 1\n";
+        fs::create_dir_all(root.join("net")).unwrap();
+        fs::write(root.join("net/tcp"), table).unwrap();
+        for (pid, exe, comm, inode) in [
+            (10, MULTICALL_EXE, "luci-rs-broker", 1),
+            (20, MULTICALL_EXE, "luci-rs", 4711),
+            // Still running after an upgrade has replaced the file.
+            (30, "/usr/libexec/luci-rs-bin (deleted)", "luci-rs", 2),
+            (
+                40,
+                "/usr/libexec/luci-rs-bin (deleted)",
+                "luci-rs-broker",
+                3,
+            ),
+            // From a package that had two executables.
+            (50, "/usr/bin/luci-rs (deleted)", "luci-rs", 4),
+            (60, "/usr/sbin/uhttpd", "uhttpd", 4712),
+        ] {
+            let dir = root.join(pid.to_string());
+            fs::create_dir_all(dir.join("fd")).unwrap();
+            symlink(exe, dir.join("exe")).unwrap();
+            fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            symlink(format!("socket:[{inode}]"), dir.join("fd/3")).unwrap();
+        }
+        let gateway = SystemHost::new(None).gateway;
+        assert_eq!(
+            gateway_pids_from_proc(&root, &gateway),
+            BTreeSet::from([20, 30, 50])
+        );
+        let owner = |port| port_owner_from_proc(&root, port, &gateway);
+        assert_eq!(owner(443), PortOwner::Gateway);
+        assert_eq!(owner(80), PortOwner::Uhttpd);
+        // A broker that holds a web port is not the gateway.
+        fs::write(root.join("20/comm"), "luci-rs-broker\n").unwrap();
+        assert_eq!(owner(443), PortOwner::Other("luci-rs-broker".into()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn port_owner_is_read_from_proc() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1377,7 +1447,8 @@ mod tests {
         let my_uid = fs::metadata("/proc/self").unwrap().uid();
         let proc_root = Path::new("/proc");
         let identity = |exe: &Path, uid: Option<u32>| GatewayIdentity {
-            exe: exe.to_path_buf(),
+            name: exe.file_name().unwrap().to_str().unwrap().to_owned(),
+            exes: vec![exe.to_path_buf()],
             uid,
         };
 

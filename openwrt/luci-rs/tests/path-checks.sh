@@ -14,7 +14,7 @@ run_sh="${PATH_CHECKS_SH:-sh}"
 
 # Every function of a script, and the constants they use. Nothing else of its
 # top level runs.
-functions_of() { sed -n '/^TLS_DIR=/p;/^FALLBACK_DIR=/p;/^SOCK_DIR=/p;/^STAGING_DIR=/p;/^[a-z_0-9]*() {$/,/^}$/p' "$1"; }
+functions_of() { sed -n '/^PROG_FILE=/p;/^TLS_DIR=/p;/^FALLBACK_DIR=/p;/^SOCK_DIR=/p;/^STAGING_DIR=/p;/^[a-z_0-9]*() {$/,/^}$/p' "$1"; }
 
 fail=0
 bad() { echo "FAIL $*"; fail=1; }
@@ -149,6 +149,10 @@ warned() { grep -qF -e "logger -t luci-rs -p daemon.warn $1 " "$log"; }
 
 start 0 "$tls/cert.pem" "$tls/key.pem"
 mounted "$tls"
+# The program is a link. Its target has to be in the jail with every version of
+# ujail, and under the name that the package gives it.
+mounted "/usr/libexec/luci-rs-bin"
+grep -qxF "PROG=/usr/bin/luci-rs" "$init" || bad "the gateway is not started under its own name"
 eq "mode of the managed key" "$(mode_of "$tls/key.pem")" "-rw-r-----"
 warned "$tls/cert.pem" && bad "a warning about a plain certificate"
 start 0 "$ssl/r.crt" "$ssl/r.key"

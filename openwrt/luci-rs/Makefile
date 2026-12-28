@@ -45,13 +45,13 @@ include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
 # and audited ring on x86_64, aarch64, arm, and riscv64. The feature ephemeral-cert
 # stays off everywhere: the init script makes certificates with px5g.
 ifneq ($(filter mips mipsel mips64 mips64el,$(ARCH)),)
-  LUCI_RS_GW_CARGO_FLAGS:=--no-default-features --features tls-rustcrypto
+  LUCI_RS_CARGO_FLAGS:=--no-default-features --features tls-rustcrypto
 else
-  LUCI_RS_GW_CARGO_FLAGS:=--no-default-features --features tls-ring
+  LUCI_RS_CARGO_FLAGS:=--no-default-features --features tls-ring
 endif
 
 # panic=unwind comes from the workspace Cargo.toml, so an unexpected panic in
-# one request task never takes the whole daemon down. The binaries link
+# one request task never takes the whole daemon down. The binary links
 # dynamically against musl like every other Rust package of the feed
 # (rust-values.mk sets -crt-static; a static PIE does not link on x86_64).
 
@@ -78,7 +78,7 @@ define Package/luci-rs/conffiles
 /etc/config/luci-rs
 endef
 
-# The catalogs of the same sources as the binaries and the shell, wherever those
+# The catalogs of the same sources as the binary and the shell, wherever those
 # come from. The recipe may have no po directory of its own.
 LUCI_RS_PO:=$(PKG_BUILD_DIR)/openwrt/luci-rs/po
 
@@ -108,8 +108,7 @@ endif
 CARGO_PKG_VARS+=LUCI_RS_PKG_RELEASE=$(PKG_RELEASE)
 
 define Build/Compile
-	$(call Build/Compile/Cargo,crates/luci-rs-broker,--bin luci-rs-broker)
-	$(call Build/Compile/Cargo,crates/luci-rs-gateway,--bin luci-rs $(LUCI_RS_GW_CARGO_FLAGS))
+	$(call Build/Compile/Cargo,crates/luci-rs-bin,$(LUCI_RS_CARGO_FLAGS))
 endef
 
 # The shell looks for the catalogs: a tarball is not unpacked yet when make
@@ -138,9 +137,12 @@ endef
 
 define Package/luci-rs/install
 	$(call Install/Catalogs,$(1))
-	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/sbin
-	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/luci-rs $(1)/usr/bin/luci-rs
-	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/luci-rs-broker $(1)/usr/sbin/luci-rs-broker
+	# One executable for both daemons: the name of the link selects the daemon. It
+	# has a name of its own, or `pidof luci-rs` would find the broker as well.
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/sbin $(1)/usr/libexec
+	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/luci-rs-bin $(1)/usr/libexec/luci-rs-bin
+	$(LN) ../libexec/luci-rs-bin $(1)/usr/bin/luci-rs
+	$(LN) ../libexec/luci-rs-bin $(1)/usr/sbin/luci-rs-broker
 
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/luci-rs-broker.init $(1)/etc/init.d/luci-rs-broker
@@ -177,7 +179,7 @@ define Package/luci-rs/postinst
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 # default_postinst has run before this text: on a first install it enabled and
 # started both services. Left to do: rpcd reads the new ACL file, and whatever
-# runs or is enabled moves to the new binaries, the broker first (the gateway's
+# runs or is enabled moves to the new binary, the broker first (the gateway's
 # jail mounts the directory of the broker's socket, which has to exist by then).
 if [ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd running >/dev/null 2>&1; then
 	/etc/init.d/rpcd reload >/dev/null 2>&1 || true

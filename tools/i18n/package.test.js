@@ -21,7 +21,7 @@ const catalogs = codes.map(code => "luci-rs." + (aliases[code] || code) + ".lmo"
 // BuildPackage expands the install section twice there, too.
 const stubs = {
   "rules.mk": [
-    "INSTALL_DIR:=mkdir -p", "INSTALL_BIN:=cp", "INSTALL_DATA:=cp", "INSTALL_CONF:=cp", "CP:=cp -fpR",
+    "INSTALL_DIR:=mkdir -p", "INSTALL_BIN:=cp", "INSTALL_DATA:=cp", "INSTALL_CONF:=cp", "CP:=cp -fpR", "LN:=ln -sf",
     "define ERROR_MESSAGE", "\techo \"$(1)\" >&2", "endef",
   ],
   "package.mk": [
@@ -35,7 +35,7 @@ const stubs = {
   "feeds/packages/lang/rust/rust-package.mk": [],
   // Like po2lmo it writes no file for an empty catalog, and exits with 0.
   "tools/po2lmo": ["#!/bin/sh", '[ ! -s "$1" ] || cp "$1" "$2"'],
-  "bin-dir/bin/luci-rs": [], "bin-dir/bin/luci-rs-broker": [],
+  "bin-dir/bin/luci-rs-bin": [],
 };
 
 function build(t, { copy, hash, args = [], tarball = () => {} } = {}) {
@@ -105,6 +105,17 @@ test("the main OpenWrt package discovers all PO directories and uses LuCI file n
     for (const value of Object.values(expected)) {
       assert.ok([...entries.values()].some(e => e.id === value), file + " missing " + value);
     }
+  }
+});
+
+test("both daemons are links to one executable, which has a name of its own", t => {
+  const { root } = build(t);
+  const program = path.join(root, "usr/libexec/luci-rs-bin");
+  assert.ok(fs.lstatSync(program).isFile());
+  for (const link of ["usr/bin/luci-rs", "usr/sbin/luci-rs-broker"]) {
+    // A relative link also holds below the directory of an image.
+    assert.equal(fs.readlinkSync(path.join(root, link)), "../libexec/luci-rs-bin");
+    assert.equal(fs.realpathSync(path.join(root, link)), fs.realpathSync(program));
   }
 });
 

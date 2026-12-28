@@ -4,7 +4,7 @@
 
 [![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20MSRV%201.89-orange?logo=rust)](Cargo.toml)
 [![OpenWrt](https://img.shields.io/badge/OpenWrt-25.12%2B%20(apk)-00B5E2?logo=openwrt)](openwrt/luci-rs/Makefile)
-[![Gateway Safety](https://img.shields.io/badge/gateway-%23!%5Bforbid(unsafe__code)%5D-brightgreen)](crates/luci-rs-gateway/src/main.rs)
+[![Gateway Safety](https://img.shields.io/badge/gateway-%23!%5Bforbid(unsafe__code)%5D-brightgreen)](crates/luci-rs-gateway/src/lib.rs)
 [![License](https://img.shields.io/badge/License-GPL--2.0--only-blue)](LICENSE)
 
 `luci-rs` replaces `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, and legacy LuCI themes with a two-process Rust architecture that runs **unmodified OpenWrt 25.12 `luci-app-*` packages** inside per-app `null`-origin browser sandboxes. It is an alternative web interface for OpenWrt routers that installs beside stock LuCI, delivering an OPNsense-inspired interface, instant full-text settings search, orthogonal light/dark/accent theming, ten languages, one-click Port 443 takeover with rollback, native OpenWrt ACME TLS integration, and an optional hardened [web terminal](#web-terminal).
@@ -106,12 +106,14 @@ flowchart LR
     Broker <-->|"Native ubus / blobmsg"| System
 ```
 
-| Process | User / Isolation | Footprint (`x86_64` musl, stripped + LTO) | Responsibilities |
-|---|---|---|---|
-| `/usr/bin/luci-rs` | `luci-rs:luci-rs` + `procd` `ujail` (`no_new_privs`, `CAP_NET_BIND_SERVICE`) | ~4.6 MB ELF (~1.8 MB SquashFS) | HTTPS/HTTP2 listener, static/wrapped JS serving, Shell UI, search index, body budgets |
-| `/usr/sbin/luci-rs-broker` | `root:root` (`0750 root:luci-rs` socket dir) | ~2.5 MB ELF (~1.0 MB SquashFS) | `SO_PEERCRED`, session store (`cookie <-> rpcd_sid`), Capability Firewall, `ubus` client, streaming uploads/downloads, ACME/cutover |
+| Process | User / Isolation | Responsibilities |
+|---|---|---|
+| `/usr/bin/luci-rs` | `luci-rs:luci-rs` + `procd` `ujail` (`no_new_privs`, `CAP_NET_BIND_SERVICE`) | HTTPS/HTTP2 listener, static/wrapped JS serving, Shell UI, search index, body budgets |
+| `/usr/sbin/luci-rs-broker` | `root:root` (`0750 root:luci-rs` socket dir) | `SO_PEERCRED`, session store (`cookie <-> rpcd_sid`), Capability Firewall, `ubus` client, streaming uploads/downloads, ACME/cutover |
 
-Supported OpenWrt 25.12 target families: **`x86_64`**, **`aarch64`**, **`arm`**, **`mips`/`mipsel`** (pure-Rust `tls-rustcrypto` + `px5g-mbedtls`), and **`riscv64`**.
+The two are separate processes under separate accounts, but one executable, `/usr/libexec/luci-rs-bin`: both paths are links to it, and the name under which it starts selects the daemon, as with BusyBox. A router stores the libraries that both use only once.
+
+Supported OpenWrt 25.12 target families: **`x86_64`**, **`aarch64`**, **`arm`**, **`mips`/`mipsel`** (pure-Rust `tls-rustcrypto`), and **`riscv64`**.
 
 ---
 
@@ -183,9 +185,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-# The same for the TLS provider of the MIPS targets
-cargo clippy -p luci-rs-gateway --no-default-features --features tls-rustcrypto --all-targets --locked -- -D warnings
-cargo test -p luci-rs-gateway --no-default-features --features tls-rustcrypto --locked
+# The same for the features of the package: tls-ring, and tls-rustcrypto on MIPS
+for tls in tls-ring tls-rustcrypto; do
+  cargo clippy -p luci-rs-gateway -p luci-rs-bin --no-default-features --features "$tls" --all-targets --locked -- -D warnings
+  cargo test -p luci-rs-gateway -p luci-rs-bin --no-default-features --features "$tls" --locked
+done
 
 # Unsafe code outside peercred.rs, and 64-bit atomics, which 32-bit MIPS lacks
 sh .github/scripts/check-sources.sh

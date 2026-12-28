@@ -84,18 +84,17 @@ jobs:
       - name: Clippy (-D warnings)
         run: |
           for tls in tls-ring tls-rustcrypto; do
-            cargo clippy -p luci-rs-gateway --no-default-features --features "$tls" --all-targets --locked -- -D warnings
+            cargo clippy -p luci-rs-gateway -p luci-rs-bin --no-default-features --features "$tls" --all-targets --locked -- -D warnings
           done
       - name: Gateway tests
         run: |
           for tls in tls-ring tls-rustcrypto; do
-            cargo test -p luci-rs-gateway --no-default-features --features "$tls" --locked
+            cargo test -p luci-rs-gateway -p luci-rs-bin --no-default-features --features "$tls" --locked
           done
       - name: Cross-check ARM64, ARM (32 bit) and RISC-V musl
         run: |
           for target in aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf riscv64gc-unknown-linux-musl; do
-            cargo check -p luci-rs-gateway --no-default-features --features tls-rustcrypto --locked --target "$target"
-            cargo check -p luci-rs-broker --locked --target "$target"
+            cargo check -p luci-rs-gateway -p luci-rs-bin --no-default-features --features tls-rustcrypto --locked --target "$target"
           done
 
   # The Rust version that Cargo.toml declares has to be enough.
@@ -120,5 +119,5 @@ jobs:
           rustc --version
           cargo check --workspace --all-targets --locked
           for tls in tls-ring tls-rustcrypto; do
-            cargo check -p luci-rs-gateway --no-default-features --features "$tls" --all-targets --locked
+            cargo check -p luci-rs-gateway -p luci-rs-bin --no-default-features --features "$tls" --all-targets --locked
           done

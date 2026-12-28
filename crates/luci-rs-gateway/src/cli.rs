@@ -1,13 +1,11 @@
-//! `luci-rs` unprivileged WebUI gateway daemon entrypoint (`#![forbid(unsafe_code)]`).
+//! `luci-rs` unprivileged WebUI gateway daemon entrypoint.
 
-#![forbid(unsafe_code)]
-
-use luci_rs_gateway::broker_client::UnixBrokerClient;
-use luci_rs_gateway::config::GatewayConfig;
-use luci_rs_gateway::routes::{build_plain_http_router, build_router, AppState};
-use luci_rs_gateway::serve::{serve_listener, ConnLimits};
-use luci_rs_gateway::tls::TlsManager;
-use luci_rs_gateway::ws_proxy::loopback_ws_addrs;
+use crate::broker_client::UnixBrokerClient;
+use crate::config::GatewayConfig;
+use crate::routes::{build_plain_http_router, build_router, AppState};
+use crate::serve::{serve_listener, ConnLimits};
+use crate::tls::TlsManager;
+use crate::ws_proxy::loopback_ws_addrs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -15,8 +13,9 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
+/// Runs the gateway until a signal ends it. The first of `args` is its name.
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+pub async fn run(args: Vec<String>) {
     luci_rs_broker::logging::init(true);
 
     // Take over the signals before anything else. The service runs as PID 1 of
@@ -27,7 +26,7 @@ async fn main() {
     let sighup = signal(SignalKind::hangup()).ok();
     let mut sigterm = signal(SignalKind::terminate()).ok();
 
-    let cfg = match GatewayConfig::from_args(std::env::args()) {
+    let cfg = match GatewayConfig::from_args(args) {
         Ok(c) => c,
         Err(msg) => {
             eprintln!("{msg}");
@@ -37,11 +36,7 @@ async fn main() {
 
     #[cfg(feature = "ephemeral-cert")]
     if cfg.generate_cert {
-        match luci_rs_gateway::tls::generate_persistent(
-            &cfg.tls_cert,
-            &cfg.tls_key,
-            &cfg.cert_names,
-        ) {
+        match crate::tls::generate_persistent(&cfg.tls_cert, &cfg.tls_key, &cfg.cert_names) {
             Ok(meta) => {
                 info!(
                     cert = %cfg.tls_cert.display(),

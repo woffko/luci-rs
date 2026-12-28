@@ -68,6 +68,8 @@ flowchart TB
 
 Granting an unprivileged web server direct access to `ubusd` via `/usr/share/acl.d/*.json` exposes a severe escalation class on OpenWrt: local `ubus` calls that omit `ubus_rpc_session` bypass `rpcd` ACL enforcement (`if (!sid) return true`). `luci-rs` eliminates this class structurally:
 
+Both processes run `/usr/libexec/luci-rs-bin` (`crates/luci-rs-bin`). The installed paths are links to it, and the name of the link selects the daemon; `luci-rs-bin gateway|broker` does the same without a link. What separates the two is the account, the jail and the capabilities that `procd` gives each process, not the file on the disk: a gateway that was taken over cannot become `root` by starting the same file under the other name. The file has a third name on purpose: BusyBox `pidof luci-rs` also looks at the name of the executable, and must find the gateway only. For the same reason the broker recognizes the gateway by the name of the process and never by its executable alone (`cutover.rs`).
+
 1. **`luci-rs` Gateway (`/usr/bin/luci-rs`):**
    - Runs as unprivileged `luci-rs:luci-rs` inside `procd` `ujail` with `no_new_privs=1`.
    - Holds only `CAP_NET_BIND_SERVICE` (`/etc/capabilities/luci-rs.json`) for `:80`/`:443` (and defaults to `--coexist` on `:8443` alongside `uhttpd` on fresh install).
@@ -253,7 +255,7 @@ luci-rs/
 ├── Cargo.toml                      # Workspace (edition 2021, MSRV 1.89, panic="unwind", opt-level="z", LTO)
 ├── .cargo/config.toml              # Cross-compilation musl linkers
 ├── .github/
-│   ├── workflows/ci.yml            # fmt, clippy, tests, both TLS providers, oldest Rust, JS/sh checks, musl cross-checks
+│   ├── workflows/ci.yml            # fmt, clippy, tests, the features of the package, oldest Rust, JS/sh checks, musl cross-checks
 │   └── scripts/                    # Search for unsafe code and 64-bit atomics, and its test
 ├── crates/
 │   ├── luci-rs-ubus/               # Pure-Rust native ubus/blobmsg codec & async Unix client
@@ -261,7 +263,8 @@ luci-rs/
 │   ├── luci-rs-policy/             # menu.d & acl.d parsers, Capability Firewall, CSP, accent model
 │   ├── luci-rs-broker/             # Privileged broker (root:root): SO_PEERCRED, sessions, ubus, fs_safe
 │   ├── luci-rs-plugin-sdk/         # Declarative JSON & Unix-socket native plugin SDK (`replaces`)
-│   └── luci-rs-gateway/            # Unprivileged gateway (#![forbid(unsafe_code)]): TLS/H2/WS/Shell/Shim
+│   ├── luci-rs-gateway/            # Unprivileged gateway (#![forbid(unsafe_code)]): TLS/H2/WS/Shell/Shim
+│   └── luci-rs-bin/                # The installed executable: starts one of the two, by its name
 ├── frontend/
 │   ├── common/                     # Translation runtime of shell and pages (i18n.js)
 │   ├── shell/                      # Trusted App Shell (index.html, shell.css, shell.js)

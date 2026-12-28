@@ -22,6 +22,7 @@ Out of scope:
 ## 2. Core Security Invariants
 
 ### 2.1. Two-Process Privilege Separation
+- The two processes share the read-only executable `/usr/libexec/luci-rs-bin`, which holds no right of its own (no set-uid bit, no file capabilities). Each gets its account, jail and capabilities from its init script.
 - **`luci-rs` Gateway (`/usr/bin/luci-rs`):**
   - Compiled with `#![forbid(unsafe_code)]`.
   - Runs as unprivileged `luci-rs:luci-rs` inside a `procd` `ujail` (`no_new_privs=1`, capability set restricted to `CAP_NET_BIND_SERVICE` only).

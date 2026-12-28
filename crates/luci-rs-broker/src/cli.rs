@@ -1,12 +1,10 @@
 //! `luci-rs-broker` privileged companion daemon entrypoint.
 
-#![forbid(unsafe_code)]
-
-use luci_rs_broker::cutover::{CutoverTimings, SystemHost};
-use luci_rs_broker::fs_safe::run_bounded_command;
-use luci_rs_broker::peercred::lookup_account;
-use luci_rs_broker::server::{serve, BrokerEngine};
-use luci_rs_broker::ubus_bridge::NativeUbus;
+use crate::cutover::{CutoverTimings, SystemHost};
+use crate::fs_safe::run_bounded_command;
+use crate::peercred::lookup_account;
+use crate::server::{serve, BrokerEngine};
+use crate::ubus_bridge::NativeUbus;
 use luci_rs_plugin_sdk::{PluginRegistry, PluginRoots, DEFAULT_PLUGINS_DIR};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
 use luci_rs_ubus::DEFAULT_SOCKET as DEFAULT_UBUS_SOCKET;
@@ -96,9 +94,9 @@ async fn read_uci_policy_mode() -> UciPolicyMode {
     }
 }
 
-fn parse_args() -> Result<Config, String> {
+fn parse_args(args: Vec<String>) -> Result<Config, String> {
     let mut cfg = Config::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter().skip(1);
     while let Some(flag) = args.next() {
         let mut next_val = |name: &str| -> Result<String, String> {
             args.next()
@@ -134,16 +132,17 @@ fn parse_args() -> Result<Config, String> {
     Ok(cfg)
 }
 
+/// Runs the broker until a signal ends it. The first of `args` is its name.
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+pub async fn run(args: Vec<String>) {
     // procd puts the time in front of the lines.
-    luci_rs_broker::logging::init(false);
+    crate::logging::init(false);
 
     // Before anything else: without a handler the signal ends the process, and
     // a package that was just installed may send one while this one starts.
     let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
-    let cfg = match parse_args() {
+    let cfg = match parse_args(args) {
         Ok(c) => c,
         Err(msg) => {
             eprintln!("luci-rs-broker: {msg}");
