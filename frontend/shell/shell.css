@@ -884,6 +884,7 @@ a.btn-primary { text-decoration: none; }
   border-bottom: 1px solid var(--border-subtle);
 }
 .drawer-foot {
+  gap: 12px;
   border-bottom: none;
   border-top: 1px solid var(--border-subtle);
 }
@@ -1133,7 +1134,20 @@ html:not(:lang(en)) .confirm-actions { flex-wrap: wrap; }
 html:not(:lang(en)) :is(.sidebar-search-input, .lrs-field select) { text-overflow: ellipsis; }
 @media (max-width: 520px) {
   html:not(:lang(en)) .lrs-card-head { flex-wrap: wrap; }
-  html:not(:lang(en)) .lrs-table :is(th, td) { padding: 6px 3px; }
+  /* A session is a wrapping row: the columns are too narrow for whole words. */
+  html:not(:lang(en)) .lrs-table { overflow-wrap: normal; }
+  html:not(:lang(en)) .lrs-table thead { display: none; }
+  html:not(:lang(en)) .lrs-table tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  html:not(:lang(en)) .lrs-table tr:last-child { border-bottom: none; }
+  html:not(:lang(en)) .lrs-table td { padding: 0; border: 0; white-space: nowrap; }
+  html:not(:lang(en)) .lrs-table td:last-child { margin-left: auto; }
 }
 
 /* Modals (Ctrl+K and Shell Confirm) */
@@ -1276,6 +1290,8 @@ html:not(:lang(en)) :is(.sidebar-search-input, .lrs-field select) { text-overflo
   }
   .topbar-chip { padding: 9px 10px; }
   .btn-pill { padding: 6px 10px; }
+  /* Next to the button of the changes only the title of the page has room. */
+  html:not(:lang(en)) .topbar:has(#pending-btn:not(.hidden)) :is(.crumb-muted, .crumb-sep) { display: none; }
 }
 
 /* ------------------------------------------------------------------------

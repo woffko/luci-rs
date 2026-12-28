@@ -141,6 +141,10 @@ define Package/luci-rs/install
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./files/luci-rs.rpcd-acl.json $(1)/usr/share/rpcd/acl.d/luci-rs.json
 
+	# The language packs of LuCI go here. init mounts it into the jail, so it has
+	# to exist before the first pack is installed and after the last is removed.
+	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/i18n
+
 	$(INSTALL_DIR) $(1)/usr/share/luci-rs/apps
 	# Intentionally NO /usr/share/acl.d/luci-rs.json — gateway must never have ambient ubus access.
 endef

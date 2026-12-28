@@ -3765,14 +3765,19 @@ impl<T: UbusTransport> BrokerEngine<T> {
         ]);
         let answer = self
             .ubus
-            .call("uci", "get", args, Duration::from_millis(200))
+            .call("uci", "get", args, Duration::from_secs(3))
             .await;
-        let value = answer
-            .as_ref()
-            .ok()
-            .and_then(|m| m.get("value"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let value = match &answer {
+            Ok(map) => map.get("value").and_then(Value::as_str).unwrap_or_default(),
+            // The option is not set.
+            Err(luci_rs_ubus::UbusError::Status(se))
+                if se.phase == luci_rs_ubus::Phase::Invoke && se.code == UBUS_STATUS_NOT_FOUND =>
+            {
+                ""
+            }
+            // Not known, which is not the same as "auto".
+            Err(e) => return ubus_failure("reading the language", e),
+        };
         let setting = luci_rs_lmo::negotiate::language_setting(value);
         BrokerResponse::ok(json!({"setting": setting}))
     }

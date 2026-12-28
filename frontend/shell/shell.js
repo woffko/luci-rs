@@ -42,7 +42,7 @@
       if (!choice.ok) return;
       const { ok, lang } = await choice.json();
       if (!ok || !/^[a-z0-9-]{2,16}$/.test(lang)) return;
-      const response = await fetch("/api/i18n/" + lang, opts);
+      const response = await fetch("/api/i18n/" + lang + "?part=shell", opts);
       if (!response.ok) return;
       const map = await response.json();
       if (ctrl.signal.aborted || startSeq !== start || state.csrf || !map.ok || map.lang !== lang) return;
@@ -1142,7 +1142,7 @@
     // Create from OpenWrt recipe card
     const recipeNames = Object.entries(recipes);
     if (recipeNames.length) {
-      const rNameInput = el("input", { type: "text", placeholder: _("new_instance"), class: "input-select" });
+      const rNameInput = el("input", { type: "text", placeholder: "new_instance", class: "input-select" });
       const rSel = el("select", { class: "input-select" });
       for (const [rk, rv] of recipeNames) {
         rSel.appendChild(el("option", { value: rk }, `${rk} — ${(rv && rv._description) || ""}`));
@@ -2120,7 +2120,7 @@
           "select",
           { class: "input-select" },
           acmeCerts.map((c) => {
-            const label = c.domain + " — " + (c.ready ? (c.active ? _("Active") : _("Ready")) : _("Not issued yet"));
+            const label = c.domain + " — " + (c.ready ? (c.active ? _("Active", "certificate") : _("Ready", "certificate")) : _("Not issued yet"));
             const opt = el("option", { value: c.domain }, label);
             if (c.active) opt.selected = true;
             return opt;
@@ -2516,7 +2516,7 @@
             el(
               "span",
               { class: s.uhttpdRunning ? "lrs-badge lrs-badge-warn" : "lrs-badge" },
-              s.uhttpdRunning ? "Running (Coexistence)" : _("Stopped (Replaced by luci-rs)")
+              s.uhttpdRunning ? _("Running (Coexistence)") : _("Stopped (Replaced by luci-rs)")
             ),
           ]),
           el(
@@ -2657,18 +2657,31 @@
 
   // The committed setting is public. Re-read it only after confirmation,
   // never during the rollback period. Reload keeps the current route hash.
-  async function checkAppliedLanguage(session, result) {
-    if (!session || session !== state.csrf || result?.language_staged === false) return;
+  // `alive` belongs to the page that was open at the click.
+  async function checkAppliedLanguage(session, alive, result) {
+    if (!session || result?.language_staged === false) return;
     if (result?.configs && !result.configs.includes("luci")) return;
-    const { ok, json } = await apiFetch("/api/ui/language", { cache: "no-store" });
-    if (session === state.csrf && ok && json?.ok && json.setting && json.setting !== state.languageSetting) {
-      window.location.reload();
+    const page = alive() ? activePath() : null;
+    for (let left = 3; session === state.csrf; ) {
+      const { ok, json } = await apiFetch("/api/ui/language", { cache: "no-store" });
+      if (session !== state.csrf) return;
+      const known = ok && json?.ok && json.setting;
+      if (known && json.lang !== state.lang) {
+        // Another page may hold input that a reload would lose.
+        if (activePath() === page) window.location.reload();
+        else showPolicyBanner(_("The language was changed. Reload this browser tab to see it."));
+        return;
+      }
+      // The setting could not be read, or the answer is from before the change.
+      const settled = known && !(result?.language_staged && json.setting === state.languageSetting);
+      if (settled || !--left) return;
+      await sleep(1200);
     }
   }
 
   // `sentAt`: when the apply was sent. `unknown`: the text for an apply whose
   // answer was lost, when no confirmation goes through either.
-  function startConfirmLoop(rollbackSecs, sentAt, unknown, result) {
+  function startConfirmLoop(rollbackSecs, sentAt, alive, unknown, result) {
     const session = state.csrf;
     applyState.phase = "confirming";
     applyState.deadline = Date.now() + rollbackSecs * 1000;
@@ -2707,7 +2720,7 @@
       if (outcome === "confirmed") {
         applyState.phase = "confirmed";
         setPendingStatus("ok", _("Configuration changes applied."));
-        checkAppliedLanguage(session, result);
+        checkAppliedLanguage(session, alive, result);
         refreshTheme();
       } else if (unknown) {
         applyState.phase = "idle";
@@ -2738,6 +2751,7 @@
     $("pending-apply").disabled = true;
     $("pending-revert").disabled = true;
     const session = state.csrf;
+    const alive = viewAlive();
     const sentAt = Date.now();
     let res;
     try {
@@ -2760,7 +2774,7 @@
       const unknown =
         format(_("It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."), whyFailed(res));
 
-      if (rollback && (await startConfirmLoop(90, sentAt, unknown))) {
+      if (rollback && (await startConfirmLoop(90, sentAt, alive, unknown))) {
         return { ok: true, status: 200, json: { ok: true, result: { applied: true, rollback: true } } };
       }
       if (!rollback) {
@@ -2777,11 +2791,11 @@
       applyState.phase = "idle";
       setPendingStatus("", _("There are no changes to apply."));
     } else if (result.rollback) {
-      startConfirmLoop(Number(result.rollback_secs) || 90, sentAt, null, result);
+      startConfirmLoop(Number(result.rollback_secs) || 90, sentAt, alive, null, result);
     } else {
       applyState.phase = "confirmed";
       setPendingStatus("ok", _("Configuration changes applied (without rollback)."));
-      checkAppliedLanguage(session, result);
+      checkAppliedLanguage(session, alive, result);
       refreshTheme();
     }
     refreshPending();
@@ -3219,7 +3233,7 @@
                     id: slice[i].id,
                     ok: false,
                     status: res.status || 502,
-                    error: (res.json && res.json.error && _(res.json.error)) || _("RPC batch failed"),
+                    error: (res.json && res.json.error) || _("RPC batch failed"),
                   }
             );
           }
@@ -3730,9 +3744,11 @@
       return res.json.result.hits || [];
     }
     // Fallback to local route title filtering if backend is unreachable
-    const qlc = q.toLowerCase();
+    // As in the gateway: the Turkish letters i count as one.
+    const folded = (s) => s.toLowerCase().replace(/\u0307/g, "").replace(/\u0131/g, "i");
+    const qlc = folded(q);
     return state.flatRoutes
-      .filter((r) => r.trail.toLowerCase().includes(qlc) || r.englishTrail.toLowerCase().includes(qlc) || r.route.toLowerCase().includes(qlc))
+      .filter((r) => [r.trail, r.englishTrail, r.route].some((s) => folded(s).includes(qlc)))
       .slice(0, 15)
       .map((r) => ({
         kind: "route",
@@ -3875,7 +3891,7 @@
     const data = boot.json.result;
     state.lang = data.lang || "en";
     state.i18n = data.i18n || {};
-    state.languageSetting = data.language_setting || "auto";
+    state.languageSetting = data.language_setting;
     localize(state.lang, state.i18n);
     state.navTree = data.menu || [];
     state.flatRoutes = [];

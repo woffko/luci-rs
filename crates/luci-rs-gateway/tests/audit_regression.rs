@@ -2997,6 +2997,8 @@ async fn round3_batch_confirmation_names_the_real_target() {
 struct LanguageBroker {
     inner: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
     setting: Option<&'static str>,
+    delay: Duration,
+    asked: Arc<AtomicUsize>,
 }
 
 impl BrokerClient for LanguageBroker {
@@ -3007,6 +3009,8 @@ impl BrokerClient for LanguageBroker {
     {
         Box::pin(async move {
             if matches!(req, BrokerRequest::GetUiLanguage) {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(self.delay).await;
                 let setting = self.setting.ok_or(BrokerClientError::Timeout)?;
                 return Ok(BrokerResponse::ok(json!({"setting": setting})));
             }
@@ -3039,6 +3043,8 @@ async fn login_language_and_bootstrap_share_the_setting_and_luci_takes_priority(
             LanguageBroker {
                 inner: env.state.clone(),
                 setting,
+                delay: Duration::ZERO,
+                asked: Arc::default(),
             },
             None,
         )))
@@ -3087,11 +3093,88 @@ async fn login_language_and_bootstrap_share_the_setting_and_luci_takes_priority(
         body_json(app.oneshot(lang()).await.unwrap()).await,
         json!({"ok":true,"lang":"ru","setting":"ru"})
     );
-    for setting in [None, Some("../../private"), Some("<script>")] {
+    for (setting, told) in [
+        (None, json!(null)),
+        (Some("../../private"), json!("auto")),
+        (Some("<script>"), json!("auto")),
+    ] {
         let resp = router(setting).oneshot(lang()).await.unwrap();
         assert_eq!(
             body_json(resp).await,
-            json!({"ok":true,"lang":"ru","setting":"auto"})
+            json!({"ok":true,"lang":"ru","setting":told})
         );
     }
+
+    // The log-in page asks for the texts of luci-rs only.
+    let texts = |uri: &'static str| {
+        let app = router(Some("ru"));
+        async move {
+            let req = Request::builder()
+                .uri(uri)
+                .header(header::HOST, "router.lan")
+                .body(Body::empty())
+                .unwrap();
+            body_json(app.oneshot(req).await.unwrap()).await["entries"].take()
+        }
+    };
+    let pack = [(0, "rule".into()), (2, "stock".into()), (3, "page".into())];
+    fs::write(dir.join("base.ru.lmo"), LmoArchive::encode(&pack.into())).unwrap();
+    let shell = json!({"00000000":"rule", "00000001":"shell", "00000002":"stock"});
+    assert_eq!(texts("/api/i18n/ru?part=shell").await, shell);
+    assert_eq!(texts("/api/i18n/ru").await["00000003"], "page");
+    // A language that luci-rs has no texts for gets what LuCI has.
+    fs::remove_file(config.shell_lmo_dir.join("luci-rs.ru.lmo")).unwrap();
+    assert_eq!(texts("/api/i18n/ru?part=shell").await["00000003"], "page");
+}
+
+/// A router that answers slowly keeps its language, and those who ask for it
+/// without a session take one place in the broker together.
+#[tokio::test]
+async fn a_slow_answer_does_not_change_the_language_and_is_asked_for_once() {
+    let env = setup("slowlang");
+    let (cookie, _) = login(&env).await;
+    let pack = luci_rs_lmo::LmoArchive::encode(&[(1, "text".into())].into());
+    fs::write(env.state.config.lmo_dir.join("base.ru.lmo"), pack).unwrap();
+    let asked = Arc::<AtomicUsize>::default();
+    let app = build_router(Arc::new(AppState::new(
+        env.state.config.clone(),
+        LanguageBroker {
+            inner: env.state.clone(),
+            setting: Some("ru"),
+            delay: Duration::from_millis(600),
+            asked: Arc::clone(&asked),
+        },
+        None,
+    )));
+    let get = |uri: &str| {
+        let req = Request::builder()
+            .uri(uri)
+            .header(header::HOST, "router.lan")
+            .header(header::COOKIE, format!("luci_rs_sid={cookie}"))
+            .header(header::ACCEPT_LANGUAGE, "en")
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        tokio::spawn(async move { body_json(app.oneshot(req).await.unwrap()).await })
+    };
+    let many: Vec<_> = (0..200).map(|_| get("/api/ui/language")).collect();
+    let boot = get("/api/bootstrap");
+    for answer in many {
+        // Not read in time, and never read before: the browser decides.
+        assert_eq!(
+            answer.await.unwrap(),
+            json!({"ok":true,"lang":"en","setting":null})
+        );
+    }
+    let boot = boot.await.unwrap();
+    assert_eq!(boot["result"]["lang"], "ru", "{boot}");
+    assert_eq!(boot["result"]["language_setting"], "ru");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    // Later the log-in page has the language although the answer is slow.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        get("/api/ui/language").await.unwrap(),
+        json!({"ok":true,"lang":"ru","setting":null})
+    );
 }

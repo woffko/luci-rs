@@ -117,12 +117,61 @@ test("multiline entries, quotes, backslashes and translator comments survive mer
   assert.equal(parse(merged).entries.get(k).values[0], "test \\path");
 });
 
+test("what po2lmo reads in another way is refused", t => {
+  const lang = language("de");
+  const messages = new Map([[JSON.stringify([null, "Apply"]), { id: "Apply", refs: ["file:1"] }]]);
+  const good = render(messages, lang).replace(/msgstr ""\n$/, 'msgstr "Anwenden"\n');
+  const check = text => validate(messages, lang, parse(text));
+  check(good);
+  for (const [from, to, error] of [
+    ["Anwenden", "\ufffdnwenden", /UTF-8/],
+    ["Anwenden", "\\u0041nwenden", /escape/],
+    ["Anwenden", "An\\/wenden", /escape/],
+    ["Anwenden", "An\\nwenden", /escape/],
+    ["Anwenden", "\u200b", /empty/],
+    ["Anwenden", "\u00a0 ", /empty/],
+    ['msgid "Apply"\nmsgstr "Anwenden"', 'msgstr "Anwenden"\nmsgid "Apply"', /order/],
+    ['msgid "Apply"', 'msgid "Apply"\nmsgctxt "button"', /order/],
+    [";\\n\"\n\n", ";\"\n\n", /header/],
+  ]) {
+    assert.ok(good.includes(from), from);
+    assert.throws(() => check(good.replace(from, to)), error, to);
+  }
+  const { exec, file } = fixture(t);
+  const bytes = fs.readFileSync(file("de"));
+  fs.writeFileSync(file("de"), Buffer.concat([bytes, Buffer.from("# \xd0\n", "latin1")]));
+  assert.throws(() => exec("merge"), /encoded data/);
+  fs.writeFileSync(file("de"), Buffer.concat([Buffer.from("\ufeff"), bytes]));
+  assert.throws(() => exec("merge"), /byte order mark/);
+});
+
+test("regular expressions do not hide the translation calls after them", () => {
+  const found = [];
+  const source = [
+    'const a = s.replace(/"/g, "x") + _("First");',
+    "const b = /[/'\"]\\//.test(s) ? _(\"Second\") : x / 2 / _(\"Third\");",
+    "return /https?:\\/\\//.test(s) || _('Fourth'); // it's",
+  ].join("\n");
+  javascript(source, (line, id) => found.push([line, id]));
+  assert.deepEqual(found, [[1, "First"], [2, "Second"], [2, "Third"], [3, "Fourth"]]);
+  // A comment that is not on a line of its own counts as well.
+  assert.throws(() => javascript('x(); /* _("Lost") */', () => {}), /0 of 1/);
+});
+
 test("visible literals and invalid markup fail, non-UI tokens are ignored", () => {
   const warnings = [];
   const warn = (_, text) => warnings.push(text);
-  javascript('el("button", { class: "btn btn-sm" }, "Remove"); banner.textContent = "try again";', () => {}, warn);
+  javascript('el("button", { class: "btn btn-sm" }, "Remove"); banner.textContent = "try again"; f(on ? "Running (Both)" : "x");', () => {}, warn);
   html('<p title="Help">Missing text</p><!-- Ignored --><h1>luci-rs</h1>', () => {}, warn);
-  assert.deepEqual(warnings, ["Remove", "try again", "Help", "Missing text"]);
+  assert.deepEqual(warnings, ["Remove", "try again", "Running (Both)", "Help", "Missing text"]);
+  warnings.length = 0;
+  javascript([
+    'el("span", {}, [on ? "running" : _("x"), "Uptime:", x === "off" ? y : x || "unknown"]);',
+    'b.textContent = on ? "offline" : _("x"); b.title = `${n} rows`;',
+    'x.setAttribute("placeholder", "Type a name here"); x.setAttribute("data-id", "name");',
+    'E("p", { class: on ? "a" : "b" }, f("inner")); if (b.title === "text") g(); el("i", null, `${n}…`);',
+  ].join("\n"), () => {}, warn);
+  assert.deepEqual(warnings, ["running", "Uptime:", "unknown", "offline", "${n} rows", "Type a name here"]);
   assert.throws(() => javascript('_("First " + next)', () => {}), /literal/);
   assert.throws(() => html("<label data-i18n><code>id</code></label>", () => {}), /Expected text/);
 });

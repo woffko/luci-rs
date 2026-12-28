@@ -11,6 +11,16 @@ msgctxt "button"
 msgid "Apply"
 msgstr "应用"
 
+#: frontend/shell/shell.js:2123
+msgctxt "certificate"
+msgid "Active"
+msgstr "活动"
+
+#: frontend/shell/shell.js:2123
+msgctxt "certificate"
+msgid "Ready"
+msgstr "就绪"
+
 #: frontend/shell/shell.js:993
 msgctxt "command button"
 msgid "Run"
@@ -72,6 +82,11 @@ msgctxt "theme mode"
 msgid "Light"
 msgstr "浅色"
 
+#: frontend/shell/index.html:117
+msgctxt "theme mode"
+msgid "Mode"
+msgstr "模式"
+
 #: frontend/shell/index.html:132
 msgctxt "theme palette"
 msgid "Surface"
@@ -82,11 +97,11 @@ msgid "%d min left"
 msgid_plural "%d min left"
 msgstr[0] "还剩 %d 分钟"
 
-#: frontend/shell/shell.js:3851
+#: frontend/shell/shell.js:3867
 msgid "%s Trying again…"
 msgstr "%s 正在重试…"
 
-#: frontend/shell/shell.js:3426
+#: frontend/shell/shell.js:3440
 msgid "%s could not be downloaded: %s"
 msgstr "无法下载 %s：%s"
 
@@ -118,7 +133,7 @@ msgstr "沙箱中的应用请求在路由器上执行高风险操作。"
 msgid "ACL verification unavailable"
 msgstr "无法检查 ACL"
 
-#: crates/luci-rs-gateway/src/search.rs:433
+#: crates/luci-rs-gateway/src/search.rs:473
 msgid "ACME TLS Certificate"
 msgstr "ACME TLS 证书"
 
@@ -138,7 +153,7 @@ msgstr "拒绝访问"
 msgid "Account"
 msgstr "账户"
 
-#: crates/luci-rs-gateway/src/search.rs:356
+#: crates/luci-rs-gateway/src/search.rs:396
 msgid "Active DHCP Leases"
 msgstr "活动 DHCP 租约"
 
@@ -146,7 +161,7 @@ msgstr "活动 DHCP 租约"
 msgid "Active HTTPS port"
 msgstr "当前 HTTPS 端口"
 
-#: crates/luci-rs-gateway/src/search.rs:442
+#: crates/luci-rs-gateway/src/search.rs:482
 msgid "Active Sessions"
 msgstr "活动会话"
 
@@ -154,13 +169,9 @@ msgstr "活动会话"
 msgid "Active WebUI Sessions"
 msgstr "活动网页会话"
 
-#: crates/luci-rs-gateway/src/search.rs:375
+#: crates/luci-rs-gateway/src/search.rs:415
 msgid "Active WebUI sessions"
 msgstr "活动网页会话"
-
-#: frontend/shell/shell.js:2123
-msgid "Active"
-msgstr "活动"
 
 #: frontend/shell/shell.js:2263
 msgid "Admin Unrestricted — operator rpcd ACL only"
@@ -170,7 +181,7 @@ msgstr "管理员无限制 — 仅遵循操作员的 rpcd ACL"
 msgid "Allowed Host headers (optional)"
 msgstr "允许的 Host 标头（可选）"
 
-#: frontend/shell/shell.js:3147
+#: frontend/shell/shell.js:3161
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "%s 的操作需要确认，但页面已提前关闭或重新加载。操作未执行。"
 
@@ -178,9 +189,9 @@ msgstr "%s 的操作需要确认，但页面已提前关闭或重新加载。操
 msgid "App '%s' mounted (%s)."
 msgstr "已挂载应用“%s”（%s）。"
 
-#: frontend/shell/shell.js:3705
+#: frontend/shell/shell.js:3719
 #: frontend/shell/index.html:114
-#: crates/luci-rs-gateway/src/search.rs:387
+#: crates/luci-rs-gateway/src/search.rs:427
 msgid "Appearance & Color Accent"
 msgstr "外观与强调色"
 
@@ -188,7 +199,7 @@ msgstr "外观与强调色"
 msgid "Appearance & Color Accent…"
 msgstr "外观与强调色…"
 
-#: frontend/shell/shell.js:3706
+#: frontend/shell/shell.js:3720
 msgid "Appearance & Theme"
 msgstr "外观与主题"
 
@@ -198,17 +209,17 @@ msgstr "luci-rs 外观…"
 
 #: frontend/shell/shell.js:2374
 msgid "Applies immediately on broker reload without dropping active sessions."
-msgstr "重新加载代理后立即生效，不会断开活动会话。"
+msgstr "重新加载 luci-rs-broker 后立即生效，不会断开活动会话。"
 
-#: crates/luci-rs-gateway/src/search.rs:407
+#: crates/luci-rs-gateway/src/search.rs:447
 msgid "Apply changes with 90s rollback"
 msgstr "应用更改，90 秒后可自动回滚"
 
-#: frontend/shell/shell.js:2775
+#: frontend/shell/shell.js:2789
 msgid "Apply failed: %s"
 msgstr "应用失败：%s"
 
-#: frontend/shell/shell.js:2678
+#: frontend/shell/shell.js:2691
 msgid "Applying configuration changes… %ds"
 msgstr "正在等待配置被应用… %ds"
 
@@ -216,7 +227,7 @@ msgstr "正在等待配置被应用… %ds"
 msgid "Arguments..."
 msgstr "参数…"
 
-#: frontend/shell/shell.js:3940
+#: frontend/shell/shell.js:3956
 msgid "Authentication failed"
 msgstr "身份验证失败"
 
@@ -224,22 +235,22 @@ msgstr "身份验证失败"
 msgid "Cancel"
 msgstr "取消"
 
-#: frontend/shell/shell.js:3163
-#: frontend/shell/shell.js:3275
-#: frontend/shell/shell.js:3395
+#: frontend/shell/shell.js:3177
+#: frontend/shell/shell.js:3289
+#: frontend/shell/shell.js:3409
 msgid "Cancelled by operator"
 msgstr "操作员已取消"
 
-#: crates/luci-rs-gateway/src/search.rs:435
+#: crates/luci-rs-gateway/src/search.rs:475
 msgid "Capability Firewall Policy Mode"
 msgstr "权限防火墙模式"
 
-#: frontend/shell/shell.js:3138
+#: frontend/shell/shell.js:3152
 msgid "Capability Firewall blocked %s: %s"
 msgstr "权限防火墙已阻止 %s：%s"
 
 #: frontend/shell/shell.js:2372
-#: crates/luci-rs-gateway/src/search.rs:374
+#: crates/luci-rs-gateway/src/search.rs:414
 msgid "Capability Firewall policy mode"
 msgstr "权限防火墙模式"
 
@@ -275,11 +286,11 @@ msgstr "客户端 IP"
 msgid "Coexistence (:%d)"
 msgstr "共存模式 (:%d)"
 
-#: frontend/shell/shell.js:3699
+#: frontend/shell/shell.js:3713
 msgid "Coexistence port 8443"
 msgstr "共存端口 8443"
 
-#: crates/luci-rs-gateway/src/search.rs:392
+#: crates/luci-rs-gateway/src/search.rs:432
 msgid "Color accent presets (blue, sky, green, red, yellow, orange, purple, teal, rose, slate)"
 msgstr "预设强调色（蓝色、天蓝色、绿色、红色、黄色、橙色、紫色、青色、玫瑰色、石板灰）"
 
@@ -295,11 +306,11 @@ msgstr "命令执行失败"
 msgid "Config: %s"
 msgstr "配置：%s"
 
-#: frontend/shell/shell.js:2783
+#: frontend/shell/shell.js:2797
 msgid "Configuration changes applied (without rollback)."
 msgstr "已应用配置更改（不回滚）。"
 
-#: frontend/shell/shell.js:2709
+#: frontend/shell/shell.js:2722
 msgid "Configuration changes applied."
 msgstr "配置更改已应用。"
 
@@ -307,7 +318,7 @@ msgstr "配置更改已应用。"
 msgid "Configure in Services › ACME"
 msgstr "在“服务 › ACME”中配置"
 
-#: frontend/shell/shell.js:3247
+#: frontend/shell/shell.js:3261
 msgid "Confirm %s action (%d)"
 msgid_plural "Confirm %s actions (%d)"
 msgstr[0] "确认 %s 的操作（%d 项）"
@@ -329,7 +340,7 @@ msgstr "确认特权操作"
 msgid "Confirm file upload (luci-app-openvpn)"
 msgstr "确认上传文件 (luci-app-openvpn)"
 
-#: frontend/shell/shell.js:3389
+#: frontend/shell/shell.js:3403
 msgid "Confirm sensitive file upload (%s)"
 msgstr "确认上传敏感文件 (%s)"
 
@@ -350,7 +361,7 @@ msgid "Create from Recipe"
 msgstr "从模板创建"
 
 #: frontend/shell/shell.js:934
-#: crates/luci-rs-gateway/src/search.rs:419
+#: crates/luci-rs-gateway/src/search.rs:459
 msgid "Custom Commands"
 msgstr "自定义命令"
 
@@ -362,19 +373,19 @@ msgstr "自定义 PEM"
 msgid "Custom accent color"
 msgstr "自定义强调色"
 
-#: crates/luci-rs-gateway/src/search.rs:393
+#: crates/luci-rs-gateway/src/search.rs:433
 msgid "Custom hex accent (luci.main.accent)"
 msgstr "自定义十六进制颜色 (luci.main.accent)"
 
-#: crates/luci-rs-gateway/src/search.rs:390
+#: crates/luci-rs-gateway/src/search.rs:430
 msgid "Dark / Light / Auto mode"
 msgstr "深色 / 浅色 / 自动"
 
-#: frontend/shell/shell.js:3707
+#: frontend/shell/shell.js:3721
 msgid "Dark / Light"
 msgstr "深色 / 浅色"
 
-#: crates/luci-rs-gateway/src/search.rs:344
+#: crates/luci-rs-gateway/src/search.rs:384
 msgid "Dashboard Overview"
 msgstr "仪表盘概览"
 
@@ -447,12 +458,12 @@ msgstr "保存设置失败"
 msgid "Failed to switch server port"
 msgstr "切换服务器端口失败"
 
-#: frontend/shell/shell.js:3461
 #: frontend/shell/shell.js:3475
+#: frontend/shell/shell.js:3489
 msgid "File too large to read into a page"
 msgstr "文件过大，无法在页面中读取"
 
-#: crates/luci-rs-gateway/src/search.rs:349
+#: crates/luci-rs-gateway/src/search.rs:389
 msgid "Firmware Version"
 msgstr "固件版本"
 
@@ -464,7 +475,7 @@ msgstr "设置全文搜索"
 msgid "HTTP redirect"
 msgstr "HTTP 重定向"
 
-#: crates/luci-rs-gateway/src/search.rs:372
+#: crates/luci-rs-gateway/src/search.rs:412
 msgid "HTTPS port 443 & HTTP port 80 redirect"
 msgstr "HTTPS 端口 443 与 HTTP 端口 80 重定向"
 
@@ -472,7 +483,7 @@ msgstr "HTTPS 端口 443 与 HTTP 端口 80 重定向"
 msgid "Handled by uHTTPd"
 msgstr "由 uHTTPd 处理"
 
-#: crates/luci-rs-gateway/src/search.rs:348
+#: crates/luci-rs-gateway/src/search.rs:388
 msgid "Hostname"
 msgstr "主机名"
 
@@ -484,7 +495,7 @@ msgstr "此设备不支持 IPv6，请使用 0.0.0.0"
 msgid "Install ACME Certificate"
 msgstr "安装 ACME 证书"
 
-#: crates/luci-rs-gateway/src/search.rs:370
+#: crates/luci-rs-gateway/src/search.rs:410
 msgid "Install ACME TLS certificate"
 msgstr "安装 ACME TLS 证书"
 
@@ -504,11 +515,11 @@ msgstr "已安装"
 msgid "Invalid Request"
 msgstr "请求无效"
 
-#: frontend/shell/shell.js:2761
+#: frontend/shell/shell.js:2775
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "无法确定更改是否已应用：%s。仍在列表中的更改尚未生效，请重新应用或撤销。"
 
-#: crates/luci-rs-gateway/src/search.rs:350
+#: crates/luci-rs-gateway/src/search.rs:390
 msgid "Kernel Version"
 msgstr "内核版本"
 
@@ -522,13 +533,13 @@ msgstr "传统 LuCI (uHTTPd)"
 
 #: frontend/shell/shell.js:2515
 msgid "Legacy LuCI Web Server (uHTTPd)"
-msgstr "传统 LuCI 网页服务器 (uHTTPd)"
+msgstr "传统 LuCI Web 服务器 (uHTTPd)"
 
-#: crates/luci-rs-gateway/src/search.rs:439
+#: crates/luci-rs-gateway/src/search.rs:479
 msgid "Listen Address & Allowed Hosts"
 msgstr "监听地址与允许的主机"
 
-#: crates/luci-rs-gateway/src/search.rs:373
+#: crates/luci-rs-gateway/src/search.rs:413
 msgid "Listen address & allowed hosts"
 msgstr "监听地址与允许的主机"
 
@@ -540,7 +551,7 @@ msgstr "监听地址"
 msgid "Listener, Security Policy & Terminal"
 msgstr "监听、安全策略与终端"
 
-#: crates/luci-rs-gateway/src/search.rs:352
+#: crates/luci-rs-gateway/src/search.rs:392
 msgid "Load Average"
 msgstr "平均负载"
 
@@ -550,7 +561,7 @@ msgstr "正在加载 %s…"
 
 #: frontend/shell/shell.js:1931
 msgid "Loading luci-rs Web Server settings…"
-msgstr "正在加载 luci-rs 网页服务器设置…"
+msgstr "正在加载 luci-rs Web 服务器设置…"
 
 #: frontend/shell/shell.js:2217
 msgid "Loads the certificate files of luci-rs again."
@@ -568,7 +579,7 @@ msgstr "退出"
 msgid "Main navigation"
 msgstr "主导航"
 
-#: crates/luci-rs-gateway/src/search.rs:353
+#: crates/luci-rs-gateway/src/search.rs:393
 msgid "Memory Usage"
 msgstr "内存使用情况"
 
@@ -585,10 +596,6 @@ msgstr "与 LuCI 相同的顶部下拉菜单栏"
 msgid "Menu"
 msgstr "菜单"
 
-#: frontend/shell/index.html:117
-msgid "Mode"
-msgstr "模式"
-
 #: frontend/sandbox/shim.js:832
 msgid "Module '%s' did not call __luci_rs_define"
 msgstr "模块“%s”未调用 __luci_rs_define"
@@ -601,7 +608,7 @@ msgstr "未定义模块“%s”"
 msgid "Moves luci-rs back to HTTPS :8443 and re-enables uHTTPd on :80/:443 (if installed)."
 msgstr "将 luci-rs 移回 HTTPS :8443 并重新启用 :80/:443 上的 uHTTPd（如已安装）。"
 
-#: crates/luci-rs-gateway/src/search.rs:355
+#: crates/luci-rs-gateway/src/search.rs:395
 msgid "Network Interfaces"
 msgstr "网络接口"
 
@@ -617,7 +624,7 @@ msgstr "尚未配置 OpenVPN 实例。"
 msgid "No active sessions reported."
 msgstr "未报告活动会话。"
 
-#: frontend/shell/shell.js:2678
+#: frontend/shell/shell.js:2691
 msgid "No answer yet, checking whether the changes were applied… %ds"
 msgstr "尚无响应，正在检查更改是否已应用… %d 秒"
 
@@ -629,7 +636,7 @@ msgstr "UCI 中未配置自定义命令 (`luci.@command[*]`)。"
 msgid "No pending changes."
 msgstr "没有待应用的更改。"
 
-#: frontend/shell/shell.js:3656
+#: frontend/shell/shell.js:3670
 msgid "No settings found for \"%s\""
 msgstr "未找到与“%s”匹配的设置"
 
@@ -668,7 +675,7 @@ msgstr "打开全文搜索 (Ctrl+K)"
 
 #: frontend/shell/shell.js:2506
 msgid "Open legacy uHTTPd settings anyway"
-msgstr "仍然打开旧版 uHTTPd 设置"
+msgstr "仍然打开传统 LuCI 的 uHTTPd 设置"
 
 #: frontend/shell/index.html:198
 msgid "Open new address now"
@@ -678,7 +685,7 @@ msgstr "立即打开新地址"
 msgid "OpenVPN Instances (Native luci-rs — zero Lua)"
 msgstr "OpenVPN 实例 (luci-rs 原生支持，无需 Lua)"
 
-#: crates/luci-rs-gateway/src/search.rs:458
+#: crates/luci-rs-gateway/src/search.rs:498
 msgid "OpenVPN Instances"
 msgstr "OpenVPN 实例"
 
@@ -699,7 +706,7 @@ msgstr "OpenWrt ACME 软件包"
 msgid "Overview"
 msgstr "概览"
 
-#: frontend/shell/shell.js:3390
+#: frontend/shell/shell.js:3404
 msgid "Overwriting this file requires confirmation."
 msgstr "覆盖此文件需要确认。"
 
@@ -717,11 +724,11 @@ msgstr "密码"
 
 #: frontend/shell/index.html:158
 #: frontend/shell/index.html:160
-#: crates/luci-rs-gateway/src/search.rs:403
+#: crates/luci-rs-gateway/src/search.rs:443
 msgid "Pending UCI Changes"
 msgstr "待应用的 UCI 更改"
 
-#: frontend/shell/shell.js:2809
+#: frontend/shell/shell.js:2823
 msgid "Pending changes were reverted."
 msgstr "待应用的更改已撤销。"
 
@@ -737,11 +744,11 @@ msgstr "主模式 (:%d)"
 msgid "Provide a valid instance name and .ovpn file."
 msgstr "请提供有效的实例名称和 .ovpn 文件。"
 
-#: frontend/shell/shell.js:3222
+#: frontend/shell/shell.js:3236
 msgid "RPC batch failed"
 msgstr "批量 RPC 调用失败"
 
-#: frontend/shell/shell.js:3174
+#: frontend/shell/shell.js:3188
 #: frontend/sandbox/shim.js:905
 msgid "RPC error"
 msgstr "RPC 错误"
@@ -750,17 +757,13 @@ msgstr "RPC 错误"
 msgid "RPC failed"
 msgstr "RPC 调用失败"
 
-#: frontend/shell/shell.js:3448
+#: frontend/shell/shell.js:3462
 msgid "Read denied"
 msgstr "禁止读取"
 
-#: frontend/shell/shell.js:3457
+#: frontend/shell/shell.js:3471
 msgid "Read failed"
 msgstr "读取失败"
-
-#: frontend/shell/shell.js:2123
-msgid "Ready"
-msgstr "就绪"
 
 #: frontend/shell/shell.js:2219
 msgid "Reload TLS from Disk"
@@ -771,8 +774,8 @@ msgid "Reload the TLS certificate?"
 msgstr "重新加载 TLS 证书？"
 
 #: frontend/shell/shell.js:1974
-#: frontend/shell/shell.js:3699
-#: crates/luci-rs-gateway/src/search.rs:368
+#: frontend/shell/shell.js:3713
+#: crates/luci-rs-gateway/src/search.rs:408
 msgid "Replace LuCI on port 443"
 msgstr "替换端口 443 上的 LuCI"
 
@@ -784,7 +787,7 @@ msgstr "替换端口 443 上的 LuCI？"
 msgid "Replacing LuCI on port 443…"
 msgstr "正在替换端口 443 上的 LuCI…"
 
-#: frontend/shell/shell.js:3239
+#: frontend/shell/shell.js:3253
 msgid "Requires confirmation"
 msgstr "需要确认"
 
@@ -797,7 +800,7 @@ msgid "Restart Service"
 msgstr "重启服务"
 
 #: frontend/shell/shell.js:1974
-#: crates/luci-rs-gateway/src/search.rs:369
+#: crates/luci-rs-gateway/src/search.rs:409
 msgid "Restore LuCI coexistence (port 8443)"
 msgstr "恢复与 LuCI 共存（端口 8443）"
 
@@ -817,11 +820,11 @@ msgstr "限制可接受的 Host/:authority 值，并将其添加到生成的 TLS
 msgid "Revert All"
 msgstr "全部撤销"
 
-#: crates/luci-rs-gateway/src/search.rs:408
+#: crates/luci-rs-gateway/src/search.rs:448
 msgid "Revert all pending changes"
 msgstr "撤销所有待应用的更改"
 
-#: frontend/shell/shell.js:2811
+#: frontend/shell/shell.js:2825
 msgid "Revert failed: %s"
 msgstr "撤销失败：%s"
 
@@ -833,26 +836,30 @@ msgstr "恢复自签名证书"
 msgid "Revert to self-signed TLS certificate?"
 msgstr "恢复自签名 TLS 证书？"
 
-#: frontend/shell/shell.js:3248
+#: frontend/shell/shell.js:3262
 msgid "Review the %d privileged action before confirming:"
 msgid_plural "Review all %d privileged actions before confirming:"
 msgstr[0] "确认前请检查全部 %d 项特权操作："
 
-#: crates/luci-rs-gateway/src/search.rs:406
+#: crates/luci-rs-gateway/src/search.rs:446
 msgid "Review uncommitted UCI changes"
 msgstr "查看未提交的 UCI 更改"
 
 #: frontend/shell/shell.js:2432
 msgid "Revoke session"
-msgstr "注销会话"
+msgstr "撤销会话"
 
 #: frontend/shell/shell.js:968
 msgid "Run Custom Command: %s"
 msgstr "运行自定义命令：%s"
 
-#: crates/luci-rs-gateway/src/search.rs:421
+#: crates/luci-rs-gateway/src/search.rs:461
 msgid "Run router shell command"
 msgstr "运行路由器 Shell 命令"
+
+#: frontend/shell/shell.js:2519
+msgid "Running (Coexistence)"
+msgstr "运行中 (共存模式)"
 
 #: frontend/shell/shell.js:2008
 msgid "Running"
@@ -904,7 +911,7 @@ msgstr "已重新生成并加载自签名证书。"
 msgid "Self-signed"
 msgstr "自签名"
 
-#: frontend/shell/shell.js:2704
+#: frontend/shell/shell.js:2717
 msgid "Session expired during apply confirmation. Please sign in again."
 msgstr "确认应用更改时会话已过期。请重新登录。"
 
@@ -941,15 +948,15 @@ msgstr[0] "登录用户 %s · 已安装 %d 条 LuCI 路由。"
 msgid "Stage Changes"
 msgstr "暂存更改"
 
-#: crates/luci-rs-gateway/src/search.rs:460
+#: crates/luci-rs-gateway/src/search.rs:500
 msgid "Start / Stop OpenVPN tunnel"
 msgstr "启动或停止 OpenVPN 隧道"
 
-#: frontend/shell/shell.js:2736
+#: frontend/shell/shell.js:2749
 msgid "Starting configuration apply…"
 msgstr "开始应用配置…"
 
-#: crates/luci-rs-gateway/src/search.rs:371
+#: crates/luci-rs-gateway/src/search.rs:411
 msgid "Stop and disable uhttpd"
 msgstr "停止并禁用 uhttpd"
 
@@ -965,7 +972,7 @@ msgstr "已停止"
 msgid "Stops and disables uHTTPd, switches luci-rs to HTTPS :443 (with HTTP :80 redirect), and redirects your browser automatically. Rolls back to :8443 if port 443 cannot be bound."
 msgstr "停止并禁用 uHTTPd，将 luci-rs 切换到 HTTPS :443（从 HTTP :80 重定向），并自动重定向浏览器。如果无法绑定端口 443，luci-rs 将回退到 :8443。"
 
-#: crates/luci-rs-gateway/src/search.rs:354
+#: crates/luci-rs-gateway/src/search.rs:394
 msgid "Storage"
 msgstr "存储"
 
@@ -978,7 +985,7 @@ msgid "Switching WebUI Port…"
 msgstr "正在切换 Web 界面端口…"
 
 #: frontend/shell/shell.js:859
-#: crates/luci-rs-gateway/src/search.rs:347
+#: crates/luci-rs-gateway/src/search.rs:387
 msgid "System Overview"
 msgstr "系统概览"
 
@@ -1007,11 +1014,11 @@ msgstr "无法读取 OpenVPN 实例：%s"
 msgid "The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."
 msgstr "允许的主机必须包含用于打开此页面的名称 (%s)，否则网关会拒绝此浏览器的下一个请求。"
 
-#: frontend/shell/shell.js:2916
+#: frontend/shell/shell.js:2930
 msgid "The change was not saved: %s."
 msgstr "更改未保存：%s。"
 
-#: frontend/shell/shell.js:3353
+#: frontend/shell/shell.js:3367
 msgid "The configuration backup could not be created: %s"
 msgstr "无法创建配置备份：%s"
 
@@ -1023,7 +1030,7 @@ msgstr "确认在使用前已过期。 %s"
 msgid "The custom commands could not be read: %s"
 msgstr "无法读取自定义命令：%s"
 
-#: frontend/shell/shell.js:2721
+#: frontend/shell/shell.js:2734
 msgid "The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert."
 msgstr "应用更改后未能及时连接到设备，已恢复之前的配置。更改仍处于待应用状态。请编辑、重新应用或撤销这些更改。"
 
@@ -1031,11 +1038,11 @@ msgstr "应用更改后未能及时连接到设备，已恢复之前的配置。
 msgid "The device did not answer. Check the connection and try again."
 msgstr "设备未响应。请检查连接并重试。"
 
-#: frontend/shell/shell.js:3849
+#: frontend/shell/shell.js:3865
 msgid "The device did not answer."
 msgstr "设备未响应。"
 
-#: frontend/shell/shell.js:3848
+#: frontend/shell/shell.js:3864
 msgid "The interface could not start: %s."
 msgstr "无法启动界面：%s。"
 
@@ -1043,7 +1050,11 @@ msgstr "无法启动界面：%s。"
 msgid "The interface was updated. Reload this browser tab."
 msgstr "界面已更新。请重新加载此浏览器标签页。"
 
-#: frontend/shell/shell.js:3955
+#: frontend/shell/shell.js:2672
+msgid "The language was changed. Reload this browser tab to see it."
+msgstr "语言已更改。请重新加载此浏览器标签页以生效。"
+
+#: frontend/shell/shell.js:3971
 msgid "The log-out was not confirmed (%s). The session may still be open: log out again."
 msgstr "未确认退出 (%s)。会话可能仍然有效，请再次退出。"
 
@@ -1084,7 +1095,7 @@ msgstr "主题和强调色"
 msgid "Theme"
 msgstr "主题"
 
-#: frontend/shell/shell.js:2778
+#: frontend/shell/shell.js:2792
 msgid "There are no changes to apply."
 msgstr "没有需要应用的更改。"
 
@@ -1113,16 +1124,16 @@ msgid "This privileged action requires confirmation."
 msgstr "此特权操作需要确认。"
 
 #: frontend/shell/index.html:152
-#: crates/luci-rs-gateway/src/search.rs:394
+#: crates/luci-rs-gateway/src/search.rs:434
 msgid "Tint header by HA cluster role"
 msgstr "根据 HA 集群角色为页眉着色"
 
-#: frontend/shell/shell.js:3707
+#: frontend/shell/shell.js:3721
 #: frontend/shell/index.html:136
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
 
-#: crates/luci-rs-gateway/src/search.rs:391
+#: crates/luci-rs-gateway/src/search.rs:431
 msgid "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate"
 msgstr "Tokyo Night、Catppuccin Mocha、暖沙、中性石板灰"
 
@@ -1130,7 +1141,7 @@ msgstr "Tokyo Night、Catppuccin Mocha、暖沙、中性石板灰"
 msgid "Try again"
 msgstr "重试"
 
-#: frontend/shell/shell.js:3656
+#: frontend/shell/shell.js:3670
 msgid "Type to search settings, options, or pages…"
 msgstr "输入关键词搜索设置、选项或页面…"
 
@@ -1154,7 +1165,7 @@ msgstr "上传 .ovpn 配置"
 msgid "Upload of %s"
 msgstr "上传 %s"
 
-#: crates/luci-rs-gateway/src/search.rs:351
+#: crates/luci-rs-gateway/src/search.rs:391
 msgid "Uptime"
 msgstr "已运行时长"
 
@@ -1170,11 +1181,11 @@ msgstr "正在等待 %s 上的 luci-rs 并自动重定向（保持登录状态�
 msgid "Warm Sand"
 msgstr "暖沙"
 
-#: crates/luci-rs-gateway/src/search.rs:430
+#: crates/luci-rs-gateway/src/search.rs:470
 msgid "Web Server & Port 443 Takeover"
 msgstr "Web 服务器与接管端口 443"
 
-#: frontend/shell/shell.js:3697
+#: frontend/shell/shell.js:3711
 msgid "Web Server & Port 443"
 msgstr "Web 服务器和端口 443"
 
@@ -1182,11 +1193,11 @@ msgstr "Web 服务器和端口 443"
 msgid "Web Server & Port Mode"
 msgstr "Web 服务器和端口模式"
 
-#: frontend/shell/shell.js:3698
+#: frontend/shell/shell.js:3712
 msgid "Web Server (Port 443)"
 msgstr "Web 服务器 (端口 443)"
 
-#: crates/luci-rs-gateway/src/search.rs:365
+#: crates/luci-rs-gateway/src/search.rs:405
 msgid "Web Server (luci-rs) — Port 443 & ACME TLS"
 msgstr "Web 服务器 (luci-rs) — 端口 443 和 ACME TLS"
 
@@ -1204,13 +1215,13 @@ msgstr "写入此文件需要确认。"
 
 #: frontend/shell/shell.js:2525
 msgid "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
-msgstr "您正在通过 luci-rs 管理此路由器。uHTTPd 设置仅适用于旧版 LuCI Web 服务器，不会更改 luci-rs 的端口、TLS 证书或 ACME 集成。"
+msgstr "您正在通过 luci-rs 管理此路由器。uHTTPd 设置仅适用于传统 LuCI Web 服务器，不会更改 luci-rs 的端口、TLS 证书或 ACME 集成。"
 
 #: tools/i18n/messages.json:11
 msgid "a link-local IPv6 address cannot be used as listen_addr"
 msgstr "listen_addr 不能使用 IPv6 链路本地地址"
 
-#: frontend/shell/shell.js:2734
+#: frontend/shell/shell.js:2747
 msgid "an apply is already in progress"
 msgstr "正在应用更改"
 
@@ -1222,7 +1233,7 @@ msgstr "正在更改服务器设置，请稍后几秒再试"
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "已应用的更改仍在等待确认，请在一两分钟后重试"
 
-#: frontend/shell/shell.js:3599
+#: frontend/shell/shell.js:3613
 #: frontend/sandbox/shim.js:417
 msgid "apply failed"
 msgstr "应用失败"
@@ -1241,7 +1252,7 @@ msgstr "身份验证服务不可用"
 
 #: tools/i18n/messages.json:51
 msgid "backup path outside broker staging directory"
-msgstr "备份路径不在代理暂存目录中"
+msgstr "备份路径不在 luci-rs-broker 的暂存目录中"
 
 #: tools/i18n/messages.json:47
 msgid "blocked by Capability Firewall"
@@ -1257,13 +1268,13 @@ msgstr "蓝色"
 
 #: tools/i18n/messages.json:92
 msgid "broker stream interrupted"
-msgstr "代理数据流中断"
+msgstr "luci-rs-broker 数据流中断"
 
 #: tools/i18n/messages.json:16
 msgid "cannot read the current server settings; nothing was changed"
 msgstr "无法读取当前服务器设置，未做任何更改"
 
-#: frontend/shell/shell.js:2796
+#: frontend/shell/shell.js:2810
 msgid "cannot revert while an apply is being confirmed"
 msgstr "确认应用更改期间无法撤销"
 
@@ -1347,7 +1358,7 @@ msgstr "下载凭证已过期、无效或已使用"
 msgid "exactly one `filedata` part is allowed"
 msgstr "必须且只能有一个 `filedata` 部分"
 
-#: frontend/shell/shell.js:3326
+#: frontend/shell/shell.js:3340
 msgid "exec failed"
 msgstr "执行失败"
 
@@ -1475,10 +1486,6 @@ msgstr "模块过大"
 msgid "multipart form must provide `filename`/`path` before `filedata`"
 msgstr "multipart 表单必须在 `filedata` 之前提供 `filename`/`path`"
 
-#: frontend/shell/shell.js:1145
-msgid "new_instance"
-msgstr "新实例"
-
 #: tools/i18n/messages.json:94
 msgid "no `filedata` field received"
 msgstr "未收到 `filedata` 字段"
@@ -1576,7 +1583,7 @@ msgstr "未及时收到请求正文"
 msgid "request body too large"
 msgstr "请求正文过大"
 
-#: frontend/shell/shell.js:3610
+#: frontend/shell/shell.js:3624
 msgid "revert failed"
 msgstr "撤销失败"
 
@@ -1644,7 +1651,7 @@ msgstr "石板灰"
 msgid "source must be 'acme', 'self-signed', or 'reload'"
 msgstr "source 的允许值：'acme', 'self-signed', 'reload'"
 
-#: frontend/shell/shell.js:3553
+#: frontend/shell/shell.js:3567
 msgid "storage limit"
 msgstr "存储上限"
 
@@ -1732,7 +1739,7 @@ msgstr "上传属于另一个会话"
 msgid "upload exceeded maximum allowed size"
 msgstr "上传超过大小上限"
 
-#: frontend/shell/shell.js:3403
+#: frontend/shell/shell.js:3417
 #: frontend/sandbox/shim.js:526
 msgid "upload failed"
 msgstr "上传失败"

@@ -107,7 +107,10 @@ Found by walking every page next to stock LuCI and fixed in this branch:
 ## Build and try
 
 ```sh
-# In an OpenWrt 25.12 SDK with the packages feed installed (rust/host):
+# In an OpenWrt 25.12 SDK. The packages feed has rust/host, the luci feed has
+# po2lmo, which compiles the translations:
+./scripts/feeds update packages luci
+./scripts/feeds install rust luci-base
 ln -s /path/to/luci-rs/openwrt/luci-rs package/luci-rs
 make package/luci-rs/compile V=s
 # -> bin/packages/<arch>/base/luci-rs-0.1.0-r2.apk

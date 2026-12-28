@@ -13,6 +13,9 @@ test("the main OpenWrt package discovers all PO directories and uses LuCI file n
   const recipe = fs.readFileSync(path.join(pkg, "Makefile"), "utf8");
   assert.match(recipe, /^PKG_BUILD_DEPENDS.*\bluci-base\/host\b/m);
   assert.match(recipe, /define Package\/luci-rs\/install\n\s*\$\(call Install\/Catalogs,\$\(1\)\)/);
+  // The jail gets the directory of LuCI's language packs at the start. It
+  // must exist before the first pack is installed.
+  assert.match(recipe, /define Package\/luci-rs\/install\n[^]*?\$\(INSTALL_DIR\) \$\(1\)\/usr\/lib\/lua\/luci\/i18n\n[^]*?endef/);
   // Only the catalog recipe needs to run. No SDK or cross-compiler.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "luci-rs-package-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -29,6 +32,7 @@ test("the main OpenWrt package discovers all PO directories and uses LuCI file n
   const plan = execFileSync("make", ["-n", ...make], opts);
   assert.doesNotMatch(plan, /usr\/lib\/lua/);
   const codes = fs.readdirSync(path.join(pkg, "po")).filter(code => code !== "templates");
+  for (const code of ["de", "es", "fr", "it", "pl", "pt_BR", "ru", "uk", "zh_Hans"]) assert.ok(codes.includes(code), code);
   const aliases = { bn_BD: "bn", nb_NO: "no", pt_BR: "pt-br", zh_Hans: "zh-cn", zh_Hant: "zh-tw" };
   const files = codes.map(code => "out/usr/share/luci-rs/i18n/luci-rs." + (aliases[code] || code) + ".lmo");
   assert.deepEqual(plan.match(/out\/\S+?\.lmo/g)?.sort(), files.slice().sort());

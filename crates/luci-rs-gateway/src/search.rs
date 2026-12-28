@@ -9,6 +9,7 @@ use crate::shared_buf::read_bounded;
 use luci_rs_lmo::Catalog;
 use luci_rs_policy::{MenuAction, MenuIndex, NavNode};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -95,11 +96,11 @@ impl SearchIndex {
                             gate: Some(node.route.clone()),
                             app_id: node.app_id.clone(),
                             title: node.title.clone(),
-                            title_lc: node.title.to_lowercase(),
+                            title_lc: folded(&node.title),
                             trail: trail_parts.clone(),
-                            trail_lc: trail.to_lowercase(),
-                            route_lc: node.route.to_lowercase(),
-                            app_id_lc: node.app_id.to_lowercase(),
+                            trail_lc: folded(&trail),
+                            route_lc: folded(&node.route),
+                            app_id_lc: folded(&node.app_id),
                             labels,
                             identifiers_lc,
                         });
@@ -139,7 +140,7 @@ impl SearchIndex {
         let tokens: Vec<String> = trimmed
             .split_whitespace()
             .take(8)
-            .map(str::to_lowercase)
+            .map(folded)
             .filter(|t| !t.is_empty())
             .collect();
         if tokens.is_empty() {
@@ -165,19 +166,17 @@ impl SearchIndex {
                     .join(" / "),
                 None => doc.trail.join(" / "),
             };
-            let title_lc = title.to_lowercase();
-            let trail_lc = trail.to_lowercase();
+            let title_lc = folded(title);
+            let trail_lc = folded(&trail);
             // The page shows one spelling even when the operator searched in English.
             let labels: Vec<_> = doc
                 .labels
                 .iter()
                 .map(|(original, lower)| {
                     let shown = catalog.map_or(original.as_str(), |c| c.translate(original, None));
-                    (
-                        shown,
-                        lower,
-                        (shown != original).then(|| shown.to_lowercase()),
-                    )
+                    let shown = without_markup(shown);
+                    let localized = (shown != original.as_str()).then(|| folded(&shown));
+                    (shown, lower, localized)
                 })
                 .collect();
             let mut score: u32 = 0;
@@ -229,7 +228,7 @@ impl SearchIndex {
                         continue;
                     };
                     tok_best = tok_best.max(points);
-                    matched_snippets.push((points, (*shown).to_owned()));
+                    matched_snippets.push((points, shown.to_string()));
                 }
 
                 if tok_best == 0 {
@@ -256,7 +255,7 @@ impl SearchIndex {
                         || localized.as_ref().is_some_and(|s| s.contains(&full_q))
                 }) {
                     score = score.saturating_add(35);
-                    matched_snippets.push((90, (*shown).to_owned()));
+                    matched_snippets.push((90, shown.to_string()));
                 }
             }
 
@@ -265,7 +264,7 @@ impl SearchIndex {
             let mut snippets = Vec::new();
             let mut seen_snip = HashSet::new();
             for (_, s) in matched_snippets {
-                if seen_snip.insert(s.to_lowercase()) {
+                if seen_snip.insert(folded(&s)) {
                     snippets.push(s);
                     if snippets.len() >= 3 {
                         break;
@@ -290,6 +289,47 @@ impl SearchIndex {
         results.truncate(max_hits);
         results
     }
+}
+
+/// Lower case, for comparing. Turkish has two letters i: the capital `İ`
+/// becomes an `i` with a combining dot, and `ı` has the capital `I`. All of
+/// them count as one letter here.
+fn folded(text: &str) -> String {
+    let lower = text.to_lowercase();
+    if lower.contains(['\u{307}', 'ı']) {
+        lower.replace('\u{307}', "").replace('ı', "i")
+    } else {
+        lower
+    }
+}
+
+/// A label as the page shows it. LuCI writes `<abbr title="...">UTC</abbr>`
+/// and the like into its texts, and a hit is found on the page by its text.
+fn without_markup(text: &str) -> Cow<'_, str> {
+    if !text.contains('<') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        let tag = &rest[start + 1..];
+        let end = tag
+            .starts_with(|c: char| c == '/' || c.is_ascii_alphabetic())
+            .then(|| tag.find('>'))
+            .flatten();
+        match end {
+            Some(end) => {
+                out.push_str(&rest[..start]);
+                rest = &tag[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[..=start]);
+                rest = tag;
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
 }
 
 /// `true` when `route` or one of its ancestors is in `hidden`. The menu drops
@@ -322,16 +362,16 @@ fn builtin_shell_docs() -> Vec<SearchDoc> {
             gate: gate.map(str::to_owned),
             app_id: app_id.to_owned(),
             title: title.to_owned(),
-            title_lc: title.to_lowercase(),
+            title_lc: folded(title),
             trail: trail.iter().map(|s| s.to_string()).collect(),
-            trail_lc: trail.join(" / ").to_lowercase(),
-            route_lc: target.to_lowercase(),
-            app_id_lc: app_id.to_lowercase(),
+            trail_lc: folded(&trail.join(" / ")),
+            route_lc: folded(target),
+            app_id_lc: folded(app_id),
             labels: labels
                 .iter()
-                .map(|s| ((*s).to_owned(), s.to_lowercase()))
+                .map(|s| ((*s).to_owned(), folded(s)))
                 .collect(),
-            identifiers_lc: idents.iter().map(|s| s.to_lowercase()).collect(),
+            identifiers_lc: idents.iter().map(|s| folded(s)).collect(),
         }
     };
 
@@ -525,7 +565,7 @@ pub fn extract_terms_from_luci_js(source: &str) -> (Vec<(String, String)>, Vec<S
                         && !clean.starts_with("https://")
                         && labels.len() < MAX_LABELS_PER_DOC
                     {
-                        let lc = clean.to_lowercase();
+                        let lc = folded(&without_markup(&clean));
                         if seen_labels.insert(lc.clone()) {
                             labels.push((clean, lc));
                         }
@@ -565,7 +605,7 @@ fn push_ident(raw: &str, out: &mut Vec<String>, seen: &mut HashSet<String>) {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
-        let lc = trimmed.to_lowercase();
+        let lc = folded(trimmed);
         if seen.insert(lc.clone()) {
             out.push(lc);
         }
@@ -686,6 +726,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_label_is_shown_as_the_page_shows_it() {
+        for (text, shown) in [
+            (
+                r#"Time in <abbr title="Coordinated Universal Time">UTC</abbr>"#,
+                "Time in UTC",
+            ),
+            ("Lease < 5 min, load > 3", "Lease < 5 min, load > 3"),
+            ("<strong>Note</strong>: a<br />b", "Note: ab"),
+            ("open <tag", "open <tag"),
+            ("Имя <em>узла</em>", "Имя узла"),
+        ] {
+            assert_eq!(without_markup(text), shown);
+        }
+    }
+
+    #[test]
     fn extracts_labels_and_uci_options_from_minified_openwrt_js() {
         let src = r#"'use strict';'require view';'require form';return view.extend({render(){let m=new form.Map('firewall',_('Firewall - Zone Settings'));let s=m.section(form.NamedSection,'defaults','defaults',_('General Settings'));s.tab('general',_('General Settings'));s.option(form.Flag,'syn_flood',_('Enable SYN-flood protection'));s.option(form.ListValue,'flow_offloading',_('Flow offloading type'));}});"#;
         let (labels, idents) = extract_terms_from_luci_js(src);
@@ -707,7 +763,7 @@ mod tests {
         fs::create_dir_all(&view_dir).expect("mkdir");
         fs::write(
             view_dir.join("zones.js"),
-            r#"'use strict';let m=new form.Map('firewall');s.option(form.Flag,'syn_flood',_('Enable SYN-flood protection'));"#,
+            r#"'use strict';let m=new form.Map('firewall');s.option(form.Flag,'syn_flood',_('Enable SYN-flood protection'));s.option(form.Flag,'utc_time',_('Time in <abbr title="Universal">UTC</abbr>'));"#,
         )
         .expect("write");
 
@@ -761,6 +817,32 @@ mod tests {
                 assert_eq!(hits[0].snippets, ["Local label"]);
                 assert_eq!(hits[0].highlight.as_deref(), Some("Local label"));
             }
+        }
+
+        for catalog in [None, Some(&catalog)] {
+            let hits = idx.query("time in utc", catalog, &HashSet::new(), 10);
+            assert_eq!(hits[0].highlight.as_deref(), Some("Time in UTC"));
+            assert!(idx.query("abbr", catalog, &HashSet::new(), 10).is_empty());
+        }
+
+        // Turkish: the capital of `i` is `İ`, and that of `ı` is `I`.
+        let turkish = [(
+            canon_hash("General Settings", None, None),
+            "Yayılım İstatistikleri".to_owned(),
+        )];
+        let mut catalog = Catalog::new("tr");
+        catalog.merge(LmoArchive::parse(&LmoArchive::encode(&turkish.into())).unwrap());
+        let score = |query: &str| {
+            let hits = idx.query(query, Some(&catalog), &HashSet::new(), 10);
+            assert_eq!(hits[0].title, "Yayılım İstatistikleri", "{query}");
+            hits[0].score
+        };
+        for query in [
+            "yayılım istatistik",
+            "YAYILIM İSTATİSTİK",
+            "yayilim ISTATISTIK",
+        ] {
+            assert_eq!(score(query), score("Yayılım İstatistik"));
         }
 
         let port_hits = idx.query("port 443", None, &HashSet::new(), 10);

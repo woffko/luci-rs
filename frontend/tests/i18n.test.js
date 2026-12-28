@@ -196,6 +196,30 @@ for (const code of ["uk", "fr", "it", "es", "pl", "pt_BR", "zh_Hans"]) {
   });
 }
 
+for (const code of ["ru", "uk", "de", "fr", "it", "es", "pl", "pt_BR", "zh_Hans"]) {
+  browserTest(code + " sessions, changes and page title stay readable on a phone", { viewport: PHONE }, async h => {
+    select(h, code);
+    h.gw.state.pending = { system: [["set", "cfg01e48a", "hostname", "router"]] };
+    h.gw.state.otherSessions = [{ mgmt_id: "b".repeat(32), username: "root", client_ip: "192.168.100.123", remaining_secs: 3000, current: false }];
+    await h.start(WEB);
+    await h.page.waitForSelector(".lrs-table button");
+    // No word, address or label is broken in two.
+    const broken = await h.page.$$eval(".lrs-table :is(td, td *)", nodes => nodes.filter(node => {
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      return new Set([...range.getClientRects()].map(r => Math.round(r.bottom))).size > 1 && !node.children.length;
+    }).map(node => node.textContent));
+    assert.deepEqual(broken, []);
+    await fits(h, ".lrs-table, .lrs-table tr, .lrs-table td, .lrs-table button");
+    // The bar has room for the title of the page only.
+    await h.page.waitForSelector("#pending-btn:not(.hidden)");
+    assert.equal(await h.page.$$eval(".breadcrumb :is(.crumb-muted, .crumb-sep)", nodes => nodes.filter(n => n.getClientRects().length).length), 0);
+    await h.page.click("#pending-btn");
+    const [revert, apply] = [await h.box("#pending-revert"), await h.box("#pending-apply")];
+    assert.ok(apply.left - revert.right >= 11.5, code + ": " + (apply.left - revert.right));
+  });
+}
+
 async function fits(h, selector) {
   const failures = await h.page.$$eval(selector, nodes => nodes.flatMap(node => {
     const rect = node.getBoundingClientRect();

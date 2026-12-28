@@ -2,7 +2,7 @@
 
 The main `luci-rs` package includes the shell catalogs. LuCI supplies translations for its pages and menu entries. Install `luci-i18n-base-<lang>` and the matching language packs for the applications in use, such as `luci-i18n-firewall-<lang>`, `luci-i18n-openvpn-<lang>` and `luci-i18n-commands-<lang>`. For example, a Russian installation with the firewall page uses `luci-i18n-base-ru` and `luci-i18n-firewall-ru`.
 
-Choose **System → System → Language and Style → Language** in LuCI. Both interfaces read `luci.main.lang`. The automatic setting follows the browser. An explicit choice without an installed LuCI catalog falls back to English. Signing in again or reloading the shell triggers a check for newly installed packs.
+Choose **System → System → Language and Style → Language** in LuCI. Both interfaces read `luci.main.lang`. The automatic setting follows the browser. An explicit choice without an installed LuCI catalog falls back to English. Signing in again or reloading the shell triggers a check for newly installed packs, also for the first one: the package owns the directory of the packs, so the jail of the gateway always has it.
 
 | Language | PO directory | UCI value | Package and LMO suffix |
 | --- | --- | --- | --- |
@@ -37,7 +37,7 @@ node tools/i18n merge
 node tools/i18n check
 ```
 
-Commit the template, catalogs and sources together. Extraction records line numbers. Run it again when edits move a message. Merge preserves translations by context, source text and plural source. If a key changes, the new translation starts empty. The checker also flags unmarked visible literals in the shell and invalid forms or placeholders.
+Commit the template, catalogs and sources together. Extraction records line numbers. Run it again when edits move a message. Merge preserves translations by context, source text and plural source. If a key changes, the new translation starts empty. The checker also flags unmarked visible literals in the shell and invalid forms or placeholders. It refuses what `po2lmo` would read in another way: bytes that are not UTF-8, escapes other than `\"` and `\\`, and fields out of order.
 
 ## Add a language
 
@@ -50,7 +50,7 @@ node tools/i18n merge
 node tools/i18n check
 ```
 
-No registration step is needed. The package recipe finds every `po/*/luci-rs.po` and uses the host `po2lmo` from `luci-base`. It installs the results under `/usr/share/luci-rs/i18n/`. Only files in `/usr/lib/lua/luci/i18n/` advertise a language as installed.
+No registration step is needed. The package recipe finds every `po/*/luci-rs.po` and uses the host `po2lmo` from `luci-base`. An SDK therefore needs the luci feed besides the packages feed: `./scripts/feeds update packages luci && ./scripts/feeds install rust luci-base`. It installs the results under `/usr/share/luci-rs/i18n/`. Only files in `/usr/lib/lua/luci/i18n/` advertise a language as installed.
 
 The offline checker uses the LuCI plural headers in `tools/i18n/plurals.json`. Set `LUCI_FEED` to validate directly against the local feed. When updating the feed snapshot, run `node tools/i18n/plurals.js "$LUCI_FEED"` and review any changed rules before merging translations.
 
