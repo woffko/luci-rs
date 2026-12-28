@@ -122,6 +122,8 @@ html, body {
   gap: 14px;
   overflow: hidden;
 }
+/* Name and search are one part of the classic bar only. */
+.sidebar-start { display: contents; }
 .sidebar-header {
   display: flex;
   align-items: center;
@@ -1371,6 +1373,7 @@ html[data-menu="classic"] .nav-tree {
   flex: 1 1 auto;
   flex-direction: row;
   flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
   gap: 2px;
   overflow: visible;
@@ -1477,12 +1480,30 @@ html[data-menu="classic"] .topbar { height: 46px; }
 html[data-menu="classic"] #mobile-menu-btn { display: none; }
 
 @media (min-width: 861px) {
-  html[data-menu="classic"]:not(:lang(en)) .sidebar-footer { margin-left: auto; }
+  /* The entries are in the middle of the bar as long as what lies at its two
+   * ends leaves that place free, and as near to it as possible otherwise. */
+  html[data-menu="classic"] .sidebar {
+    display: grid;
+    grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
+  }
+  html[data-menu="classic"] .sidebar-start {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  html[data-menu="classic"] .sidebar-footer { grid-column: 3; justify-self: end; }
   html[data-menu="classic"]:not(:lang(en)) :is(.nav-item-top, .nav-group-btn) {
     padding-inline: 6px;
   }
 }
-@media (max-width: 1180px) {
+@media (min-width: 861px) and (max-width: 1400px) {
+  html[data-menu="classic"] :is(.nav-item-top, .nav-group-btn) { padding-inline: 6px; }
+}
+@media (min-width: 861px) and (max-width: 1180px) {
+  /* Between the two ends the entries would need three lines and more. */
+  html[data-menu="classic"] .nav-tree { grid-area: 2 / 1 / auto / -1; }
+}
+@media (max-width: 1400px) {
   /* The search field gives way to its button; the full search stays one
    * tap (or Ctrl+K) away. */
   html[data-menu="classic"] .sidebar-search-wrap { display: none; }
@@ -1496,7 +1517,7 @@ html[data-menu="classic"] #mobile-menu-btn { display: none; }
   /* First line: name on the left, search and log-out on the right. The
    * menu takes the lines below it and wraps. */
   html[data-menu="classic"] .sidebar-header { order: 1; flex: 1 1 auto; }
-  html[data-menu="classic"] .sidebar-footer { order: 2; }
+  html[data-menu="classic"] .sidebar-footer { order: 2; margin-left: auto; }
   html[data-menu="classic"] .nav-tree { order: 3; flex: 1 0 100%; }
   html[data-menu="classic"] .user-chip { display: none; }
   html[data-menu="classic"] .nav-item-top,

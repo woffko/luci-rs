@@ -93,6 +93,27 @@ browserTest("without a host name the program is named, on the form and over the 
 
 // ---- the classic bar and the side menu -------------------------------------
 
+browserTest("the entries of the classic bar are in the middle of the window", { gateway: classic }, async (h) => {
+  for (const [width, lines] of [[2560, 1], [1920, 1], [1366, 1], [1024, 2], [PHONE.width, 3]]) {
+    await h.page.setViewportSize({ width, height: 800 });
+    await h.start();
+    const { entries, ends, bar } = await h.page.evaluate(() => {
+      const boxes = (sel) => [...document.querySelectorAll(sel)].filter((el) => el.offsetWidth).map((el) => el.getBoundingClientRect().toJSON());
+      return { entries: boxes("#nav-tree > *"), ends: boxes(".sidebar-header, .sidebar-search-wrap, .sidebar-footer"), bar: boxes("#sidebar")[0] };
+    });
+    for (const top of new Set(entries.map((e) => e.top))) {
+      const line = entries.filter((e) => e.top === top);
+      const middle = (line[0].left + line.at(-1).right) / 2;
+      assert.ok(Math.abs(middle - width / 2) < 2, `${width}: the middle of a line is at ${middle}`);
+    }
+    for (const e of entries) for (const o of ends) {
+      assert.ok(e.right <= o.left || o.right <= e.left || e.bottom <= o.top || o.bottom <= e.top, `${width}: nothing lies on an entry`);
+    }
+    assert.ok(width - ends.at(-1).right < 20, `${width}: the log-out is at the right edge`);
+    assert.ok(bar.height < lines * 48, `${width}: ${bar.height} px high`);
+  }
+});
+
 browserTest(
   "R3-S8 a list opened in the classic bar keeps no size in the side menu",
   {

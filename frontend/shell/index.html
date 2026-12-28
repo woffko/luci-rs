@@ -41,28 +41,30 @@
   <div id="app-shell" class="shell hidden">
     <div id="nav-catcher" class="nav-catcher hidden"></div>
     <aside id="sidebar" class="sidebar" data-i18n-aria-label aria-label="Main navigation">
-      <div class="sidebar-header">
-        <div class="brand">
-          <div class="brand-emblem brand-emblem-sm" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 2L4 5v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V5l-8-3z"/>
-              <path d="M9 12l2 2 4-4"/>
-            </svg>
-          </div>
-          <div class="brand-copy">
-            <span id="brand-name" class="brand-name">luci-rs</span>
-            <div class="brand-line">
-              <span id="brand-sub" class="brand-sub">OpenWrt</span>
-              <span id="ha-badge" class="pill hidden"></span>
+      <div class="sidebar-start">
+        <div class="sidebar-header">
+          <div class="brand">
+            <div class="brand-emblem brand-emblem-sm" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2L4 5v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V5l-8-3z"/>
+                <path d="M9 12l2 2 4-4"/>
+              </svg>
+            </div>
+            <div class="brand-copy">
+              <span id="brand-name" class="brand-name">luci-rs</span>
+              <div class="brand-line">
+                <span id="brand-sub" class="brand-sub">OpenWrt</span>
+                <span id="ha-badge" class="pill hidden"></span>
+              </div>
             </div>
           </div>
         </div>
-      </div>
-      <div class="sidebar-search-wrap">
-        <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input id="sidebar-search" class="sidebar-search-input" type="search" data-i18n-placeholder placeholder="Search settings…" autocomplete="off" data-i18n-aria-label aria-label="Search settings">
-        <button id="cmdk-open" class="search-kbd-btn" type="button" data-i18n-title title="Open full-text search (Ctrl+K)"><kbd>Ctrl+K</kbd></button>
-        <div id="sidebar-search-results" class="sidebar-search-results hidden" role="listbox" data-i18n-aria-label aria-label="Search results"></div>
+        <div class="sidebar-search-wrap">
+          <svg class="search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id="sidebar-search" class="sidebar-search-input" type="search" data-i18n-placeholder placeholder="Search settings…" autocomplete="off" data-i18n-aria-label aria-label="Search settings">
+          <button id="cmdk-open" class="search-kbd-btn" type="button" data-i18n-title title="Open full-text search (Ctrl+K)"><kbd>Ctrl+K</kbd></button>
+          <div id="sidebar-search-results" class="sidebar-search-results hidden" role="listbox" data-i18n-aria-label aria-label="Search results"></div>
+        </div>
       </div>
       <nav id="nav-tree" class="nav-tree"></nav>
       <div class="sidebar-footer">

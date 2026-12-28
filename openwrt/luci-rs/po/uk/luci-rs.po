@@ -6,7 +6,7 @@ msgstr ""
 "Language: uk\n"
 "Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
 
-#: frontend/shell/index.html:165
+#: frontend/shell/index.html:167
 msgctxt "button"
 msgid "Apply"
 msgstr "Застосувати"
@@ -64,62 +64,62 @@ msgctxt "table heading"
 msgid "Action"
 msgstr "Дія"
 
-#: frontend/shell/index.html:160
+#: frontend/shell/index.html:162
 msgctxt "theme color"
 msgid "Accent"
 msgstr "Акцент"
 
-#: frontend/shell/index.html:121
+#: frontend/shell/index.html:123
 msgctxt "theme mode"
 msgid "Auto"
 msgstr "Авто"
 
-#: frontend/shell/index.html:123
+#: frontend/shell/index.html:125
 msgctxt "theme mode"
 msgid "Dark"
 msgstr "Темна"
 
-#: frontend/shell/index.html:122
+#: frontend/shell/index.html:124
 msgctxt "theme mode"
 msgid "Light"
 msgstr "Світла"
 
-#: frontend/shell/index.html:119
+#: frontend/shell/index.html:121
 msgctxt "theme mode"
 msgid "Mode"
 msgstr "Тема"
 
-#: frontend/shell/index.html:151
+#: frontend/shell/index.html:153
 msgctxt "theme palette"
 msgid "Always dark"
 msgstr "Завжди темні"
 
-#: frontend/shell/index.html:148
+#: frontend/shell/index.html:150
 msgctxt "theme palette"
 msgid "Always light"
 msgstr "Завжди світлі"
 
-#: frontend/shell/index.html:138
+#: frontend/shell/index.html:140
 msgctxt "theme palette"
 msgid "Graphite"
 msgstr "Графіт"
 
-#: frontend/shell/index.html:146
+#: frontend/shell/index.html:148
 msgctxt "theme palette"
 msgid "High Contrast"
 msgstr "Високий контраст"
 
-#: frontend/shell/index.html:136
+#: frontend/shell/index.html:138
 msgctxt "theme palette"
 msgid "Light and dark"
 msgstr "Світлі й темні"
 
-#: frontend/shell/index.html:155
+#: frontend/shell/index.html:157
 msgctxt "theme palette"
 msgid "Midnight Black"
 msgstr "Опівнічний чорний"
 
-#: frontend/shell/index.html:134
+#: frontend/shell/index.html:136
 msgctxt "theme palette"
 msgid "Surface"
 msgstr "Палітра"
@@ -237,7 +237,7 @@ msgid "App '%s' mounted (%s)."
 msgstr "Програму «%s» підключено (%s)."
 
 #: frontend/shell/shell.js:4179
-#: frontend/shell/index.html:116
+#: frontend/shell/index.html:118
 #: crates/luci-rs-gateway/src/search.rs:497
 msgid "Appearance & Color Accent"
 msgstr "Вигляд і колір акценту"
@@ -274,7 +274,7 @@ msgstr "Очікування на застосування конфігурац�
 msgid "Arguments..."
 msgstr "Аргументи..."
 
-#: frontend/shell/index.html:145
+#: frontend/shell/index.html:147
 msgid "Atom One"
 msgstr "Atom One"
 
@@ -282,7 +282,7 @@ msgstr "Atom One"
 msgid "Authentication failed"
 msgstr "Помилка автентифікації"
 
-#: frontend/shell/index.html:209
+#: frontend/shell/index.html:211
 msgid "Cancel"
 msgstr "Скасувати"
 
@@ -305,11 +305,11 @@ msgstr "Контроль повноважень заблокував %s: %s"
 msgid "Capability Firewall policy mode"
 msgstr "Режим контролю повноважень"
 
-#: frontend/shell/index.html:149
+#: frontend/shell/index.html:151
 msgid "Catppuccin Latte"
 msgstr "Catppuccin Latte"
 
-#: frontend/shell/index.html:153
+#: frontend/shell/index.html:155
 msgid "Catppuccin Mocha"
 msgstr "Catppuccin Mocha"
 
@@ -321,7 +321,7 @@ msgstr "Файл сертифіката"
 msgid "Certificates issued by OpenWrt ACME are atomically installed into /etc/luci-rs (0640 root:luci-rs) and automatically synced on renewal."
 msgstr "Сертифікати OpenWrt ACME встановлюються атомарно в /etc/luci-rs (0640 root:luci-rs) та автоматично синхронізуються під час поновлення."
 
-#: frontend/shell/index.html:88
+#: frontend/shell/index.html:90
 msgid "Changes"
 msgstr "Зміни"
 
@@ -329,7 +329,7 @@ msgstr "Зміни"
 msgid "Circular dependency: %s"
 msgstr "Циклічна залежність: %s"
 
-#: frontend/shell/index.html:130
+#: frontend/shell/index.html:132
 msgid "Classic"
 msgstr "Класичне"
 
@@ -384,13 +384,13 @@ msgstr[2] "Підтвердьте дії %s (%d)"
 msgid "Confirm %s action"
 msgstr "Підтвердьте дію %s"
 
-#: frontend/shell/index.html:210
+#: frontend/shell/index.html:212
 msgid "Confirm Action"
 msgstr "Підтвердити дію"
 
 #: frontend/shell/shell.js:1597
 #: frontend/shell/shell.js:1887
-#: frontend/shell/index.html:201
+#: frontend/shell/index.html:203
 msgid "Confirm Privileged Action"
 msgstr "Підтвердження дії з підвищеними правами"
 
@@ -427,7 +427,7 @@ msgstr "Користувацькі команди"
 msgid "Custom PEM"
 msgstr "Власний PEM"
 
-#: frontend/shell/index.html:163
+#: frontend/shell/index.html:165
 msgid "Custom accent color"
 msgstr "Власний колір акценту"
 
@@ -472,7 +472,7 @@ msgstr "Вимикає синхронізацію ACME для luci-rs, ство�
 msgid "Discovered ACME Certificates"
 msgstr "Знайдені сертифікати ACME"
 
-#: frontend/shell/index.html:154
+#: frontend/shell/index.html:156
 msgid "Dracula"
 msgstr "Dracula"
 
@@ -492,7 +492,7 @@ msgstr "Введіть пароль ще раз"
 msgid "Error"
 msgstr "Помилка"
 
-#: frontend/shell/index.html:143
+#: frontend/shell/index.html:145
 msgid "Everforest"
 msgstr "Everforest"
 
@@ -537,11 +537,11 @@ msgstr "Файл завеликий для читання на сторінці"
 msgid "Firmware Version"
 msgstr "Версія прошивки"
 
-#: frontend/shell/index.html:192
+#: frontend/shell/index.html:194
 msgid "Full-text settings search"
 msgstr "Повнотекстовий пошук налаштувань"
 
-#: frontend/shell/index.html:141
+#: frontend/shell/index.html:143
 msgid "Gruvbox"
 msgstr "Gruvbox"
 
@@ -645,7 +645,7 @@ msgstr "Повторно завантажує файли сертифіката 
 msgid "Local ttyd endpoint behind /ws/app/luci-app-ttyd."
 msgstr "Локальна адреса ttyd для /ws/app/luci-app-ttyd."
 
-#: frontend/shell/index.html:76
+#: frontend/shell/index.html:78
 msgid "Log out"
 msgstr "Вийти"
 
@@ -657,16 +657,16 @@ msgstr "Головна навігація"
 msgid "Memory Usage"
 msgstr "Використання пам’яті"
 
-#: frontend/shell/index.html:129
+#: frontend/shell/index.html:131
 msgid "Menu at the side"
 msgstr "Меню збоку"
 
-#: frontend/shell/index.html:130
+#: frontend/shell/index.html:132
 msgid "Menu bar across the top with drop-down lists, as in LuCI"
 msgstr "Верхнє меню з розкривними списками, як у LuCI"
 
-#: frontend/shell/index.html:83
-#: frontend/shell/index.html:127
+#: frontend/shell/index.html:85
+#: frontend/shell/index.html:129
 msgid "Menu"
 msgstr "Меню"
 
@@ -686,7 +686,7 @@ msgstr "Повертає luci-rs на HTTPS :8443 і знову вмикає uHT
 msgid "Network Interfaces"
 msgstr "Мережеві інтерфейси"
 
-#: frontend/shell/index.html:137
+#: frontend/shell/index.html:139
 msgid "Neutral Slate"
 msgstr "Сірий сланець"
 
@@ -714,7 +714,7 @@ msgstr "Немає незастосованих змін."
 msgid "No settings found for \"%s\""
 msgstr "За запитом «%s» налаштувань не знайдено"
 
-#: frontend/shell/index.html:140
+#: frontend/shell/index.html:142
 msgid "Nord"
 msgstr "Nord"
 
@@ -755,7 +755,7 @@ msgstr "Відкрити «Система › Програмне забезпе�
 msgid "Open Web Server (luci-rs) Settings"
 msgstr "Відкрити налаштування вебсервера luci-rs"
 
-#: frontend/shell/index.html:64
+#: frontend/shell/index.html:65
 msgid "Open full-text search (Ctrl+K)"
 msgstr "Відкрити повнотекстовий пошук (Ctrl+K)"
 
@@ -763,7 +763,7 @@ msgstr "Відкрити повнотекстовий пошук (Ctrl+K)"
 msgid "Open legacy uHTTPd settings anyway"
 msgstr "Усе одно відкрити налаштування uHTTPd"
 
-#: frontend/shell/index.html:221
+#: frontend/shell/index.html:223
 msgid "Open new address now"
 msgstr "Відкрити нову адресу зараз"
 
@@ -792,7 +792,7 @@ msgid "OpenWrt ACME package"
 msgstr "Пакунок OpenWrt ACME"
 
 #: frontend/shell/shell.js:898
-#: frontend/shell/index.html:84
+#: frontend/shell/index.html:86
 msgid "Overview"
 msgstr "Огляд"
 
@@ -800,7 +800,7 @@ msgstr "Огляд"
 msgid "Overwriting this file requires confirmation."
 msgstr "Підтвердьте перезапис файлу."
 
-#: frontend/shell/index.html:99
+#: frontend/shell/index.html:101
 msgid "Page sections"
 msgstr "Розділи сторінки"
 
@@ -809,12 +809,12 @@ msgid "Parse error"
 msgstr "Помилка розбору"
 
 #: frontend/shell/index.html:33
-#: frontend/shell/index.html:205
+#: frontend/shell/index.html:207
 msgid "Password"
 msgstr "Пароль"
 
-#: frontend/shell/index.html:177
 #: frontend/shell/index.html:179
+#: frontend/shell/index.html:181
 #: crates/luci-rs-gateway/src/search.rs:517
 msgid "Pending UCI Changes"
 msgstr "Незастосовані зміни UCI"
@@ -907,7 +907,7 @@ msgstr "Повернення до спільного режиму на порт�
 msgid "Restricts accepted Host/:authority values and adds them to generated TLS SANs."
 msgstr "Обмежує допустимі значення Host/:authority і додає їх до SAN створюваних сертифікатів TLS."
 
-#: frontend/shell/index.html:185
+#: frontend/shell/index.html:187
 msgid "Revert All"
 msgstr "Скасувати зміни"
 
@@ -942,7 +942,7 @@ msgstr "Переглянути незастосовані зміни UCI"
 msgid "Revoke session"
 msgstr "Завершити сеанс"
 
-#: frontend/shell/index.html:144
+#: frontend/shell/index.html:146
 msgid "Rosé Pine"
 msgstr "Rosé Pine"
 
@@ -967,11 +967,11 @@ msgid "SHA-256 fingerprint"
 msgstr "Відбиток SHA-256"
 
 #: frontend/shell/shell.js:802
-#: frontend/shell/index.html:103
+#: frontend/shell/index.html:105
 msgid "Sandboxed LuCI Application"
 msgstr "Ізольована програма LuCI"
 
-#: frontend/shell/index.html:186
+#: frontend/shell/index.html:188
 msgid "Save & Apply"
 msgstr "Зберегти і застосувати"
 
@@ -983,20 +983,20 @@ msgstr "Зберегти налаштування сервера"
 msgid "Save luci-rs Server Settings?"
 msgstr "Зберегти налаштування сервера luci-rs?"
 
-#: frontend/shell/index.html:193
+#: frontend/shell/index.html:195
 msgid "Search any setting, option, or page (e.g. SYN-flood, NTP, port 443, timezone)..."
 msgstr "Пошук налаштувань, параметрів і сторінок (SYN-flood, NTP, порт 443, часовий пояс)..."
 
-#: frontend/shell/index.html:65
+#: frontend/shell/index.html:66
 msgid "Search results"
 msgstr "Результати пошуку"
 
-#: frontend/shell/index.html:63
-#: frontend/shell/index.html:69
+#: frontend/shell/index.html:64
+#: frontend/shell/index.html:71
 msgid "Search settings"
 msgstr "Пошук налаштувань"
 
-#: frontend/shell/index.html:63
+#: frontend/shell/index.html:64
 msgid "Search settings…"
 msgstr "Пошук налаштувань…"
 
@@ -1024,7 +1024,7 @@ msgstr "Налаштування збережено й застосовано."
 msgid "Settings saved. Gateway is restarting to apply listener changes…"
 msgstr "Налаштування збережено. Шлюз перезапускається для застосування параметрів прослуховування…"
 
-#: frontend/shell/index.html:129
+#: frontend/shell/index.html:131
 msgid "Sidebar"
 msgstr "Бічне меню"
 
@@ -1032,7 +1032,7 @@ msgstr "Бічне меню"
 msgid "Sign in"
 msgstr "Увійти"
 
-#: frontend/shell/index.html:76
+#: frontend/shell/index.html:78
 msgid "Sign out"
 msgstr "Вийти"
 
@@ -1043,7 +1043,7 @@ msgstr[0] "Ви ввійшли як %s · Встановлено %d маршру
 msgstr[1] "Ви ввійшли як %s · Встановлено %d маршрути LuCI."
 msgstr[2] "Ви ввійшли як %s · Встановлено %d маршрутів LuCI."
 
-#: frontend/shell/index.html:142
+#: frontend/shell/index.html:144
 msgid "Solarized"
 msgstr "Solarized"
 
@@ -1083,7 +1083,7 @@ msgstr "Зберігання"
 msgid "Switch of the server port"
 msgstr "Зміна порту сервера"
 
-#: frontend/shell/index.html:218
+#: frontend/shell/index.html:220
 msgid "Switching WebUI Port…"
 msgstr "Зміна порту вебінтерфейсу…"
 
@@ -1198,15 +1198,15 @@ msgstr "Перемикання не відбулося. luci-rs відповід
 msgid "The web server could not be told to load the certificate. It uses the one from before until it is restarted."
 msgstr "Не вдалося передати вебсерверу команду завантажити сертифікат. До перезапуску він використовує попередній сертифікат."
 
-#: frontend/shell/index.html:91
+#: frontend/shell/index.html:93
 msgid "Theme & Accent Colors"
 msgstr "Тема й кольори акценту"
 
-#: frontend/shell/index.html:115
+#: frontend/shell/index.html:117
 msgid "Theme and Accent"
 msgstr "Тема й акцент"
 
-#: frontend/shell/index.html:93
+#: frontend/shell/index.html:95
 msgid "Theme"
 msgstr "Тема"
 
@@ -1242,13 +1242,13 @@ msgstr "Сторінка постійно перезавантажувалася
 msgid "This privileged action requires confirmation."
 msgstr "Дія з підвищеними правами потребує підтвердження."
 
-#: frontend/shell/index.html:171
+#: frontend/shell/index.html:173
 #: crates/luci-rs-gateway/src/search.rs:504
 msgid "Tint header by HA cluster role"
 msgstr "Колір заголовка за роллю в кластері HA"
 
 #: frontend/shell/shell.js:4181
-#: frontend/shell/index.html:152
+#: frontend/shell/index.html:154
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
 
@@ -1301,7 +1301,7 @@ msgstr "Імʼя користувача"
 msgid "Waiting for luci-rs on %s and redirecting automatically (your session stays signed in)…"
 msgstr "Очікування luci-rs за адресою %s. Браузер перейде туди автоматично, сеанс збережеться…"
 
-#: frontend/shell/index.html:139
+#: frontend/shell/index.html:141
 msgid "Warm Sand"
 msgstr "Теплий пісок"
 
