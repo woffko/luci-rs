@@ -7,7 +7,7 @@
 [![Gateway Safety](https://img.shields.io/badge/gateway-%23!%5Bforbid(unsafe__code)%5D-brightgreen)](crates/luci-rs-gateway/src/main.rs)
 [![License](https://img.shields.io/badge/License-GPL--2.0--only-blue)](LICENSE)
 
-`luci-rs` replaces `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, and legacy LuCI themes with a two-process Rust architecture that runs **unmodified OpenWrt 25.12 `luci-app-*` packages** inside per-app `null`-origin browser sandboxes—while delivering an OPNsense-inspired interface, instant full-text settings search, orthogonal light/dark/accent theming, one-click Port 443 takeover with rollback, and native OpenWrt ACME TLS integration.
+`luci-rs` replaces `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, and legacy LuCI themes with a two-process Rust architecture that runs **unmodified OpenWrt 25.12 `luci-app-*` packages** inside per-app `null`-origin browser sandboxes. It is an alternative web interface for OpenWrt routers that installs beside stock LuCI, delivering an OPNsense-inspired interface, instant full-text settings search, orthogonal light/dark/accent theming, ten languages, one-click Port 443 takeover with rollback, native OpenWrt ACME TLS integration, and an optional hardened [web terminal](#web-terminal).
 
 <p align="center">
   <img src="docs/screenshots/dashboard-light-sidebar.png" alt="luci-rs Dashboard — Light Theme with Sidebar Navigation" width="100%" />
@@ -48,6 +48,12 @@
       <img src="docs/screenshots/mobile-dashboard.png" alt="Mobile Responsive Dashboard" height="320" />
     </td>
   </tr>
+  <tr>
+    <td colspan="2">
+      <strong>Web Terminal (optional package <a href="https://github.com/woffko/luci-rs-terminal"><code>luci-rs-terminal</code></a>)</strong><br />
+      <img src="docs/screenshots/terminal.png" alt="Jailed diagnostics shell of luci-rs-terminal inside luci-rs" />
+    </td>
+  </tr>
 </table>
 
 ---
@@ -72,10 +78,17 @@
 ### Modern UX, Theming & Operations
 - **Dual navigation layouts:** Switch live between the **OPNsense-inspired Sidebar Rail** (with persisted collapsed section state) and a **Classic Top Menu Bar**.
 - **Orthogonal theming (`luci-color-patch` compatible):** `Auto` / `Light` / `Dark` modes × 15 surfaces (`Neutral`, `Graphite`, `Sand`, `Nord`, `Gruvbox`, `Solarized`, `Everforest`, `Rosé Pine`, `Atom One`, `High Contrast`, `Catppuccin Latte`, `Tokyo Night`, `Catppuccin Mocha`, `Dracula`, `Midnight Black`) × one accent color shared with stock LuCI (`luci.main.accent`: the 48 names of `luci-color-patch`) + validated custom `#RRGGBB` hex colors with WCAG contrast + optional HA cluster role tinting.
+- **Ten languages:** English, Russian, Ukrainian, German, French, Spanish, Italian, Polish, Brazilian Portuguese, and Simplified Chinese. The language is the one chosen in LuCI (`luci.main.lang`); pages and menu entries of LuCI use the installed `luci-i18n-*` packages ([docs/TRANSLATING.md](docs/TRANSLATING.md)).
 - **Full-text settings search (`Ctrl+K`):** Indexes menu titles, descriptions, and view option labels across installed packages, filtered per session ACL, with direct jump & highlight inside tabs.
 - **Safe coexistence & one-click Port 443 takeover:** Installs cleanly on **`:8443`** alongside existing `uHTTPd` (`:443`) by default. Switch to primary mode (`:443` + HTTP `:80` redirect) from **`Services › Web Server (luci-rs)`** with pre-flight port checks and automatic rollback if `:443` cannot be bound.
 - **OpenWrt ACME TLS integration:** Discovers certificates issued by OpenWrt `acme` (`/etc/ssl/acme/`, `/etc/acme/<domain>{,_ecc}/`), installs them atomically into `/etc/luci-rs/{cert,key}.pem`, and hot-reloads TLS on `SIGHUP` automatically via `/etc/hotplug.d/acme/99-luci-rs` without dropping active connections.
 - **Extensible Plugin SDK:** Declarative JSON manifests (`/usr/share/luci-rs/apps/*.json`) and Unix-socket plugins (`/var/run/luci-rs-plugins/`) with `replaces` route shadowing (`luci-rs-plugin-sdk`). Socket plugins can bring their own pages and hold WebSocket sessions with tickets signed by the broker ([docs/PLUGINS.md](docs/PLUGINS.md)).
+
+### Web Terminal
+
+[`luci-rs-terminal`](https://github.com/woffko/luci-rs-terminal) is a separate package that adds **`Services › Terminal`**: a jailed diagnostics shell (`ping`, `traceroute`), a root shell that is off until it is allowed over SSH, and on `x86_64` an optional MicroVM. It opens no TCP port; sessions run through `luci-rs` with single-use tickets signed by the broker.
+
+It takes the place of `luci-app-ttyd` in the menu. Where only `luci-app-ttyd` is installed, its menu entry shows a warning in place of the terminal and leads to the settings of `ttyd`, so that the service can be switched off.
 
 ---
 
@@ -95,8 +108,8 @@ flowchart LR
 
 | Process | User / Isolation | Footprint (`x86_64` musl, stripped + LTO) | Responsibilities |
 |---|---|---|---|
-| `/usr/bin/luci-rs` | `luci-rs:luci-rs` + `procd` `ujail` (`no_new_privs`, `CAP_NET_BIND_SERVICE`) | ~3.7 MB ELF (~1.3 MB SquashFS) | HTTPS/HTTP2 listener, static/wrapped JS serving, Shell UI, search index, body budgets |
-| `/usr/sbin/luci-rs-broker` | `root:root` (`0750 root:luci-rs` socket dir) | ~1.6 MB ELF (~0.6 MB SquashFS) | `SO_PEERCRED`, session store (`cookie <-> rpcd_sid`), Capability Firewall, `ubus` client, streaming uploads/downloads, ACME/cutover |
+| `/usr/bin/luci-rs` | `luci-rs:luci-rs` + `procd` `ujail` (`no_new_privs`, `CAP_NET_BIND_SERVICE`) | ~4.8 MB ELF (~1.8 MB SquashFS) | HTTPS/HTTP2 listener, static/wrapped JS serving, Shell UI, search index, body budgets |
+| `/usr/sbin/luci-rs-broker` | `root:root` (`0750 root:luci-rs` socket dir) | ~2.5 MB ELF (~1.0 MB SquashFS) | `SO_PEERCRED`, session store (`cookie <-> rpcd_sid`), Capability Firewall, `ubus` client, streaming uploads/downloads, ACME/cutover |
 
 Supported OpenWrt 25.12 target families: **`x86_64`**, **`aarch64`**, **`arm`**, **`mips`/`mipsel`** (pure-Rust `tls-rustcrypto` + `px5g-mbedtls`), and **`riscv64`**.
 
@@ -107,6 +120,9 @@ Supported OpenWrt 25.12 target families: **`x86_64`**, **`aarch64`**, **`arm`**,
 ### 1. Build the `.apk` with the OpenWrt 25.12 SDK
 
 ```bash
+# In the SDK: the recipe needs Rust from the packages feed and po2lmo from the luci feed
+./scripts/feeds update packages luci && ./scripts/feeds install rust luci-base
+
 # Link the package recipe into your OpenWrt 25.12 SDK
 ln -s /path/to/luci-rs/openwrt/luci-rs /path/to/openwrt-sdk/package/luci-rs
 
@@ -117,7 +133,10 @@ make -C /path/to/openwrt-sdk package/luci-rs/compile LUCI_RS_REPO=/path/to/luci-
 ### 2. Install in Coexistence Mode (`:8443`)
 
 ```sh
-apk add --allow-untrusted /tmp/luci-rs-*.apk
+apk add --allow-untrusted /tmp/luci-rs-0.1.0-r*.apk
+
+# Optional: the web terminal, built from its own repository
+apk add --allow-untrusted /tmp/luci-rs-terminal-0.1.0-r*.apk
 ```
 
 On first install, `luci-rs` starts on **`https://<router-ip>:8443/`** without touching your existing `uHTTPd` (`:80`/`:443`) so you can verify everything safely before switching ports.
@@ -146,6 +165,7 @@ See [docs/INSTALL.md](docs/INSTALL.md) for the complete UCI configuration refere
 | `main.allowed_host` | *(list)* | Optional `Host` header allowlist (also added as SANs to generated TLS certificates) |
 | `main.policy_mode` | `enforcing` | Capability Firewall mode: `enforcing`, `learning`, or `admin-unrestricted` |
 | `main.tls_cert` / `tls_key` | `/etc/luci-rs/{cert,key}.pem` | TLS certificate and private key paths (`0644` / `0640 root:luci-rs`) |
+| `main.ttyd_upstream` | `ws://127.0.0.1:7681/ws` | Local address of a running `ttyd`; not used by `luci-rs-terminal` |
 | `main.acme_domain` | *(unset)* | OpenWrt ACME domain automatically synced on `issued`/`renewed` hotplug events |
 | `ui.mode` | `auto` | Theme mode: `auto`, `light`, or `dark` |
 | `ui.surface` | `neutral` | Surface palette. Follow the mode: `neutral`, `graphite`, `sand`, `nord`, `gruvbox`, `solarized`, `everforest`, `rose-pine`, `atom-one`, `contrast`. Always light: `catppuccin-latte`. Always dark: `tokyo-night`, `catppuccin-mocha`, `dracula`, `midnight` |
@@ -163,12 +183,15 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-# Frontend JS & OpenWrt shell script syntax checks
-node --check frontend/shell/shell.js frontend/sandbox/shim.js
-sh -n openwrt/luci-rs/files/luci-rs.init \
-      openwrt/luci-rs/files/luci-rs-broker.init \
-      openwrt/luci-rs/files/luci-rs.acme-hotplug \
-      openwrt/luci-rs/files/luci-rs.uci-defaults
+# Frontend tests; those that need a browser are skipped without Playwright and Chromium
+node frontend/tests/run.js
+
+# Translations: catalogs and tools
+node tools/i18n check
+node --test tools/i18n/*.test.js
+
+# OpenWrt service scripts: the paths they accept and mount
+sh openwrt/luci-rs/tests/path-checks.sh
 
 # Unprivileged OpenWrt 25.12 container lab (no --privileged)
 cd docker && docker compose up --build
@@ -184,6 +207,8 @@ cd docker && docker compose up --build
 - [docs/COMPATIBILITY_MATRIX.md](docs/COMPATIBILITY_MATRIX.md) — OpenWrt 25.12 `luci-base` JS SDK surface, sandbox tiers, and tested package matrix.
 - [docker/README.md](docker/README.md) — Unprivileged local OpenWrt 25.12 container lab.
 - [docs/PLUGINS.md](docs/PLUGINS.md) — Writing a plugin with its own pages and WebSocket sessions: manifest, key, ticket, frames, messages.
+- [docs/TRANSLATING.md](docs/TRANSLATING.md) — Languages, changing a translation, and adding a language.
+- [frontend/tests/README.md](frontend/tests/README.md) — How the frontend tests work and what they need.
 - [examples/plugins/](examples/plugins/) — Example declarative JSON plugin manifests (`avahi.json`, `wol.json`).
 
 ---

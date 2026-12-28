@@ -28,7 +28,8 @@ Runtime dependencies declared by `openwrt/luci-rs/Makefile`:
 # 1. Point the SDK at the luci-rs recipe (symlink or src-link feed)
 ln -s /path/to/luci-rs/openwrt/luci-rs /path/to/openwrt-sdk/package/luci-rs
 
-# 2. Ensure feeds/packages/lang/rust is present in the SDK
+# 2. In the SDK: Rust from the packages feed, po2lmo (translations) from the luci feed
+./scripts/feeds update packages luci && ./scripts/feeds install rust luci-base
 
 # 3. Build the .apk package
 make -C /path/to/openwrt-sdk \
