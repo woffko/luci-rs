@@ -44,6 +44,9 @@ The daemon must not trust the gateway. The gateway only carries the ticket; what
 
 | Field | Rule |
 |---|---|
+| `app_id` | The name of the plugin for the menu and the rights. It is the ACL group that `/action` needs when `required_acl` is empty. |
+| `required_acl` | ACL groups the account needs to see the menu entry and to use `/action`. The WebSocket looks at the groups of the profiles only. |
+| `socket_path` | Must be there. Below `/var/run/luci-rs-plugins`; takes the requests of `POST /api/plugins/<id>/action`, see below. A daemon that only holds sessions may name its `ws_socket` here. |
 | `static_dir` | `/usr/share/luci-rs/apps/<id>/www` or a directory below it. The directory carries the `id` exactly, and there is no symbolic link anywhere below `/usr/share/luci-rs/apps`. |
 | `ws_socket` | Below `/var/run/luci-rs-plugins`. |
 | `ticket_key_path` | A file directly in `/var/run/luci-rs-broker-keys`. |
@@ -51,6 +54,8 @@ The daemon must not trust the gateway. The gateway only carries the ticket; what
 | `ws_acl_groups`, `require_step_up` | For a plugin without profiles: each group is a profile of its own name, and `require_step_up` asks for the password. |
 
 `ws_socket` needs a `ticket_key_path` and at least one profile or group. A manifest that breaks a rule is refused as a whole, with a line in the log.
+
+For `POST /api/plugins/<id>/action` with `{"action": "…", "payload": …}` the gateway connects to `socket_path`, writes one line of JSON, `{"plugin_id", "action", "username", "readonly", "payload"}`, and reads one line, `{"ok": true, "result": …}` or `{"ok": false, "error": "…"}`, of at most 2 MiB within 15 s. With `readonly` the daemon must refuse everything that changes something.
 
 The route is a menu entry of its own. `replaces` does not hide the entry it names, it only makes that entry open the plugin. If the package also ships a page for stock LuCI, use the same route in both.
 
@@ -69,24 +74,31 @@ A profile is allowed when rpcd grants the session `read` on the ACL group of the
 
 ### Making It Known
 
-Gateway and broker read the manifests at their start and on `SIGHUP`. A package has to tell both, after the installation and after the removal:
+Gateway and broker read the manifests at their start and on `SIGHUP`, rpcd reads the ACL files at a log-in and at a reload. A package has to tell all three, after the installation and after the removal:
 
 ```sh
+/etc/init.d/rpcd reload
 /etc/init.d/luci-rs-broker reload
 /etc/init.d/luci-rs sighup
 ```
 
+Without the first line, accounts that are signed in do not have the new groups. The menu of an open browser tab changes when the tab is loaded again.
+
 `/var/run/luci-rs-plugins` is mounted into the jail of the gateway when the gateway starts. The init script of `luci-rs` creates it first, so a plugin that is installed later works without a restart. Do not delete or replace that directory; create a directory of your own in it.
+
+### Who May Reach the Socket
+
+The gateway connects as user and group `luci-rs`, the broker as root. The group needs search rights on the directory of the plugin and write rights on the socket, for example `2750 root:luci-rs` and `0660`. If the browser gets 502 `the plugin is not running` and the log says `Permission denied`, this is the reason.
 
 ## 3. The Key
 
-The daemon or its init script makes the key, for example 32 random bytes as hex. The broker reads the file anew for every ticket and accepts it only if it
+The daemon or its init script makes the key, for example 32 random bytes as hex. `luci-rs` does not create `/var/run/luci-rs-broker-keys`, and it is gone after a restart of the device: the init script of each plugin creates it if it is missing, as `0711 root:root`. The broker reads the file anew for every ticket and accepts it only if it
 
 - is a regular file, not a link, and belongs to root,
-- has 32 to 1024 bytes, without line ends at the end of the file,
+- has at most 1024 bytes, and at least 32 without the line ends at the end of the file,
 - gives no rights to others, is not writable by the group, and does not belong to the group `luci-rs` with group read rights.
 
-`/var/run/luci-rs-broker-keys` is shared by all plugins and is not part of the gateway's jail. Do not take it over for the group of one plugin.
+So a daemon that does not run as root gets its key as `0640 root:<own group>`. The directory is shared by all plugins and is not part of the gateway's jail. Do not take it over for the group of one plugin.
 
 ## 4. Pages
 
@@ -97,7 +109,7 @@ Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'
   font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'
 ```
 
-So there is no inline script, no `eval` and nothing from another host. The shell loads `/app/<id>/index.html?mode=luci-rs` in `<iframe sandbox="allow-scripts allow-same-origin">`.
+So there is no inline script, no `eval` and nothing from another host. The shell loads `/app/<id>/index.html?mode=luci-rs` in `<iframe sandbox="allow-scripts allow-same-origin">`. That also means: no forms that are submitted (not even a `submit` event; use buttons with click handlers), no `alert`, `confirm` or `prompt`, no downloads and no new windows.
 
 **A page of a plugin is as trusted as the shell itself.** It has the origin of the web interface and could reach into it. LuCI applications run in frames without an origin for that reason; a plugin does not. Only packages that may be trusted with root should bring such pages, which holds for every package that installs a daemon.
 
@@ -111,9 +123,12 @@ All messages are objects sent with `postMessage` to the own origin. Both sides c
 | Shell | `{type: "luci-rs:csrf", csrf}` | After the frame has loaded. |
 | Page | `{type: "luci-rs:plugin:step-up-required", profile}` | The ticket request was answered with `step_up_required`. |
 | Page | `{type: "luci-rs:plugin:confirm-required", profile, confirm_id}` | The ticket request was answered with `requires_confirm`. |
+| Page | `{type: "luci-rs:plugin:session-ended"}` | A request was answered with 401, or with 403 `invalid CSRF token`. The shell looks at the session itself and shows the log-in form if it has ended. |
 | Shell | `{type: "luci-rs:plugin:step-up-verified", profile}` | The password was right. Ask for the ticket again. |
 | Shell | `{type: "luci-rs:plugin:confirmed", profile, confirm_id}` | The operator agreed. Ask for the ticket again with this `confirm_id`. |
-| Shell | `{type: "luci-rs:plugin:cancelled", profile}` | The operator said no, or another question was open. |
+| Shell | `{type: "luci-rs:plugin:cancelled", profile}` | No agreement: the operator said no, another question was open, or the check failed. In the last case the shell shows the reason. |
+
+A question belongs to the document that asked it. It ends when the page loads itself again. The shell never loads the page of a plugin again by itself, for example after Save & Apply, because a session would end with it. If the page shows settings, it has to read them again itself.
 
 ## 5. The Ticket
 
@@ -151,7 +166,7 @@ The payload is JSON:
 | `session_id` | Public id of the web session. Not the cookie. |
 | `username`, `client_ip` | For the log of the daemon. |
 | `allowed_profiles`, `requested_profile` | What the account may use, and what it asked for. |
-| `step_up` | Whether the password was entered for this ticket. |
+| `step_up` | Whether the password was entered again in this web session within the last 120 s. One entry counts for every ticket in that time, whatever the profile. |
 
 ## 6. The WebSocket
 
@@ -167,16 +182,20 @@ The payload is JSON:
 
 - The first message must be `0x04` with `{"op": "open_session", "ticket": "…", …}` and must come within 5 s. Later only `0x04` with `kill_session` is allowed.
 - The gateway reads a `0x04` payload and writes it anew. The daemon sees every key once.
-- A frame that a browser must not send ends the connection with close code 1008 and a reason, a text message with 1003.
+- A frame that a browser must not send ends the connection with close code 1008 and a reason, a text message with 1003. A message over 1 MiB just ends the connection.
 - Close code 1000 means that the daemon has ended the session, 1008 with `session ended` that the web session is over, 1011 that the daemon does not answer as described here.
 - Data from the browser keeps the web session alive, output does not.
+- The gateway pings the browser every 30 s. Without a sign of life for 90 s, or if the browser takes no output for as long, the connection ends. The daemon sees nothing of the pings.
+- After `kill_session` the daemon has 5 s to end the session, then the gateway closes the connection.
 - Sessions count together with the other WebSockets: 8 in all, 4 for one address.
+
+Everything from the browser arrives in order. "Go on" and `kill_session` are therefore behind the input that was sent before them. A daemon that stops reading its socket while the output is stopped locks itself up: the program waits for its output, the daemon for the program, and the "go on" is never read. Go on reading while the output is stopped, and take the stop as lifted when your queue for input is full. The gateway keeps up to 1 MiB of input that the daemon does not take; if the daemon takes nothing for 30 s after that, the session ends with 1011 `the plugin takes no input`.
 
 A frame may arrive at the daemon in pieces, with pauses between them. Read into a buffer that outlives the wait; a `read_exact` inside `select!` loses what it has read when another branch wins.
 
 ## 7. When the Web Session Ends
 
-On sign-out, revocation, a changed password or expiry the broker connects to `ws_socket` and sends one frame:
+On sign-out, revocation, a changed password or expiry the broker connects to `ws_socket` and sends one frame for each session. It does the same for all live web sessions when it stops, since they end with it, and for a plugin that a reload takes out or gives another socket or key:
 
 ```
 0x04 {"op": "revoke_session", "signed_revoke": "<payload>.<mac>"}
@@ -185,3 +204,5 @@ On sign-out, revocation, a changed password or expiry the broker connects to `ws
 It is signed like a ticket, with `luci-rs-plugin-ws-revoke-v1\n` in place of the first line. The payload has `v`, `jti`, `iat`, `exp`, `plugin_id` and `session_id`. The broker waits up to 500 ms for one frame as the answer and logs an `error`.
 
 The daemon has to end every session with that `session_id`. A ticket that was signed just before stays valid for up to 30 s, so the daemon has to remember the `session_id` for that long and refuse tickets that name it.
+
+There is no notice when the broker crashes or the daemon cannot be reached. The gateway then closes the connection at its next look at the web session, within 30 s. For the rest the daemon needs limits of its own: a time without input and a longest duration.
