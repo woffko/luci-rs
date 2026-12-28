@@ -183,7 +183,10 @@ browserTest("the theme panel opens in the place of the pending changes", async (
   await h.page.click("#pending-btn");
   await h.page.keyboard.press("Control+k");
   await h.page.fill("#cmdk-input", "appearance");
-  await h.page.click("#cmdk-results .search-hit");
+  // Until the answer is there, the list has the entries of an empty field.
+  const hits = h.page.locator("#cmdk-results .search-hit");
+  await h.until(async () => (await hits.count()) === 1, "the answer to the search is shown");
+  await hits.click();
   assert.equal(await h.onTop("#theme-popover"), true);
   assert.equal(await h.visible("#pending-drawer"), false);
 });
