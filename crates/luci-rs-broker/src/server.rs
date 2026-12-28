@@ -22,8 +22,8 @@ use crate::peercred::{lchown_path, peer_credentials};
 use crate::protocol::{BrokerRequest, BrokerResponse, MAX_IPC_REQUEST_BYTES};
 use crate::session::{ct_eq, random_hex_256, AttemptOutcome, RateLimiter, SessionStore};
 use crate::ubus_bridge::{
-    extract_rpc_checks, rpcd_access, rpcd_access_triple, rpcd_destroy, rpcd_login, rpcd_renew,
-    scrub_sids, LoginError, UbusTransport,
+    extract_rpc_checks, rpcd_access, rpcd_access_triple, rpcd_destroy, rpcd_destroy_probe,
+    rpcd_login, rpcd_renew, scrub_sids, LoginError, UbusTransport,
 };
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -2163,7 +2163,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
             return BrokerResponse::err(429, "too many login attempts");
         };
 
-        let login_res = rpcd_login(&self.ubus, username, password).await;
+        let in_use = self.sessions.lock().await.rpcd_sids();
+        let login_res = rpcd_login(&self.ubus, username, password, &in_use).await;
         guard.release(attempt_outcome(&login_res));
 
         let rpcd_sid = match login_res {
@@ -2361,11 +2362,12 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let Some(guard) = RateLimitGuard::acquire(&self.limiter, client_ip, Instant::now()) else {
             return BrokerResponse::err(429, "too many verification attempts");
         };
-        let res = rpcd_login(&self.ubus, &sess.username, password).await;
+        let in_use = self.sessions.lock().await.rpcd_sids();
+        let res = rpcd_login(&self.ubus, &sess.username, password, &in_use).await;
         guard.release(attempt_outcome(&res));
         match res {
             Ok(probe_sid) => {
-                rpcd_destroy(&self.ubus, &probe_sid).await;
+                rpcd_destroy_probe(&self.ubus, &probe_sid, &in_use).await;
                 self.remember_client(client_ip).await;
                 self.note_password_entered(cookie).await;
                 BrokerResponse::ok(json!({"verified": true}))

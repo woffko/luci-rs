@@ -72,6 +72,7 @@ pub async fn rpcd_login<T: UbusTransport>(
     ubus: &T,
     username: &str,
     password: &str,
+    in_use: &[String],
 ) -> Result<String, LoginError> {
     if username.is_empty()
         || username.len() > 64
@@ -94,13 +95,13 @@ pub async fn rpcd_login<T: UbusTransport>(
             Err(LoginError::InvalidCredentials) => {}
             // Decoy ALSO succeeded -> account has no password / accepts anything!
             Ok(probe_sid) => {
-                rpcd_destroy(ubus, &sid).await;
-                rpcd_destroy(ubus, &probe_sid).await;
+                rpcd_destroy_probe(ubus, &sid, in_use).await;
+                rpcd_destroy_probe(ubus, &probe_sid, in_use).await;
                 return Err(LoginError::InvalidCredentials);
             }
             // Transport / lookup error -> fail closed and clean up first sid!
             Err(LoginError::BackendUnavailable) => {
-                rpcd_destroy(ubus, &sid).await;
+                rpcd_destroy_probe(ubus, &sid, in_use).await;
                 return Err(LoginError::BackendUnavailable);
             }
         }
@@ -134,6 +135,16 @@ async fn call_login<T: UbusTransport>(
             ..
         })) => Err(LoginError::InvalidCredentials),
         Err(_) => Err(LoginError::BackendUnavailable),
+    }
+}
+
+/// Destroys the session of a log-in that was only a check. It may be no new
+/// one: while an apply waits for its confirmation, rpcd answers a log-in of the
+/// same account with the session that applied. `in_use` are those of the
+/// operators.
+pub async fn rpcd_destroy_probe<T: UbusTransport>(ubus: &T, sid: &str, in_use: &[String]) {
+    if !in_use.iter().any(|s| s == sid) {
+        rpcd_destroy(ubus, sid).await;
     }
 }
 
@@ -443,7 +454,7 @@ mod tests {
             }))),
         };
 
-        let res = rpcd_login(&mock, "root", "secret").await;
+        let res = rpcd_login(&mock, "root", "secret", &[]).await;
         assert_eq!(res, Err(LoginError::BackendUnavailable));
         assert_eq!(
             *destroyed.lock().expect("lock"),

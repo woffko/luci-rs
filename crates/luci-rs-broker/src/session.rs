@@ -122,6 +122,11 @@ impl SessionStore {
             .extend(self.sessions.drain().map(|(_, s)| s.mgmt_id));
     }
 
+    /// The rpcd session behind every session in the store.
+    pub fn rpcd_sids(&self) -> Vec<String> {
+        self.sessions.values().map(|s| s.rpcd_sid.clone()).collect()
+    }
+
     /// `mgmt_id` of every session in the store.
     pub fn ids(&self) -> Vec<String> {
         self.sessions.values().map(|s| s.mgmt_id.clone()).collect()

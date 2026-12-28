@@ -39,6 +39,9 @@ struct FakeRpcd {
     /// While set, an answer about a group waits: it tells the first that it was
     /// asked and goes on when the second says so.
     slow: Arc<Mutex<Option<[Arc<Notify>; 2]>>>,
+    /// An apply waits for its confirmation: a log-in gets this session.
+    applying: Arc<Mutex<Option<&'static str>>>,
+    destroyed: Arc<Mutex<Vec<String>>>,
 }
 
 impl UbusTransport for FakeRpcd {
@@ -52,6 +55,10 @@ impl UbusTransport for FakeRpcd {
         let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or("");
         let answer = match (object, method) {
             ("session", "login") if text("password") == "pw" => {
+                if let Some(sid) = *self.applying.lock().unwrap() {
+                    let answer = json!({ "ubus_rpc_session": sid });
+                    return Box::pin(async move { Ok(answer.as_object().unwrap().clone()) });
+                }
                 let n = self.logins.fetch_add(1, Ordering::SeqCst);
                 Ok(json!({ "ubus_rpc_session": format!("rpcd-{n}") }))
             }
@@ -64,6 +71,11 @@ impl UbusTransport for FakeRpcd {
                 }
                 None => Ok(json!({"access": true})),
             },
+            ("session", "destroy") => {
+                let sid = text("ubus_rpc_session").to_owned();
+                self.destroyed.lock().unwrap().push(sid);
+                Ok(json!({}))
+            }
             _ => Ok(json!({})),
         };
         let call = format!("{object}.{method}");
@@ -397,6 +409,22 @@ async fn password_and_confirmation_are_asked_for_as_the_profile_says() {
     assert!(f.eng.handle(approve(&me, &id)).await.ok);
     let other = f.ask(&me, Some("admin"), Some(&id)).await;
     assert_eq!((other.status, other.result), (403, None));
+}
+
+/// While an apply waits, rpcd answers a log-in with the session that applied.
+#[tokio::test]
+async fn entering_the_password_does_not_destroy_a_session_in_use() {
+    let f = Fixture::new("probe").await;
+    let me = f.login().await;
+    f.rpcd.groups.lock().unwrap().insert("console-lab");
+    *f.rpcd.applying.lock().unwrap() = Some("rpcd-0");
+    assert!(f.enter_password(&me, "pw").await.ok);
+    assert!(f.rpcd.destroyed.lock().unwrap().is_empty());
+    ticket(&f.ask(&me, Some("lab"), None).await);
+    // A session that was made for the check only does not stay.
+    *f.rpcd.applying.lock().unwrap() = None;
+    assert!(f.enter_password(&me, "pw").await.ok);
+    assert_eq!(*f.rpcd.destroyed.lock().unwrap(), ["rpcd-1"]);
 }
 
 #[tokio::test]
