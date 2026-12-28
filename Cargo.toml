@@ -12,7 +12,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+# What the crates in Cargo.lock need, the TLS provider for MIPS included.
+rust-version = "1.89"
 license = "GPL-2.0-only"
 repository = "https://github.com/woffko/luci-rs"
 

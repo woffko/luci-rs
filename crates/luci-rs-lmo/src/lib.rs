@@ -176,12 +176,12 @@ impl LmoArchive {
             });
         }
         let idx_bytes = &bytes[idx_offset..size - 4];
-        if idx_bytes.len() % 16 != 0 {
+        if !idx_bytes.len().is_multiple_of(16) {
             return Err(LmoError::MisalignedIndex);
         }
 
         let mut entries = BTreeMap::new();
-        for chunk in idx_bytes.chunks_exact(16) {
+        for chunk in idx_bytes.as_chunks::<16>().0 {
             let key_id = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             let _val_id = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             let offset = u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) as usize;

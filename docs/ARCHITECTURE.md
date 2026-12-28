@@ -238,7 +238,7 @@ The visual layer is organized along two orthogonal axes plus optional cluster co
 
 ```text
 luci-rs/
-├── Cargo.toml                      # Workspace (edition 2021, MSRV 1.82, panic="unwind", opt-level="z", LTO)
+├── Cargo.toml                      # Workspace (edition 2021, MSRV 1.89, panic="unwind", opt-level="z", LTO)
 ├── .cargo/config.toml              # Cross-compilation musl linkers
 ├── .github/workflows/ci.yml        # fmt, clippy, tests, unsafe audit, JS/sh checks, musl cross-checks
 ├── crates/

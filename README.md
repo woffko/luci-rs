@@ -2,7 +2,7 @@
 
 **A modern, compact, privilege-separated Rust WebUI engine, browser sandbox runtime, and `ubus` broker for OpenWrt 25.12+ (`apk`).**
 
-[![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20MSRV%201.82-orange?logo=rust)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/Rust-2021%20%7C%20MSRV%201.89-orange?logo=rust)](Cargo.toml)
 [![OpenWrt](https://img.shields.io/badge/OpenWrt-25.12%2B%20(apk)-00B5E2?logo=openwrt)](openwrt/luci-rs/Makefile)
 [![Gateway Safety](https://img.shields.io/badge/gateway-%23!%5Bforbid(unsafe__code)%5D-brightgreen)](crates/luci-rs-gateway/src/main.rs)
 [![License](https://img.shields.io/badge/License-GPL--2.0--only-blue)](LICENSE)
