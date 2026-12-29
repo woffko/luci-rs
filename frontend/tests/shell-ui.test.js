@@ -116,7 +116,7 @@ browserTest("the entries of the classic bar are in the middle of the window", { 
     await h.start();
     const { entries, ends, bar } = await h.page.evaluate(() => {
       const boxes = (sel) => [...document.querySelectorAll(sel)].filter((el) => el.offsetWidth).map((el) => el.getBoundingClientRect().toJSON());
-      return { entries: boxes("#nav-tree > *"), ends: boxes(".sidebar-header, .sidebar-search-wrap, .sidebar-footer"), bar: boxes("#sidebar")[0] };
+      return { entries: boxes("#nav-tree > *"), ends: boxes(".sidebar-header, .sidebar-search-wrap, .user-chip, .sidebar-logout"), bar: boxes("#sidebar")[0] };
     });
     for (const top of new Set(entries.map((e) => e.top))) {
       const line = entries.filter((e) => e.top === top);
@@ -129,6 +129,39 @@ browserTest("the entries of the classic bar are in the middle of the window", { 
     assert.ok(width - ends.at(-1).right < 20, `${width}: the log-out is at the right edge`);
     assert.ok(bar.height < lines * 48, `${width}: ${bar.height} px high`);
   }
+});
+
+browserTest("the search field stands after the entries of the classic bar and above those of the side menu", { gateway: classic }, async (h) => {
+  h.gw.state.search = [HIT];
+  const order = () => h.page.evaluate(() => {
+    const [field, entries, end] = ["sidebar-search", "nav-tree", "logout-btn"].map((id) => document.getElementById(id));
+    const before = (a, b) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+    return { afterEntries: before(entries, field), beforeEnd: before(field, end) };
+  });
+  for (const width of [2560, 1600, 1401]) {
+    await h.page.setViewportSize({ width, height: 800 });
+    await h.start();
+    const [last, field, end] = [await h.box("#nav-tree > :last-child"), await h.box(".sidebar-search-wrap"), await h.box(".user-chip")];
+    assert.ok(field.left >= last.right && field.left - last.right < 30, `${width}: the entries end at ${last.right}, the field begins at ${field.left}`);
+    assert.ok(field.right <= end.left && field.right - field.left >= 150, `${width}: the field ends at ${field.right}, the user begins at ${end.left}`);
+    assert.ok(Math.abs((field.top + field.bottom) / 2 - (last.top + last.bottom) / 2) < 3, `${width}: on one line with the entries`);
+    await h.page.fill("#sidebar-search", "dhcp");
+    await h.until(() => h.visible("#sidebar-search-results .search-hit"), "the hits are shown");
+    const hits = await h.box("#sidebar-search-results");
+    assert.ok(Math.abs(hits.left - field.left) < 1.5 && hits.right <= width && hits.top >= field.bottom, `${width}: the hits lie at ${JSON.stringify(hits)}`);
+    assert.ok(hits.right - hits.left > 280, `${width}: the hits are ${hits.right - hits.left} px wide`);
+    assert.deepEqual(await order(), { afterEntries: true, beforeEnd: true }, "Tab goes the same way");
+    await h.page.press("#sidebar-search", "Escape");
+    assert.equal(await h.visible("#sidebar-search-results"), false, "Escape closes the hits");
+  }
+  await h.page.click("#theme-btn");
+  await h.page.click('#menu-group button[data-menu="sidebar"]');
+  await h.until(async () => (await h.box("#sidebar")).right < 300, "the menu is at the side");
+  assert.deepEqual(await order(), { afterEntries: false, beforeEnd: true });
+  assert.ok((await h.box(".sidebar-search-wrap")).bottom <= (await h.box("#nav-tree")).top, "the field is above the entries");
+  await h.page.click('#menu-group button[data-menu="classic"]');
+  await h.until(async () => (await h.box("#sidebar")).right > 1300, "the menu is a bar");
+  assert.deepEqual(await order(), { afterEntries: true, beforeEnd: true });
 });
 
 browserTest("under the classic bar the path and the tabs begin where the body of the page begins", { gateway: classic }, async (h) => {

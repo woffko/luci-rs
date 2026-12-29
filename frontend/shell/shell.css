@@ -122,7 +122,7 @@ html, body {
   gap: 14px;
   overflow: hidden;
 }
-/* Name and search are one part of the classic bar only. */
+/* The home of name and search. In the classic bar shell.js moves the search. */
 .sidebar-start { display: contents; }
 .sidebar-header {
   display: flex;
@@ -1484,17 +1484,23 @@ html[data-menu="classic"]:not(:lang(en)) .nav-children .nav-item {
   overflow-wrap: anywhere;
 }
 html[data-menu="classic"] .sidebar-search-wrap {
+  /* The hits take their place from the footer, which reaches from the entries
+   * to the right edge: they begin below the field and end inside the window. */
+  position: static;
   flex: 0 1 220px;
   width: auto;
   min-width: 150px;
+  margin: 0 auto 0 6px;
 }
 html[data-menu="classic"] .sidebar-search-input { height: 32px; }
 html[data-menu="classic"] .sidebar-search-results {
   position: absolute;
   top: calc(100% + 8px);
-  left: 0;
+  left: 6px;
+  max-width: calc(100% - 6px);
 }
 html[data-menu="classic"] .sidebar-footer {
+  position: relative;
   flex: 0 0 auto;
   gap: 10px;
   padding: 0;
@@ -1529,18 +1535,16 @@ html[data-menu="classic"] #mobile-menu-btn { display: none; }
     display: grid;
     grid-template-columns: minmax(max-content, 1fr) auto minmax(max-content, 1fr);
   }
-  html[data-menu="classic"] .sidebar-start {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  html[data-menu="classic"] .sidebar-footer { grid-column: 3; justify-self: end; }
+  html[data-menu="classic"] .sidebar-header { justify-self: start; }
+  html[data-menu="classic"] .sidebar-footer { grid-column: 3; justify-content: flex-end; }
   html[data-menu="classic"]:not(:lang(en)) :is(.nav-item-top, .nav-group-btn) {
     padding-inline: 6px;
   }
 }
-@media (min-width: 861px) and (max-width: 1400px) {
+@media (min-width: 861px) and (max-width: 1540px) {
+  /* A long host name, seven entries and the field stay on one line. */
   html[data-menu="classic"] :is(.nav-item-top, .nav-group-btn) { padding-inline: 6px; }
+  html[data-menu="classic"] .sidebar-search-wrap { flex-basis: 180px; }
 }
 @media (min-width: 861px) and (max-width: 1180px) {
   /* Between the two ends the entries would need three lines and more. */

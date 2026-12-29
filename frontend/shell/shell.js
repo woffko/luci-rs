@@ -727,6 +727,14 @@
     $("sidebar").classList.remove("open");
     if (classic) document.documentElement.setAttribute("data-menu", "classic");
     else document.documentElement.removeAttribute("data-menu");
+    // The search field stands above the entries of the side menu, and after them
+    // in the classic bar. It moves in the document, so that Tab follows the eye.
+    const search = document.querySelector(".sidebar-search-wrap");
+    const place = document.querySelector(classic ? ".sidebar-footer" : ".sidebar-start");
+    if (search && place && search.parentElement !== place) {
+      if (classic) place.prepend(search);
+      else place.append(search);
+    }
     syncNavSections();
   }
 
