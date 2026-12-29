@@ -164,37 +164,51 @@ browserTest("the search field stands after the entries of the classic bar and ab
   assert.deepEqual(await order(), { afterEntries: true, beforeEnd: true });
 });
 
-browserTest("under the classic bar the path and the tabs begin where the body of the page begins", { gateway: classic }, async (h) => {
-  const bodyOf = async (frame) => {
-    if (!frame) return h.page.evaluate(() => document.querySelector("#overview-host > *").getBoundingClientRect().left);
-    return (await h.box("#sandbox-frame")).left + (await frame.evaluate(() => document.getElementById("maincontent").getBoundingClientRect().left));
-  };
-  const pages = [["admin/status/logs/syslog", true], ["admin/network/dhcp", false], ["admin/services/luci-rs", false], ["admin/services/uhttpd", false], ["admin/status/overview", false]];
-  for (const width of [2560, 1500, 1366, 1024, PHONE.width]) {
-    await h.page.setViewportSize({ width, height: 800 });
+for (const menu of ["classic", "sidebar"]) {
+  browserTest(`the path and the tabs begin where the body of the page begins, ${menu}`, { gateway: { theme: { menu } } }, async (h) => {
+    const bodyOf = async (frame) => {
+      if (!frame) return h.page.evaluate(() => document.querySelector("#overview-host > *").getBoundingClientRect().left);
+      const { left, width } = await h.box("#sandbox-frame");
+      // The frame is a process of its own and hears of its new width later.
+      await frame.waitForFunction((w) => window.innerWidth === w, width);
+      return left + (await frame.evaluate(() => document.getElementById("maincontent").getBoundingClientRect().left));
+    };
+    const pages = [["admin/status/logs/syslog", true], ["admin/network/dhcp", false], ["admin/services/luci-rs", false], ["admin/services/uhttpd", false], ["admin/status/overview", false]];
+    // On both sides of 720, 860 and 988: there the edge of a LuCI page or the menu changes.
+    const widths = [2560, 1700, 1500, 1366, 1024, 989, 988, 861, 860, 721, 720, PHONE.width];
     for (const [route, hasTabs] of pages) {
+      await h.page.setViewportSize({ width: widths[0], height: 800 });
       await h.start(route);
       const frame = await h.current();
-      const where = `${width}, ${route}`;
-      const near = (left, what, of) => assert.ok(Math.abs(left - of) < 1.5, `${where}: ${what} at ${left}, the body at ${of}`);
-      const body = await bodyOf(frame);
-      const [path, buttons] = [await h.box("#breadcrumb"), await h.box(".topbar-right")];
-      near(path.left, "the path begins", body);
-      assert.ok(path.right <= buttons.left, `${where}: the path ends at ${path.right}, the buttons begin at ${buttons.left}`);
-      assert.ok(width - buttons.right < 26, `${where}: the buttons are at the right edge`);
-      const tabs = await h.page.evaluate(() => [...document.querySelectorAll(".route-tab-row")].filter((el) => el.offsetWidth).map((el) => el.firstElementChild.getBoundingClientRect().left));
-      assert.equal(tabs.length > 0, hasTabs, `${where}: tabs`);
-      for (const left of tabs) near(left, "the tabs begin", body);
-      if (!frame) {
-        await h.page.evaluate(() => { document.querySelector("#overview-host > *").textContent = "short"; });
-        near(await bodyOf(frame), "with little in it the body begins", body);
-      } else {
-        await frame.evaluate(() => { document.getElementById("view").style.height = "4000px"; });
-        near(await bodyOf(frame), "with a scroll bar the body begins", body);
+      const bodies = new Map();
+      for (const width of widths) {
+        await h.page.setViewportSize({ width, height: 800 });
+        const where = `${width}, ${route}`;
+        const near = (left, what, of) => assert.ok(Math.abs(left - of) < 1.5, `${where}: ${what} at ${left}, the body at ${of}`);
+        const body = await bodyOf(frame);
+        bodies.set(width, body);
+        const [path, buttons] = [await h.box("#breadcrumb"), await h.box(".topbar-right")];
+        if (menu === "sidebar" && width <= 860) {
+          const button = await h.box("#mobile-menu-btn");
+          near(button.left, "the button of the menu", 12);
+          assert.ok(path.left > button.right && path.left < button.right + 16, `${where}: the path follows the button, at ${path.left}`);
+        } else near(path.left, "the path begins", body);
+        assert.ok(path.right <= buttons.left, `${where}: the path ends at ${path.right}, the buttons begin at ${buttons.left}`);
+        assert.ok(width - buttons.right < 26, `${where}: the buttons are at the right edge`);
+        const tabs = await h.page.evaluate(() => [...document.querySelectorAll(".route-tab-row")].filter((el) => el.offsetWidth).map((el) => el.firstElementChild.getBoundingClientRect().left));
+        assert.equal(tabs.length > 0, hasTabs, `${where}: tabs`);
+        for (const left of tabs) near(left, "the tabs begin", body);
+      }
+      if (frame) await frame.evaluate(() => { document.getElementById("view").style.height = "4000px"; });
+      else await h.page.evaluate(() => { document.querySelector("#overview-host > *").textContent = "short"; });
+      for (const width of widths) {
+        await h.page.setViewportSize({ width, height: 800 });
+        const left = await bodyOf(frame);
+        assert.ok(Math.abs(left - bodies.get(width)) < 1.5, `${width}, ${route}: ${frame ? "with a scroll bar" : "with little in it"} the body begins at ${left}, before at ${bodies.get(width)}`);
       }
     }
-  }
-});
+  });
+}
 
 browserTest(
   "R3-S8 a list opened in the classic bar keeps no size in the side menu",
