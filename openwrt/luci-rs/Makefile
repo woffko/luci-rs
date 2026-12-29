@@ -61,7 +61,10 @@ define Package/luci-rs
   SUBMENU:=1. Collections
   TITLE:=Privilege-separated Rust WebUI gateway and LuCI sandbox
   URL:=https://github.com/woffko/luci-rs
-  USERID:=luci-rs:luci-rs
+  # Fixed numbers: a dynamic one depends on the image, and sysupgrade can bring
+  # it to a system where another account already has it. An account that exists
+  # keeps its number. luci-rs-terminal has to name the same number.
+  USERID:=luci-rs=6443:luci-rs=6443
   DEPENDS:=$(RUST_ARCH_DEPENDS) +luci-base +rpcd +rpcd-mod-file +rpcd-mod-ucode +rpcd-mod-luci +procd-ujail +px5g-mbedtls
 endef
 

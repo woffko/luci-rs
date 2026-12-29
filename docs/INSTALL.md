@@ -88,7 +88,7 @@ ssh root@192.168.1.1 'apk add --allow-untrusted /tmp/luci-rs-*.apk && rm -f /tmp
 The interface is in English then. For another language install `luci-i18n-base-<lang>` of LuCI, which makes the language available and has the texts of the pages and the menu, and `luci-i18n-luci-rs-<lang>` with the texts of `luci-rs` itself, in the same way as above (see [TRANSLATING.md](TRANSLATING.md)). A reload of the page is enough to see it. Up to 0.1.0-r15 all languages were in `luci-rs` itself: when you upgrade from there, install the language package in the same command.
 
 What happens on install:
-1. Creates the unprivileged `luci-rs:luci-rs` system user and group.
+1. Creates the unprivileged `luci-rs:luci-rs` system user and group, both with the number 6443 (up to 0.1.0-r19 the first free one from 32768). An account that exists already keeps its number.
 2. Uses an existing `luci.main.accent` color choice (if `luci-color-patch` was used). No setting of LuCI is changed.
 3. Reloads `rpcd` to pick up `/usr/share/rpcd/acl.d/luci-rs.json`.
 4. Generates a persistent self-signed ECDSA P-256 TLS certificate in `/etc/luci-rs/cert.pem` (`0644`) and `/etc/luci-rs/key.pem` (`0640 root:luci-rs`) covering the router hostname, `allowed_host` entries, and global IPs. It is made with `px5g` and valid for 824 days; Apple platforms refuse a longer time. The `px5g-mbedtls` of OpenWrt 25.12.0 to 25.12.6 writes the names correctly but not the addresses: to trust the certificate for an address, upgrade it to release 12 or later and run `/etc/init.d/luci-rs regen_cert`.
