@@ -1414,7 +1414,7 @@
 
   function openPluginPage(id, title) {
     const frame = el("iframe", {
-      class: "sandbox-frame",
+      class: "sandbox-frame plugin-frame",
       sandbox: "allow-scripts allow-same-origin",
       referrerpolicy: "no-referrer",
       title,

@@ -115,7 +115,7 @@ Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'
   font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'
 ```
 
-So there is no inline script, no `eval` and nothing from another host. The shell loads `/app/<id>/index.html?mode=luci-rs` in `<iframe sandbox="allow-scripts allow-same-origin">`. That also means: no forms that are submitted (not even a `submit` event; use buttons with click handlers), no `alert`, `confirm` or `prompt`, no downloads and no new windows.
+So there is no inline script, no `eval` and nothing from another host. The shell loads `/app/<id>/index.html?mode=luci-rs` in `<iframe sandbox="allow-scripts allow-same-origin">`. That also means: no forms that are submitted (not even a `submit` event; use buttons with click handlers), no `alert`, `confirm` or `prompt`, no downloads and no new windows. The frame has the whole width of the window next to the menu. The path above it begins 12 px from the left edge, a good place for a heading of the page too.
 
 **A page of a plugin is as trusted as the shell itself.** It has the origin of the web interface and could reach into it. LuCI applications run in frames without an origin for that reason; a plugin does not. Only packages that may be trusted with root should bring such pages, which holds for every package that installs a daemon.
 

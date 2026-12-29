@@ -67,6 +67,23 @@ async function pageOf(h) {
   }, "the page of the plugin has the theme and the token");
 }
 
+for (const menu of ["classic", "sidebar"]) {
+  browserTest(`the path begins at the left above the page of a plugin, and above the page after it where that one begins, ${menu}`, { gateway: { theme: { menu } } }, async (h) => {
+    withConsole(h);
+    await h.start("admin/services/console");
+    await pageOf(h);
+    const left = (sel) => h.page.evaluate((s) => document.querySelector(s).getBoundingClientRect().left, sel);
+    for (const width of [2560, 1366, 900, 861, 860, PHONE.width]) {
+      await h.page.setViewportSize({ width, height: 800 });
+      const first = menu === "sidebar" && width <= 860 ? "#mobile-menu-btn" : "#breadcrumb";
+      assert.equal(await left(first), (await left("#stage")) + 12, `${width}: ${first}`);
+    }
+    await h.page.setViewportSize({ width: 2560, height: 800 });
+    await h.open("admin/network/dhcp");
+    assert.equal(await left("#breadcrumb"), menu === "classic" ? 600 : 734, "a LuCI page is in the middle");
+  });
+}
+
 browserTest("the page of a plugin fills the view and follows the theme", async (h) => {
   withConsole(h);
   await h.start("admin/services/console");
