@@ -1092,6 +1092,7 @@ async fn round2_ungranted_paths_do_not_reveal_whether_they_exist() {
                 command: path.clone(),
                 args: vec![],
                 timeout_secs: Some(1),
+                connection: None,
             })
             .await;
         assert_eq!(exec.status, 403, "exec {path}: {exec:?}");
@@ -1128,6 +1129,7 @@ async fn round2_ungranted_paths_do_not_reveal_whether_they_exist() {
             command: missing,
             args: vec![],
             timeout_secs: Some(1),
+            connection: None,
         })
         .await;
     assert_eq!(exec.status, 404, "{exec:?}");
@@ -1149,6 +1151,7 @@ async fn round2_high03_cgi_exec_rejects_spaces_and_maps_enoent_to_404() {
             command: "/usr/bin/id extra".into(),
             args: vec![],
             timeout_secs: Some(5),
+            connection: None,
         })
         .await;
     assert_eq!(spaced.status, 400);
@@ -1183,6 +1186,7 @@ async fn round2_high03_cgi_exec_rejects_spaces_and_maps_enoent_to_404() {
             command: "/usr/sbin/luci-rs-nonexistent-iptables-probe".into(),
             args: vec!["-V".into()],
             timeout_secs: Some(5),
+            connection: None,
         })
         .await;
     assert_eq!(missing.status, 404, "{missing:?}");
@@ -1241,6 +1245,7 @@ async fn cgi_exec_looks_a_bare_program_name_up_in_the_search_path() {
             command: command.into(),
             args: vec![],
             timeout_secs: Some(5),
+            connection: None,
         })
     };
 
@@ -1706,6 +1711,7 @@ impl Fixture {
                 command: command.into(),
                 args: args.iter().map(|s| (*s).to_owned()).collect(),
                 timeout_secs: Some(5),
+                connection: None,
             })
             .await
     }
@@ -2138,6 +2144,7 @@ async fn round3_command_output_always_fits_the_answer() {
                 command: "/usr/bin/head".into(),
                 args: vec!["-c".into(), bytes.to_string(), "/dev/zero".into()],
                 timeout_secs: Some(20),
+                connection: None,
             })
             .await;
         assert_eq!(r.status, 200, "{bytes}: {:?}", r.error);
@@ -2316,4 +2323,78 @@ async fn round4_an_object_name_is_no_pattern() {
         assert_eq!(r.status, 400, "{object}: {r:?}");
     }
     assert_eq!(t.calls.lock().unwrap().len(), before);
+}
+
+/// "Save & Apply" of every page asks `luci-peeraddr` which interface the
+/// browser comes in by. Neither its own grants nor the transport may stand in
+/// the way, but the rights of the account and every other command line do.
+/// The script is not on the machine of the tests: 404 is "let through".
+#[tokio::test]
+async fn every_page_may_ask_which_interface_the_browser_comes_in_by() {
+    fn deny_exec(scope: &str, _: &str, function: &str) -> bool {
+        (scope, function) != ("file", "exec")
+    }
+    const COMMAND: &str = "/usr/libexec/luci-peeraddr";
+    if std::path::Path::new(COMMAND).exists() {
+        return;
+    }
+    for (access, args, status) in [
+        (allow_all as AccessFn, vec![], 404),
+        (allow_all, vec!["x".to_owned()], 403),
+        (deny_exec, vec![], 403),
+    ] {
+        let (eng, _, dir) = engine("peer-address", access, "true");
+        let (cookie, csrf) = login(&eng).await;
+        // The first has no ACL at all, so no grant for `cgi-io` either.
+        for app_id in ["luci-app-without-acl", "luci-rs-shell", "luci-app-demo"] {
+            let r = eng
+                .handle(BrokerRequest::CgiExec {
+                    cookie: cookie.clone(),
+                    csrf: csrf.clone(),
+                    app_id: app_id.into(),
+                    command: COMMAND.into(),
+                    args: args.clone(),
+                    timeout_secs: Some(5),
+                    connection: None,
+                })
+                .await;
+            assert_eq!(r.status, status, "{app_id} {args:?}: {r:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The session tells whether root has no password, as it is now, and nothing
+/// else of the file.
+#[tokio::test]
+async fn the_session_tells_whether_root_has_no_password() {
+    let (eng, _, dir) = engine("no-password", allow_all, "true");
+    let shadow = dir.join("shadow");
+    let eng = eng.with_shadow_file(&shadow);
+    let (cookie, _) = login(&eng).await;
+    for (text, empty) in [
+        (None, false),
+        (Some("root:::0:99999:7:::\n"), true),
+        (Some("root:$1$salt$secrethash:1:0:99999:7:::\n"), false),
+    ] {
+        if let Some(text) = text {
+            std::fs::write(&shadow, text).unwrap();
+        }
+        let request = BrokerRequest::SessionInfo {
+            cookie: cookie.clone(),
+            touch: false,
+        };
+        let r = eng.handle(request).await;
+        assert!(r.ok, "{r:?}");
+        assert!(!format!("{r:?}").contains("secrethash"));
+        assert_eq!(r.result.unwrap()["root_password_empty"], empty, "{text:?}");
+    }
+    let unknown = BrokerRequest::SessionInfo {
+        cookie: "00ff".into(),
+        touch: false,
+    };
+    let r = eng.handle(unknown).await;
+    assert_eq!(r.status, 401);
+    assert!(!format!("{r:?}").contains("root_password_empty"));
+    let _ = std::fs::remove_dir_all(dir);
 }

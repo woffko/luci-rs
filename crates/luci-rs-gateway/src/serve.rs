@@ -35,6 +35,7 @@ use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use hyper_util::service::TowerToHyperService;
+use luci_rs_broker::protocol::Connection;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -598,12 +599,15 @@ impl Drop for RequestBody {
     }
 }
 
-/// Marks every request with its peer and scheme, counts it as in flight until
-/// its response body has ended, and reports body movement to the watchdog.
+/// Marks every request with its peer, both ends of its connection and its
+/// scheme, counts it as in flight until its response body has ended, and
+/// reports body movement to the watchdog.
 #[derive(Clone)]
 struct ActivityService {
     inner: Router,
     peer: SocketAddr,
+    /// Unknown when the client left before it was looked at.
+    ends: Option<Connection>,
     scheme: RequestScheme,
     activity: Arc<ConnActivity>,
     conn: PeerConn,
@@ -631,6 +635,9 @@ impl Service<Request<Incoming>> for ActivityService {
             piece: 0,
         });
         req.extensions_mut().insert(ConnectInfo(self.peer));
+        if let Some(ends) = self.ends {
+            req.extensions_mut().insert(ends);
+        }
         req.extensions_mut().insert(self.scheme);
         req.extensions_mut().insert(self.conn.clone());
         let fut = self.inner.call(req);
@@ -722,6 +729,10 @@ pub async fn serve_accept_loop<F, Fut>(
         // Small messages, such as the echo of a key, are not held back until
         // the peer has acknowledged the one before.
         let _ = tcp.set_nodelay(true);
+        let ends = tcp.local_addr().ok().map(|own| Connection {
+            remote_addr: client_addr(peer.ip()),
+            server_addr: client_addr(own.ip()),
+        });
         let app = router.clone();
         let acceptor = tls.as_ref().map(TlsManager::acceptor);
         tokio::spawn(async move {
@@ -734,14 +745,23 @@ pub async fn serve_accept_loop<F, Fut>(
                         );
                         match handshake.await {
                             Ok(Ok(stream)) => {
-                                serve_connection(stream, app, peer, scheme, limits, &place.conn)
-                                    .await;
+                                serve_connection(
+                                    stream,
+                                    app,
+                                    (peer, ends),
+                                    scheme,
+                                    limits,
+                                    &place.conn,
+                                )
+                                .await;
                             }
                             Ok(Err(e)) => debug!(%peer, "TLS handshake failed: {e}"),
                             Err(_) => debug!(%peer, "TLS handshake timed out"),
                         }
                     }
-                    None => serve_connection(tcp, app, peer, scheme, limits, &place.conn).await,
+                    None => {
+                        serve_connection(tcp, app, (peer, ends), scheme, limits, &place.conn).await;
+                    }
                 }
             };
             tokio::select! {
@@ -757,7 +777,7 @@ pub async fn serve_accept_loop<F, Fut>(
 async fn serve_connection<I>(
     io: I,
     app: Router,
-    peer: SocketAddr,
+    (peer, ends): (SocketAddr, Option<Connection>),
     scheme: RequestScheme,
     limits: ConnLimits,
     peer_conn: &PeerConn,
@@ -768,6 +788,7 @@ async fn serve_connection<I>(
     let svc = TowerToHyperService::new(ActivityService {
         inner: app,
         peer,
+        ends,
         scheme,
         activity: Arc::clone(&activity),
         conn: peer_conn.clone(),

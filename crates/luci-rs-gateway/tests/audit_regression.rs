@@ -8,7 +8,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{header, Request, StatusCode};
 use bytes::Bytes;
 use http_body_util::BodyExt;
-use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse, Connection};
 use luci_rs_broker::server::BrokerEngine;
 use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
 use luci_rs_gateway::broker_client::{
@@ -1133,6 +1133,8 @@ struct SpyBroker {
     via: Arc<AppState<InProcessBrokerClient<MockUbus>>>,
     questions: Arc<AtomicUsize>,
     page_calls: Arc<AtomicUsize>,
+    /// Both ends of the connection, as told with each `CgiExec`.
+    ends: Arc<Mutex<Vec<Option<Connection>>>>,
     delay: fn(&BrokerRequest) -> Duration,
     down: Arc<AtomicBool>,
 }
@@ -1150,6 +1152,9 @@ impl BrokerClient for SpyBroker {
             match req {
                 BrokerRequest::SessionInfo { .. } => {
                     self.questions.fetch_add(1, Ordering::SeqCst);
+                }
+                BrokerRequest::CgiExec { connection, .. } => {
+                    self.ends.lock().unwrap().push(connection);
                 }
                 BrokerRequest::AppRpc { .. } => {
                     self.page_calls.fetch_add(1, Ordering::SeqCst);
@@ -1172,6 +1177,7 @@ fn spy(env: &Env, delay: fn(&BrokerRequest) -> Duration) -> Arc<AppState<SpyBrok
         via: Arc::clone(&env.state),
         questions: Arc::default(),
         page_calls: Arc::default(),
+        ends: Arc::default(),
         delay,
         down: Arc::default(),
     };
@@ -1739,6 +1745,47 @@ async fn listen(app: axum::Router) -> (SocketAddr, tokio::task::JoinHandle<()>) 
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(serve_listener(listener, None, app, ConnLimits::default()));
     (addr, task)
+}
+
+/// The broker gets both ends of the connection of a command from the socket,
+/// IPv4 addresses as such, and nothing that a page says about them.
+#[tokio::test]
+async fn a_command_goes_to_the_broker_with_both_ends_of_its_connection() {
+    let env = setup("ends");
+    let (cookie, csrf) = login(&env).await;
+    let state = spy(&env, no_delay);
+    let app = build_router(Arc::clone(&state));
+    // Both families on one socket: IPv4 comes in its IPv6 form.
+    let both = TcpListener::bind("[::]:0").await;
+    let listener = match both {
+        Ok(listener) => listener,
+        Err(_) => TcpListener::bind("127.0.0.2:0").await.unwrap(),
+    };
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_listener(listener, None, app, ConnLimits::default()));
+
+    let addr = SocketAddr::from(([127, 0, 0, 2], port));
+    let forged = json!({"remote_addr": "198.51.100.1", "server_addr": "198.51.100.2"});
+    let body = json!({"command": "/usr/bin/id", "args": [], "connection": forged}).to_string();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from(([127, 0, 0, 3], 0))).unwrap();
+    let tcp = socket.connect(addr).await.unwrap();
+    let (client, conn) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(conn);
+    let mut client = client.ready().await.unwrap();
+    // The name of the gateway stays the one it accepts.
+    let host = SocketAddr::from(([127, 0, 0, 1], port));
+    let head = h2_post(host, "/api/app/luci-app-demo/exec", Some(&(cookie, csrf)));
+    let (answer, mut tx) = client.send_request(head, false).unwrap();
+    tx.send_data(Bytes::from(body), true).unwrap();
+    let _ = answer.await.unwrap();
+    let ends = state.broker.ends.lock().unwrap().clone();
+    let expected = Connection {
+        remote_addr: "127.0.0.3".parse().unwrap(),
+        server_addr: "127.0.0.2".parse().unwrap(),
+    };
+    assert_eq!(ends, [Some(expected)]);
+    server.abort();
 }
 
 async fn h2_client(addr: SocketAddr) -> h2::client::SendRequest<Bytes> {

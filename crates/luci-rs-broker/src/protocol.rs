@@ -4,9 +4,18 @@
 use luci_rs_policy::Violation;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::net::IpAddr;
 
 /// Maximum single IPC request size (256 KiB).
 pub const MAX_IPC_REQUEST_BYTES: usize = 256 * 1024;
+
+/// The two ends of the connection a request came over. An IPv4 address is
+/// never in its IPv6 form here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Connection {
+    pub remote_addr: IpAddr,
+    pub server_addr: IpAddr,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -121,6 +130,8 @@ pub enum BrokerRequest {
         args: Vec<String>,
         #[serde(default)]
         timeout_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<Connection>,
     },
     InspectBackup {
         cookie: String,

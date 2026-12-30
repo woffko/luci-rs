@@ -19,7 +19,9 @@ use crate::fs_safe::{
     DEFAULT_MAX_BACKUP_ENTRIES, DEFAULT_MAX_BACKUP_UNCOMPRESSED,
 };
 use crate::peercred::{lchown_path, peer_credentials};
-use crate::protocol::{BrokerRequest, BrokerResponse, PluginWsSession, MAX_IPC_REQUEST_BYTES};
+use crate::protocol::{
+    BrokerRequest, BrokerResponse, Connection, PluginWsSession, MAX_IPC_REQUEST_BYTES,
+};
 use crate::session::{
     ct_eq, random_hex_256, AttemptOutcome, RateLimiter, RpcdSession, SessionStore,
 };
@@ -33,7 +35,7 @@ use luci_rs_policy::accent::{Accent, HaRole, MenuLayout, Surface, ThemeConfig, T
 use luci_rs_policy::acl::canonical_clean_path;
 use luci_rs_policy::{
     is_upgrade_question_answer, requires_shell_confirm, CapabilityFirewall, CspProfile, Decision,
-    FilePerm, RpcCheck, Violation, BACKUP_COMMAND_LINE,
+    FilePerm, RpcCheck, Violation, BACKUP_COMMAND_LINE, PEER_ADDRESS_COMMAND,
 };
 use luci_rs_ubus::{Phase, UbusError};
 use serde_json::{json, Map, Value};
@@ -342,6 +344,38 @@ fn rpcd_exec_question(full_cmd: &str) -> (&'static str, &str, &'static str) {
     } else {
         ("file", full_cmd, "exec")
     }
+}
+
+/// Whether this is LuCI's question for the interface the browser comes in by
+/// (see [`PEER_ADDRESS_COMMAND`]).
+fn asks_for_peer_address(command: &str, args: &[String]) -> bool {
+    command == PEER_ADDRESS_COMMAND && args.is_empty()
+}
+
+/// What a command finds in its environment besides the fixed part. In stock
+/// LuCI a command inherits all that the web server says of the request; only
+/// this one looks at it, for the two ends of the connection.
+fn request_env(
+    command: &str,
+    args: &[String],
+    connection: Option<Connection>,
+) -> Vec<(&'static str, String)> {
+    match connection {
+        Some(c) if asks_for_peer_address(command, args) => vec![
+            ("REMOTE_ADDR", c.remote_addr.to_string()),
+            ("SERVER_ADDR", c.server_addr.to_string()),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `root` has an empty password in the text of `/etc/shadow`: then
+/// anybody can sign in.
+fn root_password_is_empty(shadow: &[u8]) -> bool {
+    shadow
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(b"root:"))
+        .is_some_and(|rest| rest.starts_with(b":"))
 }
 
 /// Who starts the program once [`BrokerEngine::authorize_exec`] let it pass,
@@ -689,6 +723,8 @@ pub struct BrokerEngine<T: UbusTransport> {
     /// Allowed root-owned staging directory for uploads and `InspectBackup`.
     staging_dir: PathBuf,
     staging_expected_uid: Option<u32>,
+    /// The passwords of the accounts of the system.
+    shadow_file: PathBuf,
     cutover_in_progress: Arc<AtomicBool>,
     cutover_host: Arc<dyn CutoverHost>,
     cutover_timings: CutoverTimings,
@@ -718,6 +754,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             step_up_fresh: plugin_ws::STEP_UP_FRESH,
             staging_dir: staging_dir.into(),
             staging_expected_uid,
+            shadow_file: PathBuf::from("/etc/shadow"),
             cutover_in_progress: Arc::new(AtomicBool::new(false)),
             cutover_host: Arc::new(InertHost),
             cutover_timings: CutoverTimings::default(),
@@ -737,6 +774,13 @@ impl<T: UbusTransport> BrokerEngine<T> {
     #[must_use]
     pub fn with_step_up_fresh(mut self, limit: Duration) -> Self {
         self.step_up_fresh = limit;
+        self
+    }
+
+    /// For tests: another file than `/etc/shadow`.
+    #[must_use]
+    pub fn with_shadow_file(mut self, file: impl Into<PathBuf>) -> Self {
+        self.shadow_file = file.into();
         self
     }
 
@@ -998,9 +1042,18 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 command,
                 args,
                 timeout_secs,
+                connection,
             } => {
-                self.handle_cgi_exec(&cookie, &csrf, &app_id, &command, &args, timeout_secs)
-                    .await
+                self.handle_cgi_exec(
+                    &cookie,
+                    &csrf,
+                    &app_id,
+                    &command,
+                    &args,
+                    timeout_secs,
+                    connection,
+                )
+                .await
             }
             BrokerRequest::InspectBackup {
                 cookie,
@@ -2371,7 +2424,22 @@ impl<T: UbusTransport> BrokerEngine<T> {
             "mgmt_id": sess.mgmt_id,
             "csrf": sess.csrf,
             "remaining_secs": rem,
+            "root_password_empty": self.root_password_is_empty().await,
         }))
+    }
+
+    /// Stock LuCI warns of this on every page. Only the answer leaves the
+    /// broker. A file that cannot be read is no reason to warn.
+    async fn root_password_is_empty(&self) -> bool {
+        let file = self.shadow_file.clone();
+        let read = tokio::task::spawn_blocking(move || std::fs::read(file)).await;
+        match read.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
+            Ok(text) => root_password_is_empty(&text),
+            Err(e) => {
+                debug!("cannot read {}: {e}", self.shadow_file.display());
+                false
+            }
+        }
     }
 
     async fn handle_list_sessions(&self, cookie: &str) -> BrokerResponse {
@@ -3248,7 +3316,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
         }
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut audit = None;
-        if via == ExecVia::CgiIo {
+        // The one program that every page may run needs no grant for another.
+        if via == ExecVia::CgiIo && !asks_for_peer_address(command, args) {
             let transport = RpcCheck::CgiIo { op: "exec".into() };
             audit = self.ask_policy(app_id, &transport).await?;
         }
@@ -3328,6 +3397,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         place.map_err(|_| Box::new(BrokerResponse::err(503, full)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_cgi_exec(
         &self,
         cookie: &str,
@@ -3336,6 +3406,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         command: &str,
         args: &[String],
         timeout_secs: Option<u64>,
+        connection: Option<Connection>,
     ) -> BrokerResponse {
         let sess = match self.lookup_authed_csrf(cookie, csrf).await {
             Ok(s) => s,
@@ -3355,7 +3426,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(place) => place,
             Err(resp) => return *resp,
         };
-        match run_session_command(&exec.resolved, args, timeout, place).await {
+        let env = request_env(command, args, connection);
+        match run_session_command(&exec.resolved, args, &env, timeout, place).await {
             Ok(out) => {
                 // Bytes that are not text, and text that JSON would blow up
                 // (a control character takes six bytes), go as base64. That
@@ -4290,7 +4362,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Ok(place) => place,
             Err(resp) => return *resp,
         };
-        match run_session_command(&program, &argv, Duration::from_secs(30), place).await {
+        match run_session_command(&program, &argv, &[], Duration::from_secs(30), place).await {
             Ok(out) => {
                 let (stdout, stdout_cut) = bounded_json_text(&out.stdout, MAX_JSON_STDOUT);
                 let (stderr, stderr_cut) = bounded_json_text(&out.stderr, MAX_JSON_STDERR);
@@ -4520,6 +4592,46 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_question_for_the_interface_gets_the_addresses() {
+        let connection = Some(Connection {
+            remote_addr: "192.0.2.7".parse().expect("address"),
+            server_addr: "2001:db8::1".parse().expect("address"),
+        });
+        assert_eq!(
+            request_env(PEER_ADDRESS_COMMAND, &[], connection),
+            [
+                ("REMOTE_ADDR", "192.0.2.7".to_owned()),
+                ("SERVER_ADDR", "2001:db8::1".to_owned())
+            ]
+        );
+        assert!(request_env(PEER_ADDRESS_COMMAND, &[], None).is_empty());
+        assert!(request_env(PEER_ADDRESS_COMMAND, &["x".into()], connection).is_empty());
+        assert!(request_env("/usr/bin/id", &[], connection).is_empty());
+    }
+
+    #[test]
+    fn an_empty_root_password_is_told_from_every_other_state() {
+        for text in [
+            "root:::0:99999:7:::\ndaemon:*:0:0:99999:7:::\n",
+            "daemon:*:0:0:99999:7:::\nroot::19700:0:99999:7:::",
+        ] {
+            assert!(root_password_is_empty(text.as_bytes()), "{text}");
+        }
+        for text in [
+            "root:$1$salt$hash:19700:0:99999:7:::\n",
+            "root:*:0:0:99999:7:::\nguest:::0:99999:7:::\n",
+            "root:!::0:99999:7:::\n",
+            "toor:::0:99999:7:::\nxroot:::0:99999:7:::\n",
+            "#root:::0:99999:7:::\n",
+            "root:",
+            "root",
+            "",
+        ] {
+            assert!(!root_password_is_empty(text.as_bytes()), "{text}");
+        }
+    }
 
     #[test]
     fn rpcd_is_asked_for_the_backup_grant_only_for_the_backup_command() {

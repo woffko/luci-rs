@@ -146,6 +146,12 @@ const UPLOAD_DIR: &str = "/etc/luci-uploads/";
 /// backup. No ACL names it: the `cgi-io: backup` grant stands for it.
 pub const BACKUP_COMMAND_LINE: &str = "/sbin/sysupgrade --create-backup -";
 
+/// The script LuCI asks before "Save & Apply" on any page which interface the
+/// browser comes in by, to warn of a change that cuts it off. It takes no
+/// arguments and changes nothing. Only the network package grants it: stock
+/// LuCI merges the ACL groups of all packages into one session.
+pub const PEER_ADDRESS_COMMAND: &str = "/usr/libexec/luci-peeraddr";
+
 /// Identity of the network pages (interfaces, devices, wireless), whose
 /// interface dialog hosts the protocol handlers of `luci-proto-*` packages.
 pub const NETWORK_APP_ID: &str = "luci-mod-network";
@@ -748,6 +754,11 @@ fn is_minimal_base_read(check: &RpcCheck) -> bool {
             path,
             perm: FilePerm::List,
         } => canonical_clean_path(path).as_deref() == Some("/www/luci-static/resources/preload"),
+        // The whole command line: with arguments it is another one.
+        RpcCheck::File {
+            path,
+            perm: FilePerm::Exec,
+        } => path == PEER_ADDRESS_COMMAND,
         _ => false,
     }
 }
@@ -1600,6 +1611,32 @@ mod tests {
             },
         );
         assert!(matches!(verdict, Decision::AllowWithAudit(_)));
+    }
+
+    /// "Save & Apply" of any page asks which interface the browser comes in
+    /// by. That is one command line, and it opens nothing else.
+    #[test]
+    fn every_page_may_ask_for_the_address_of_its_browser_and_nothing_more() {
+        let fw = sample_firewall(PolicyMode::Enforcing);
+        for app in ["luci-app-wol", "luci-rs-shell", "luci-app-without-acl"] {
+            let allowed = |check: RpcCheck| fw.evaluate(app, &check).is_allowed();
+            assert!(allowed(file(PEER_ADDRESS_COMMAND, FilePerm::Exec)), "{app}");
+            for line in [
+                "/usr/libexec/luci-peeraddr x",
+                "/usr/libexec/luci-peeraddr ",
+                "/usr/libexec/luci-peeraddr2",
+                "/usr/libexec/../libexec/luci-peeraddr",
+                "/usr/libexec/luci-rs-bin",
+                "luci-peeraddr",
+            ] {
+                assert!(!allowed(file(line, FilePerm::Exec)), "{app}: {line}");
+            }
+            for perm in [FilePerm::Read, FilePerm::Write, FilePerm::Remove] {
+                assert!(!allowed(file(PEER_ADDRESS_COMMAND, perm)), "{app}");
+            }
+            let transport = RpcCheck::CgiIo { op: "exec".into() };
+            assert!(!allowed(transport), "{app}");
+        }
     }
 
     #[test]

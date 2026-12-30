@@ -42,7 +42,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use bytes::Bytes;
 use futures_util::stream;
-use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse, PluginWsSession};
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse, Connection, PluginWsSession};
 use luci_rs_lmo::negotiate::{catalog_code, choose_language, language_setting};
 use luci_rs_lmo::{discover_languages, Catalog};
 use luci_rs_plugin_sdk::{PluginKind, PluginRegistry, SocketPluginRequest, SocketPluginResponse};
@@ -2078,6 +2078,7 @@ async fn api_app_exec<B: BrokerClient>(
     headers: HeaderMap,
     uri: Uri,
     scheme: RequestScheme,
+    ext: Extensions,
     Json(body): Json<CgiExecBody>,
 ) -> Response {
     if !is_valid_app_id(&app_id) {
@@ -2099,6 +2100,7 @@ async fn api_app_exec<B: BrokerClient>(
             command: body.command,
             args: body.args,
             timeout_secs: body.timeout_secs,
+            connection: ext.get::<Connection>().copied(),
         })
         .await
     {

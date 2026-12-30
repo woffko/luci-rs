@@ -108,6 +108,8 @@ class MockGateway {
       /** `uci changes`: config -> list of [op, section, option, value]. */
       pending: {},
       stagedByApp: {},
+      /** root has no password. */
+      rootPasswordEmpty: false,
       /** Result of `/api/uci/apply` for "nothing waits any more". */
       confirmed: true,
       /** The stored theme cannot be read. */
@@ -582,7 +584,7 @@ const ROUTES = Object.entries({
   },
   "GET /api/auth/session"(r) {
     const s = this.session(r);
-    return s ? reply.ok({ username: s.username, mgmt_id: s.mgmt_id, csrf: s.csrf, remaining_secs: 1800 }) : reply.fail(401, "not authenticated");
+    return s ? reply.ok({ username: s.username, mgmt_id: s.mgmt_id, csrf: s.csrf, remaining_secs: 1800, root_password_empty: this.state.rootPasswordEmpty }) : reply.fail(401, "not authenticated");
   },
   "GET /api/auth/sessions"(r) {
     const s = this.session(r);

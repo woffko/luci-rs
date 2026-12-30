@@ -403,6 +403,23 @@
     banner.classList.remove("hidden");
   }
 
+  // LuCI's warning on every page that root has no password. The link goes to
+  // the page for it, if this account has that page.
+  const PASSWORD_PAGE = "admin/system/admin";
+  function showPasswordNotice(missing) {
+    $("password-notice").classList.toggle("hidden", !missing);
+    $("password-notice-open").classList.toggle("hidden", !resolveRouteEntry(PASSWORD_PAGE));
+  }
+
+  /** Asks the device again: the password may have been set meanwhile, here or
+   * elsewhere. Without an answer the notice stays as it is. */
+  async function refreshPasswordNotice() {
+    const session = state.csrf;
+    const { ok, json } = await apiFetch("/api/auth/session");
+    if (!ok || !json?.ok || session !== state.csrf) return;
+    showPasswordNotice(json.result?.root_password_empty === true);
+  }
+
   function showLogin(errorMsg) {
     // Without a token no address opens a page behind the form.
     state.csrf = null;
@@ -412,6 +429,7 @@
     pageStore.clear("luci-rs:");
     // Its page too: behind the login form it would keep running and polling.
     unmountSandbox();
+    showPasswordNotice(false);
     // And what lies over the page, outside #app-shell. The list of the pending
     // changes may show passwords, and so may the output of a command: they go
     // from the document as well.
@@ -835,6 +853,7 @@
     viewAbort.abort();
     viewAbort = new AbortController();
     cancelAllShellConfirms();
+    if (state.csrf && !$("password-notice").classList.contains("hidden")) refreshPasswordNotice();
     if (pluginPage) {
       pluginPage.frame.remove();
       pluginPage = null;
@@ -2072,13 +2091,15 @@
     return accepted === brokerWords(json);
   }
 
+  const SETS_PASSWORD = ["luci.setPassword", "rpc-sys.password_set"];
+
   // One sandbox-originated RPC call, with the confirmation flow when the
   // broker demands it. The dialog shows exactly the fields that are sent.
   // `accepted`: see withBrokerConfirm(); several calls of one batch share the
   // dialog that listed them.
-  function brokerRpcCall(appId, object, method, params, accepted, alive) {
+  async function brokerRpcCall(appId, object, method, params, accepted, alive) {
     const callParams = params && typeof params === "object" ? params : {};
-    return withBrokerConfirm(
+    const answer = await withBrokerConfirm(
       (confirmId) =>
         apiFetch(`/api/app/${encodeURIComponent(appId)}/rpc`, {
           method: "POST",
@@ -2093,6 +2114,8 @@
       accepted,
       alive
     );
+    if (answer.res.ok && SETS_PASSWORD.includes(`${object}.${method}`)) refreshPasswordNotice();
+    return answer;
   }
 
   // Both return "" or, when there was no usable answer, the reason. What is
@@ -2999,6 +3022,7 @@
 
   let pendingAsked = 0;
   let pendingShown = 0;
+  let pendingNetwork = []; // the staged changes of /etc/config/network
   /** Shows the staged changes; the result is their number, if it is known. */
   async function refreshPending() {
     const csrf = state.csrf;
@@ -3016,6 +3040,7 @@
     // Answers can overtake each other: what was asked later is newer.
     if (turn < pendingShown) return count;
     pendingShown = turn;
+    pendingNetwork = Array.isArray(changes.network) ? changes.network.filter(Array.isArray) : [];
     $("pending-count").textContent = String(count);
     $("pending-btn").classList.toggle("hidden", count === 0 && applyState.phase !== "confirming");
     const body = $("pending-body");
@@ -3198,6 +3223,50 @@
       return outcome === "confirmed";
     })();
     return applyState.promise;
+  }
+
+  // Whether a staged change of an interface can cut off who is connected
+  // through it: it goes, or gets another address.
+  function endsConnection([op, , option, value]) {
+    if (op === "remove" && !option) return true;
+    if (option === "disabled") return op === "set" && value === "1";
+    return op !== "list-add" && ["proto", "ipaddr", "netmask"].includes(option);
+  }
+
+  // Before an apply from the panel: does it change the interface this browser
+  // comes in by? Then the operator is asked, as LuCI's own "Save & Apply" on a
+  // page does. False when the answer is no. A device that cannot say it is no
+  // reason to refuse, the previous configuration comes back in any case.
+  let askingConnection = false;
+  async function mayCutConnection() {
+    const risky = pendingNetwork.filter(endsConnection);
+    if (!risky.length) return true;
+    if (askingConnection) return false;
+    askingConnection = true;
+    try {
+      const { ok, json } = await apiFetch("/api/app/luci-rs-shell/exec", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: "/usr/libexec/luci-peeraddr", args: [], timeout_secs: 10 }),
+      });
+      if (!state.csrf) return false;
+      let inbound = [];
+      try {
+        const info = JSON.parse(ok && json.ok ? json.result.stdout : "{}");
+        if (Array.isArray(info.inbound_interfaces)) inbound = info.inbound_interfaces;
+      } catch {
+        // Not the answer of that script.
+      }
+      const own = risky.filter(([, section]) => inbound.includes(section));
+      if (!own.length) return true;
+      return await requestShellConfirm(
+        _("Connectivity change"),
+        format(_("This changes \"%s\", the interface this browser is connected through. If the device cannot be reached at its present address afterwards, the previous configuration comes back after %d seconds."), own[0][1], 90),
+        own.map((change) => describeChange("network", change)).join("\n")
+      );
+    } finally {
+      askingConnection = false;
+    }
   }
 
   // Starts an apply on behalf of `appId`. Returns the API response.
@@ -4456,6 +4525,7 @@
     const hashRoute = window.location.hash.replace(/^#\/?/, "");
     if (hashRoute) openRoute(hashRoute);
     else openOverview();
+    showPasswordNotice(sess.json.result.root_password_empty === true);
   }
 
   // Back / forward buttons and hand-edited links.
@@ -4620,8 +4690,10 @@
     const res = await uciRevert("luci-rs-shell");
     if (res.ok) reloadOpenPage(alive);
   });
+  $("password-notice-open").addEventListener("click", () => openRoute(PASSWORD_PAGE));
   $("pending-apply").addEventListener("click", async () => {
     const alive = viewAlive();
+    if (applyRuns() || !(await mayCutConnection())) return;
     const res = await uciApply("luci-rs-shell", true);
     if (res.ok && applyState.promise && applyState.phase === "confirming") {
       await applyState.promise;

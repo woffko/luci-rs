@@ -328,20 +328,31 @@ pub async fn run_bounded_command(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<ExecOutput, SafeFsError> {
-    run_command(program, args, timeout, max_stdout, None, None).await
+    run_command(program, args, &[], timeout, max_stdout, None, None).await
 }
 
 /// The same for a command that a session asked for, of which only so many run
-/// at a time. Only here the package manager may go on.
+/// at a time. Only here the package manager may go on. `env` is added to the
+/// fixed environment.
 pub async fn run_session_command(
     program: &str,
     args: &[String],
+    env: &[(&str, String)],
     timeout: Duration,
     place: OwnedSemaphorePermit,
 ) -> Result<ExecOutput, SafeFsError> {
     let goes_on = outlives_the_broker(program, args).then_some(Path::new(ROOT_CGROUP));
     let max_stdout = DEFAULT_MAX_EXEC_OUTPUT;
-    run_command(program, args, timeout, max_stdout, goes_on, Some(place)).await
+    run_command(
+        program,
+        args,
+        env,
+        timeout,
+        max_stdout,
+        goes_on,
+        Some(place),
+    )
+    .await
 }
 
 /// With `goes_on` neither the end of the wait nor that of the caller stops the
@@ -350,6 +361,7 @@ pub async fn run_session_command(
 async fn run_command(
     program: &str,
     args: &[String],
+    env: &[(&str, String)],
     timeout: Duration,
     max_stdout: usize,
     goes_on: Option<&Path>,
@@ -369,6 +381,7 @@ async fn run_command(
     let goes_on = goes_on.is_some();
     cmd.args(args)
         .env_clear()
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .env("PATH", SAFE_PATH_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -765,6 +778,34 @@ mod tests {
         assert!(matches!(res, Err(SafeFsError::Timeout)));
     }
 
+    #[tokio::test]
+    async fn a_session_command_gets_what_was_added_and_nothing_of_the_broker() {
+        let place = || {
+            let places = Arc::new(tokio::sync::Semaphore::new(1));
+            places.try_acquire_owned().expect("place")
+        };
+        let run = |env: Vec<(&'static str, String)>| async move {
+            let time = Duration::from_secs(5);
+            let out = run_session_command("/usr/bin/env", &[], &env, time, place())
+                .await
+                .expect("env");
+            let mut lines: Vec<String> = String::from_utf8(out.stdout)
+                .expect("text")
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines
+        };
+        let path = format!("PATH={SAFE_PATH_ENV}");
+        assert_eq!(run(Vec::new()).await, [path.as_str()]);
+        let added = vec![
+            ("REMOTE_ADDR", "192.0.2.7".to_owned()),
+            ("PATH", "/tmp".to_owned()),
+        ];
+        assert_eq!(run(added).await, [path.as_str(), "REMOTE_ADDR=192.0.2.7"]);
+    }
+
     /// Runs `script` (which writes the pid of a background child to `$1`),
     /// gives the call up while it runs, and expects the child to end.
     async fn assert_child_dies_with_the_call(tag: &str, script: &str) {
@@ -836,7 +877,16 @@ mod tests {
                 let script = "sleep 0.5; echo $$ > \"$1\"";
                 let args = ["-c".into(), script.into(), "sh".into(), mark];
                 let place = places.try_acquire_owned().expect("a free place");
-                run_command("/bin/sh", &args, timeout, 1024, Some(&cgroup), Some(place)).await
+                run_command(
+                    "/bin/sh",
+                    &args,
+                    &[],
+                    timeout,
+                    1024,
+                    Some(&cgroup),
+                    Some(place),
+                )
+                .await
             }
         };
         let (left, late) = (dir.join("left"), dir.join("late"));

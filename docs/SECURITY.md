@@ -51,7 +51,7 @@ Out of scope:
 - **No-symlink writes & reads:** Staging, commits, downloads, and ACME installs canonicalize parent paths, enforce `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, lock `(dev, ino)` across streamed chunks, and strip SUID/SGID/exec bits (`mode & 0o666`).
 - **Backup archive inspection:** `/api/app/<id>/inspect-backup` can refuse path traversal, absolute paths, devices, FIFOs, unsafe symlinks/hardlinks, and gzip bombs. No page uses it yet: restoring a backup on the page of stock LuCI is not checked by it, see [Known Limits](#known-limits).
 - **Mode of `file.write`:** Only the permission bits go to `rpcd`, never SUID, SGID or sticky. Below `/etc/luci-uploads/`, where every view may write, the bits for execution are taken out as well.
-- **Bounded command execution:** Direct `exec` without invoking a shell (`env_clear()`, fixed `PATH`), `process_group(0)`, output and wall-clock caps, concurrency limits, and process-group `SIGKILL` on timeout or client disconnect.
+- **Bounded command execution:** Direct `exec` without invoking a shell (`env_clear()`, fixed `PATH`; only `luci-peeraddr` also gets the two addresses of the connection), `process_group(0)`, output and wall-clock caps, concurrency limits, and process-group `SIGKILL` on timeout or client disconnect.
 
 ### 2.5. Plugins with Pages and WebSocket Sessions
 - **The gateway cannot make a ticket.** A session of a plugin needs a ticket signed by the broker with the key of that plugin. The key directory is not mounted into the gateway's jail, and the broker refuses a key file that the group `luci-rs` can read.
@@ -84,7 +84,7 @@ The code was reviewed in several rounds in December 2026, before the first relea
 
 - **Rights of a page are those of its package.** What the ACL file of a package grants, its page can do without a question, unless it is on the list for confirmations. That list names places and calls that lead to root access; it cannot know every program that reads a file.
 - **Commands of a page run without a question of the Shell** when the ACL file grants them. The page Backup / Flash Firmware of stock LuCI flashes, restores a backup and resets the device in this way; the dialogs there are its own, and `sysupgrade` unpacks the backup as it is.
-- **Every page may read what stock LuCI gives to all pages**, among it the network and the wireless configuration with its keys, if the account may.
+- **Every page may read what stock LuCI gives to all pages**, among it the network and the wireless configuration with its keys, if the account may. It may also learn the address the browser comes from.
 - **A policy cannot stop every way out.** `preconnect`, `dns-prefetch` and WebRTC reach other hosts from a sandboxed page. A page can also draw anything in its own frame, a false question for the password included. The Shell asks for the password of the account only in its log-in form and in a dialog above the page.
 - **`file.read` and `file.md5`** are judged by the path as written. If a granted path is a symbolic link, its target is not checked before `rpcd` 2026.07.19.
 - **`luci-rs-admin` is a right for administrators.** Whoever may write it can change the listener, the certificate and the policy for all accounts, and stop or start every service.

@@ -469,6 +469,7 @@ mod tests {
             command: "/usr/bin/rrdtool".into(),
             args: vec![n.to_string()],
             timeout_secs: None,
+            connection: None,
         }
     }
 
