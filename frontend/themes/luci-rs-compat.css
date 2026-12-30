@@ -1716,6 +1716,36 @@ body.modal-overlay-active #modal_overlay {
   border-radius: 0 0 calc(var(--radius-sm) - 1px) calc(var(--radius-sm) - 1px);
   overflow: visible;
 }
+/* The description of an interface, a line of its own below the name. The one of
+ * a WireGuard interface lists all its peers: it is cut, and must not make the
+ * box as wide as the list. It has the colour of the name, not a paler one: not
+ * every zone has a colour light enough for that. */
+.ifacebox-descr {
+  display: block;
+  max-width: 160px;
+  margin-inline: auto;
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The description of a port on the Dashboard is a head of its own. Both look
+ * like one. */
+.ifacebox > .ifacebox-head:has(+ .ifacebox-descr) {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.ifacebox > .ifacebox-head.ifacebox-descr {
+  max-width: none;
+  margin-inline: 0;
+  padding-top: 0;
+  border-top: none;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  font-weight: 400;
+  overflow: hidden;
+}
 .ifacebox > .ifacebox-body {
   padding: 6px 8px;
 }
