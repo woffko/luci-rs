@@ -223,3 +223,51 @@ test("an apply of other settings does not ask for the host name", async () => {
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(sh.requests.filter((r) => r.path === "/api/ui/language").length, 0);
 });
+
+// ---- a log-in while an apply waits -------------------------------------------
+
+/** The shell starts and the broker says that an apply has `secs` left. */
+async function startWaiting(secs, confirm, staged = () => ({})) {
+  const sh = startShell({
+    href: "https://router.lan/#/admin/services/demo",
+    api: (p) => {
+      if (p === "/api/auth/session") return ok({ csrf: "c".repeat(64), username: "root", apply_waiting_secs: secs });
+      if (p === "/api/uci/confirm") return confirm();
+      if (p === "/api/uci/pending") return ok({ changes: { changes: staged() }, staged_by_app: {} });
+      if (p === "/api/uci/apply") return applied();
+      return undefined;
+    },
+  });
+  await flush();
+  return sh;
+}
+const settle = (ms = 400) => new Promise((r) => setTimeout(r, ms));
+
+test("a log-in at the new address of the device confirms the apply that waits", async () => {
+  const answers = [lost, () => ok({ confirmed: true })];
+  const sh = await startWaiting(60, () => answers.shift()());
+  assert.equal(confirms(sh), 0, "the services get their time first");
+  sh.$("pending-apply").click();
+  await flush();
+  assert.equal(sh.posts("/api/uci/apply").length, 0, "nothing else is applied before that");
+  await settle();
+  assert.equal(confirms(sh), 2, "asked again after the lost answer");
+  assert.equal(status(sh), "Configuration changes applied.");
+});
+
+test("a start without a waiting apply confirms nothing", async () => {
+  for (const secs of [0, undefined, null]) {
+    const sh = await startWaiting(secs, () => ok({ confirmed: true }));
+    await settle();
+    assert.equal(confirms(sh), 0);
+  }
+});
+
+test("a start too late for the confirmation says what became of the changes", async () => {
+  for (const [staged, said] of [[() => STAGED, /previous configuration was restored/], [() => ({}), /^Configuration changes applied\.$/]]) {
+    const sh = await startWaiting(1, () => ok({ confirmed: false }), staged);
+    await settle();
+    assert.equal(confirms(sh), 1);
+    assert.match(status(sh), said);
+  }
+});

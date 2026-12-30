@@ -113,6 +113,9 @@ pub struct SessionStore {
     sessions: HashMap<String, Session>,
     /// The sessions with a ticket that ended since [`Self::take_ended`].
     ended: Vec<EndedSession>,
+    /// The rpcd session whose apply waits for its confirmation, and when rpcd
+    /// puts the previous configuration back. There is one at a time.
+    waiting_apply: Option<(String, Instant)>,
     idle: Duration,
     absolute: Duration,
 }
@@ -128,8 +131,31 @@ impl SessionStore {
         Self {
             sessions: HashMap::new(),
             ended: Vec::new(),
+            waiting_apply: None,
             idle,
             absolute,
+        }
+    }
+
+    /// An apply with rollback of this rpcd session begins, `until` is the end
+    /// of its time. None: it ended, or it did not come about.
+    pub fn set_waiting_apply(&mut self, rpcd_sid: &str, until: Option<Instant>) {
+        match until {
+            Some(until) => self.waiting_apply = Some((rpcd_sid.to_owned(), until)),
+            None if matches!(&self.waiting_apply, Some((sid, _)) if sid == rpcd_sid) => {
+                self.waiting_apply = None;
+            }
+            None => {}
+        }
+    }
+
+    /// The time left to confirm the apply of this rpcd session, zero when none
+    /// waits. While one does, a new log-in of the account gets the same rpcd
+    /// session, so whoever signs in at a new address of the device sees it.
+    pub fn waiting_apply(&self, rpcd_sid: &str, now: Instant) -> Duration {
+        match &self.waiting_apply {
+            Some((sid, until)) if sid == rpcd_sid => until.saturating_duration_since(now),
+            _ => Duration::ZERO,
         }
     }
 
@@ -678,6 +704,21 @@ mod tests {
     fn own(sid: &str) -> RpcdSession {
         let sid = sid.to_owned();
         RpcdSession { sid, own: true }
+    }
+
+    #[test]
+    fn an_apply_waits_for_its_own_rpcd_session_and_for_its_time_only() {
+        let mut store = SessionStore::default();
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        store.set_waiting_apply("a", Some(now + secs(90)));
+        assert_eq!(store.waiting_apply("a", now + secs(30)), secs(60));
+        assert_eq!(store.waiting_apply("b", now), Duration::ZERO);
+        assert_eq!(store.waiting_apply("a", now + secs(91)), Duration::ZERO);
+        store.set_waiting_apply("b", None);
+        assert_eq!(store.waiting_apply("a", now), secs(90), "not its own");
+        store.set_waiting_apply("a", None);
+        assert_eq!(store.waiting_apply("a", now), Duration::ZERO);
     }
 
     fn add_for(store: &mut SessionStore, user: &str, sid: &str, now: Instant) -> (String, String) {

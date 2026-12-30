@@ -252,6 +252,50 @@ async fn apply_with_rollback_is_confirmed_by_a_second_request() {
     assert_eq!(r.result.unwrap()["confirmed"], json!(false));
 }
 
+async fn waiting_secs<T: UbusTransport>(eng: &BrokerEngine<T>, cookie: &str) -> u64 {
+    let r = eng
+        .handle(BrokerRequest::SessionInfo {
+            cookie: cookie.to_owned(),
+            touch: true,
+        })
+        .await;
+    r.result.unwrap()["apply_waiting_secs"].as_u64().unwrap()
+}
+
+/// The device got another address: the operator signs in there, and that
+/// session has to know that the apply of the first one waits.
+#[tokio::test]
+async fn a_second_log_in_learns_of_the_apply_that_waits() {
+    let (eng, _calls) = engine("second-login", &["network"]);
+    let (first, csrf) = login(&eng).await;
+    assert_eq!(waiting_secs(&eng, &first).await, 0);
+    let apply = |rollback| BrokerRequest::UciApply {
+        cookie: first.clone(),
+        csrf: csrf.clone(),
+        app_id: "luci-rs-shell".into(),
+        rollback,
+    };
+    assert!(eng.handle(apply(true)).await.ok);
+    let (second, second_csrf) = login(&eng).await;
+    for cookie in [&first, &second] {
+        let left = waiting_secs(&eng, cookie).await;
+        assert!((80..=90).contains(&left), "{left}");
+    }
+    // Nothing is staged now: that apply changes nothing about the first one.
+    assert!(eng.handle(apply(true)).await.ok);
+    assert!(waiting_secs(&eng, &second).await > 0);
+    let r = eng
+        .handle(BrokerRequest::UciConfirm {
+            cookie: second.clone(),
+            csrf: second_csrf,
+        })
+        .await;
+    assert_eq!(r.result.unwrap()["confirmed"], json!(true));
+    for cookie in [&first, &second] {
+        assert_eq!(waiting_secs(&eng, cookie).await, 0);
+    }
+}
+
 #[tokio::test]
 async fn an_unchecked_apply_is_confirmed_by_the_broker() {
     let (eng, calls) = engine("unchecked", &["demo", "network"]);

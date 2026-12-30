@@ -6,6 +6,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { MENU, defaultApi, deferred, flush, need, startShell } = require("./lib/shell-vm");
 const { DESKTOP, PHONE, browserTest } = require("./lib/harness");
+const { buildMenu, defaultMenu, entry, first, view } = require("./lib/fixtures");
 
 const ok = (result = {}) => ({ status: 200, json: { ok: true, status: 200, result } });
 
@@ -88,6 +89,21 @@ test("no notice with a password, from an older broker, or on the log-in form", a
   assert.equal(sh.hidden("password-notice"), true);
 });
 
+test("an answer from before the change does not bring the notice back", async () => {
+  let missing = true;
+  const sh = await startWith(() => missing);
+  const late = deferred();
+  missing = late.promise;
+  await sh.go("admin/services/other");
+  missing = false;
+  sh.send({ type: "rpc.call", object: "luci", method: "setPassword", params: {} });
+  await flush();
+  assert.equal(sh.hidden("password-notice"), true);
+  late.resolve(ok({ ...defaultApi("/api/auth/session").json.result, root_password_empty: true }));
+  await flush();
+  assert.equal(sh.hidden("password-notice"), true);
+});
+
 test("an account without the page for the password gets no link to it", async () => {
   const sh = await startWith(() => true, { menu: MENU });
   assert.equal(sh.hidden("password-notice"), false);
@@ -119,7 +135,7 @@ async function panel(network, exec = () => inbound("lan")) {
   const sh = startShell({
     href: "https://router.lan/#/admin/services/demo",
     api: (p, b) => {
-      if (p === "/api/uci/pending") return ok({ changes: { changes: { network } }, staged_by_app: {} });
+      if (p === "/api/uci/pending") return ok({ changes: { changes: { network: typeof network === "function" ? network() : network } }, staged_by_app: {} });
       if (p === "/api/uci/apply") return ok({ applied: true, rollback: true, rollback_secs: 90 });
       if (p === "/api/uci/confirm") return ok({ confirmed: true });
       if (p.endsWith("/exec")) return exec(b);
@@ -138,7 +154,7 @@ test("a change of the interface the browser comes in by is asked about first", a
   const said = await sh.waitDialog();
   assert.equal(said.title, "Connectivity change");
   assert.match(said.message, /^This changes "lan", the interface this browser is connected through\./);
-  assert.match(said.message, /after 90 seconds\.$/);
+  assert.match(said.message, /sign in there within 90 seconds\. Otherwise the previous configuration comes back\.$/);
   assert.equal(said.detail, 'set  network.lan.ipaddr = "192.0.2.1"');
   assert.deepEqual(questions(sh).map((r) => [r.path, r.body.command, r.body.args]), [["/api/app/luci-rs-shell/exec", PEER, []]]);
   // A second click while the question is open asks nothing more.
@@ -197,6 +213,44 @@ test("another interface, or a device that cannot say it, does not stop the apply
   }
 });
 
+test("what another tab stages is in the question, also while it is open", async () => {
+  // The panel was filled before the first of these was staged.
+  const staged = [["set", "lan", "mtu", "1400"]];
+  const sh = await panel(() => staged);
+  staged.push(["set", "lan", "ipaddr", "192.0.2.1"]);
+  sh.$("pending-apply").click();
+  assert.equal((await sh.waitDialog()).detail, 'set  network.lan.ipaddr = "192.0.2.1"');
+  staged.push(["remove", "lan"]);
+  sh.accept();
+  await flush();
+  assert.equal(applies(sh), 0, "that was not what the operator has seen");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.match((await sh.waitDialog()).detail, /ipaddr[^]*\n.*network\.lan/);
+  sh.accept();
+  await flush();
+  assert.equal(applies(sh), 1);
+  assert.equal(questions(sh).length, 1);
+});
+
+test("nothing else is applied or reverted while the device is asked", async () => {
+  const held = deferred();
+  const sh = await panel([["set", "lan", "ipaddr", "192.0.2.1"]], () => held.promise);
+  sh.$("pending-apply").click();
+  await flush();
+  assert.equal(sh.$("pending-status").textContent, "Starting configuration apply…");
+  assert.deepEqual([sh.$("pending-apply").disabled, sh.$("pending-revert").disabled], [true, true]);
+  const page = sh.send({ type: "uci.apply", rollback: true });
+  await flush();
+  assert.equal(page.reply().ok, false);
+  assert.equal(applies(sh), 0);
+  held.resolve(inbound("lan"));
+  await sh.waitDialog();
+  sh.decline();
+  await flush();
+  assert.equal(sh.$("pending-status").textContent, "");
+  assert.deepEqual([sh.$("pending-apply").disabled, sh.$("pending-revert").disabled], [false, false]);
+});
+
 test("nothing is applied when the session ends during the question", async () => {
   const held = deferred();
   const sh = await panel([["remove", "lan"]], () => held.promise);
@@ -211,16 +265,19 @@ test("nothing is applied when the session ends during the question", async () =>
 // ---- how the notice looks ----------------------------------------------------
 
 for (const [name, viewport, menu] of [["wide screen", DESKTOP, "sidebar"], ["classic menu", DESKTOP, "classic"], ["phone", PHONE, "sidebar"]]) {
-  browserTest(`the notice about the password fits: ${name}`, { viewport, gateway: { theme: { menu }, state: { rootPasswordEmpty: true } } }, async (h) => {
+  const system = buildMenu([entry("system", "System", first, [entry("admin", "Administration", view("system/password", "luci-mod-system")), entry("flash", "Backup / Flash Firmware", view("system/flash", "luci-mod-system-flash"))])]);
+  const gateway = { menu: [...defaultMenu().filter((e) => e.segment !== "system"), ...system], theme: { menu }, state: { rootPasswordEmpty: true } };
+  browserTest(`the notice about the password fits: ${name}`, { viewport, gateway }, async (h) => {
     await h.start("admin/system/flash");
     const at = await h.page.evaluate(() => {
       const box = (id) => document.getElementById(id).getBoundingClientRect().toJSON();
       const bar = document.getElementById("password-notice");
-      return { notice: box("password-notice"), stage: box("stage"), wide: document.documentElement.scrollWidth, scrolls: bar.scrollWidth > bar.clientWidth + 1 };
+      return { notice: box("password-notice"), button: box("password-notice-open"), stage: box("stage"), wide: document.documentElement.scrollWidth, scrolls: bar.scrollWidth > bar.clientWidth + 1 };
     });
     assert.ok(at.notice.height > 20 && at.notice.height < (viewport === PHONE ? 130 : 60), `${at.notice.height} px high`);
     assert.ok(at.stage.top >= at.notice.bottom - 1, "the page begins below it");
     assert.ok(at.notice.right <= viewport.width + 1 && at.wide <= viewport.width, "it is not wider than the window");
+    assert.ok(at.button.width > 100 && at.button.left >= at.notice.left && at.button.right <= at.notice.right && at.button.bottom <= at.notice.bottom, JSON.stringify(at.button));
     assert.equal(at.scrolls, false);
   });
 }

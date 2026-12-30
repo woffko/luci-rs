@@ -2419,11 +2419,16 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 crate::session::ABSOLUTE_TIMEOUT,
             )
             .as_secs();
+        let waiting = {
+            let store = self.sessions.lock().await;
+            store.waiting_apply(&sess.rpcd_sid, Instant::now())
+        };
         BrokerResponse::ok(json!({
             "username": sess.username,
             "mgmt_id": sess.mgmt_id,
             "csrf": sess.csrf,
             "remaining_secs": rem,
+            "apply_waiting_secs": waiting.as_secs(),
             "root_password_empty": self.root_password_is_empty().await,
         }))
     }
@@ -2971,7 +2976,15 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let mut args = Map::new();
         args.insert("rollback".into(), Value::Bool(true));
         args.insert("timeout".into(), Value::from(UCI_ROLLBACK_SECS));
-        if let Err(e) = call("apply", args).await {
+        let until = Instant::now() + Duration::from_secs(UCI_ROLLBACK_SECS);
+        let done = call("apply", args).await;
+        // Without an answer it may have come about all the same. A refusal
+        // says nothing about an earlier one that still waits.
+        if rollback && !matches!(done, Err(UbusError::Status(_))) {
+            let mut store = self.sessions.lock().await;
+            store.set_waiting_apply(&sess.rpcd_sid, Some(until));
+        }
+        if let Err(e) = done {
             return ubus_failure("uci apply", &e);
         }
         // libuci does not say when it could not write a file, and leaves an
@@ -2989,7 +3002,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             error!(%config, "the device did not write the UCI changes");
             // Files and staged changes are as before then.
             let end = match call("rollback", Map::new()).await {
-                Ok(_) => "the previous settings were put back".to_owned(),
+                Ok(_) => {
+                    let mut store = self.sessions.lock().await;
+                    store.set_waiting_apply(&sess.rpcd_sid, None);
+                    "the previous settings were put back".to_owned()
+                }
                 Err(_) => format!("the previous settings come back in {UCI_ROLLBACK_SECS} s"),
             };
             return BrokerResponse::err(
@@ -3031,12 +3048,21 @@ impl<T: UbusTransport> BrokerEngine<T> {
             Err(resp) => return *resp,
         };
         let mut args = Map::new();
-        args.insert("ubus_rpc_session".into(), Value::String(sess.rpcd_sid));
-        match self
+        let sid = Value::String(sess.rpcd_sid.clone());
+        args.insert("ubus_rpc_session".into(), sid);
+        let done = self
             .ubus
             .call("uci", "confirm", args, Duration::from_secs(10))
-            .await
-        {
+            .await;
+        if match &done {
+            Ok(_) => true,
+            Err(UbusError::Status(se)) => se.code == UBUS_STATUS_NO_DATA,
+            Err(_) => false,
+        } {
+            let mut store = self.sessions.lock().await;
+            store.set_waiting_apply(&sess.rpcd_sid, None);
+        }
+        match done {
             Ok(_) => {
                 info!(user = %sess.username, "UCI apply confirmed");
                 BrokerResponse::ok(json!({ "confirmed": true }))

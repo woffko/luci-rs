@@ -411,12 +411,18 @@
     $("password-notice-open").classList.toggle("hidden", !resolveRouteEntry(PASSWORD_PAGE));
   }
 
+  let passwordAsked = 0;
+  let passwordShown = 0;
   /** Asks the device again: the password may have been set meanwhile, here or
    * elsewhere. Without an answer the notice stays as it is. */
   async function refreshPasswordNotice() {
     const session = state.csrf;
+    const turn = ++passwordAsked;
     const { ok, json } = await apiFetch("/api/auth/session");
     if (!ok || !json?.ok || session !== state.csrf) return;
+    // Answers can overtake each other: what was asked later is newer.
+    if (turn < passwordShown) return;
+    passwordShown = turn;
     showPasswordNotice(json.result?.root_password_empty === true);
   }
 
@@ -3094,6 +3100,7 @@
   // does not depend on that page staying open.
   // -------------------------------------------------------------------------
   const APPLY_HOLDOFF_MS = 4000; // time for services to pick up the new settings
+  const ROLLBACK_SECS = 90; // the broker's UCI_ROLLBACK_SECS
   // `starting`: the request that starts an apply has no answer yet.
   const applyState = { phase: "idle", starting: false, deadline: 0, promise: null };
   const applyRuns = () => applyState.starting || applyState.phase === "confirming";
@@ -3162,7 +3169,7 @@
     }
   }
 
-  // `sentAt`: when the apply was sent. `unknown`: the text for an apply whose
+  // `sentAt`: when the apply was sent, 0 when that is not known. `unknown`: the text for an apply whose
   // answer was lost, when no confirmation goes through either.
   function startConfirmLoop(rollbackSecs, sentAt, alive, unknown, result) {
     const session = state.csrf;
@@ -3233,40 +3240,71 @@
     return op !== "list-add" && ["proto", "ipaddr", "netmask"].includes(option);
   }
 
+  // The interfaces this browser comes in by, none when the device cannot say it.
+  async function inboundInterfaces() {
+    const { ok, json } = await apiFetch("/api/app/luci-rs-shell/exec", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command: "/usr/libexec/luci-peeraddr", args: [], timeout_secs: 10 }),
+    });
+    try {
+      const names = JSON.parse(ok && json.ok ? json.result.stdout : "{}").inbound_interfaces;
+      return Array.isArray(names) ? names : [];
+    } catch {
+      return []; // not the answer of that script
+    }
+  }
+
   // Before an apply from the panel: does it change the interface this browser
   // comes in by? Then the operator is asked, as LuCI's own "Save & Apply" on a
-  // page does. False when the answer is no. A device that cannot say it is no
-  // reason to refuse, the previous configuration comes back in any case.
-  let askingConnection = false;
+  // page does. False when the answer is no, or when the session ended. A device
+  // that cannot say it is no reason to refuse, the previous configuration
+  // comes back in any case.
   async function mayCutConnection() {
-    const risky = pendingNetwork.filter(endsConnection);
-    if (!risky.length) return true;
-    if (askingConnection) return false;
-    askingConnection = true;
-    try {
-      const { ok, json } = await apiFetch("/api/app/luci-rs-shell/exec", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ command: "/usr/libexec/luci-peeraddr", args: [], timeout_secs: 10 }),
-      });
-      if (!state.csrf) return false;
-      let inbound = [];
-      try {
-        const info = JSON.parse(ok && json.ok ? json.result.stdout : "{}");
-        if (Array.isArray(info.inbound_interfaces)) inbound = info.inbound_interfaces;
-      } catch {
-        // Not the answer of that script.
-      }
+    const session = state.csrf;
+    const agreed = new Set();
+    let inbound = null;
+    for (;;) {
+      // Another tab may have staged more, also while the question was open.
+      await refreshPending();
+      if (state.csrf !== session) return false;
+      const risky = pendingNetwork.filter(endsConnection);
+      if (!risky.length) return true;
+      if (!inbound) inbound = await inboundInterfaces();
+      if (state.csrf !== session) return false;
       const own = risky.filter(([, section]) => inbound.includes(section));
-      if (!own.length) return true;
-      return await requestShellConfirm(
+      const lines = own.map((change) => describeChange("network", change));
+      if (lines.every((line) => agreed.has(line))) return true;
+      const yes = await requestShellConfirm(
         _("Connectivity change"),
-        format(_("This changes \"%s\", the interface this browser is connected through. If the device cannot be reached at its present address afterwards, the previous configuration comes back after %d seconds."), own[0][1], 90),
-        own.map((change) => describeChange("network", change)).join("\n")
+        format(_("This changes \"%s\", the interface this browser is connected through. If the device gets another address, sign in there within %d seconds. Otherwise the previous configuration comes back."), own[0][1], ROLLBACK_SECS),
+        lines.join("\n")
       );
-    } finally {
-      askingConnection = false;
+      if (!yes || state.csrf !== session) return false;
+      for (const line of lines) agreed.add(line);
     }
+  }
+
+  // "Save & Apply" of the panel. The question is part of the apply: nothing
+  // else is applied or reverted meanwhile. Null when there is no apply.
+  async function applyFromPanel() {
+    if (applyRuns()) return null;
+    applyState.starting = true;
+    $("pending-apply").disabled = true;
+    $("pending-revert").disabled = true;
+    setPendingStatus("", _("Starting configuration apply…"));
+    let may = false;
+    try {
+      may = await mayCutConnection();
+    } finally {
+      applyState.starting = false;
+    }
+    if (may) return uciApply("luci-rs-shell", true);
+    setPendingStatus("", "");
+    $("pending-apply").disabled = false;
+    $("pending-revert").disabled = false;
+    if (state.csrf) refreshPending();
+    return null;
   }
 
   // Starts an apply on behalf of `appId`. Returns the API response.
@@ -3302,7 +3340,7 @@
       const unknown =
         format(_("It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."), whyFailed(res));
 
-      if (rollback && (await startConfirmLoop(90, sentAt, alive, unknown))) {
+      if (rollback && (await startConfirmLoop(ROLLBACK_SECS, sentAt, alive, unknown))) {
         return { ok: true, status: 200, json: { ok: true, result: { applied: true, rollback: true } } };
       }
       if (!rollback) {
@@ -3319,7 +3357,7 @@
       applyState.phase = "idle";
       setPendingStatus("", _("There are no changes to apply."));
     } else if (result.rollback) {
-      startConfirmLoop(Number(result.rollback_secs) || 90, sentAt, alive, null, result);
+      startConfirmLoop(Number(result.rollback_secs) || ROLLBACK_SECS, sentAt, alive, null, result);
     } else {
       applyState.phase = "confirmed";
       setPendingStatus("ok", _("Configuration changes applied (without rollback)."));
@@ -4526,6 +4564,11 @@
     if (hashRoute) openRoute(hashRoute);
     else openOverview();
     showPasswordNotice(sess.json.result.root_password_empty === true);
+    // An apply of this account waits for its confirmation: the device got
+    // another address and this is the log-in at that one, or the browser tab
+    // was loaded again. When it was sent is not known here.
+    const left = Number(sess.json.result.apply_waiting_secs) || 0;
+    if (left > 0 && !applyRuns()) startConfirmLoop(left, 0, viewAlive(), null, null);
   }
 
   // Back / forward buttons and hand-edited links.
@@ -4693,8 +4736,8 @@
   $("password-notice-open").addEventListener("click", () => openRoute(PASSWORD_PAGE));
   $("pending-apply").addEventListener("click", async () => {
     const alive = viewAlive();
-    if (applyRuns() || !(await mayCutConnection())) return;
-    const res = await uciApply("luci-rs-shell", true);
+    const res = await applyFromPanel();
+    if (!res) return;
     if (res.ok && applyState.promise && applyState.phase === "confirming") {
       await applyState.promise;
     }
