@@ -127,7 +127,7 @@ All messages are objects sent with `postMessage` to the own origin. Both sides c
 
 | From | Message | When |
 |---|---|---|
-| Shell | `{type: "luci-rs:theme", mode, surface, dark, colors}` | After the frame has loaded and on every change. `mode`: `auto`, `light`, `dark`. `surface`: the name of the palette; there may be new ones. `dark`: whether the colours are dark ones now. `colors`: the colours in force, as CSS values: `canvas`, `surface`, `elevated`, `subtle`, `input`, `border`, `border_strong`, `text`, `text_secondary`, `text_muted`, `accent`, `on_accent`. `accent` is the colour of a button and `on_accent` that of the text on it. A page that uses these needs no palettes of its own. |
+| Shell | `{type: "luci-rs:theme", mode, surface, dark, colors}` | After the frame has loaded and on every change. `mode`: `auto`, `light`, `dark`. `surface`: the name of the palette; there may be new ones. `dark`: whether the colours are dark ones now. `colors`: the colours in force, as CSS values: `canvas`, `surface`, `elevated`, `subtle`, `input`, `border`, `border_strong`, `text`, `text_secondary`, `text_muted`, `accent`, `on_accent`. `accent` is the colour of a button and `on_accent` that of the text on it. A page that uses these needs no palettes of its own. Corners are not part of the message: luci-rs has 4 px for labels, 6 px for buttons and fields, 8 px for cards and dialogs. |
 | Shell | `{type: "luci-rs:csrf", csrf}` | After the frame has loaded. |
 | Page | `{type: "luci-rs:plugin:step-up-required", profile}` | The ticket request was answered with `step_up_required`. |
 | Page | `{type: "luci-rs:plugin:confirm-required", profile, confirm_id}` | The ticket request was answered with `requires_confirm`. `profile` is the one that was requested. |

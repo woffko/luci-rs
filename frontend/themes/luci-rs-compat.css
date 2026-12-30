@@ -156,7 +156,7 @@ pre code { padding: 0; background: none; }
 .cbi-section {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-md);
   padding: 18px 22px 20px;
   margin: 0 0 18px;
   box-shadow: var(--shadow-sm);
@@ -181,7 +181,7 @@ pre code { padding: 0; background: none; }
   width: calc(100% + 44px);
   background: var(--bg-card-head);
   border-bottom: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
   font-size: 14.5px;
   font-weight: 700;
 }
@@ -191,7 +191,7 @@ pre code { padding: 0; background: none; }
   content: "";
   width: 4px;
   height: 16px;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
   background: var(--primary-color-high);
   flex-shrink: 0;
 }
@@ -396,7 +396,6 @@ input[readonly]:not([type="checkbox"]):not([type="radio"]) {
   flex: 0 0 auto;
   width: auto;
   min-height: 36px;
-  border-radius: var(--radius-sm);
   padding: 6px 12px;
 }
 .control-group > .cbi-dropdown.btn,
@@ -517,7 +516,7 @@ input[type="radio"] {
   flex: 0 0 auto;
   width: 40px;
   height: 22px;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: var(--border-strong);
   transition: background 0.18s ease, box-shadow 0.15s ease;
 }
@@ -528,7 +527,7 @@ input[type="radio"] {
   left: 2px;
   width: 18px;
   height: 18px;
-  border-radius: 50%;
+  border-radius: var(--radius-xs);
   background: #ffffff;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
   transition: transform 0.18s ease;
@@ -761,7 +760,7 @@ input[type="radio"] {
   flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   padding: 7px 11px;
   min-height: 34px;
   white-space: normal;
@@ -853,7 +852,6 @@ input[type="radio"] {
   min-width: 0;
   min-height: 34px;
   padding: 0;
-  border-radius: var(--radius-pill);
 }
 .cbi-dropdown.btn > ul:not(.dropdown) > li,
 .cbi-dropdown.cbi-button > ul:not(.dropdown) > li {
@@ -948,7 +946,6 @@ input[type="radio"] {
   min-width: 36px;
   min-height: 36px;
   padding: 0 12px;
-  border-radius: var(--radius-sm);
   font-size: 16px;
 }
 
@@ -1017,7 +1014,7 @@ input[type="radio"] {
   display: inline-flex;
   align-items: center;
   padding: 6px 15px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
   color: var(--text-secondary);
   font-weight: 500;
   font-size: 13px;
@@ -1041,7 +1038,7 @@ input[type="radio"] {
   min-width: 17px;
   height: 17px;
   padding: 0 4px;
-  border-radius: 999px;
+  border-radius: var(--radius-xs);
   background: var(--danger-fill);
   color: #ffffff;
   font-size: 11px;
@@ -1262,7 +1259,7 @@ button:not([class]) {
   gap: 6px;
   padding: 7px 15px;
   min-height: 34px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--bg-surface);
   color: var(--text-primary);
@@ -1296,7 +1293,6 @@ label.btn {
   display: inline-block;
   max-width: 100%;
   height: auto;
-  border-radius: var(--radius-md);
   line-height: 1.5;
   text-align: start;
   white-space: normal;
@@ -1431,6 +1427,11 @@ select + :is(.btn, .cbi-button),
   margin-left: 0 !important;
 }
 
+/* A row with a gap of its own needs none of this. */
+:is([style*="gap:"], .cake-autotune-profile-grid) > :is(select, .btn, .cbi-button) + :is(select, .btn, .cbi-button) {
+  margin-left: 0;
+}
+
 /* Buttons in a right-aligned row (dialogs, notifications). */
 .right > :is(.btn, .cbi-button, button, .cbi-dropdown) + :is(.btn, .cbi-button, button, .cbi-dropdown) {
   margin-left: 8px;
@@ -1494,7 +1495,7 @@ select + :is(.btn, .cbi-button),
   display: inline-flex;
   align-items: center;
   padding: 1px 9px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-xs);
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   color: var(--text-secondary);
@@ -1549,14 +1550,14 @@ select + :is(.btn, .cbi-button),
   position: relative;
   min-width: 170px;
   height: 22px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   overflow: hidden;
 }
 .cbi-progressbar > div {
   height: 100%;
-  border-radius: var(--radius-pill);
+  border-radius: calc(var(--radius-sm) - 1px);
   background: color-mix(in srgb, var(--accent-bar) 70%, transparent);
   transition: width 0.3s ease;
 }
@@ -1574,6 +1575,20 @@ select + :is(.btn, .cbi-button),
   color: var(--text-primary);
   white-space: nowrap;
 }
+
+/* The progress bar of the browser itself. */
+progress {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 8px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: var(--border-strong);
+  overflow: hidden;
+}
+progress::-webkit-progress-bar { background: none; }
+progress::-webkit-progress-value { background: var(--accent-bar); }
+progress::-moz-progress-bar { background: var(--accent-bar); }
 
 /* Tooltips. LuCI keeps the tooltip element in the page and expects the theme
  * to hide it: off-screen and transparent until the container is hovered. The
@@ -1648,7 +1663,7 @@ body.modal-overlay-active #modal_overlay {
   padding: 22px 26px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
-  border-radius: 18px;
+  border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
   overflow-wrap: anywhere;
 }
@@ -1760,7 +1775,7 @@ body.modal-overlay-active #modal_overlay {
   min-height: 0;
   padding: 0;
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-sm);
   background: linear-gradient(135deg, var(--swatch-high) 0 50%, var(--swatch-medium) 50% 100%);
   cursor: pointer;
 }
@@ -1878,6 +1893,22 @@ svg { max-width: 100%; }
   border-radius: var(--radius-sm);
   animation: luciRsPulse 2.4s ease-out 1;
 }
+
+/* ----------------------------------- corners that applications set themselves */
+
+/* Pills in the style of an element (AP Controller, HA Cluster). */
+:is([style*="border-radius:999"], [style*="border-radius: 999"], [style*="border-radius:12px"], [style*="border-radius: 12px"]) { border-radius: var(--radius-xs) !important; }
+
+/* Network topology. Its style sheet comes after this one. */
+:root :is(.ntopo-tag, .ntopo-seg-count, .nt-web-btn, .nt-branches-ha-pill, .nt-port-chip, .nt-port-chip-btn) { border-radius: var(--radius-xs); }
+:root .ntopo-chip { border-radius: var(--radius-sm); }
+:root :is(.ntopo-card, .ntopo-seg, .ntopo-finding-card) { border-radius: var(--radius-md); }
+.ntopo-svg rect { rx: var(--radius-md); }
+.ntopo-svg :is(.nt-sync-pill, .nt-web-link) rect { rx: var(--radius-xs); }
+
+/* A button that is a card with a heading and a text (the wizard of CAKE
+ * Autorate): the headings of the cards in a row are on one line. */
+:is(.btn, .cbi-button):is(.cake-autotune-profile-card, [style*="flex-direction:column"]) { justify-content: flex-start; }
 
 /* ------------------------------------- less motion and forced colours */
 
