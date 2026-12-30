@@ -66,6 +66,33 @@ pub struct EndedSession {
     pub plugins: BTreeSet<String>,
 }
 
+/// What the broker knows about an apply with rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyState {
+    /// rpcd is at it, or the broker still checks that the files were written.
+    Running,
+    /// rpcd did not answer in time. It may have come about all the same.
+    Unanswered,
+    /// In force until rpcd puts the previous configuration back.
+    Waiting,
+    Confirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Apply {
+    /// Chosen by the shell that sent it, which so knows it without an answer.
+    pub id: String,
+    pub username: String,
+    /// The only session that rpcd takes the confirmation from.
+    pub rpcd_sid: String,
+    /// When rpcd puts the previous configuration back.
+    pub until: Instant,
+    pub state: ApplyState,
+}
+
+/// A tab that was left open may ask about an apply long after others followed.
+const APPLIES_KEPT: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub mgmt_id: String,
@@ -113,9 +140,9 @@ pub struct SessionStore {
     sessions: HashMap<String, Session>,
     /// The sessions with a ticket that ended since [`Self::take_ended`].
     ended: Vec<EndedSession>,
-    /// The rpcd session whose apply waits for its confirmation, and when rpcd
-    /// puts the previous configuration back. There is one at a time.
-    waiting_apply: Option<(String, Instant)>,
+    /// The last applies with rollback, the newest at the end. rpcd refuses one
+    /// while another waits.
+    applies: VecDeque<Apply>,
     idle: Duration,
     absolute: Duration,
 }
@@ -131,32 +158,59 @@ impl SessionStore {
         Self {
             sessions: HashMap::new(),
             ended: Vec::new(),
-            waiting_apply: None,
+            applies: VecDeque::new(),
             idle,
             absolute,
         }
     }
 
-    /// An apply with rollback of this rpcd session begins, `until` is the end
-    /// of its time. None: it ended, or it did not come about.
-    pub fn set_waiting_apply(&mut self, rpcd_sid: &str, until: Option<Instant>) {
-        match until {
-            Some(until) => self.waiting_apply = Some((rpcd_sid.to_owned(), until)),
-            None if matches!(&self.waiting_apply, Some((sid, _)) if sid == rpcd_sid) => {
-                self.waiting_apply = None;
+    pub fn begin_apply(&mut self, apply: Apply) {
+        if self.applies.len() == APPLIES_KEPT {
+            self.applies.pop_front();
+        }
+        self.applies.push_back(apply);
+    }
+
+    pub fn set_apply_state(&mut self, id: &str, state: ApplyState, now: Instant) {
+        if state == ApplyState::Waiting {
+            // rpcd has taken this one, so an earlier one waited no longer. If
+            // its time was not over, its changes are in force: rpcd was loaded
+            // again and forgot the timer.
+            for a in self.applies.iter_mut().filter(|a| a.id != id) {
+                if a.state == ApplyState::Waiting && a.until > now {
+                    a.state = ApplyState::Confirmed;
+                }
             }
-            None => {}
+        }
+        if let Some(a) = self.applies.iter_mut().rfind(|a| a.id == id) {
+            a.state = state;
         }
     }
 
-    /// The time left to confirm the apply of this rpcd session, zero when none
-    /// waits. While one does, a new log-in of the account gets the same rpcd
-    /// session, so whoever signs in at a new address of the device sees it.
-    pub fn waiting_apply(&self, rpcd_sid: &str, now: Instant) -> Duration {
-        match &self.waiting_apply {
-            Some((sid, until)) if sid == rpcd_sid => until.saturating_duration_since(now),
-            _ => Duration::ZERO,
-        }
+    /// rpcd refused it, or it was undone at once.
+    pub fn forget_apply(&mut self, id: &str) {
+        self.applies.retain(|a| a.id != id);
+    }
+
+    /// The apply `id` of this account, and whether it is the last one that rpcd
+    /// may have taken: only that one can still wait.
+    pub fn apply(&self, username: &str, id: &str) -> Option<(&Apply, bool)> {
+        let at = self.applies.iter().rposition(|a| a.id == id)?;
+        let later = self.applies.range(at + 1..);
+        let last = later.clone().all(|a| a.state == ApplyState::Running);
+        let apply = self.applies.get(at)?;
+        (apply.username == username).then_some((apply, last))
+    }
+
+    /// The apply of this account that waits. Every session of the account may
+    /// confirm it, as in stock LuCI: one that signs in at the new address of
+    /// the device, or one that was signed in there before.
+    pub fn waiting_apply(&self, username: &str, now: Instant) -> Option<&Apply> {
+        self.applies
+            .iter()
+            .rfind(|a| a.state != ApplyState::Running)
+            .filter(|a| a.username == username && a.until > now)
+            .filter(|a| a.state != ApplyState::Confirmed)
     }
 
     /// Every session leaves the store through here. The rpcd session may still
@@ -707,18 +761,51 @@ mod tests {
     }
 
     #[test]
-    fn an_apply_waits_for_its_own_rpcd_session_and_for_its_time_only() {
+    fn an_apply_waits_for_its_account_and_for_its_time_only() {
         let mut store = SessionStore::default();
         let now = Instant::now();
         let secs = Duration::from_secs;
-        store.set_waiting_apply("a", Some(now + secs(90)));
-        assert_eq!(store.waiting_apply("a", now + secs(30)), secs(60));
-        assert_eq!(store.waiting_apply("b", now), Duration::ZERO);
-        assert_eq!(store.waiting_apply("a", now + secs(91)), Duration::ZERO);
-        store.set_waiting_apply("b", None);
-        assert_eq!(store.waiting_apply("a", now), secs(90), "not its own");
-        store.set_waiting_apply("a", None);
-        assert_eq!(store.waiting_apply("a", now), Duration::ZERO);
+        let at = |id: &str, start| Apply {
+            id: id.into(),
+            username: "root".into(),
+            rpcd_sid: "sid".into(),
+            until: start + secs(90),
+            state: ApplyState::Running,
+        };
+        let waiting =
+            |store: &SessionStore, user, now| store.waiting_apply(user, now).map(|a| a.id.clone());
+        store.begin_apply(at("a", now));
+        assert_eq!(waiting(&store, "root", now), None, "not checked yet");
+        store.set_apply_state("a", ApplyState::Waiting, now);
+        let a = Some("a".to_owned());
+        assert_eq!(waiting(&store, "root", now + secs(89)), a);
+        assert_eq!(waiting(&store, "operator", now), None);
+        assert_eq!(waiting(&store, "root", now + secs(90)), None);
+        assert!(store.apply("operator", "a").is_none());
+
+        // One that rpcd refuses changes nothing about the first.
+        store.begin_apply(at("b", now));
+        assert_eq!(waiting(&store, "root", now), a);
+        assert!(store.apply("root", "a").unwrap().1);
+        store.forget_apply("b");
+        assert!(store.apply("root", "b").is_none());
+
+        // One that rpcd takes shows that the first has ended.
+        store.begin_apply(at("c", now + secs(100)));
+        store.set_apply_state("c", ApplyState::Waiting, now + secs(100));
+        let (first, last) = store.apply("root", "a").unwrap();
+        assert_eq!((first.state, last), (ApplyState::Waiting, false));
+        store.begin_apply(at("d", now + secs(110)));
+        store.set_apply_state("d", ApplyState::Waiting, now + secs(110));
+        let c = store.apply("root", "c").unwrap().0;
+        assert_eq!(c.state, ApplyState::Confirmed, "its time was not over");
+        store.set_apply_state("d", ApplyState::Confirmed, now);
+        assert_eq!(waiting(&store, "root", now + secs(111)), None);
+
+        for n in 0..40 {
+            store.begin_apply(at(&n.to_string(), now));
+        }
+        assert_eq!(store.applies.len(), APPLIES_KEPT);
     }
 
     fn add_for(store: &mut SessionStore, user: &str, sid: &str, now: Instant) -> (String, String) {

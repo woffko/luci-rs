@@ -131,11 +131,11 @@ msgstr[0] "Pozostała %d min"
 msgstr[1] "Pozostały %d min"
 msgstr[2] "Pozostało %d min"
 
-#: frontend/shell/shell.js:4493
+#: frontend/shell/shell.js:4517
 msgid "%s Trying again…"
 msgstr "%s Ponawianie próby…"
 
-#: frontend/shell/shell.js:4012
+#: frontend/shell/shell.js:4036
 msgid "%s could not be downloaded: %s"
 msgstr "Nie udało się pobrać %s: %s"
 
@@ -228,7 +228,7 @@ msgstr "Administrator bez ograniczeń — tylko ACL operatora w rpcd"
 msgid "Allowed Host headers (optional)"
 msgstr "Dozwolone nagłówki Host (opcjonalnie)"
 
-#: frontend/shell/shell.js:3730
+#: frontend/shell/shell.js:3754
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "Działanie aplikacji %s wymagało potwierdzenia. Wcześniej zamknięto lub odświeżono stronę. Działania nie wykonano."
 
@@ -236,7 +236,7 @@ msgstr "Działanie aplikacji %s wymagało potwierdzenia. Wcześniej zamknięto l
 msgid "App '%s' mounted (%s)."
 msgstr "Załadowano aplikację „%s” (%s)."
 
-#: frontend/shell/shell.js:4294
+#: frontend/shell/shell.js:4318
 #: frontend/shell/index.html:129
 #: crates/luci-rs-gateway/src/search.rs:497
 msgid "Appearance & Color Accent"
@@ -246,7 +246,7 @@ msgstr "Wygląd i kolor akcentu"
 msgid "Appearance & Color Accent…"
 msgstr "Wygląd i kolor akcentu…"
 
-#: frontend/shell/shell.js:4295
+#: frontend/shell/shell.js:4319
 msgid "Appearance & Theme"
 msgstr "Wygląd i motyw"
 
@@ -262,11 +262,11 @@ msgstr "Działa po przeładowaniu brokera bez zrywania sesji."
 msgid "Apply changes with 90s rollback"
 msgstr "Zastosuj z wycofaniem po 90 s"
 
-#: frontend/shell/shell.js:3355
+#: frontend/shell/shell.js:3379
 msgid "Apply failed: %s"
 msgstr "Nie udało się zastosować: %s"
 
-#: frontend/shell/shell.js:3181
+#: frontend/shell/shell.js:3186
 msgid "Applying configuration changes… %ds"
 msgstr "Wprowadzanie zmian w konfiguracji… %ds"
 
@@ -278,7 +278,7 @@ msgstr "Argumenty..."
 msgid "Atom One"
 msgstr "Atom One"
 
-#: frontend/shell/shell.js:4605
+#: frontend/shell/shell.js:4629
 msgid "Authentication failed"
 msgstr "Błąd uwierzytelniania"
 
@@ -286,9 +286,9 @@ msgstr "Błąd uwierzytelniania"
 msgid "Cancel"
 msgstr "Anuluj"
 
-#: frontend/shell/shell.js:3746
-#: frontend/shell/shell.js:3858
-#: frontend/shell/shell.js:3978
+#: frontend/shell/shell.js:3770
+#: frontend/shell/shell.js:3882
+#: frontend/shell/shell.js:4002
 msgid "Cancelled by operator"
 msgstr "Anulowano przez operatora"
 
@@ -296,7 +296,7 @@ msgstr "Anulowano przez operatora"
 msgid "Capability Firewall Policy Mode"
 msgstr "Tryb kontroli uprawnień"
 
-#: frontend/shell/shell.js:3721
+#: frontend/shell/shell.js:3745
 msgid "Capability Firewall blocked %s: %s"
 msgstr "Kontrola uprawnień zablokowała %s: %s"
 
@@ -341,7 +341,7 @@ msgstr "IP klienta"
 msgid "Coexistence (:%d)"
 msgstr "Tryb równoległy (:%d)"
 
-#: frontend/shell/shell.js:4288
+#: frontend/shell/shell.js:4312
 msgid "Coexistence port 8443"
 msgstr "Tryb równoległy na porcie 8443"
 
@@ -361,11 +361,11 @@ msgstr "Nie udało się wykonać polecenia"
 msgid "Config: %s"
 msgstr "Konfiguracja: %s"
 
-#: frontend/shell/shell.js:3363
+#: frontend/shell/shell.js:3387
 msgid "Configuration changes applied (without rollback)."
 msgstr "Zastosowano zmiany bez wycofania."
 
-#: frontend/shell/shell.js:3212
+#: frontend/shell/shell.js:3230
 msgid "Configuration changes applied."
 msgstr "Zmiany konfiguracji zostały wprowadzone."
 
@@ -373,7 +373,7 @@ msgstr "Zmiany konfiguracji zostały wprowadzone."
 msgid "Configure in Services › ACME"
 msgstr "Skonfiguruj w Usługi › ACME"
 
-#: frontend/shell/shell.js:3830
+#: frontend/shell/shell.js:3854
 msgid "Confirm %s action (%d)"
 msgid_plural "Confirm %s actions (%d)"
 msgstr[0] "Potwierdź działanie %s (%d)"
@@ -398,11 +398,11 @@ msgstr "Potwierdź działanie uprzywilejowane"
 msgid "Confirm file upload (luci-app-openvpn)"
 msgstr "Potwierdź przesłanie pliku (luci-app-openvpn)"
 
-#: frontend/shell/shell.js:3972
+#: frontend/shell/shell.js:3996
 msgid "Confirm sensitive file upload (%s)"
 msgstr "Potwierdź przesłanie pliku wrażliwego (%s)"
 
-#: frontend/shell/shell.js:3279
+#: frontend/shell/shell.js:3303
 msgid "Connectivity change"
 msgstr "Zmiana łączności"
 
@@ -443,7 +443,7 @@ msgstr "Własny kolor HEX (luci.main.accent)"
 msgid "Dark / Light / Auto mode"
 msgstr "Ciemny / Jasny / Auto"
 
-#: frontend/shell/shell.js:4296
+#: frontend/shell/shell.js:4320
 msgid "Dark / Light"
 msgstr "Ciemny / Jasny"
 
@@ -532,8 +532,8 @@ msgstr "Nie udało się zapisać ustawień"
 msgid "Failed to switch server port"
 msgstr "Nie udało się zmienić portu serwera"
 
-#: frontend/shell/shell.js:4049
-#: frontend/shell/shell.js:4063
+#: frontend/shell/shell.js:4073
+#: frontend/shell/shell.js:4087
 msgid "File too large to read into a page"
 msgstr "Plik za duży do wczytania na stronie"
 
@@ -597,7 +597,7 @@ msgstr "Zainstalowano"
 msgid "Invalid Request"
 msgstr "Nieprawidłowe żądanie"
 
-#: frontend/shell/shell.js:3341
+#: frontend/shell/shell.js:3365
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "Nie wiadomo, czy zastosowano zmiany: %s. Zmiany nadal widoczne na liście nie działają. Zastosuj je ponownie lub wycofaj."
 
@@ -706,7 +706,7 @@ msgstr "Nie skonfigurowano instancji OpenVPN."
 msgid "No active sessions reported."
 msgstr "Nie zgłoszono aktywnych sesji."
 
-#: frontend/shell/shell.js:3181
+#: frontend/shell/shell.js:3186
 msgid "No answer yet, checking whether the changes were applied… %ds"
 msgstr "Brak odpowiedzi. Sprawdzanie zastosowania zmian… %d s"
 
@@ -722,7 +722,7 @@ msgstr "Nie ustawiono hasła!"
 msgid "No pending changes."
 msgstr "Brak oczekujących zmian."
 
-#: frontend/shell/shell.js:4245
+#: frontend/shell/shell.js:4269
 msgid "No settings found for \"%s\""
 msgstr "Nie znaleziono ustawień dla „%s”"
 
@@ -808,7 +808,7 @@ msgstr "Pakiet OpenWrt ACME"
 msgid "Overview"
 msgstr "Przegląd"
 
-#: frontend/shell/shell.js:3973
+#: frontend/shell/shell.js:3997
 msgid "Overwriting this file requires confirmation."
 msgstr "Potwierdź nadpisanie tego pliku."
 
@@ -831,7 +831,7 @@ msgstr "Hasło"
 msgid "Pending UCI Changes"
 msgstr "Oczekujące zmiany UCI"
 
-#: frontend/shell/shell.js:3390
+#: frontend/shell/shell.js:3414
 msgid "Pending changes were reverted."
 msgstr "Wycofano oczekujące zmiany."
 
@@ -847,11 +847,11 @@ msgstr "Główny (:%d)"
 msgid "Provide a valid instance name and .ovpn file."
 msgstr "Podaj prawidłową nazwę instancji i plik .ovpn."
 
-#: frontend/shell/shell.js:3805
+#: frontend/shell/shell.js:3829
 msgid "RPC batch failed"
 msgstr "Błąd serii wywołań RPC"
 
-#: frontend/shell/shell.js:3757
+#: frontend/shell/shell.js:3781
 #: frontend/sandbox/shim.js:905
 msgid "RPC error"
 msgstr "Błąd RPC"
@@ -860,11 +860,11 @@ msgstr "Błąd RPC"
 msgid "RPC failed"
 msgstr "Wywołanie RPC nie powiodło się"
 
-#: frontend/shell/shell.js:4034
+#: frontend/shell/shell.js:4058
 msgid "Read denied"
 msgstr "Odmowa odczytu"
 
-#: frontend/shell/shell.js:4044
+#: frontend/shell/shell.js:4068
 msgid "Read failed"
 msgstr "Błąd odczytu"
 
@@ -877,7 +877,7 @@ msgid "Reload the TLS certificate?"
 msgstr "Ponownie wczytać certyfikat TLS?"
 
 #: frontend/shell/shell.js:2370
-#: frontend/shell/shell.js:4288
+#: frontend/shell/shell.js:4312
 #: crates/luci-rs-gateway/src/search.rs:478
 msgid "Replace LuCI on port 443"
 msgstr "Zastąp LuCI na porcie 443"
@@ -890,7 +890,7 @@ msgstr "Zastąpić LuCI na porcie 443?"
 msgid "Replacing LuCI on port 443…"
 msgstr "Zastępowanie LuCI na porcie 443…"
 
-#: frontend/shell/shell.js:3822
+#: frontend/shell/shell.js:3846
 msgid "Requires confirmation"
 msgstr "Wymaga potwierdzenia"
 
@@ -927,7 +927,7 @@ msgstr "Wycofaj wszystko"
 msgid "Revert all pending changes"
 msgstr "Wycofaj wszystkie oczekujące zmiany"
 
-#: frontend/shell/shell.js:3392
+#: frontend/shell/shell.js:3416
 msgid "Revert failed: %s"
 msgstr "Wycofanie nie powiodło się: %s"
 
@@ -939,7 +939,7 @@ msgstr "Przywróć samopodpisany"
 msgid "Revert to self-signed TLS certificate?"
 msgstr "Przywrócić samopodpisany certyfikat TLS?"
 
-#: frontend/shell/shell.js:3831
+#: frontend/shell/shell.js:3855
 msgid "Review the %d privileged action before confirming:"
 msgid_plural "Review all %d privileged actions before confirming:"
 msgstr[0] "Przed potwierdzeniem sprawdź %d działanie uprzywilejowane:"
@@ -1020,7 +1020,7 @@ msgstr "Ponownie utworzono i wczytano certyfikat samopodpisany."
 msgid "Self-signed"
 msgstr "Samopodpisany"
 
-#: frontend/shell/shell.js:3207
+#: frontend/shell/shell.js:3225
 msgid "Session expired during apply confirmation. Please sign in again."
 msgstr "Sesja wygasła podczas potwierdzania zmian. Zaloguj się ponownie."
 
@@ -1067,8 +1067,8 @@ msgstr "Przygotuj zmiany"
 msgid "Start / Stop OpenVPN tunnel"
 msgstr "Uruchom lub zatrzymaj tunel OpenVPN"
 
-#: frontend/shell/shell.js:3295
-#: frontend/shell/shell.js:3315
+#: frontend/shell/shell.js:3319
+#: frontend/shell/shell.js:3339
 msgid "Starting configuration apply…"
 msgstr "Zatwierdzanie konfiguracji…"
 
@@ -1134,11 +1134,11 @@ msgstr "Nie można odczytać instancji OpenVPN: %s"
 msgid "The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."
 msgstr "Dozwolone hosty muszą zawierać nazwę używaną do otwarcia tej strony (%s). W przeciwnym razie brama odrzuci następne żądanie przeglądarki."
 
-#: frontend/shell/shell.js:3497
+#: frontend/shell/shell.js:3521
 msgid "The change was not saved: %s."
 msgstr "Nie zapisano zmiany: %s."
 
-#: frontend/shell/shell.js:3936
+#: frontend/shell/shell.js:3960
 msgid "The configuration backup could not be created: %s"
 msgstr "Nie można utworzyć kopii zapasowej konfiguracji: %s"
 
@@ -1150,7 +1150,7 @@ msgstr "Potwierdzenie wygasło przed użyciem. %s"
 msgid "The custom commands could not be read: %s"
 msgstr "Nie można odczytać własnych poleceń: %s"
 
-#: frontend/shell/shell.js:3225
+#: frontend/shell/shell.js:3246
 msgid "The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert."
 msgstr "Po zastosowaniu zmian urządzenie nie odpowiedziało na czas, więc przywrócono poprzednią konfigurację. Zmiany nadal oczekują. Edytuj je, zastosuj ponownie lub wycofaj."
 
@@ -1158,11 +1158,15 @@ msgstr "Po zastosowaniu zmian urządzenie nie odpowiedziało na czas, więc przy
 msgid "The device did not answer. Check the connection and try again."
 msgstr "Urządzenie nie odpowiedziało. Sprawdź połączenie i spróbuj ponownie."
 
-#: frontend/shell/shell.js:4491
+#: frontend/shell/shell.js:4515
 msgid "The device did not answer."
 msgstr "Urządzenie nie odpowiedziało."
 
-#: frontend/shell/shell.js:4490
+#: frontend/shell/shell.js:3205
+msgid "The device does not answer at this address. If somebody signed in at its new address in time, the changes are kept. Otherwise the previous configuration comes back."
+msgstr "Urządzenie nie odpowiada pod tym adresem. Jeśli ktoś zalogował się na czas pod nowym adresem, zmiany zostaną zachowane. W przeciwnym razie wróci poprzednia konfiguracja."
+
+#: frontend/shell/shell.js:4514
 msgid "The interface could not start: %s."
 msgstr "Nie można uruchomić interfejsu: %s."
 
@@ -1170,11 +1174,11 @@ msgstr "Nie można uruchomić interfejsu: %s."
 msgid "The interface was updated. Reload this browser tab."
 msgstr "Zaktualizowano interfejs. Odśwież tę kartę przeglądarki."
 
-#: frontend/shell/shell.js:3151
+#: frontend/shell/shell.js:3154
 msgid "The language was changed. Reload this browser tab to see it."
 msgstr "Język został zmieniony. Odśwież tę kartę przeglądarki, aby go zastosować."
 
-#: frontend/shell/shell.js:4622
+#: frontend/shell/shell.js:4646
 msgid "The log-out was not confirmed (%s). The session may still be open: log out again."
 msgstr "Nie potwierdzono wylogowania (%s). Sesja może być nadal aktywna. Wyloguj się ponownie."
 
@@ -1223,7 +1227,7 @@ msgstr "Motyw i akcent"
 msgid "Theme"
 msgstr "Motyw"
 
-#: frontend/shell/shell.js:3358
+#: frontend/shell/shell.js:3382
 msgid "There are no changes to apply."
 msgstr "Brak zmian do zastosowania."
 
@@ -1235,7 +1239,7 @@ msgstr "Na tym routerze nie ma ustawionego hasła. Skonfiguruj hasło roota, aby
 msgid "This browser"
 msgstr "Ta przeglądarka"
 
-#: frontend/shell/shell.js:3280
+#: frontend/shell/shell.js:3304
 msgid "This changes \"%s\", the interface this browser is connected through. If the device gets another address, sign in there within %d seconds. Otherwise the previous configuration comes back."
 msgstr "To zmienia „%s”, interfejs, przez który połączona jest ta przeglądarka. Jeśli urządzenie otrzyma inny adres, zaloguj się pod nim w ciągu %d sekund. W przeciwnym razie wróci poprzednia konfiguracja."
 
@@ -1268,7 +1272,7 @@ msgstr "To działanie uprzywilejowane wymaga potwierdzenia."
 msgid "Tint header by HA cluster role"
 msgstr "Kolor nagłówka według roli w klastrze HA"
 
-#: frontend/shell/shell.js:4296
+#: frontend/shell/shell.js:4320
 #: frontend/shell/index.html:165
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
@@ -1278,11 +1282,11 @@ msgid "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate"
 msgstr "Tokyo Night, Catppuccin Mocha, Ciepły piasek, Szary łupek"
 
 #: frontend/shell/shell.js:2345
-#: frontend/shell/shell.js:4470
+#: frontend/shell/shell.js:4494
 msgid "Try again"
 msgstr "Spróbuj ponownie"
 
-#: frontend/shell/shell.js:4245
+#: frontend/shell/shell.js:4269
 msgid "Type to search settings, options, or pages…"
 msgstr "Szukaj ustawień, opcji lub stron…"
 
@@ -1330,7 +1334,7 @@ msgstr "Ciepły piasek"
 msgid "Web Server & Port 443 Takeover"
 msgstr "Serwer WWW i przejęcie portu 443"
 
-#: frontend/shell/shell.js:4286
+#: frontend/shell/shell.js:4310
 msgid "Web Server & Port 443"
 msgstr "Serwer WWW i port 443"
 
@@ -1338,7 +1342,7 @@ msgstr "Serwer WWW i port 443"
 msgid "Web Server & Port Mode"
 msgstr "Serwer WWW i tryb portu"
 
-#: frontend/shell/shell.js:4287
+#: frontend/shell/shell.js:4311
 msgid "Web Server (Port 443)"
 msgstr "Serwer WWW (Port 443)"
 
@@ -1370,7 +1374,7 @@ msgstr "Adres IPv6 łącza lokalnego jest niedozwolony dla listen_addr"
 msgid "amber"
 msgstr "bursztynowy"
 
-#: frontend/shell/shell.js:3313
+#: frontend/shell/shell.js:3337
 msgid "an apply is already in progress"
 msgstr "Zmiany są już stosowane"
 
@@ -1382,7 +1386,7 @@ msgstr "Trwa zmiana ustawień serwera. Spróbuj ponownie za kilka sekund"
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "Zastosowane zmiany czekają na potwierdzenie. Spróbuj za minutę lub dwie"
 
-#: frontend/shell/shell.js:4188
+#: frontend/shell/shell.js:4212
 #: frontend/sandbox/shim.js:416
 msgid "apply failed"
 msgstr "Nie udało się zastosować"
@@ -1435,7 +1439,7 @@ msgstr "brązowy"
 msgid "cannot read the current server settings; nothing was changed"
 msgstr "Nie można odczytać bieżących ustawień serwera. Nic nie zmieniono"
 
-#: frontend/shell/shell.js:3377
+#: frontend/shell/shell.js:3401
 msgid "cannot revert while an apply is being confirmed"
 msgstr "Nie można wycofać zmian podczas potwierdzania"
 
@@ -1547,7 +1551,7 @@ msgstr "szmaragdowy"
 msgid "exactly one `filedata` part is allowed"
 msgstr "Wymagana dokładnie jedna część `filedata`"
 
-#: frontend/shell/shell.js:3909
+#: frontend/shell/shell.js:3933
 msgid "exec failed"
 msgstr "Błąd wykonania"
 
@@ -1844,7 +1848,7 @@ msgstr "Nie otrzymano treści żądania na czas"
 msgid "request body too large"
 msgstr "Treść żądania zbyt duża"
 
-#: frontend/shell/shell.js:4199
+#: frontend/shell/shell.js:4223
 msgid "revert failed"
 msgstr "Wycofanie nie powiodło się"
 
@@ -1928,7 +1932,7 @@ msgstr "Dozwolone wartości source: 'acme', 'self-signed', 'reload'"
 msgid "stone"
 msgstr "kamienny"
 
-#: frontend/shell/shell.js:4142
+#: frontend/shell/shell.js:4166
 msgid "storage limit"
 msgstr "Limit pamięci"
 
@@ -2028,7 +2032,7 @@ msgstr "Przesyłanie należy do innej sesji"
 msgid "upload exceeded maximum allowed size"
 msgstr "Przekroczono maksymalny rozmiar przesyłania"
 
-#: frontend/shell/shell.js:3986
+#: frontend/shell/shell.js:4010
 #: frontend/sandbox/shim.js:526
 msgid "upload failed"
 msgstr "Przesyłanie nie powiodło się"

@@ -131,11 +131,11 @@ msgstr[0] "Залишилася %d хв"
 msgstr[1] "Залишилося %d хв"
 msgstr[2] "Залишилося %d хв"
 
-#: frontend/shell/shell.js:4493
+#: frontend/shell/shell.js:4517
 msgid "%s Trying again…"
 msgstr "%s Повторна спроба…"
 
-#: frontend/shell/shell.js:4012
+#: frontend/shell/shell.js:4036
 msgid "%s could not be downloaded: %s"
 msgstr "Не вдалося завантажити %s: %s"
 
@@ -228,7 +228,7 @@ msgstr "Адміністратор без обмежень — лише ACL оп
 msgid "Allowed Host headers (optional)"
 msgstr "Дозволені заголовки Host (необов’язково)"
 
-#: frontend/shell/shell.js:3730
+#: frontend/shell/shell.js:3754
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "Дія %s потребувала підтвердження. Сторінку закрили або перезавантажили раніше, тому дію не виконано."
 
@@ -236,7 +236,7 @@ msgstr "Дія %s потребувала підтвердження. Сторі�
 msgid "App '%s' mounted (%s)."
 msgstr "Програму «%s» підключено (%s)."
 
-#: frontend/shell/shell.js:4294
+#: frontend/shell/shell.js:4318
 #: frontend/shell/index.html:129
 #: crates/luci-rs-gateway/src/search.rs:497
 msgid "Appearance & Color Accent"
@@ -246,7 +246,7 @@ msgstr "Вигляд і колір акценту"
 msgid "Appearance & Color Accent…"
 msgstr "Вигляд і колір акценту…"
 
-#: frontend/shell/shell.js:4295
+#: frontend/shell/shell.js:4319
 msgid "Appearance & Theme"
 msgstr "Вигляд і тема"
 
@@ -262,11 +262,11 @@ msgstr "Діє одразу після перечитування налашту
 msgid "Apply changes with 90s rollback"
 msgstr "Застосувати з відкатом через 90 с"
 
-#: frontend/shell/shell.js:3355
+#: frontend/shell/shell.js:3379
 msgid "Apply failed: %s"
 msgstr "Не вдалося застосувати: %s"
 
-#: frontend/shell/shell.js:3181
+#: frontend/shell/shell.js:3186
 msgid "Applying configuration changes… %ds"
 msgstr "Очікування на застосування конфігурації… %d c"
 
@@ -278,7 +278,7 @@ msgstr "Аргументи..."
 msgid "Atom One"
 msgstr "Atom One"
 
-#: frontend/shell/shell.js:4605
+#: frontend/shell/shell.js:4629
 msgid "Authentication failed"
 msgstr "Помилка автентифікації"
 
@@ -286,9 +286,9 @@ msgstr "Помилка автентифікації"
 msgid "Cancel"
 msgstr "Скасувати"
 
-#: frontend/shell/shell.js:3746
-#: frontend/shell/shell.js:3858
-#: frontend/shell/shell.js:3978
+#: frontend/shell/shell.js:3770
+#: frontend/shell/shell.js:3882
+#: frontend/shell/shell.js:4002
 msgid "Cancelled by operator"
 msgstr "Скасовано оператором"
 
@@ -296,7 +296,7 @@ msgstr "Скасовано оператором"
 msgid "Capability Firewall Policy Mode"
 msgstr "Режим контролю повноважень"
 
-#: frontend/shell/shell.js:3721
+#: frontend/shell/shell.js:3745
 msgid "Capability Firewall blocked %s: %s"
 msgstr "Контроль повноважень заблокував %s: %s"
 
@@ -341,7 +341,7 @@ msgstr "IP клієнта"
 msgid "Coexistence (:%d)"
 msgstr "Спільний режим (:%d)"
 
-#: frontend/shell/shell.js:4288
+#: frontend/shell/shell.js:4312
 msgid "Coexistence port 8443"
 msgstr "Спільний режим, порт 8443"
 
@@ -361,11 +361,11 @@ msgstr "Не вдалося виконати команду"
 msgid "Config: %s"
 msgstr "Конфігурація: %s"
 
-#: frontend/shell/shell.js:3363
+#: frontend/shell/shell.js:3387
 msgid "Configuration changes applied (without rollback)."
 msgstr "Зміни застосовано без відкату."
 
-#: frontend/shell/shell.js:3212
+#: frontend/shell/shell.js:3230
 msgid "Configuration changes applied."
 msgstr "Зміни конфігурації застосовано."
 
@@ -373,7 +373,7 @@ msgstr "Зміни конфігурації застосовано."
 msgid "Configure in Services › ACME"
 msgstr "Налаштувати в розділі «Служби › ACME»"
 
-#: frontend/shell/shell.js:3830
+#: frontend/shell/shell.js:3854
 msgid "Confirm %s action (%d)"
 msgid_plural "Confirm %s actions (%d)"
 msgstr[0] "Підтвердьте дії %s (%d)"
@@ -398,11 +398,11 @@ msgstr "Підтвердження дії з підвищеними правам
 msgid "Confirm file upload (luci-app-openvpn)"
 msgstr "Підтвердьте вивантаження файлу (luci-app-openvpn)"
 
-#: frontend/shell/shell.js:3972
+#: frontend/shell/shell.js:3996
 msgid "Confirm sensitive file upload (%s)"
 msgstr "Підтвердьте вивантаження важливого файлу (%s)"
 
-#: frontend/shell/shell.js:3279
+#: frontend/shell/shell.js:3303
 msgid "Connectivity change"
 msgstr "Зміна підключення"
 
@@ -443,7 +443,7 @@ msgstr "Власний колір у HEX (luci.main.accent)"
 msgid "Dark / Light / Auto mode"
 msgstr "Темна / Світла / Авто"
 
-#: frontend/shell/shell.js:4296
+#: frontend/shell/shell.js:4320
 msgid "Dark / Light"
 msgstr "Темна / Світла"
 
@@ -532,8 +532,8 @@ msgstr "Не вдалося зберегти налаштування"
 msgid "Failed to switch server port"
 msgstr "Не вдалося змінити порт сервера"
 
-#: frontend/shell/shell.js:4049
-#: frontend/shell/shell.js:4063
+#: frontend/shell/shell.js:4073
+#: frontend/shell/shell.js:4087
 msgid "File too large to read into a page"
 msgstr "Файл завеликий для читання на сторінці"
 
@@ -597,7 +597,7 @@ msgstr "Встановлено"
 msgid "Invalid Request"
 msgstr "Хибний запит"
 
-#: frontend/shell/shell.js:3341
+#: frontend/shell/shell.js:3365
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "Невідомо, чи застосовано зміни: %s. Зміни, що лишилися у списку, не діють. Застосуйте їх ще раз або скасуйте."
 
@@ -706,7 +706,7 @@ msgstr "Екземпляри OpenVPN ще не налаштовано."
 msgid "No active sessions reported."
 msgstr "Немає активних сеансів."
 
-#: frontend/shell/shell.js:3181
+#: frontend/shell/shell.js:3186
 msgid "No answer yet, checking whether the changes were applied… %ds"
 msgstr "Відповіді ще немає. Перевірка застосування змін… %d с"
 
@@ -722,7 +722,7 @@ msgstr "Пароль не встановлено!"
 msgid "No pending changes."
 msgstr "Немає незастосованих змін."
 
-#: frontend/shell/shell.js:4245
+#: frontend/shell/shell.js:4269
 msgid "No settings found for \"%s\""
 msgstr "За запитом «%s» налаштувань не знайдено"
 
@@ -808,7 +808,7 @@ msgstr "Пакунок OpenWrt ACME"
 msgid "Overview"
 msgstr "Огляд"
 
-#: frontend/shell/shell.js:3973
+#: frontend/shell/shell.js:3997
 msgid "Overwriting this file requires confirmation."
 msgstr "Підтвердьте перезапис файлу."
 
@@ -831,7 +831,7 @@ msgstr "Пароль"
 msgid "Pending UCI Changes"
 msgstr "Незастосовані зміни UCI"
 
-#: frontend/shell/shell.js:3390
+#: frontend/shell/shell.js:3414
 msgid "Pending changes were reverted."
 msgstr "Незастосовані зміни скасовано."
 
@@ -847,11 +847,11 @@ msgstr "Основний (:%d)"
 msgid "Provide a valid instance name and .ovpn file."
 msgstr "Укажіть коректну назву екземпляра й файл .ovpn."
 
-#: frontend/shell/shell.js:3805
+#: frontend/shell/shell.js:3829
 msgid "RPC batch failed"
 msgstr "Не вдалося виконати пакет запитів RPC"
 
-#: frontend/shell/shell.js:3757
+#: frontend/shell/shell.js:3781
 #: frontend/sandbox/shim.js:905
 msgid "RPC error"
 msgstr "Помилка RPC"
@@ -860,11 +860,11 @@ msgstr "Помилка RPC"
 msgid "RPC failed"
 msgstr "Збій виклику RPC"
 
-#: frontend/shell/shell.js:4034
+#: frontend/shell/shell.js:4058
 msgid "Read denied"
 msgstr "Читання заборонено"
 
-#: frontend/shell/shell.js:4044
+#: frontend/shell/shell.js:4068
 msgid "Read failed"
 msgstr "Помилка читання"
 
@@ -877,7 +877,7 @@ msgid "Reload the TLS certificate?"
 msgstr "Перечитати сертифікат TLS?"
 
 #: frontend/shell/shell.js:2370
-#: frontend/shell/shell.js:4288
+#: frontend/shell/shell.js:4312
 #: crates/luci-rs-gateway/src/search.rs:478
 msgid "Replace LuCI on port 443"
 msgstr "Замінити LuCI на порту 443"
@@ -890,7 +890,7 @@ msgstr "Замінити LuCI на порту 443?"
 msgid "Replacing LuCI on port 443…"
 msgstr "Заміна LuCI на порту 443…"
 
-#: frontend/shell/shell.js:3822
+#: frontend/shell/shell.js:3846
 msgid "Requires confirmation"
 msgstr "Потрібне підтвердження"
 
@@ -927,7 +927,7 @@ msgstr "Скасувати зміни"
 msgid "Revert all pending changes"
 msgstr "Скасувати всі незастосовані зміни"
 
-#: frontend/shell/shell.js:3392
+#: frontend/shell/shell.js:3416
 msgid "Revert failed: %s"
 msgstr "Не вдалося скасувати зміни: %s"
 
@@ -939,7 +939,7 @@ msgstr "Повернути самопідписаний"
 msgid "Revert to self-signed TLS certificate?"
 msgstr "Повернутися до самопідписаного сертифіката TLS?"
 
-#: frontend/shell/shell.js:3831
+#: frontend/shell/shell.js:3855
 msgid "Review the %d privileged action before confirming:"
 msgid_plural "Review all %d privileged actions before confirming:"
 msgstr[0] "Перед підтвердженням перевірте всі %d дію з підвищеними правами:"
@@ -1020,7 +1020,7 @@ msgstr "Самопідписаний сертифікат створено за�
 msgid "Self-signed"
 msgstr "Самопідписаний"
 
-#: frontend/shell/shell.js:3207
+#: frontend/shell/shell.js:3225
 msgid "Session expired during apply confirmation. Please sign in again."
 msgstr "Сеанс завершився під час підтвердження змін. Увійдіть знову."
 
@@ -1067,8 +1067,8 @@ msgstr "Підготувати зміни"
 msgid "Start / Stop OpenVPN tunnel"
 msgstr "Запустити або зупинити тунель OpenVPN"
 
-#: frontend/shell/shell.js:3295
-#: frontend/shell/shell.js:3315
+#: frontend/shell/shell.js:3319
+#: frontend/shell/shell.js:3339
 msgid "Starting configuration apply…"
 msgstr "Розпочато застосування конфігурації…"
 
@@ -1134,11 +1134,11 @@ msgstr "Не вдалося прочитати список екземплярі
 msgid "The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."
 msgstr "До дозволених хостів треба додати ім’я, за яким відкрито цю сторінку (%s). Інакше шлюз відхилить наступний запит браузера."
 
-#: frontend/shell/shell.js:3497
+#: frontend/shell/shell.js:3521
 msgid "The change was not saved: %s."
 msgstr "Зміну не збережено: %s."
 
-#: frontend/shell/shell.js:3936
+#: frontend/shell/shell.js:3960
 msgid "The configuration backup could not be created: %s"
 msgstr "Не вдалося створити резервну копію конфігурації: %s"
 
@@ -1150,7 +1150,7 @@ msgstr "Строк дії підтвердження минув до викор�
 msgid "The custom commands could not be read: %s"
 msgstr "Не вдалося прочитати користувацькі команди: %s"
 
-#: frontend/shell/shell.js:3225
+#: frontend/shell/shell.js:3246
 msgid "The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert."
 msgstr "Після застосування змін пристрій не відповів вчасно, тому попередню конфігурацію відновлено. Зміни залишилися в списку. Відредагуйте їх, застосуйте знову або скасуйте."
 
@@ -1158,11 +1158,15 @@ msgstr "Після застосування змін пристрій не ві�
 msgid "The device did not answer. Check the connection and try again."
 msgstr "Пристрій не відповів. Перевірте з’єднання та повторіть спробу."
 
-#: frontend/shell/shell.js:4491
+#: frontend/shell/shell.js:4515
 msgid "The device did not answer."
 msgstr "Пристрій не відповів."
 
-#: frontend/shell/shell.js:4490
+#: frontend/shell/shell.js:3205
+msgid "The device does not answer at this address. If somebody signed in at its new address in time, the changes are kept. Otherwise the previous configuration comes back."
+msgstr "Пристрій не відповідає за цією адресою. Якщо хтось вчасно увійшов за новою адресою, зміни збережуться. Інакше повернеться попередня конфігурація."
+
+#: frontend/shell/shell.js:4514
 msgid "The interface could not start: %s."
 msgstr "Не вдалося запустити інтерфейс: %s."
 
@@ -1170,11 +1174,11 @@ msgstr "Не вдалося запустити інтерфейс: %s."
 msgid "The interface was updated. Reload this browser tab."
 msgstr "Інтерфейс оновлено. Перезавантажте цю вкладку браузера."
 
-#: frontend/shell/shell.js:3151
+#: frontend/shell/shell.js:3154
 msgid "The language was changed. Reload this browser tab to see it."
 msgstr "Мову змінено. Оновіть цю вкладку браузера, щоб перейти на неї."
 
-#: frontend/shell/shell.js:4622
+#: frontend/shell/shell.js:4646
 msgid "The log-out was not confirmed (%s). The session may still be open: log out again."
 msgstr "Вихід не підтверджено (%s). Сеанс може бути активним. Вийдіть ще раз."
 
@@ -1223,7 +1227,7 @@ msgstr "Тема й акцент"
 msgid "Theme"
 msgstr "Тема"
 
-#: frontend/shell/shell.js:3358
+#: frontend/shell/shell.js:3382
 msgid "There are no changes to apply."
 msgstr "Немає змін для застосування."
 
@@ -1235,7 +1239,7 @@ msgstr "Цей маршрутизатор не має пароля. Встано
 msgid "This browser"
 msgstr "Цей браузер"
 
-#: frontend/shell/shell.js:3280
+#: frontend/shell/shell.js:3304
 msgid "This changes \"%s\", the interface this browser is connected through. If the device gets another address, sign in there within %d seconds. Otherwise the previous configuration comes back."
 msgstr "Зміни стосуються інтерфейсу «%s», через який під’єднано цей браузер. Якщо у пристрою зміниться адреса, увійдіть за новою протягом %d с. Інакше повернеться попередня конфігурація."
 
@@ -1268,7 +1272,7 @@ msgstr "Дія з підвищеними правами потребує під�
 msgid "Tint header by HA cluster role"
 msgstr "Колір заголовка за роллю в кластері HA"
 
-#: frontend/shell/shell.js:4296
+#: frontend/shell/shell.js:4320
 #: frontend/shell/index.html:165
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
@@ -1278,11 +1282,11 @@ msgid "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate"
 msgstr "Tokyo Night, Catppuccin Mocha, Теплий пісок, Сірий сланець"
 
 #: frontend/shell/shell.js:2345
-#: frontend/shell/shell.js:4470
+#: frontend/shell/shell.js:4494
 msgid "Try again"
 msgstr "Спробувати знову"
 
-#: frontend/shell/shell.js:4245
+#: frontend/shell/shell.js:4269
 msgid "Type to search settings, options, or pages…"
 msgstr "Пошук налаштувань, параметрів і сторінок…"
 
@@ -1330,7 +1334,7 @@ msgstr "Теплий пісок"
 msgid "Web Server & Port 443 Takeover"
 msgstr "Вебсервер і перехід на порт 443"
 
-#: frontend/shell/shell.js:4286
+#: frontend/shell/shell.js:4310
 msgid "Web Server & Port 443"
 msgstr "Вебсервер і порт 443"
 
@@ -1338,7 +1342,7 @@ msgstr "Вебсервер і порт 443"
 msgid "Web Server & Port Mode"
 msgstr "Вебсервер і режим порту"
 
-#: frontend/shell/shell.js:4287
+#: frontend/shell/shell.js:4311
 msgid "Web Server (Port 443)"
 msgstr "Вебсервер (Порт 443)"
 
@@ -1370,7 +1374,7 @@ msgstr "Для listen_addr не можна використовувати лок
 msgid "amber"
 msgstr "бурштиновий"
 
-#: frontend/shell/shell.js:3313
+#: frontend/shell/shell.js:3337
 msgid "an apply is already in progress"
 msgstr "Зміни вже застосовуються"
 
@@ -1382,7 +1386,7 @@ msgstr "Налаштування сервера вже змінюються. П�
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "Застосовані зміни очікують підтвердження. Повторіть спробу за хвилину чи дві"
 
-#: frontend/shell/shell.js:4188
+#: frontend/shell/shell.js:4212
 #: frontend/sandbox/shim.js:416
 msgid "apply failed"
 msgstr "Не вдалося застосувати"
@@ -1435,7 +1439,7 @@ msgstr "коричневий"
 msgid "cannot read the current server settings; nothing was changed"
 msgstr "Не вдалося прочитати поточні налаштування сервера. Нічого не змінено"
 
-#: frontend/shell/shell.js:3377
+#: frontend/shell/shell.js:3401
 msgid "cannot revert while an apply is being confirmed"
 msgstr "Не можна скасувати зміни під час підтвердження"
 
@@ -1547,7 +1551,7 @@ msgstr "смарагдовий"
 msgid "exactly one `filedata` part is allowed"
 msgstr "Дозволено рівно одну частину `filedata`"
 
-#: frontend/shell/shell.js:3909
+#: frontend/shell/shell.js:3933
 msgid "exec failed"
 msgstr "Помилка виконання"
 
@@ -1844,7 +1848,7 @@ msgstr "Тіло запиту не отримано вчасно"
 msgid "request body too large"
 msgstr "Завелике тіло запиту"
 
-#: frontend/shell/shell.js:4199
+#: frontend/shell/shell.js:4223
 msgid "revert failed"
 msgstr "Не вдалося скасувати зміни"
 
@@ -1928,7 +1932,7 @@ msgstr "Допустимі значення source: 'acme', 'self-signed', 'relo
 msgid "stone"
 msgstr "кам’яний"
 
-#: frontend/shell/shell.js:4142
+#: frontend/shell/shell.js:4166
 msgid "storage limit"
 msgstr "Ліміт сховища"
 
@@ -2028,7 +2032,7 @@ msgstr "Вивантаження належить іншому сеансу"
 msgid "upload exceeded maximum allowed size"
 msgstr "Перевищено допустимий розмір вивантаження"
 
-#: frontend/shell/shell.js:3986
+#: frontend/shell/shell.js:4010
 #: frontend/sandbox/shim.js:526
 msgid "upload failed"
 msgstr "Помилка вивантаження"

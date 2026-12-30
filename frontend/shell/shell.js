@@ -3113,21 +3113,24 @@
     el.classList.toggle("hidden", !text);
   }
 
-  async function confirmOnce() {
+  // Confirms the apply `id`, or learns what became of it. The broker takes the
+  // confirmation for that one only: this may be asked long after others came.
+  async function confirmOnce(id) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 5000);
     try {
       const res = await apiFetch("/api/uci/confirm", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify({ apply_id: id }),
         signal: ctl.signal,
       });
       if (res.status === 401) return "unauth";
-      if (res.ok && res.json && res.json.result) {
-        return res.json.result.confirmed === true ? "confirmed" : "nothing";
-      }
-      return "retry"; // for one, the device is not reachable (yet)
+      const said = res.ok && res.json && res.json.result;
+      if (!said) return "retry"; // for one, the device is not reachable (yet)
+      if (said.confirmed === true) return "confirmed";
+      if (said.outcome !== "restored") return "unknown";
+      return said.own ? "restored" : "left"; // it was another session's
     } finally {
       clearTimeout(timer);
     }
@@ -3169,36 +3172,51 @@
     }
   }
 
-  // `sentAt`: when the apply was sent, 0 when that is not known. `unknown`: the text for an apply whose
-  // answer was lost, when no confirmation goes through either.
-  function startConfirmLoop(rollbackSecs, sentAt, alive, unknown, result) {
+  // `apply`: its `id` and the `secs` that are left. `alive`: of the page that
+  // was open when it was sent, null for an apply that was found waiting when
+  // the shell started. `unknown`: the text for an apply whose answer was lost,
+  // when nobody can tell what became of it.
+  function startConfirmLoop(apply, alive, unknown, result) {
     const session = state.csrf;
     applyState.phase = "confirming";
-    applyState.deadline = Date.now() + rollbackSecs * 1000;
+    applyState.deadline = Date.now() + apply.secs * 1000;
     const tick = setInterval(() => {
-      if (applyState.phase !== "confirming") return;
+      if (applyState.phase !== "confirming" || Date.now() > applyState.deadline) return;
       const left = Math.max(0, Math.ceil((applyState.deadline - Date.now()) / 1000));
       const doing = unknown ? _("No answer yet, checking whether the changes were applied… %ds") : _("Applying configuration changes… %ds");
       setPendingStatus("", format(doing, left));
     }, 500);
     applyState.promise = (async () => {
-      await sleep(APPLY_HOLDOFF_MS);
-      let outcome = "retry";
-      while (Date.now() < applyState.deadline) {
-        outcome = await confirmOnce();
+      await sleep(Math.min(APPLY_HOLDOFF_MS, apply.secs * 500));
+      let outcome;
+      let opened = false;
+      for (;;) {
+        outcome = await confirmOnce(apply.id);
         if (outcome !== "retry") break;
-        await sleep(1000);
+        const over = Date.now() - applyState.deadline;
+        if (over >= 0) {
+          if (unknown) break;
+          if (state.csrf !== session) {
+            outcome = "left";
+            break;
+          }
+          // Only the device knows what became of it: a log-in at a new address
+          // keeps the changes, and this address is gone for good then.
+          setPendingStatus("warn", _("The device does not answer at this address. If somebody signed in at its new address in time, the changes are kept. Otherwise the previous configuration comes back."));
+          if (!opened && over > 15000) {
+            opened = true;
+            openPendingDrawer();
+          }
+        }
+        await sleep(over < 0 ? 1000 : 3000);
       }
       clearInterval(tick);
-      if (outcome === "nothing") {
-        // rpcd waits for no confirmation. Its timer started after the apply
-        // was sent, so before that time is over it has not restored anything:
-        // it has a confirmation whose answer was lost, or it was loaded again
-        // and forgot the timer. Later the list of the staged changes tells:
-        // rpcd puts them back there when it restores the old configuration.
-        const inTime = !unknown && Date.now() < sentAt + rollbackSecs * 1000;
-        const staged = inTime || state.csrf !== session ? null : await refreshPending();
-        if (inTime || staged === 0) outcome = "confirmed";
+      if (outcome === "left" || (outcome === "unknown" && !unknown)) {
+        // Nothing this session has to do with, or could say anything about.
+        applyState.phase = "idle";
+        setPendingStatus("", "");
+        if (state.csrf) refreshPending();
+        return false;
       }
       if (outcome === "unauth") {
         applyState.phase = "idle";
@@ -3210,15 +3228,18 @@
       if (outcome === "confirmed") {
         applyState.phase = "confirmed";
         setPendingStatus("ok", _("Configuration changes applied."));
-        checkAppliedLanguage(session, alive, result);
+        checkAppliedLanguage(session, alive || viewAlive(), result);
         refreshTheme();
         refreshHostname(session, result);
-      } else if (unknown) {
+        // By now a page of LuCI waits for the rollback and for nothing else.
+        if (alive && Date.now() > applyState.deadline) reloadOpenPage(alive);
+      } else if (outcome !== "restored") {
         applyState.phase = "idle";
         setPendingStatus("err", unknown);
         openPendingDrawer();
       } else {
-        // Not confirmed in time: rpcd has restored the previous configuration.
+        // rpcd has restored the previous configuration and staged the changes
+        // again.
         applyState.phase = "rolled-back";
         setPendingStatus(
           "warn",
@@ -3270,8 +3291,11 @@
       if (state.csrf !== session) return false;
       const risky = pendingNetwork.filter(endsConnection);
       if (!risky.length) return true;
-      if (!inbound) inbound = await inboundInterfaces();
-      if (state.csrf !== session) return false;
+      if (!inbound) {
+        inbound = await inboundInterfaces();
+        if (state.csrf !== session) return false;
+        continue; // that took a moment
+      }
       const own = risky.filter(([, section]) => inbound.includes(section));
       const lines = own.map((change) => describeChange("network", change));
       if (lines.every((line) => agreed.has(line))) return true;
@@ -3318,13 +3342,13 @@
     $("pending-revert").disabled = true;
     const session = state.csrf;
     const alive = viewAlive();
-    const sentAt = Date.now();
+    const id = randomNonce();
     let res;
     try {
       res = await apiFetch("/api/uci/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ app_id: appId, rollback }),
+        body: JSON.stringify({ app_id: appId, rollback, apply_id: id }),
       });
     } finally {
       applyState.starting = false;
@@ -3340,7 +3364,7 @@
       const unknown =
         format(_("It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."), whyFailed(res));
 
-      if (rollback && (await startConfirmLoop(ROLLBACK_SECS, sentAt, alive, unknown))) {
+      if (rollback && (await startConfirmLoop({ id, secs: ROLLBACK_SECS }, alive, unknown))) {
         return { ok: true, status: 200, json: { ok: true, result: { applied: true, rollback: true } } };
       }
       if (!rollback) {
@@ -3357,7 +3381,7 @@
       applyState.phase = "idle";
       setPendingStatus("", _("There are no changes to apply."));
     } else if (result.rollback) {
-      startConfirmLoop(Number(result.rollback_secs) || ROLLBACK_SECS, sentAt, alive, null, result);
+      startConfirmLoop({ id, secs: Number(result.rollback_secs) || ROLLBACK_SECS }, alive, null, result);
     } else {
       applyState.phase = "confirmed";
       setPendingStatus("ok", _("Configuration changes applied (without rollback)."));
@@ -4566,9 +4590,9 @@
     showPasswordNotice(sess.json.result.root_password_empty === true);
     // An apply of this account waits for its confirmation: the device got
     // another address and this is the log-in at that one, or the browser tab
-    // was loaded again. When it was sent is not known here.
-    const left = Number(sess.json.result.apply_waiting_secs) || 0;
-    if (left > 0 && !applyRuns()) startConfirmLoop(left, 0, viewAlive(), null, null);
+    // was loaded again.
+    const waiting = sess.json.result.apply_waiting;
+    if (waiting && waiting.secs > 0 && !applyRuns()) startConfirmLoop(waiting, null, null, null);
   }
 
   // Back / forward buttons and hand-edited links.

@@ -23,7 +23,8 @@ use crate::protocol::{
     BrokerRequest, BrokerResponse, Connection, PluginWsSession, MAX_IPC_REQUEST_BYTES,
 };
 use crate::session::{
-    ct_eq, random_hex_256, AttemptOutcome, RateLimiter, RpcdSession, SessionStore,
+    ct_eq, random_hex_256, Apply, ApplyState, AttemptOutcome, RateLimiter, RpcdSession,
+    SessionStore,
 };
 use crate::ubus_bridge::{
     extract_rpc_checks, rpcd_access, rpcd_access_triple, rpcd_destroy_unused, rpcd_login,
@@ -86,6 +87,10 @@ fn ubus_failure(what: &str, e: &UbusError) -> BrokerResponse {
 /// takes "not known" for "no" would stay until the page is loaded anew.
 fn menu_not_known(e: &UbusError) -> BrokerResponse {
     BrokerResponse::err(503, format!("the menu cannot be checked now: {e}"))
+}
+
+fn is_apply_id(id: &str) -> bool {
+    (16..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// The section where stock LuCI keeps the colour of its interface.
@@ -725,6 +730,7 @@ pub struct BrokerEngine<T: UbusTransport> {
     staging_expected_uid: Option<u32>,
     /// The passwords of the accounts of the system.
     shadow_file: PathBuf,
+    rollback_secs: u64,
     cutover_in_progress: Arc<AtomicBool>,
     cutover_host: Arc<dyn CutoverHost>,
     cutover_timings: CutoverTimings,
@@ -755,6 +761,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             staging_dir: staging_dir.into(),
             staging_expected_uid,
             shadow_file: PathBuf::from("/etc/shadow"),
+            rollback_secs: UCI_ROLLBACK_SECS,
             cutover_in_progress: Arc::new(AtomicBool::new(false)),
             cutover_host: Arc::new(InertHost),
             cutover_timings: CutoverTimings::default(),
@@ -781,6 +788,13 @@ impl<T: UbusTransport> BrokerEngine<T> {
     #[must_use]
     pub fn with_shadow_file(mut self, file: impl Into<PathBuf>) -> Self {
         self.shadow_file = file.into();
+        self
+    }
+
+    /// For tests: less time than `UCI_ROLLBACK_SECS`.
+    #[must_use]
+    pub fn with_rollback_secs(mut self, secs: u64) -> Self {
+        self.rollback_secs = secs;
         self
     }
 
@@ -1023,12 +1037,18 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 csrf,
                 app_id,
                 rollback,
+                apply_id,
             } => {
-                self.handle_uci_apply(&cookie, &csrf, &app_id, rollback)
+                self.handle_uci_apply(&cookie, &csrf, &app_id, rollback, apply_id)
                     .await
             }
-            BrokerRequest::UciConfirm { cookie, csrf } => {
-                self.handle_uci_confirm(&cookie, &csrf).await
+            BrokerRequest::UciConfirm {
+                cookie,
+                csrf,
+                apply_id,
+            } => {
+                self.handle_uci_confirm(&cookie, &csrf, apply_id.as_deref())
+                    .await
             }
             BrokerRequest::UciRevert {
                 cookie,
@@ -2419,16 +2439,19 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 crate::session::ABSOLUTE_TIMEOUT,
             )
             .as_secs();
+        let now = Instant::now();
         let waiting = {
             let store = self.sessions.lock().await;
-            store.waiting_apply(&sess.rpcd_sid, Instant::now())
+            store
+                .waiting_apply(&sess.username, now)
+                .map(|a| json!({ "id": a.id, "secs": (a.until - now).as_secs() }))
         };
         BrokerResponse::ok(json!({
             "username": sess.username,
             "mgmt_id": sess.mgmt_id,
             "csrf": sess.csrf,
             "remaining_secs": rem,
-            "apply_waiting_secs": waiting.as_secs(),
+            "apply_waiting": waiting,
             "root_password_empty": self.root_password_is_empty().await,
         }))
     }
@@ -2948,10 +2971,16 @@ impl<T: UbusTransport> BrokerEngine<T> {
         csrf: &str,
         app_id: &str,
         rollback: bool,
+        apply_id: Option<String>,
     ) -> BrokerResponse {
         let sess = match self.lookup_authed_csrf(cookie, csrf).await {
             Ok(s) => s,
             Err(resp) => return *resp,
+        };
+        let id = match apply_id.map_or_else(random_hex_256, Ok) {
+            Ok(id) if is_apply_id(&id) => id,
+            Ok(_) => return BrokerResponse::err(400, "invalid id of the apply"),
+            Err(e) => return BrokerResponse::err(500, format!("no random id: {e}")),
         };
         if let Err(resp) = self.authorize_uci_op(&sess.rpcd_sid, app_id, "apply").await {
             return *resp;
@@ -2975,20 +3004,29 @@ impl<T: UbusTransport> BrokerEngine<T> {
         };
         let mut args = Map::new();
         args.insert("rollback".into(), Value::Bool(true));
-        args.insert("timeout".into(), Value::from(UCI_ROLLBACK_SECS));
-        let until = Instant::now() + Duration::from_secs(UCI_ROLLBACK_SECS);
-        let done = call("apply", args).await;
-        // Without an answer it may have come about all the same. A refusal
-        // says nothing about an earlier one that still waits.
-        if rollback && !matches!(done, Err(UbusError::Status(_))) {
+        args.insert("timeout".into(), Value::from(self.rollback_secs));
+        // An unchecked one is confirmed here, no shell has to know of it.
+        if rollback {
             let mut store = self.sessions.lock().await;
-            store.set_waiting_apply(&sess.rpcd_sid, Some(until));
+            store.begin_apply(Apply {
+                id: id.clone(),
+                username: sess.username.clone(),
+                rpcd_sid: sess.rpcd_sid.clone(),
+                until: Instant::now() + Duration::from_secs(self.rollback_secs),
+                state: ApplyState::Running,
+            });
         }
-        if let Err(e) = done {
+        if let Err(e) = call("apply", args).await {
+            let mut store = self.sessions.lock().await;
+            match e {
+                UbusError::Status(_) => store.forget_apply(&id),
+                _ => store.set_apply_state(&id, ApplyState::Unanswered, Instant::now()),
+            }
             return ubus_failure("uci apply", &e);
         }
         // libuci does not say when it could not write a file, and leaves an
-        // empty one when the flash is full.
+        // empty one when the flash is full. Nobody may confirm that: until
+        // this is checked no session learns that an apply waits.
         for (config, wanted) in configs.iter().zip(wanted) {
             let Some(wanted) = wanted else { continue };
             let written = match self.config_as_seen(&sess.rpcd_sid, config).await {
@@ -3000,14 +3038,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
                 continue;
             }
             error!(%config, "the device did not write the UCI changes");
+            self.sessions.lock().await.forget_apply(&id);
             // Files and staged changes are as before then.
             let end = match call("rollback", Map::new()).await {
-                Ok(_) => {
-                    let mut store = self.sessions.lock().await;
-                    store.set_waiting_apply(&sess.rpcd_sid, None);
-                    "the previous settings were put back".to_owned()
-                }
-                Err(_) => format!("the previous settings come back in {UCI_ROLLBACK_SECS} s"),
+                Ok(_) => "the previous settings were put back".to_owned(),
+                Err(_) => format!(
+                    "the previous settings come back in {} s",
+                    self.rollback_secs
+                ),
             };
             return BrokerResponse::err(
                 507,
@@ -3022,6 +3060,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
         {
             let mut store = self.sessions.lock().await;
             store.clear_staged(cookie, None);
+            store.set_apply_state(&id, ApplyState::Waiting, Instant::now());
         }
         info!(
             user = %sess.username,
@@ -3034,44 +3073,89 @@ impl<T: UbusTransport> BrokerEngine<T> {
             "applied": true,
             "language_staged": language,
             "rollback": rollback,
-            "rollback_secs": if rollback { UCI_ROLLBACK_SECS } else { 0 },
+            "rollback_secs": if rollback { self.rollback_secs } else { 0 },
+            "apply_id": if rollback { Some(id) } else { None },
             "configs": configs,
         }))
     }
 
-    /// Confirms the apply-with-rollback of the session. `confirmed: false`
-    /// means rpcd has nothing to confirm: there was no such apply, or the
-    /// rollback time is over and the previous configuration is back.
-    async fn handle_uci_confirm(&self, cookie: &str, csrf: &str) -> BrokerResponse {
+    /// Confirms an apply with rollback, or tells what became of it: a shell
+    /// asks about its own one until it knows, also long after others followed.
+    /// It can therefore never confirm another one than it names.
+    ///
+    /// `confirmed: false` comes with an `outcome`: `restored` (the time was
+    /// over, the previous configuration is back; `own`: the changes are staged
+    /// in this session again) or `unknown`.
+    async fn handle_uci_confirm(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        apply_id: Option<&str>,
+    ) -> BrokerResponse {
         let sess = match self.lookup_authed_csrf(cookie, csrf).await {
             Ok(s) => s,
             Err(resp) => return *resp,
         };
+        let confirmed = || BrokerResponse::ok(json!({ "confirmed": true }));
+        let unknown = || BrokerResponse::ok(json!({ "confirmed": false, "outcome": "unknown" }));
+        let restored = |a: &Apply| {
+            let own = a.rpcd_sid == sess.rpcd_sid;
+            BrokerResponse::ok(json!({ "confirmed": false, "outcome": "restored", "own": own }))
+        };
+        let found = {
+            let store = self.sessions.lock().await;
+            match apply_id {
+                Some(id) => store
+                    .apply(&sess.username, id)
+                    .map(|(a, last)| (a.clone(), last)),
+                None => store
+                    .waiting_apply(&sess.username, Instant::now())
+                    .filter(|a| a.rpcd_sid == sess.rpcd_sid)
+                    .map(|a| (a.clone(), true)),
+            }
+        };
+        let Some((apply, last)) = found else {
+            return unknown();
+        };
+        match apply.state {
+            ApplyState::Confirmed => return confirmed(),
+            ApplyState::Running => return BrokerResponse::err(503, "the apply still runs"),
+            ApplyState::Waiting if !last => return restored(&apply),
+            ApplyState::Unanswered if !last => return unknown(),
+            ApplyState::Waiting | ApplyState::Unanswered => {}
+        }
         let mut args = Map::new();
-        let sid = Value::String(sess.rpcd_sid.clone());
+        let sid = Value::String(apply.rpcd_sid.clone());
         args.insert("ubus_rpc_session".into(), sid);
         let done = self
             .ubus
             .call("uci", "confirm", args, Duration::from_secs(10))
             .await;
-        if match &done {
-            Ok(_) => true,
-            Err(UbusError::Status(se)) => se.code == UBUS_STATUS_NO_DATA,
-            Err(_) => false,
-        } {
-            let mut store = self.sessions.lock().await;
-            store.set_waiting_apply(&sess.rpcd_sid, None);
-        }
+        let now = Instant::now();
+        let mut store = self.sessions.lock().await;
         match done {
             Ok(_) => {
                 info!(user = %sess.username, "UCI apply confirmed");
-                BrokerResponse::ok(json!({ "confirmed": true }))
             }
-            Err(UbusError::Status(se)) if se.code == UBUS_STATUS_NO_DATA => {
-                BrokerResponse::ok(json!({ "confirmed": false }))
+            // rpcd waits for no confirmation, or for that of another session.
+            Err(UbusError::Status(se))
+                if se.code == UBUS_STATUS_NO_DATA
+                    || se.code == luci_rs_ubus::client::STATUS_PERMISSION_DENIED =>
+            {
+                match store.apply(&sess.username, &apply.id) {
+                    // By another request, meanwhile.
+                    Some((a, _)) if a.state == ApplyState::Confirmed => {}
+                    _ if apply.state == ApplyState::Unanswered => return unknown(),
+                    _ if apply.until <= now => return restored(&apply),
+                    // Too early for the timer: rpcd was loaded again and forgot
+                    // it, or somebody confirmed past the broker.
+                    _ => {}
+                }
             }
-            Err(e) => ubus_failure("uci confirm", &e),
+            Err(e) => return ubus_failure("uci confirm", &e),
         }
+        store.set_apply_state(&apply.id, ApplyState::Confirmed, now);
+        confirmed()
     }
 
     /// Discards every staged change of the session (`admin/uci/revert`).

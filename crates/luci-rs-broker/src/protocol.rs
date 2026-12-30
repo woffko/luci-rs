@@ -109,11 +109,17 @@ pub enum BrokerRequest {
         app_id: String,
         #[serde(default)]
         rollback: bool,
+        /// Chosen by the shell, for the confirmation of this apply.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apply_id: Option<String>,
     },
-    /// Confirms the pending apply-with-rollback of the session.
+    /// Confirms an apply with rollback, or asks what became of it. Without an
+    /// id: the one of this session that waits.
     UciConfirm {
         cookie: String,
         csrf: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apply_id: Option<String>,
     },
     /// Discards the staged UCI changes of the session, config by config.
     UciRevert {

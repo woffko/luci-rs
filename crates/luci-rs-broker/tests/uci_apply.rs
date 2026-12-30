@@ -1,7 +1,7 @@
 //! Applying, confirming and reverting staged UCI changes (audit HIGH-04).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use luci_rs_broker::protocol::BrokerRequest;
+use luci_rs_broker::protocol::{BrokerRequest, BrokerResponse};
 use luci_rs_broker::server::BrokerEngine;
 use luci_rs_broker::ubus_bridge::{BoxFuture, UbusTransport};
 use luci_rs_policy::{AclSet, CapabilityFirewall, MenuIndex, PolicyMode};
@@ -11,6 +11,8 @@ use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const FORGOTTEN: u64 = 77;
+type Staged = Arc<Mutex<Vec<String>>>;
 type Calls = Arc<Mutex<Vec<(String, String, Map<String, Value>)>>>;
 
 /// rpcd stand-in: `staged` configs have changes; `awaiting_confirm` mirrors
@@ -18,12 +20,15 @@ type Calls = Arc<Mutex<Vec<(String, String, Map<String, Value>)>>>;
 /// an apply waits: for the account "in-luci" one that stock LuCI made.
 struct FakeRpcd {
     calls: Calls,
-    staged: Mutex<Vec<String>>,
+    staged: Staged,
     awaiting_confirm: Mutex<bool>,
     /// What an apply that waits has taken over.
     snapshot: Mutex<Vec<String>>,
     /// No block is left on the flash: a file that is written ends up empty.
     full: bool,
+    /// The method of `uci` that gets no answer in time. rpcd does its work all
+    /// the same, but for a rollback, which is not reached.
+    silent: Option<&'static str>,
 }
 
 fn obj(v: Value) -> Map<String, Value> {
@@ -45,6 +50,9 @@ impl UbusTransport for FakeRpcd {
         let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
         let out: Result<Map<String, Value>, UbusError> = match (object, method) {
             ("session", "login") => Ok(match (s("password").as_str(), s("username").as_str()) {
+                ("pw-before", _) => {
+                    obj(json!({"ubus_rpc_session": "older-sid", "timeout": args["timeout"]}))
+                }
                 ("pw", "in-luci") => obj(json!({"ubus_rpc_session": "of-luci", "timeout": 3600})),
                 ("pw", _) => {
                     obj(json!({"ubus_rpc_session": "rpcd-sid", "timeout": args["timeout"]}))
@@ -80,11 +88,17 @@ impl UbusTransport for FakeRpcd {
             ("uci", "apply") => {
                 let mut staged = self.staged.lock().unwrap();
                 *self.snapshot.lock().unwrap() = std::mem::take(&mut *staged);
-                if args.get("rollback").and_then(Value::as_bool) == Some(true) {
+                // Without any time the timer is over at once.
+                if args["timeout"] == json!(0) {
+                    *staged = self.snapshot.lock().unwrap().clone();
+                } else if args["timeout"] == json!(FORGOTTEN) {
+                    // rpcd is loaded again right away and knows no timer.
+                } else if args.get("rollback").and_then(Value::as_bool) == Some(true) {
                     *self.awaiting_confirm.lock().unwrap() = true;
                 }
                 Ok(Map::new())
             }
+            ("uci", "rollback") if self.silent == Some("rollback") => Err(UbusError::Timeout),
             ("uci", "rollback") => {
                 *self.awaiting_confirm.lock().unwrap() = false;
                 *self.staged.lock().unwrap() = self.snapshot.lock().unwrap().drain(..).collect();
@@ -112,7 +126,14 @@ impl UbusTransport for FakeRpcd {
             }
             ("uci", "confirm") => {
                 let mut waiting = self.awaiting_confirm.lock().unwrap();
-                if *waiting {
+                if *waiting && s("ubus_rpc_session") == "older-sid" {
+                    // Not the session that applied: UBUS_STATUS_PERMISSION_DENIED.
+                    Err(UbusError::Status(StatusError {
+                        code: 6,
+                        phase: Phase::Invoke,
+                        call: "uci.confirm".into(),
+                    }))
+                } else if *waiting {
                     *waiting = false;
                     Ok(Map::new())
                 } else {
@@ -126,6 +147,10 @@ impl UbusTransport for FakeRpcd {
             }
             _ => Ok(Map::new()),
         };
+        let out = match self.silent {
+            Some(silent) if object == "uci" && silent == method => Err(UbusError::Timeout),
+            _ => out,
+        };
         Box::pin(async move { out })
     }
 }
@@ -137,10 +162,26 @@ const ACL: &str = r#"{
 }"#;
 
 fn engine(tag: &str, staged: &[&str]) -> (BrokerEngine<FakeRpcd>, Calls) {
-    engine_with(tag, staged, false)
+    engine_with(tag, staged, false, None)
 }
 
-fn engine_with(tag: &str, staged: &[&str], full: bool) -> (BrokerEngine<FakeRpcd>, Calls) {
+fn engine_with(
+    tag: &str,
+    staged: &[&str],
+    full: bool,
+    silent: Option<&'static str>,
+) -> (BrokerEngine<FakeRpcd>, Calls) {
+    let staged = staged.iter().map(|s| (*s).to_owned()).collect();
+    engine_on(tag, Arc::new(Mutex::new(staged)), full, silent)
+}
+
+/// The test can stage more later.
+fn engine_on(
+    tag: &str,
+    staged: Staged,
+    full: bool,
+    silent: Option<&'static str>,
+) -> (BrokerEngine<FakeRpcd>, Calls) {
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));
     let mut acls = AclSet::default();
     acls.merge_file(AclSet::parse_str("luci-app-demo", ACL).expect("acl"));
@@ -166,10 +207,11 @@ fn engine_with(tag: &str, staged: &[&str], full: bool) -> (BrokerEngine<FakeRpcd
     let eng = BrokerEngine::new(
         FakeRpcd {
             calls: Arc::clone(&calls),
-            staged: Mutex::new(staged.iter().map(|s| (*s).to_owned()).collect()),
+            staged,
             awaiting_confirm: Mutex::new(false),
             snapshot: Mutex::new(Vec::new()),
             full,
+            silent,
         },
         fw,
         dir.join("staging"),
@@ -183,10 +225,14 @@ async fn login(eng: &BrokerEngine<FakeRpcd>) -> (String, String) {
 }
 
 async fn login_as(eng: &BrokerEngine<FakeRpcd>, user: &str) -> (String, String) {
+    login_with(eng, user, "pw").await
+}
+
+async fn login_with(eng: &BrokerEngine<FakeRpcd>, user: &str, password: &str) -> (String, String) {
     let r = eng
         .handle(BrokerRequest::Login {
             username: user.into(),
-            password: "pw".into(),
+            password: password.into(),
             client_ip: "192.0.2.10".into(),
             user_agent: "test".into(),
         })
@@ -220,6 +266,7 @@ async fn apply_with_rollback_is_confirmed_by_a_second_request() {
             csrf: csrf.clone(),
             app_id: "luci-rs-shell".into(),
             rollback: true,
+            apply_id: None,
         })
         .await;
     assert!(r.ok, "{r:?}");
@@ -241,58 +288,200 @@ async fn apply_with_rollback_is_confirmed_by_a_second_request() {
         .handle(BrokerRequest::UciConfirm {
             cookie: cookie.clone(),
             csrf: csrf.clone(),
+            apply_id: None,
         })
         .await;
     assert!(r.ok, "{r:?}");
     assert_eq!(r.result.unwrap()["confirmed"], json!(true));
 
     // A second confirm finds nothing waiting: not an error, but not confirmed.
-    let r = eng.handle(BrokerRequest::UciConfirm { cookie, csrf }).await;
+    let r = eng
+        .handle(BrokerRequest::UciConfirm {
+            cookie,
+            csrf,
+            apply_id: None,
+        })
+        .await;
     assert!(r.ok, "{r:?}");
     assert_eq!(r.result.unwrap()["confirmed"], json!(false));
 }
 
-async fn waiting_secs<T: UbusTransport>(eng: &BrokerEngine<T>, cookie: &str) -> u64 {
+/// `apply_waiting` of the session: the id and the seconds.
+async fn waiting<T: UbusTransport>(eng: &BrokerEngine<T>, cookie: &str) -> Option<(String, u64)> {
     let r = eng
         .handle(BrokerRequest::SessionInfo {
             cookie: cookie.to_owned(),
             touch: true,
         })
         .await;
-    r.result.unwrap()["apply_waiting_secs"].as_u64().unwrap()
+    let waits = r.result.unwrap()["apply_waiting"].clone();
+    let id = waits["id"].as_str()?.to_owned();
+    Some((id, waits["secs"].as_u64().unwrap()))
 }
+
+type Who = (String, String);
+
+async fn apply_as<T: UbusTransport>(eng: &BrokerEngine<T>, who: &Who, id: &str) -> BrokerResponse {
+    eng.handle(BrokerRequest::UciApply {
+        cookie: who.0.clone(),
+        csrf: who.1.clone(),
+        app_id: "luci-rs-shell".into(),
+        rollback: true,
+        apply_id: Some(id.into()),
+    })
+    .await
+}
+
+/// What a shell learns when it confirms the apply `id`.
+async fn confirm_as<T: UbusTransport>(eng: &BrokerEngine<T>, who: &Who, id: &str) -> Value {
+    let r = eng
+        .handle(BrokerRequest::UciConfirm {
+            cookie: who.0.clone(),
+            csrf: who.1.clone(),
+            apply_id: Some(id.into()),
+        })
+        .await;
+    assert!(r.ok, "{r:?}");
+    r.result.unwrap()
+}
+
+const FIRST: &str = "00000000000000000000000000000001";
+const SECOND: &str = "00000000000000000000000000000002";
 
 /// The device got another address: the operator signs in there, and that
 /// session has to know that the apply of the first one waits.
 #[tokio::test]
 async fn a_second_log_in_learns_of_the_apply_that_waits() {
     let (eng, _calls) = engine("second-login", &["network"]);
-    let (first, csrf) = login(&eng).await;
-    assert_eq!(waiting_secs(&eng, &first).await, 0);
-    let apply = |rollback| BrokerRequest::UciApply {
-        cookie: first.clone(),
-        csrf: csrf.clone(),
-        app_id: "luci-rs-shell".into(),
-        rollback,
-    };
-    assert!(eng.handle(apply(true)).await.ok);
-    let (second, second_csrf) = login(&eng).await;
-    for cookie in [&first, &second] {
-        let left = waiting_secs(&eng, cookie).await;
+    let first = login(&eng).await;
+    assert_eq!(waiting(&eng, &first.0).await, None);
+    let r = apply_as(&eng, &first, FIRST).await;
+    assert_eq!(r.result.unwrap()["apply_id"], json!(FIRST));
+    let second = login(&eng).await;
+    for who in [&first, &second] {
+        let (id, left) = waiting(&eng, &who.0).await.unwrap();
+        assert_eq!(id, FIRST);
         assert!((80..=90).contains(&left), "{left}");
     }
     // Nothing is staged now: that apply changes nothing about the first one.
-    assert!(eng.handle(apply(true)).await.ok);
-    assert!(waiting_secs(&eng, &second).await > 0);
-    let r = eng
-        .handle(BrokerRequest::UciConfirm {
-            cookie: second.clone(),
-            csrf: second_csrf,
-        })
-        .await;
-    assert_eq!(r.result.unwrap()["confirmed"], json!(true));
-    for cookie in [&first, &second] {
-        assert_eq!(waiting_secs(&eng, cookie).await, 0);
+    assert!(apply_as(&eng, &first, SECOND).await.ok);
+    assert_eq!(waiting(&eng, &second.0).await.unwrap().0, FIRST);
+    // Whoever comes later learns that it was confirmed, whoever did it.
+    for who in [&second, &first, &second] {
+        let said = confirm_as(&eng, who, FIRST).await;
+        assert_eq!(said, json!({ "confirmed": true }));
+        assert_eq!(waiting(&eng, &who.0).await, None);
+    }
+}
+
+/// The operator was signed in under another name of the device before the
+/// address was changed: no log-in comes there, and rpcd knows two sessions.
+#[tokio::test]
+async fn an_older_session_of_the_account_confirms_too() {
+    let (eng, calls) = engine("older-session", &["network"]);
+    let older = login_with(&eng, "operator", "pw-before").await;
+    let stranger = login_with(&eng, "in-luci", "pw").await;
+    let who = login(&eng).await;
+    assert!(apply_as(&eng, &who, FIRST).await.ok);
+    assert_eq!(waiting(&eng, &older.0).await.unwrap().0, FIRST);
+    assert_eq!(waiting(&eng, &stranger.0).await, None, "another account");
+    let said = confirm_as(&eng, &stranger, FIRST).await;
+    assert_eq!(said, json!({ "confirmed": false, "outcome": "unknown" }));
+    let said = confirm_as(&eng, &older, FIRST).await;
+    assert_eq!(said, json!({ "confirmed": true }));
+    let seen = uci_calls(&calls);
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].1["ubus_rpc_session"], json!("rpcd-sid"));
+}
+
+/// A tab at the old address asks on. When it reaches the device again another
+/// apply may wait: that one must keep its rollback.
+#[tokio::test]
+async fn an_apply_is_confirmed_by_its_own_id_only() {
+    let staged = Staged::default();
+    let (eng, calls) = engine_on("own-id", Arc::clone(&staged), false, None);
+    staged.lock().unwrap().push("network".into());
+    let who = login(&eng).await;
+    assert!(apply_as(&eng, &who, FIRST).await.ok);
+    confirm_as(&eng, &who, FIRST).await;
+    staged.lock().unwrap().push("network".into());
+    assert!(apply_as(&eng, &who, SECOND).await.ok);
+    let before = uci_calls(&calls).len();
+    let said = confirm_as(&eng, &who, FIRST).await;
+    assert_eq!(said, json!({ "confirmed": true }), "it was, at that time");
+    let said = confirm_as(&eng, &who, "00000000000000000000000000000003").await;
+    assert_eq!(said, json!({ "confirmed": false, "outcome": "unknown" }));
+    assert_eq!(uci_calls(&calls).len(), before, "rpcd heard nothing of it");
+    assert_eq!(waiting(&eng, &who.0).await.unwrap().0, SECOND);
+    let r = apply_as(&eng, &who, "../no id").await;
+    assert_eq!(r.status, 400, "{r:?}");
+}
+
+/// rpcd has put the previous configuration back.
+#[tokio::test]
+async fn a_shell_learns_that_the_time_was_over() {
+    let (eng, _calls) = engine("time-over", &["network"]);
+    let eng = eng.with_rollback_secs(0);
+    let older = login_with(&eng, "operator", "pw-before").await;
+    let who = login(&eng).await;
+    for id in [FIRST, SECOND] {
+        assert!(apply_as(&eng, &who, id).await.ok);
+        for (who, own) in [(&who, true), (&older, false)] {
+            assert_eq!(waiting(&eng, &who.0).await, None);
+            let said = confirm_as(&eng, who, id).await;
+            let restored = json!({ "confirmed": false, "outcome": "restored", "own": own });
+            assert_eq!(said, restored);
+        }
+    }
+    let said = confirm_as(&eng, &who, FIRST).await;
+    assert_eq!(said["outcome"], json!("restored"), "also after another one");
+}
+
+/// Nothing waits long before the time is over: the changes stay in force.
+#[tokio::test]
+async fn an_apply_whose_timer_was_forgotten_counts_as_confirmed() {
+    let (eng, _calls) = engine("forgotten", &["network"]);
+    let eng = eng.with_rollback_secs(FORGOTTEN);
+    let who = login(&eng).await;
+    assert!(apply_as(&eng, &who, FIRST).await.ok);
+    assert_eq!(
+        confirm_as(&eng, &who, FIRST).await,
+        json!({ "confirmed": true })
+    );
+}
+
+/// The answer of rpcd is lost, its timer runs: a new log-in has to know.
+#[tokio::test]
+async fn an_apply_without_an_answer_waits_as_well() {
+    for (secs, said) in [
+        (90, json!({ "confirmed": true })),
+        // rpcd knows nothing of it: it may never have come about.
+        (0, json!({ "confirmed": false, "outcome": "unknown" })),
+    ] {
+        let (eng, _calls) = engine_with("silent-apply", &["network"], false, Some("apply"));
+        let eng = eng.with_rollback_secs(secs);
+        let who = login(&eng).await;
+        let r = apply_as(&eng, &who, FIRST).await;
+        assert_eq!(r.status, 504, "{r:?}");
+        let second = login(&eng).await;
+        assert_eq!(waiting(&eng, &second.0).await.is_some(), secs > 0);
+        assert_eq!(confirm_as(&eng, &second, FIRST).await, said);
+    }
+}
+
+/// The files are damaged and only the timer of rpcd can repair them. Nobody
+/// may confirm that, neither a shell that starts now nor the one that applied.
+#[tokio::test]
+async fn changes_that_were_not_written_wait_for_no_confirmation() {
+    for silent in [None, Some("rollback")] {
+        let (eng, calls) = engine_with("full-silent", &["network"], true, silent);
+        let who = login(&eng).await;
+        let r = apply_as(&eng, &who, FIRST).await;
+        assert_eq!(r.status, 507, "{r:?}");
+        assert_eq!(waiting(&eng, &who.0).await, None, "{silent:?}");
+        let said = confirm_as(&eng, &who, FIRST).await;
+        assert_eq!(said, json!({ "confirmed": false, "outcome": "unknown" }));
+        assert!(uci_calls(&calls).iter().all(|(m, _)| m != "confirm"));
     }
 }
 
@@ -306,6 +495,7 @@ async fn an_unchecked_apply_is_confirmed_by_the_broker() {
             csrf,
             app_id: "luci-rs-shell".into(),
             rollback: false,
+            apply_id: None,
         })
         .await;
     assert!(r.ok, "{r:?}");
@@ -321,7 +511,7 @@ async fn an_unchecked_apply_is_confirmed_by_the_broker() {
 #[tokio::test]
 async fn changes_that_were_not_written_are_not_reported_as_applied() {
     for rollback in [false, true] {
-        let (eng, calls) = engine_with("full", &["demo", "network"], true);
+        let (eng, calls) = engine_with("full", &["demo", "network"], true, None);
         let (cookie, csrf) = login(&eng).await;
         let apply = || {
             eng.handle(BrokerRequest::UciApply {
@@ -329,6 +519,7 @@ async fn changes_that_were_not_written_are_not_reported_as_applied() {
                 csrf: csrf.clone(),
                 app_id: "luci-rs-shell".into(),
                 rollback,
+                apply_id: None,
             })
         };
         let r = apply().await;
@@ -354,6 +545,7 @@ async fn apply_without_changes_does_not_call_rpcd_apply() {
             csrf,
             app_id: "luci-rs-shell".into(),
             rollback: true,
+            apply_id: None,
         })
         .await;
     assert!(r.ok, "{r:?}");
@@ -392,6 +584,7 @@ async fn an_app_without_a_uci_write_grant_cannot_apply_or_revert() {
             csrf: csrf.clone(),
             app_id: "luci-app-viewer".into(),
             rollback: true,
+            apply_id: None,
         },
         BrokerRequest::UciRevert {
             cookie: cookie.clone(),
@@ -411,6 +604,7 @@ async fn an_app_without_a_uci_write_grant_cannot_apply_or_revert() {
             csrf,
             app_id: "luci-app-demo".into(),
             rollback: true,
+            apply_id: None,
         })
         .await;
     assert!(r.ok, "{r:?}");
@@ -426,6 +620,7 @@ async fn apply_needs_the_csrf_token() {
             csrf: "wrong".into(),
             app_id: "luci-rs-shell".into(),
             rollback: true,
+            apply_id: None,
         })
         .await;
     assert_eq!(r.status, 403, "{r:?}");
@@ -532,6 +727,7 @@ async fn round3_dashboard_can_apply_the_staged_answer() {
             csrf,
             app_id: "luci-mod-status-index".into(),
             rollback: true,
+            apply_id: None,
         })
         .await;
     assert!(r.ok, "{r:?}");
@@ -548,6 +744,7 @@ async fn apply_reports_a_language_write_in_the_staged_session() {
             csrf,
             app_id: "luci-rs-shell".into(),
             rollback: true,
+            apply_id: None,
         })
         .await;
     assert_eq!(reply.result.unwrap()["language_staged"], true);
@@ -575,6 +772,7 @@ async fn round4_an_rpcd_session_in_use_is_not_destroyed() {
         csrf: csrf.clone(),
         app_id: "luci-rs-shell".into(),
         rollback: true,
+        apply_id: None,
     };
     assert!(eng.handle(apply).await.ok);
     // From the new address, say. One leaves and one is thrown out.
@@ -595,6 +793,7 @@ async fn round4_an_rpcd_session_in_use_is_not_destroyed() {
     let confirm = BrokerRequest::UciConfirm {
         cookie: cookie.clone(),
         csrf: csrf.clone(),
+        apply_id: None,
     };
     let confirmed = eng.handle(confirm).await;
     assert_eq!(confirmed.result.unwrap()["confirmed"], true);

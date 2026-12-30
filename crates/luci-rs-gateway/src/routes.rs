@@ -1709,6 +1709,8 @@ struct UciOpBody {
     app_id: Option<String>,
     #[serde(default)]
     rollback: Option<bool>,
+    #[serde(default)]
+    apply_id: Option<String>,
 }
 
 const SHELL_APP_ID: &str = "luci-rs-shell";
@@ -1768,6 +1770,7 @@ async fn api_uci_apply<B: BrokerClient>(
             csrf,
             app_id,
             rollback: body.rollback.unwrap_or(true),
+            apply_id: body.apply_id,
         },
     )
     .await
@@ -1784,7 +1787,13 @@ async fn api_uci_confirm<B: BrokerClient>(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    uci_op_send(&state, BrokerRequest::UciConfirm { cookie, csrf }).await
+    let apply_id = body.apply_id;
+    let confirm = BrokerRequest::UciConfirm {
+        cookie,
+        csrf,
+        apply_id,
+    };
+    uci_op_send(&state, confirm).await
 }
 
 async fn api_uci_revert<B: BrokerClient>(

@@ -131,11 +131,11 @@ msgstr[0] "Осталась %d мин"
 msgstr[1] "Осталось %d мин"
 msgstr[2] "Осталось %d мин"
 
-#: frontend/shell/shell.js:4493
+#: frontend/shell/shell.js:4517
 msgid "%s Trying again…"
 msgstr "%s Повторная попытка…"
 
-#: frontend/shell/shell.js:4012
+#: frontend/shell/shell.js:4036
 msgid "%s could not be downloaded: %s"
 msgstr "Не удалось скачать %s: %s"
 
@@ -228,7 +228,7 @@ msgstr "Администратор без ограничений — тольк�
 msgid "Allowed Host headers (optional)"
 msgstr "Разрешённые заголовки Host (необязательно)"
 
-#: frontend/shell/shell.js:3730
+#: frontend/shell/shell.js:3754
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "Действие %s требовало подтверждения. Страницу закрыли или перезагрузили раньше, поэтому действие не выполнено."
 
@@ -236,7 +236,7 @@ msgstr "Действие %s требовало подтверждения. Ст�
 msgid "App '%s' mounted (%s)."
 msgstr "Приложение «%s» подключено (%s)."
 
-#: frontend/shell/shell.js:4294
+#: frontend/shell/shell.js:4318
 #: frontend/shell/index.html:129
 #: crates/luci-rs-gateway/src/search.rs:497
 msgid "Appearance & Color Accent"
@@ -246,7 +246,7 @@ msgstr "Оформление и цвет акцента"
 msgid "Appearance & Color Accent…"
 msgstr "Оформление и цвет акцента…"
 
-#: frontend/shell/shell.js:4295
+#: frontend/shell/shell.js:4319
 msgid "Appearance & Theme"
 msgstr "Оформление и тема"
 
@@ -262,11 +262,11 @@ msgstr "Вступает в силу при перезагрузке настр�
 msgid "Apply changes with 90s rollback"
 msgstr "Применить с откатом через 90 с"
 
-#: frontend/shell/shell.js:3355
+#: frontend/shell/shell.js:3379
 msgid "Apply failed: %s"
 msgstr "Не удалось применить: %s"
 
-#: frontend/shell/shell.js:3181
+#: frontend/shell/shell.js:3186
 msgid "Applying configuration changes… %ds"
 msgstr "Применение изменений… %d с"
 
@@ -278,7 +278,7 @@ msgstr "Аргументы..."
 msgid "Atom One"
 msgstr "Atom One"
 
-#: frontend/shell/shell.js:4605
+#: frontend/shell/shell.js:4629
 msgid "Authentication failed"
 msgstr "Ошибка аутентификации"
 
@@ -286,9 +286,9 @@ msgstr "Ошибка аутентификации"
 msgid "Cancel"
 msgstr "Отмена"
 
-#: frontend/shell/shell.js:3746
-#: frontend/shell/shell.js:3858
-#: frontend/shell/shell.js:3978
+#: frontend/shell/shell.js:3770
+#: frontend/shell/shell.js:3882
+#: frontend/shell/shell.js:4002
 msgid "Cancelled by operator"
 msgstr "Отменено оператором"
 
@@ -296,7 +296,7 @@ msgstr "Отменено оператором"
 msgid "Capability Firewall Policy Mode"
 msgstr "Режим контроля полномочий"
 
-#: frontend/shell/shell.js:3721
+#: frontend/shell/shell.js:3745
 msgid "Capability Firewall blocked %s: %s"
 msgstr "Контроль полномочий заблокировал %s: %s"
 
@@ -341,7 +341,7 @@ msgstr "IP клиента"
 msgid "Coexistence (:%d)"
 msgstr "Совместный режим (:%d)"
 
-#: frontend/shell/shell.js:4288
+#: frontend/shell/shell.js:4312
 msgid "Coexistence port 8443"
 msgstr "Совместный режим, порт 8443"
 
@@ -361,11 +361,11 @@ msgstr "Не удалось выполнить команду"
 msgid "Config: %s"
 msgstr "Конфигурация: %s"
 
-#: frontend/shell/shell.js:3363
+#: frontend/shell/shell.js:3387
 msgid "Configuration changes applied (without rollback)."
 msgstr "Изменения применены без отката."
 
-#: frontend/shell/shell.js:3212
+#: frontend/shell/shell.js:3230
 msgid "Configuration changes applied."
 msgstr "Конфигурация применена."
 
@@ -373,7 +373,7 @@ msgstr "Конфигурация применена."
 msgid "Configure in Services › ACME"
 msgstr "Настроить в разделе «Службы › ACME»"
 
-#: frontend/shell/shell.js:3830
+#: frontend/shell/shell.js:3854
 msgid "Confirm %s action (%d)"
 msgid_plural "Confirm %s actions (%d)"
 msgstr[0] "Подтвердите действия %s (%d)"
@@ -398,11 +398,11 @@ msgstr "Подтверждение действия с повышенными п
 msgid "Confirm file upload (luci-app-openvpn)"
 msgstr "Подтвердите загрузку файла (luci-app-openvpn)"
 
-#: frontend/shell/shell.js:3972
+#: frontend/shell/shell.js:3996
 msgid "Confirm sensitive file upload (%s)"
 msgstr "Подтвердите загрузку важного файла (%s)"
 
-#: frontend/shell/shell.js:3279
+#: frontend/shell/shell.js:3303
 msgid "Connectivity change"
 msgstr "Изменение подключения"
 
@@ -443,7 +443,7 @@ msgstr "Свой цвет в HEX (luci.main.accent)"
 msgid "Dark / Light / Auto mode"
 msgstr "Тёмная / Светлая / Авто"
 
-#: frontend/shell/shell.js:4296
+#: frontend/shell/shell.js:4320
 msgid "Dark / Light"
 msgstr "Тёмная / Светлая"
 
@@ -532,8 +532,8 @@ msgstr "Не удалось сохранить настройки"
 msgid "Failed to switch server port"
 msgstr "Не удалось сменить порт сервера"
 
-#: frontend/shell/shell.js:4049
-#: frontend/shell/shell.js:4063
+#: frontend/shell/shell.js:4073
+#: frontend/shell/shell.js:4087
 msgid "File too large to read into a page"
 msgstr "Файл слишком велик для чтения на странице"
 
@@ -597,7 +597,7 @@ msgstr "Установлен"
 msgid "Invalid Request"
 msgstr "Неверный запрос"
 
-#: frontend/shell/shell.js:3341
+#: frontend/shell/shell.js:3365
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "Неизвестно, применены ли изменения: %s. Изменения, оставшиеся в списке, не действуют. Примените их повторно или отмените."
 
@@ -706,7 +706,7 @@ msgstr "Экземпляры OpenVPN ещё не настроены."
 msgid "No active sessions reported."
 msgstr "Нет активных сеансов."
 
-#: frontend/shell/shell.js:3181
+#: frontend/shell/shell.js:3186
 msgid "No answer yet, checking whether the changes were applied… %ds"
 msgstr "Пока нет ответа. Проверка применения изменений… %d с"
 
@@ -722,7 +722,7 @@ msgstr "Пароль не установлен!"
 msgid "No pending changes."
 msgstr "Нет неприменённых изменений."
 
-#: frontend/shell/shell.js:4245
+#: frontend/shell/shell.js:4269
 msgid "No settings found for \"%s\""
 msgstr "По запросу «%s» настройки не найдены"
 
@@ -808,7 +808,7 @@ msgstr "Пакет OpenWrt ACME"
 msgid "Overview"
 msgstr "Обзор"
 
-#: frontend/shell/shell.js:3973
+#: frontend/shell/shell.js:3997
 msgid "Overwriting this file requires confirmation."
 msgstr "Подтвердите перезапись файла."
 
@@ -831,7 +831,7 @@ msgstr "Пароль"
 msgid "Pending UCI Changes"
 msgstr "Неприменённые изменения UCI"
 
-#: frontend/shell/shell.js:3390
+#: frontend/shell/shell.js:3414
 msgid "Pending changes were reverted."
 msgstr "Неприменённые изменения отменены."
 
@@ -847,11 +847,11 @@ msgstr "Основной (:%d)"
 msgid "Provide a valid instance name and .ovpn file."
 msgstr "Укажите допустимое имя экземпляра и файл .ovpn."
 
-#: frontend/shell/shell.js:3805
+#: frontend/shell/shell.js:3829
 msgid "RPC batch failed"
 msgstr "Не удалось выполнить пакет запросов RPC"
 
-#: frontend/shell/shell.js:3757
+#: frontend/shell/shell.js:3781
 #: frontend/sandbox/shim.js:905
 msgid "RPC error"
 msgstr "Ошибка RPC"
@@ -860,11 +860,11 @@ msgstr "Ошибка RPC"
 msgid "RPC failed"
 msgstr "Сбой вызова RPC"
 
-#: frontend/shell/shell.js:4034
+#: frontend/shell/shell.js:4058
 msgid "Read denied"
 msgstr "Чтение запрещено"
 
-#: frontend/shell/shell.js:4044
+#: frontend/shell/shell.js:4068
 msgid "Read failed"
 msgstr "Ошибка чтения"
 
@@ -877,7 +877,7 @@ msgid "Reload the TLS certificate?"
 msgstr "Перечитать сертификат TLS?"
 
 #: frontend/shell/shell.js:2370
-#: frontend/shell/shell.js:4288
+#: frontend/shell/shell.js:4312
 #: crates/luci-rs-gateway/src/search.rs:478
 msgid "Replace LuCI on port 443"
 msgstr "Заменить LuCI на порту 443"
@@ -890,7 +890,7 @@ msgstr "Заменить LuCI на порту 443?"
 msgid "Replacing LuCI on port 443…"
 msgstr "Замена LuCI на порту 443…"
 
-#: frontend/shell/shell.js:3822
+#: frontend/shell/shell.js:3846
 msgid "Requires confirmation"
 msgstr "Требуется подтверждение"
 
@@ -927,7 +927,7 @@ msgstr "Отменить изменения"
 msgid "Revert all pending changes"
 msgstr "Отменить все неприменённые изменения"
 
-#: frontend/shell/shell.js:3392
+#: frontend/shell/shell.js:3416
 msgid "Revert failed: %s"
 msgstr "Не удалось отменить изменения: %s"
 
@@ -939,7 +939,7 @@ msgstr "Вернуть самоподписанный"
 msgid "Revert to self-signed TLS certificate?"
 msgstr "Вернуться к самоподписанному сертификату TLS?"
 
-#: frontend/shell/shell.js:3831
+#: frontend/shell/shell.js:3855
 msgid "Review the %d privileged action before confirming:"
 msgid_plural "Review all %d privileged actions before confirming:"
 msgstr[0] "Перед подтверждением проверьте все %d действие с повышенными правами:"
@@ -1020,7 +1020,7 @@ msgstr "Самоподписанный сертификат создан зан�
 msgid "Self-signed"
 msgstr "Самоподписанный"
 
-#: frontend/shell/shell.js:3207
+#: frontend/shell/shell.js:3225
 msgid "Session expired during apply confirmation. Please sign in again."
 msgstr "Сеанс истёк во время подтверждения изменений. Войдите снова."
 
@@ -1067,8 +1067,8 @@ msgstr "Подготовить изменения"
 msgid "Start / Stop OpenVPN tunnel"
 msgstr "Запустить или остановить туннель OpenVPN"
 
-#: frontend/shell/shell.js:3295
-#: frontend/shell/shell.js:3315
+#: frontend/shell/shell.js:3319
+#: frontend/shell/shell.js:3339
 msgid "Starting configuration apply…"
 msgstr "Применение конфигурации…"
 
@@ -1134,11 +1134,11 @@ msgstr "Не удалось прочитать список экземпляро
 msgid "The allowed hosts must include the name this page is open under (%s). Without it the gateway would refuse this browser's next request."
 msgstr "В список разрешённых хостов нужно включить имя, по которому открыта эта страница (%s). Иначе шлюз отклонит следующий запрос браузера."
 
-#: frontend/shell/shell.js:3497
+#: frontend/shell/shell.js:3521
 msgid "The change was not saved: %s."
 msgstr "Изменение не сохранено: %s."
 
-#: frontend/shell/shell.js:3936
+#: frontend/shell/shell.js:3960
 msgid "The configuration backup could not be created: %s"
 msgstr "Не удалось создать резервную копию конфигурации: %s"
 
@@ -1150,7 +1150,7 @@ msgstr "Срок подтверждения истёк до использова
 msgid "The custom commands could not be read: %s"
 msgstr "Не удалось прочитать пользовательские команды: %s"
 
-#: frontend/shell/shell.js:3225
+#: frontend/shell/shell.js:3246
 msgid "The device could not be reached in time after applying the changes, so the previous configuration was restored. The changes are still pending: edit them, apply again, or revert."
 msgstr "После применения изменений устройство не ответило вовремя, поэтому восстановлена предыдущая конфигурация. Изменения остались в списке. Отредактируйте их, примените снова или отмените."
 
@@ -1158,11 +1158,15 @@ msgstr "После применения изменений устройство 
 msgid "The device did not answer. Check the connection and try again."
 msgstr "Устройство не ответило. Проверьте соединение и повторите попытку."
 
-#: frontend/shell/shell.js:4491
+#: frontend/shell/shell.js:4515
 msgid "The device did not answer."
 msgstr "Устройство не ответило."
 
-#: frontend/shell/shell.js:4490
+#: frontend/shell/shell.js:3205
+msgid "The device does not answer at this address. If somebody signed in at its new address in time, the changes are kept. Otherwise the previous configuration comes back."
+msgstr "Устройство не отвечает по этому адресу. Если кто-то вовремя вошёл по новому адресу, изменения сохранятся. Иначе вернётся прежняя конфигурация."
+
+#: frontend/shell/shell.js:4514
 msgid "The interface could not start: %s."
 msgstr "Не удалось запустить интерфейс: %s."
 
@@ -1170,11 +1174,11 @@ msgstr "Не удалось запустить интерфейс: %s."
 msgid "The interface was updated. Reload this browser tab."
 msgstr "Интерфейс обновлён. Перезагрузите эту вкладку браузера."
 
-#: frontend/shell/shell.js:3151
+#: frontend/shell/shell.js:3154
 msgid "The language was changed. Reload this browser tab to see it."
 msgstr "Язык изменён. Обновите эту вкладку браузера, чтобы перейти на него."
 
-#: frontend/shell/shell.js:4622
+#: frontend/shell/shell.js:4646
 msgid "The log-out was not confirmed (%s). The session may still be open: log out again."
 msgstr "Выход не подтверждён (%s). Сеанс может быть активен. Выйдите ещё раз."
 
@@ -1223,7 +1227,7 @@ msgstr "Тема и акцент"
 msgid "Theme"
 msgstr "Тема"
 
-#: frontend/shell/shell.js:3358
+#: frontend/shell/shell.js:3382
 msgid "There are no changes to apply."
 msgstr "Нет изменений для применения."
 
@@ -1235,7 +1239,7 @@ msgstr "Пароль пользователя root не установлен. У
 msgid "This browser"
 msgstr "Этот браузер"
 
-#: frontend/shell/shell.js:3280
+#: frontend/shell/shell.js:3304
 msgid "This changes \"%s\", the interface this browser is connected through. If the device gets another address, sign in there within %d seconds. Otherwise the previous configuration comes back."
 msgstr "Изменения касаются интерфейса «%s», через который подключён этот браузер. Если у устройства сменится адрес, войдите по новому в течение %d с. Иначе вернётся прежняя конфигурация."
 
@@ -1268,7 +1272,7 @@ msgstr "Действие с повышенными правами требует
 msgid "Tint header by HA cluster role"
 msgstr "Окрашивать шапку по роли в кластере HA"
 
-#: frontend/shell/shell.js:4296
+#: frontend/shell/shell.js:4320
 #: frontend/shell/index.html:165
 msgid "Tokyo Night"
 msgstr "Tokyo Night"
@@ -1278,11 +1282,11 @@ msgid "Tokyo Night, Catppuccin Mocha, Warm Sand, Neutral Slate"
 msgstr "Tokyo Night, Catppuccin Mocha, Тёплый песок, Серый сланец"
 
 #: frontend/shell/shell.js:2345
-#: frontend/shell/shell.js:4470
+#: frontend/shell/shell.js:4494
 msgid "Try again"
 msgstr "Повторить"
 
-#: frontend/shell/shell.js:4245
+#: frontend/shell/shell.js:4269
 msgid "Type to search settings, options, or pages…"
 msgstr "Поиск настроек, параметров и страниц…"
 
@@ -1330,7 +1334,7 @@ msgstr "Тёплый песок"
 msgid "Web Server & Port 443 Takeover"
 msgstr "Веб-сервер и переход на порт 443"
 
-#: frontend/shell/shell.js:4286
+#: frontend/shell/shell.js:4310
 msgid "Web Server & Port 443"
 msgstr "Веб-сервер и порт 443"
 
@@ -1338,7 +1342,7 @@ msgstr "Веб-сервер и порт 443"
 msgid "Web Server & Port Mode"
 msgstr "Веб-сервер и режим порта"
 
-#: frontend/shell/shell.js:4287
+#: frontend/shell/shell.js:4311
 msgid "Web Server (Port 443)"
 msgstr "Веб-сервер (Порт 443)"
 
@@ -1370,7 +1374,7 @@ msgstr "Для listen_addr нельзя использовать локальн�
 msgid "amber"
 msgstr "янтарный"
 
-#: frontend/shell/shell.js:3313
+#: frontend/shell/shell.js:3337
 msgid "an apply is already in progress"
 msgstr "Изменения уже применяются"
 
@@ -1382,7 +1386,7 @@ msgstr "Настройки сервера уже меняются. Повтор�
 msgid "applied changes are still waiting to be confirmed; try again in a minute or two"
 msgstr "Применённые изменения ждут подтверждения. Повторите попытку через минуту или две"
 
-#: frontend/shell/shell.js:4188
+#: frontend/shell/shell.js:4212
 #: frontend/sandbox/shim.js:416
 msgid "apply failed"
 msgstr "Не удалось применить"
@@ -1435,7 +1439,7 @@ msgstr "коричневый"
 msgid "cannot read the current server settings; nothing was changed"
 msgstr "Не удалось прочитать текущие настройки сервера. Ничего не изменено"
 
-#: frontend/shell/shell.js:3377
+#: frontend/shell/shell.js:3401
 msgid "cannot revert while an apply is being confirmed"
 msgstr "Нельзя отменить изменения во время подтверждения"
 
@@ -1547,7 +1551,7 @@ msgstr "изумрудный"
 msgid "exactly one `filedata` part is allowed"
 msgstr "Допускается ровно одна часть `filedata`"
 
-#: frontend/shell/shell.js:3909
+#: frontend/shell/shell.js:3933
 msgid "exec failed"
 msgstr "Ошибка выполнения"
 
@@ -1844,7 +1848,7 @@ msgstr "Тело запроса не получено вовремя"
 msgid "request body too large"
 msgstr "Слишком большое тело запроса"
 
-#: frontend/shell/shell.js:4199
+#: frontend/shell/shell.js:4223
 msgid "revert failed"
 msgstr "Не удалось отменить изменения"
 
@@ -1928,7 +1932,7 @@ msgstr "Допустимые значения source: 'acme', 'self-signed', 're
 msgid "stone"
 msgstr "каменный"
 
-#: frontend/shell/shell.js:4142
+#: frontend/shell/shell.js:4166
 msgid "storage limit"
 msgstr "Лимит хранилища"
 
@@ -2028,7 +2032,7 @@ msgstr "Загрузка принадлежит другому сеансу"
 msgid "upload exceeded maximum allowed size"
 msgstr "Превышен допустимый размер загрузки"
 
-#: frontend/shell/shell.js:3986
+#: frontend/shell/shell.js:4010
 #: frontend/sandbox/shim.js:526
 msgid "upload failed"
 msgstr "Ошибка загрузки"

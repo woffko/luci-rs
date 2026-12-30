@@ -666,7 +666,7 @@ const ROUTES = Object.entries({
     return reply.ok({ applied: true, rollback, rollback_secs: rollback ? 90 : 0, configs, language_staged });
   },
   "POST /api/uci/confirm"(r) {
-    return this.guard(r, true) || reply.ok({ confirmed: this.state.confirmed });
+    return this.guard(r, true) || reply.ok(this.state.confirmed ? { confirmed: true } : { confirmed: false, outcome: "restored", own: true });
   },
   "POST /api/uci/revert"(r) {
     const bad = this.guard(r, true);

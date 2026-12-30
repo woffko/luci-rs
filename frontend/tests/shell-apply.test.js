@@ -10,6 +10,8 @@ const lost = () => {
   throw new TypeError("Failed to fetch");
 };
 const applied = () => ok({ applied: true, rollback: true, rollback_secs: 90 });
+const unknown = () => ok({ confirmed: false, outcome: "unknown" });
+const restored = (own = true) => ok({ confirmed: false, outcome: "restored", own });
 const STAGED = { network: [["set", "lan", "ipaddr", "192.0.2.1"]] };
 const UNKNOWN = /^It is not known whether the changes were applied: /;
 
@@ -54,7 +56,7 @@ test("an apply whose answer was lost is confirmed, and its page is told", async 
 });
 
 test("an apply that nobody can vouch for is not shown as applied, nor as rolled back", async () => {
-  const sh = await start({ apply: lost, confirm: () => ok({ confirmed: false }), staged: () => STAGED });
+  const sh = await start({ apply: lost, confirm: unknown, staged: () => STAGED });
   sh.$("pending-drawer").classList.add("hidden");
   const said = await answer(sh.send({ type: "uci.apply", rollback: true }));
   assert.deepEqual([said.ok, said.applied], [false, false]);
@@ -113,8 +115,7 @@ test("a second apply during the check of a lost one is refused", async () => {
 test("a confirmation whose answer was lost counts, and is no rollback", async () => {
   for (const first of [lost, () => ({ status: 504, json: { ok: false, error: "timed out" } })]) {
     let asked = 0;
-    // rpcd confirms at the first request and then waits for nothing.
-    const sh = await start({ apply: applied, confirm: () => (asked++ ? ok({ confirmed: false }) : first()) });
+    const sh = await start({ apply: applied, confirm: () => (asked++ ? ok({ confirmed: true }) : first()) });
     sh.$("pending-drawer").classList.add("hidden");
     sh.send({ type: "uci.apply", rollback: true });
     for (const end = performance.now() + 5000; performance.now() < end && !/applied\./.test(status(sh)); ) await new Promise((r) => setTimeout(r, 20));
@@ -124,29 +125,26 @@ test("a confirmation whose answer was lost counts, and is no rollback", async ()
   }
 });
 
-test("a rollback is told by the time and by the changes that are staged again", async () => {
-  const RESTORED = /previous configuration was restored/;
-  const APPLIED = /^Configuration changes applied\.$/;
-  // rpcd loaded its configuration again and forgot the timer: the first
-  // confirmation finds nothing to confirm, long before the time is over.
-  // The three seconds are over when the answer comes, not when the question goes
-  // out: a busy computer gets that late, too.
-  for (const [secs, staged, says] of [
-    [90, STAGED, APPLIED],
-    [3, STAGED, RESTORED],
-    [3, {}, APPLIED],
+test("the shell names its apply, and says what the broker says of it", async () => {
+  for (const [said, shows] of [
+    [() => ok({ confirmed: true }), /^Configuration changes applied\.$/],
+    [restored, /previous configuration was restored\. The changes are still pending/],
+    // Of another session: there is nothing to edit here.
+    [() => restored(false), /^$/],
+    [unknown, /^$/],
   ]) {
-    const sh = await start({
-      apply: () => ok({ applied: true, rollback: true, rollback_secs: secs }),
-      confirm: async () => {
-        if (secs === 3) await new Promise((r) => setTimeout(r, 3000));
-        return ok({ confirmed: false });
-      },
-      staged: () => staged,
-    });
+    const sh = await start({ apply: applied, confirm: said, staged: () => STAGED });
     sh.send({ type: "uci.apply", rollback: true });
-    for (const end = performance.now() + 15000; performance.now() < end && !says.test(status(sh)); ) await new Promise((r) => setTimeout(r, 20));
-    assert.match(status(sh), says, `${secs} s`);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.match(status(sh), shows);
+    const [apply] = sh.posts("/api/uci/apply");
+    assert.match(apply.body.apply_id, /^[0-9a-f]{64}$/);
+    assert.deepEqual(sh.posts("/api/uci/confirm").map((r) => r.body), [{ apply_id: apply.body.apply_id }]);
+    // Free for the next one, which gets an id of its own.
+    sh.send({ type: "uci.apply", rollback: true });
+    await flush();
+    const ids = sh.posts("/api/uci/apply").map((r) => r.body.apply_id);
+    assert.equal(new Set(ids).size, 2);
   }
 });
 
@@ -231,7 +229,7 @@ async function startWaiting(secs, confirm, staged = () => ({})) {
   const sh = startShell({
     href: "https://router.lan/#/admin/services/demo",
     api: (p) => {
-      if (p === "/api/auth/session") return ok({ csrf: "c".repeat(64), username: "root", apply_waiting_secs: secs });
+      if (p === "/api/auth/session") return ok({ csrf: "c".repeat(64), username: "root", apply_waiting: secs === null ? null : { id: "theirs", secs } });
       if (p === "/api/uci/confirm") return confirm();
       if (p === "/api/uci/pending") return ok({ changes: { changes: staged() }, staged_by_app: {} });
       if (p === "/api/uci/apply") return applied();
@@ -251,23 +249,84 @@ test("a log-in at the new address of the device confirms the apply that waits", 
   await flush();
   assert.equal(sh.posts("/api/uci/apply").length, 0, "nothing else is applied before that");
   await settle();
-  assert.equal(confirms(sh), 2, "asked again after the lost answer");
+  assert.deepEqual(sh.posts("/api/uci/confirm").map((r) => r.body.apply_id), ["theirs", "theirs"], "asked again after the lost answer");
   assert.equal(status(sh), "Configuration changes applied.");
 });
 
 test("a start without a waiting apply confirms nothing", async () => {
-  for (const secs of [0, undefined, null]) {
+  for (const secs of [0, null]) {
     const sh = await startWaiting(secs, () => ok({ confirmed: true }));
     await settle();
     assert.equal(confirms(sh), 0);
   }
 });
 
-test("a start too late for the confirmation says what became of the changes", async () => {
-  for (const [staged, said] of [[() => STAGED, /previous configuration was restored/], [() => ({}), /^Configuration changes applied\.$/]]) {
-    const sh = await startWaiting(1, () => ok({ confirmed: false }), staged);
+test("a log-in in the last moment is still in time", async () => {
+  const sh = await startWaiting(0.1, () => ok({ confirmed: true }));
+  await settle(60);
+  assert.equal(confirms(sh), 1);
+  assert.equal(status(sh), "Configuration changes applied.");
+});
+
+test("a start too late for the confirmation claims only what concerns this session", async () => {
+  for (const [said, shows] of [[restored, /previous configuration was restored/], [() => restored(false), /^$/], [unknown, /^$/]]) {
+    const sh = await startWaiting(60, said, () => STAGED);
+    sh.$("pending-drawer").classList.add("hidden");
     await settle();
-    assert.equal(confirms(sh), 1);
-    assert.match(status(sh), said);
+    assert.match(status(sh), shows);
+    assert.equal(sh.hidden("pending-drawer"), said !== restored);
+    assert.equal(sh.$("pending-apply").disabled, false, "free for the next apply");
   }
+});
+
+// ---- the tab at the address that is gone -------------------------------------
+
+const GONE = /^The device does not answer at this address\. If somebody signed in at its new address in time, the changes are kept\./;
+/** A page has applied, and the device is silent beyond the time. */
+async function startGone() {
+  const now = { confirm: lost };
+  const sh = await start({
+    apply: () => ok({ applied: true, rollback: true, rollback_secs: 1 }),
+    confirm: () => now.confirm(),
+    staged: () => (now.confirm === lost ? {} : STAGED),
+  });
+  sh.$("pending-drawer").classList.add("hidden");
+  const sent = sh.send({ type: "uci.apply", rollback: true });
+  await flush();
+  assert.equal(sent.reply().ok, true);
+  await settle(1500);
+  assert.match(status(sh), GONE);
+  // The page asks as well; 204 would mean "rolled back" to LuCI.
+  assert.equal((await answer(sh.send({ type: "uci.confirm" }))).status, 503);
+  return { sh, now, mounted: sh.frameParams().get("nonce") };
+}
+
+test("without an answer from the device nothing is said to be restored", async () => {
+  const { sh, now, mounted } = await startGone();
+  now.confirm = restored; // the old address is there again
+  await settle();
+  assert.match(status(sh), /previous configuration was restored/);
+  assert.equal(sh.hidden("pending-drawer"), false);
+  assert.equal((await answer(sh.send({ type: "uci.confirm" }))).status, 204);
+  assert.equal(sh.frameParams().get("nonce"), mounted, "the page says it itself");
+});
+
+test("the page is loaded again when it turns out late that the changes were kept", async () => {
+  const { sh, now, mounted } = await startGone();
+  now.confirm = () => ok({ confirmed: true });
+  await settle();
+  assert.equal(status(sh), "Configuration changes applied.");
+  assert.equal(sh.frameApp(), "luci-app-demo");
+  assert.notEqual(sh.frameParams().get("nonce"), mounted, "LuCI would wait for a rollback for ever");
+});
+
+test("the tab at the old address asks no more after its session", async () => {
+  const { sh } = await startGone();
+  sh.$("logout-btn").click();
+  await settle(300);
+  assert.equal(sh.hidden("login-view"), false);
+  const before = confirms(sh);
+  await settle(500);
+  assert.ok(confirms(sh) <= before + 1);
+  assert.equal(status(sh), "");
 });
