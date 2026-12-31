@@ -108,6 +108,8 @@ class MockGateway {
       /** `uci changes`: config -> list of [op, section, option, value]. */
       pending: {},
       stagedByApp: {},
+      /** What `/api/dhcp-backend` says: a device without Kea DHCP. */
+      dhcp: { v4: { kea: "off" }, v6: { kea: "off" } },
       /** root has no password. */
       rootPasswordEmpty: false,
       /** Result of `/api/uci/apply` for "nothing waits any more". */
@@ -649,6 +651,9 @@ const ROUTES = Object.entries({
     if (stop) return stop;
     Object.assign(this.state.serverMode, rest);
     return reply.ok({ ...rest, restarting_gateway: false, reloaded_broker: false });
+  },
+  "GET /api/dhcp-backend"(r) {
+    return this.session(r) ? new Reply(200, { ok: true, backend: this.state.dhcp }) : reply.fail(401, "not authenticated");
   },
   "GET /api/uci/pending"(r) {
     if (!this.session(r)) return reply.fail(401, "session expired or invalid");

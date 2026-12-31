@@ -1829,6 +1829,61 @@ body.modal-overlay-active #modal_overlay {
 
 .luci-rs-design-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 
+/* What Kea DHCP has taken over (shim.js): the notices, and settings that are to
+ * be read, not changed. Faded as a whole, these would be too pale to read;
+ * their text and controls lose their colours instead. */
+.alert-message.luci-rs-kea {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+}
+.alert-message.luci-rs-kea > span { flex: 1 1 300px; }
+/* Starts at the edge of the rows below it. */
+.cbi-tab-descr.luci-rs-kea:has(~ .cbi-value) { padding: 0 4px; margin-bottom: 6px; }
+.cbi-value + .cbi-tab-descr.luci-rs-kea { padding-top: 12px; }
+/* The line breaks before the link, not in it. */
+.cbi-tab-descr.luci-rs-kea > a { display: inline-block; }
+.cbi-tab-descr.luci-rs-kea.caution { color: var(--warn-color); }
+.cbi-value[data-luci-rs-kea] :not(.cbi-tabmenu, .cbi-tabmenu *) { color: var(--text-muted) !important; }
+/* Beside a usable switch, the colour alone tells too little. */
+.cbi-value[data-luci-rs-kea] > .cbi-value-title::after,
+.cbi-value[data-name="__pxe__"][data-luci-rs-kea] .cbi-section-descr::after {
+  content: "Kea";
+  margin-inline-start: 8px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  font-weight: 600;
+}
+.cbi-value[data-luci-rs-kea] :is(input:not([type="checkbox"]), select, textarea, .cbi-dropdown, .item, .btn, .cbi-button),
+.cbi-button[data-luci-rs-kea] {
+  background: var(--bg-subtle);
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+}
+.cbi-value[data-luci-rs-kea] .cbi-dynlist > .item::after { display: none; }
+.cbi-value[data-luci-rs-kea] > .cbi-value-field > .cbi-checkbox > input:checked { background: var(--text-muted); }
+.cbi-value[data-luci-rs-kea] > .cbi-value-field > .cbi-checkbox > input:checked::after { background: var(--bg-surface); }
+.cbi-tabmenu > li[data-luci-rs-kea] > a {
+  color: var(--text-muted);
+  font-style: italic;
+  font-weight: 400;
+}
+.cbi-tabmenu > li.cbi-tab[data-luci-rs-kea] > a {
+  background: var(--bg-surface);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+/* "Hide" on the status overview folds it in with its card. */
+.luci-rs-kea:has(+ [style*="display: none"]) { display: none; }
+/* The Dashboard application: behind the tabs in the document, above the open one
+ * on the screen, and only with the list of the leases. */
+.Dashboard > .cbi-map:has(> .luci-rs-kea) { display: flex; flex-direction: column; }
+.Dashboard > .cbi-map > .cbi-tabmenu { order: -2; }
+.Dashboard > .cbi-map > .luci-rs-kea { order: -1; }
+.Dashboard > .cbi-map:not(:has(> .cbi-map-tabbed > [data-tab="dhcp"][data-tab-active="true"])) > .luci-rs-kea { display: none; }
+
 .zonebadge {
   display: inline-flex;
   flex-wrap: wrap;
@@ -1964,6 +2019,9 @@ svg { max-width: 100%; }
     color: HighlightText;
   }
   .cbi-dropdown[open] > ul.dropdown > li.focus { outline: 2px solid; outline-offset: -2px; }
+  .cbi-value[data-luci-rs-kea] :not(.cbi-tabmenu, .cbi-tabmenu *),
+  .cbi-button[data-luci-rs-kea],
+  .cbi-tabmenu > li[data-luci-rs-kea] > a { color: GrayText !important; }
 }
 
 /* ------------------------------------------------------------ responsive */

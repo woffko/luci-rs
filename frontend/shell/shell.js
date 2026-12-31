@@ -201,6 +201,7 @@
       menu: "sidebar",
     },
     themeKnown: false, // `theme` is what the device has stored
+    dhcp: null, // the last answer of `/api/dhcp-backend`, see refreshDhcp()
     activeAppId: null,
     activeRoute: null,
     // Sandbox channel: the app identity, the address and the nonce of the
@@ -426,6 +427,65 @@
     showPasswordNotice(json.result?.root_password_empty === true);
   }
 
+  // Whether Kea DHCP has taken over from dnsmasq and odhcpd. LuCI's pages with
+  // the settings and the leases of those two show it (shim.js); they may not
+  // ask themselves. What is known goes along with the page at once, so that no
+  // page waits for the answer.
+  const DHCP_VIEWS = ["network/dhcp", "network/interfaces", "status/index", "dashboard/index"];
+  const KEA_ROUTE = "admin/services/kea";
+  const DHCP_SETTLE_MS = 11000; // the device judges a Kea that has run for 10 s
+  const DHCP_LOOK_MS = 5000;
+  const showsDhcp = () => DHCP_VIEWS.includes(state.channelParams?.get("view"));
+  const changesKea = (call) => call.object === "luci.kea" && !/^(?:get|list|validate)/.test(call.method);
+
+  /** For the page: the state, and where Kea's own pages are, as far as this
+   * account has them. */
+  function dhcpForPage() {
+    if (!state.dhcp) return null;
+    const has = (route) => (resolveRouteEntry(route) ? route : null);
+    const kea = (page) => has(`${KEA_ROUTE}/${page}`) || has(KEA_ROUTE);
+    return {
+      ...state.dhcp,
+      link4: kea("dhcp4"),
+      link6: kea("dhcp6"),
+      leases: kea("leases"),
+      services: kea("services"),
+      interfaces: has("admin/network/network"),
+    };
+  }
+
+  let dhcpAsked = 0;
+  let dhcpShown = 0;
+  let dhcpAskedAt = 0;
+  let dhcpTimer = null;
+  /** Asks the device. Without an answer the state stays as it is. A Kea that
+   * has only just started is asked about once more, `settled` is that time. */
+  async function refreshDhcp(settled = false) {
+    const session = state.csrf;
+    const turn = ++dhcpAsked;
+    dhcpAskedAt = performance.now();
+    clearTimeout(dhcpTimer);
+    const { ok, json } = await apiFetch("/api/dhcp-backend");
+    if (!ok || !json?.ok || session !== state.csrf) return;
+    // As above: what was asked later is newer.
+    if (turn < dhcpShown) return;
+    dhcpShown = turn;
+    state.dhcp = json.backend || null;
+    if (state.channelPort && showsDhcp()) state.channelPort.postMessage({ type: "dhcp.sync", dhcp: dhcpForPage() });
+    if (settled || ![state.dhcp?.v4, state.dhcp?.v6].some((family) => family?.kea === "starting")) return;
+    clearTimeout(dhcpTimer);
+    dhcpTimer = setTimeout(() => {
+      if (state.csrf && showsDhcp()) refreshDhcp(true);
+    }, DHCP_SETTLE_MS);
+  }
+  const refreshShownDhcp = () => {
+    if (state.csrf && showsDhcp()) refreshDhcp();
+  };
+  // Somebody may have switched Kea in another tab.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && performance.now() - dhcpAskedAt >= DHCP_LOOK_MS) refreshShownDhcp();
+  });
+
   function showLogin(errorMsg) {
     // Without a token no address opens a page behind the form.
     state.csrf = null;
@@ -436,6 +496,7 @@
     // Its page too: behind the login form it would keep running and polling.
     unmountSandbox();
     showPasswordNotice(false);
+    state.dhcp = null;
     // And what lies over the page, outside #app-shell. The list of the pending
     // changes may show passwords, and so may the output of a command: they go
     // from the document as well.
@@ -886,6 +947,7 @@
     $("overview-host").classList.add("hidden");
     const frame = replaceSandboxFrame(false);
     frame.src = `/sandbox/app/${encodeURIComponent(appId)}?${params.toString()}`;
+    refreshShownDhcp();
   }
 
   // Opens the page of the frame again, the menu and the address staying as
@@ -3248,6 +3310,7 @@
         openPendingDrawer();
       }
       refreshPending();
+      refreshShownDhcp();
       return outcome === "confirmed";
     })();
     return applyState.promise;
@@ -3390,6 +3453,7 @@
       refreshHostname(session, result);
     }
     refreshPending();
+    refreshShownDhcp();
     return res;
   }
 
@@ -3416,6 +3480,7 @@
       setPendingStatus("err", format(_("Revert failed: %s"), (res.json && res.json.error && _(res.json.error)) || res.status));
     }
     refreshPending();
+    refreshShownDhcp();
     return res;
   }
 
@@ -3695,7 +3760,8 @@
         port.onmessage = (e) => handlePageMessage(e.data, port);
         syncThemeToSandbox();
         const storage = storedItems(state.channelAppId);
-        port.postMessage({ type: "reply", id: msg.id, ok: true, i18n: state.i18n, lang: state.lang, storage });
+        const dhcp = showsDhcp() ? dhcpForPage() : null;
+        port.postMessage({ type: "reply", id: msg.id, ok: true, i18n: state.i18n, lang: state.lang, storage, dhcp });
       } else {
         remountSandbox();
       }
@@ -3774,6 +3840,7 @@
         tellIfBlocked(res.status, res.json && res.json.audit_violation);
         // Also when the page is gone by now: what it staged is there.
         if (stagesChanges(msg)) refreshPending();
+        if (changesKea(msg)) refreshDhcp();
         reply({
           ok: Boolean(res.json && res.json.ok),
           status: res.status,
@@ -3904,6 +3971,7 @@
         const blocked = results.find((r) => r.status === 403 && r.audit_violation);
         if (blocked) tellIfBlocked(blocked.status, blocked.audit_violation);
         if (stages) refreshPending();
+        if (calls.some(changesKea)) refreshDhcp();
         reply({ ok: true, status: 200, results });
         return;
       }

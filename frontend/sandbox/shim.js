@@ -90,6 +90,11 @@
       return;
     }
 
+    if (msg.type === "dhcp.sync") {
+      setDhcp(msg.dhcp);
+      return;
+    }
+
     if (msg.type === "reply" && pending.has(msg.id)) {
       const { resolve } = pending.get(msg.id);
       pending.delete(msg.id);
@@ -1180,6 +1185,441 @@
     new MutationObserver(explain).observe(root, { childList: true, subtree: true });
   }
 
+  // ---- Kea DHCP ----
+  // Where Kea DHCP has taken over from dnsmasq and odhcpd, their settings for
+  // it have no effect. LuCI's pages show them inactive then, with a notice
+  // that leads to Kea, and as before once Kea is switched off. The shell says
+  // what is known. This helps the operator and protects nothing: only what is
+  // certain is marked, and every other setting stays usable.
+  //
+  // No field is removed, hidden or moved, because LuCI deletes the value of a
+  // field that is not there. An inactive one is `inert`, and its option keeps
+  // the stored value, see holdOption().
+  const KEA_MARK = "data-luci-rs-kea";
+  const KEA_PAGES = {
+    "network/dhcp": markDhcpPage,
+    "network/interfaces": markInterfaceDialog,
+    "status/index": markLeaseCard,
+    "dashboard/index": markDashboard,
+  };
+  let kea = null; // see readDhcp()
+  let keaWatch = null;
+  let keaFields = new Set(); // the inactive elements
+  let keaHeld = new Map(); // option -> section id -> whether it is left alone
+  let keaNotes = []; // the notices in the page: { node, key }
+
+  /** The state from the shell in the form that the pages below ask for, null
+   * without Kea. */
+  function readDhcp(state) {
+    if (!state || [state.v4, state.v6].every((family) => (family?.kea ?? "off") === "off")) return null;
+    const sections = Object.values(state.served ?? {});
+    const family = (name, title) => {
+      const { kea: how, taken = [], conflict = [] } = state[name] ?? {};
+      return {
+        title,
+        failing: how === "failing",
+        taken,
+        conflict,
+        // Neither dnsmasq nor odhcpd serves it on any interface.
+        alone: Boolean(state.served) && sections.every((s) => s[name] === false),
+      };
+    };
+    return { ...state, v4: family("v4", "DHCPv4"), v6: family("v6", "DHCPv6") };
+  }
+
+  function setDhcp(state) {
+    kea = readDhcp(state);
+    if (!KEA_PAGES[VIEW_PATH] || (!kea && !keaWatch)) return;
+    if (!keaWatch) {
+      // The whole document: LuCI's dialogs lie outside of the page.
+      keaWatch = new MutationObserver(markKea);
+      keaWatch.observe(document.body, { childList: true, subtree: true });
+      document.addEventListener("click", setUpWithoutDhcpv4, true);
+    }
+    markKea();
+  }
+
+  // Marks the page as it is now. Runs after every change of the document,
+  // because a form draws itself anew after every "Save". What is right already
+  // stays untouched, so a second run changes nothing and the runs end.
+  function markKea() {
+    const mark = { fields: new Set(), held: new Map(), notes: [] };
+    try {
+      if (kea) KEA_PAGES[VIEW_PATH](mark);
+    } catch (err) {
+      console.error(err);
+    }
+    for (const el of keaFields) {
+      if (mark.fields.has(el)) continue;
+      el.inert = false;
+      el.removeAttribute(KEA_MARK);
+    }
+    for (const el of mark.fields) {
+      if (el.hasAttribute(KEA_MARK)) continue;
+      // Tabs only look different: all that is in their panes can be read.
+      el.inert = !el.matches(".cbi-tabmenu > li, :has(.cbi-tabmenu)");
+      el.setAttribute(KEA_MARK, "");
+      for (const input of el.querySelectorAll(".cbi-input-invalid")) input.classList.remove("cbi-input-invalid");
+    }
+    for (const { node } of keaNotes) if (!mark.notes.some((n) => n.node === node)) node.remove();
+    keaFields = mark.fields;
+    keaHeld = mark.held;
+    keaNotes = mark.notes;
+  }
+
+  // LuCI writes or deletes the value of every option of a form with "Save",
+  // also of one that nobody touched or can touch. One option object serves all
+  // sections of its type, hence the question for the section. When the value is
+  // left alone:
+  const INACTIVE = () => true;
+  const NOT_SHOWN = (option, sid) => !option.isActive(sid);
+  const EMPTY = (option, sid) => !option.formvalue(sid);
+  const prepared = new WeakSet();
+  function holdOption(mark, option, sid, when) {
+    if (!mark.held.has(option)) mark.held.set(option, new Map());
+    mark.held.get(option).set(sid, when);
+    if (prepared.has(option)) return;
+    prepared.add(option);
+    const instead = (name, answer, applies) => {
+      const usual = option[name];
+      option[name] = function (id, ...rest) {
+        const test = keaHeld.get(option)?.get(id);
+        return test && applies(test, id) ? answer() : usual.call(this, id, ...rest);
+      };
+    };
+    instead("parse", () => Promise.resolve(), (test, id) => test(option, id));
+    // Nobody could correct what is wrong in there.
+    instead("isValid", () => true, (test) => test === INACTIVE);
+    instead("triggerValidation", () => false, (test) => test === INACTIVE);
+  }
+  const optionOf = (field) => {
+    const option = window.L.dom.findClassInstance?.(field);
+    return option && typeof option.parse === "function" ? option : null;
+  };
+  const sectionOf = (field) => field.dataset.field.split(".")[2];
+  const rowOf = (node, name) => node.querySelector(`:scope > [data-tab] > .cbi-value[data-field][data-name="${name}"]`);
+  const storedDhcp = (sid, name) => moduleInstances.get("uci")?.get("dhcp", sid, name);
+
+  /** Shows the rows of a section inactive; the result are those that exist. */
+  function lockRows(mark, node, names) {
+    const rows = names.map((name) => rowOf(node, name)).filter((row) => row && optionOf(row));
+    for (const row of rows) {
+      mark.fields.add(row);
+      // A row can hold a whole section with fields and tabs of its own.
+      for (const inner of row.querySelectorAll(".cbi-tabmenu ~ * > [data-tab] > .cbi-value")) mark.fields.add(inner);
+      for (const field of [row, ...row.querySelectorAll("[data-field]")]) {
+        const option = optionOf(field);
+        if (option) holdOption(mark, option, sectionOf(field), INACTIVE);
+      }
+    }
+    return rows;
+  }
+
+  /** Keeps the stored values of rows that stay as they are. */
+  function keepRows(mark, node, names, when) {
+    for (const name of names) {
+      const row = rowOf(node, name);
+      const option = row && optionOf(row);
+      if (option) holdOption(mark, option, sectionOf(row), when);
+    }
+  }
+
+  /** Puts a notice into `parent`, above `before` (null: at the end); several
+   * for one place stand there in the order of the calls. `look`: the class of a
+   * box; without one it is a line of text, which LuCI does not take for the
+   * content of a tab. */
+  function keaNote(mark, parent, before, { look = "", texts, route = null, label = _("Open Kea DHCP") }) {
+    const anchor = pastNotes(before);
+    const key = JSON.stringify([look, texts, route, label]);
+    const here = (note) => note.node.parentNode === parent && pastNotes(note.node) === anchor;
+    const above = mark.notes.findLast(here);
+    let note = keaNotes.find((n) => n.key === key && here(n));
+    if (!note || (above && above.node.nextElementSibling !== note.node)) {
+      note = note || { key, node: makeNote(look, texts, route, label) };
+      parent.insertBefore(note.node, anchor);
+    }
+    mark.notes.push(note);
+  }
+  function pastNotes(el) {
+    while (el?.classList.contains("luci-rs-kea")) el = el.nextElementSibling;
+    return el;
+  }
+  function makeNote(look, texts, route, label) {
+    const box = /^(?:notice|warning)$/.test(look);
+    const node = document.createElement("div");
+    node.className = `${box ? "alert-message" : "cbi-tab-descr"} luci-rs-kea ${look}`.trim();
+    const text = document.createElement("span");
+    text.textContent = texts.join(" ");
+    node.append(text);
+    if (route) {
+      const link = document.createElement("a");
+      link.href = `/cgi-bin/luci/${route}`;
+      if (box) link.className = "btn cbi-button";
+      link.textContent = label;
+      node.append(" ", link);
+    }
+    return node;
+  }
+
+  // The sentences of the notices.
+  const servesText = (family) => {
+    const names = family.taken.join(", ");
+    return family === kea.v4
+      ? format(_("Kea DHCP hands out the IPv4 addresses on: %s."), names)
+      : format(_("Kea DHCP hands out the IPv6 addresses on: %s."), names);
+  };
+  const managedText = () => _("Managed by Kea DHCP.");
+  const inactiveText = () => _("Settings that Kea has taken over are inactive here.");
+  // In the words of LuCI's own catalog, as the page shows them, without the
+  // markup that some translations hold (<abbr>).
+  const LUCI_WORDS = { v4: "DHCPv4 Service", v6: "DHCPv6-Service", off: "disabled", ha: "High Availability" };
+  const luciWord = (name) => new DOMParser().parseFromString(_(LUCI_WORDS[name]), "text/html").body.textContent;
+  const titlesOf = (families) => families.map((family) => family.title).join("/");
+  const linkOf = (family) => (family === kea.v4 ? kea.link4 : kea.link6);
+
+  /** What the operator has to know before any of the settings: two servers for
+   * one network, or a Kea that does nothing. */
+  function keaWarnings(families, only = null) {
+    const boxes = [];
+    for (const family of families) {
+      const names = family.conflict.filter((name) => !only || name === only).join(", ");
+      if (!names) continue;
+      const texts = [];
+      if (family === kea.v4) {
+        texts.push(format(_("Kea DHCP and this router's own DHCP server are both set to hand out IPv4 addresses on: %s."), names));
+      } else {
+        texts.push(format(_("Kea DHCP and this router's own DHCP server are both set to hand out IPv6 addresses on: %s."), names));
+      }
+      if (family === kea.v6 && kea.dnsmasq_ipv6) {
+        // LuCI has no such choice: without the option dnsmasq goes on.
+        texts.push(_("In /etc/config/dhcp, set the option dhcpv6 of these interfaces to \"disabled\", then Kea can take over."));
+      } else {
+        const field = luciWord(family === kea.v4 ? "v4" : "v6");
+        texts.push(format(_("Set \"%s\" there to \"%s\", then Kea can take over."), field, luciWord("off")));
+      }
+      boxes.push({ look: "warning", texts, route: only ? null : kea.interfaces, label: _("Interfaces") });
+    }
+    const failing = families.filter((family) => family.failing);
+    if (failing.length) {
+      const texts = [format(_("Kea is switched on for %s, but it does not run or does not listen. The settings here stay active."), titlesOf(failing))];
+      boxes.push({ look: "warning", texts, route: kea.services });
+    }
+    return boxes;
+  }
+
+  /** Where the leases of a family are now, above `before` in `parent`. */
+  function noteLeases(mark, parent, before, families) {
+    const taken = families.filter((family) => family.taken.length);
+    if (!taken.length) return;
+    const texts = taken.map(servesText);
+    if (kea.leases) texts.push(_("The current leases are shown in Kea DHCP."));
+    keaNote(mark, parent, before, { texts, route: kea.leases });
+  }
+
+  /** Marks the sub-tabs of a section whose fields are all inactive, and says
+   * why. `mixed`: also says it in those with other fields. */
+  function markPanes(mark, node, route, { mixed = false, more = {} } = {}) {
+    for (const pane of node.querySelectorAll(":scope > [data-tab]")) {
+      const rows = [...pane.querySelectorAll(":scope > .cbi-value:not(.hidden)")];
+      const inactive = rows.filter((row) => mark.fields.has(row)).length;
+      if (!inactive) continue;
+      const whole = inactive === rows.length;
+      const entry = node.previousElementSibling?.querySelector(`:scope > li[data-tab="${pane.dataset.tab}"]`);
+      if (whole && entry) mark.fields.add(entry);
+      if (!whole && !mixed) continue;
+      const texts = [whole ? managedText() : inactiveText()].concat(more[pane.dataset.tab] ?? []);
+      keaNote(mark, pane, pane.firstElementChild, { texts, route });
+    }
+  }
+
+  /** Network > DHCP. */
+  function markDhcpPage(mark) {
+    markHostDialog(mark);
+    const map = document.querySelector("#view #cbi-dhcp");
+    const menu = map?.querySelector(":scope > .cbi-tabmenu");
+    if (!menu) return;
+    const { v4, v6 } = kea;
+    const on4 = v4.taken.length > 0;
+    const on6 = v6.taken.length > 0;
+    const route = on4 ? kea.link4 : kea.link6;
+    // Also what dnsmasq needs as the server for DHCPv6.
+    const only4 = kea.dnsmasq_ipv6 === false;
+
+    for (const node of map.querySelectorAll("#cbi-dhcp-dnsmasq > .cbi-section-node[data-section-id]")) {
+      const names = [];
+      if (on4) names.push("dhcp_boot");
+      if (on4 && (only4 || v6.alone)) names.push("authoritative", "sequential_ip", "dhcpleasemax", "logdhcp", "quietdhcp", "readethers", "leasefile");
+      if (on4 && only4) names.push("__tagsparent__", "__pxe__");
+      lockRows(mark, node, names);
+      markPanes(mark, node, route);
+
+      // A relay is never locked: it may have to go.
+      const relays = moduleInstances.get("uci")?.sections("dhcp", "relay") ?? [];
+      const inTheWay = [v4, v6].filter((family) => {
+        const mine = (relay) => Boolean(relay.local_addr) && relay.local_addr.includes(":") === (family === v6);
+        return family.taken.length && relays.some(mine);
+      });
+      const relay = rowOf(node, "__relays__");
+      if (relay && inTheWay.length) {
+        const text = format(_("A relay for %s can conflict with Kea DHCP."), titlesOf(inTheWay));
+        keaNote(mark, relay.parentNode, relay, { look: "caution", texts: [text] });
+      }
+    }
+
+    for (const node of map.querySelectorAll("#cbi-dhcp-odhcpd > .cbi-section-node[data-section-id]")) {
+      const names = [];
+      if (on4 && storedDhcp(node.dataset.sectionId, "maindhcp") !== "1") names.push("maindhcp");
+      if ((on4 || on6) && v4.alone && v6.alone) names.push("leasefile", "leasetrigger", "hostsdir");
+      if (on6 && v6.alone) names.push("__pxe6__");
+      lockRows(mark, node, names);
+      markPanes(mark, node, route);
+    }
+
+    const leases = map.querySelector("#cbi-dhcp-__leases__");
+    const hosts = leases?.querySelector('.cbi-value[data-name="__static_leases__"]');
+    if (hosts && (on4 || on6)) keaNote(mark, hosts.parentNode, hosts, staticLeaseNote());
+    for (const [family, id] of [[v4, "lease_status_table"], [v6, "lease6_status_table"]]) {
+      const table = leases?.querySelector(`#${id}`);
+      if (table) noteLeases(mark, table.parentNode, table, [family]);
+    }
+
+    const boxes = keaWarnings([v4, v6]);
+    if (on4 || on6) {
+      const texts = [v4, v6].filter((family) => family.taken.length).map(servesText);
+      if (mark.fields.size) texts.push(inactiveText());
+      boxes.unshift({ look: "notice", texts, route });
+    }
+    for (const box of boxes) keaNote(mark, menu.parentNode, menu, box);
+  }
+
+  // A static lease is never locked: dnsmasq also makes DNS entries of them.
+  function staticLeaseNote() {
+    const taken = [kea.v4, kea.v6].filter((family) => family.taken.length);
+    return {
+      texts: [_("A name with an address still makes a DNS entry here."), format(_("Reservations for %s are made in Kea DHCP."), titlesOf(taken))],
+      route: linkOf(taken[0]),
+    };
+  }
+  function markHostDialog(mark) {
+    const map = document.querySelector("#modal_overlay #cbi-dhcp");
+    const sid = map?.querySelector("[data-section-id]")?.dataset.sectionId;
+    if (!sid || storedDhcp(sid, ".type") !== "host" || !(kea.v4.taken.length || kea.v6.taken.length)) return;
+    keaNote(mark, map, map.firstElementChild, staticLeaseNote());
+  }
+
+  /** Network > Interfaces > Edit > DHCP Server. */
+  const DHCP_IN_DIALOG = '#modal_overlay [data-name="_dhcp"][data-field]';
+  function markInterfaceDialog(mark) {
+    const field = document.querySelector(DHCP_IN_DIALOG);
+    const area = field?.querySelector("#cbi-dhcp-dhcp");
+    if (!area) return;
+    const { v4, v6 } = kea;
+    const name = sectionOf(field);
+    const on4 = v4.taken.includes(name);
+    const on6 = v6.taken.includes(name);
+    const only4 = kea.dnsmasq_ipv6 === false;
+
+    const setUp = area.querySelector(":scope > .cbi-section-create > .cbi-button-add");
+    if (setUp && v4.taken.length) {
+      const texts = [servesText(v4), _("\"Set up DHCP Server\" leaves DHCPv4 switched off here.")];
+      keaNote(mark, area, setUp.parentNode, { texts, route: kea.link4 });
+    }
+
+    for (const node of area.querySelectorAll(":scope > .cbi-section-node[data-section-id]")) {
+      const sid = node.dataset.sectionId;
+      const stored = (option) => storedDhcp(sid, option);
+      // The other family is certain not to need the setting, now and with the
+      // changes that wait.
+      const idle = (family) => kea.served?.[name]?.[family] === false && !["server", "relay", "hybrid"].includes(stored(`dhcp${family}`));
+      const names = [];
+      if (on4) names.push("start", "limit", "netmask", "ipv6_only_preferred");
+      if ((on4 && idle("v6")) || (on6 && idle("v4"))) names.push("leasetime", "dynamicdhcp");
+      if (on4 && (only4 || stored("ignore") === "1")) names.push("dhcp_option", "dhcp_option_force");
+      // One server has the port for DHCPv4 on all interfaces.
+      if (v4.taken.length && stored("dhcpv4") === "disabled" && !v4.conflict.includes(name)) names.push("dhcpv4");
+      lockRows(mark, node, names);
+      const byCluster = stored("ha_cluster_dhcpv4") ? format(_("HA Cluster has switched DHCPv4 off here. Change it on the page \"%s\"."), luciWord("ha")) : [];
+      markPanes(mark, node, on4 || !on6 ? kea.link4 : kea.link6, { mixed: true, more: { ipv4: byCluster } });
+
+      const off6 = [undefined, null, "", "disabled"].includes(stored("dhcpv6"));
+      if (on6 && off6) {
+        for (const row of lockRows(mark, node, ["dhcpv6", "_ra_pio_flags"])) {
+          if (!row.classList.contains("hidden")) keaNote(mark, row.parentNode, row, { texts: [managedText()], route: kea.link6 });
+        }
+      } else if (stored("dhcpv6") === "disabled") {
+        // LuCI shows this value as an empty one and would delete it. Without it
+        // dnsmasq may serve DHCPv6 again.
+        keepRows(mark, node, ["dhcpv6"], EMPTY);
+      }
+      // LuCI hides these while DHCPv6 is off here, and would delete them.
+      if (on6) keepRows(mark, node, ["dhcpv6_pd", "dhcpv6_pd_min_len", "ntp"], NOT_SHOWN);
+
+      const caution = (option, text) => {
+        const row = rowOf(node, option);
+        if (row) keaNote(mark, row.parentNode, row, { look: "caution", texts: [text] });
+      };
+      if (on4 && stored("ignore") === "1" && stored("dhcpv4") !== "disabled") {
+        caution("ignore", format(_("Before you switch this off, set \"%s\" to \"%s\"."), luciWord("v4"), luciWord("off")));
+      }
+      if (on4 && !names.includes("dhcp_option")) {
+        caution("dhcp_option", _("Only entries that begin with \"option6:\" still count. Kea DHCP sends the options for IPv4."));
+      }
+
+      const menu = node.previousElementSibling;
+      if (!menu?.matches(".cbi-tabmenu")) continue;
+      // An interface without a static address has no settings for DHCPv4.
+      const boxes = keaWarnings([v4, v6].filter((family) => rowOf(node, family === v4 ? "dhcpv4" : "dhcpv6")), name);
+      if (v4.taken.length && !on4 && !v4.conflict.includes(name) && kea.served?.[name]?.v4) {
+        boxes.push({ look: "warning", texts: [servesText(v4), _("A second DHCPv4 server cannot run beside Kea, not even on another interface.")], route: kea.link4 });
+      }
+      for (const box of boxes) keaNote(mark, menu.parentNode, menu, box);
+    }
+  }
+
+  // "Set up DHCP Server" switches DHCPv4 on in the section it makes, and saves
+  // that at once. The section itself is needed, for example for router
+  // advertisements. So the button works, and DHCPv4 is off before LuCI saves.
+  function setUpWithoutDhcpv4(ev) {
+    const field = document.querySelector(DHCP_IN_DIALOG);
+    const button = ev.target.closest?.(".cbi-section-create > .cbi-button-add");
+    if (!kea?.v4.taken.length || !button || !field?.contains(button)) return;
+    const map = window.L.dom.findClassInstance(button)?.map;
+    const uci = moduleInstances.get("uci");
+    if (!map || !uci) return;
+    const sid = sectionOf(field);
+    // For the one call that LuCI's handler makes for this click.
+    map.save = function (change, ...rest) {
+      delete map.save;
+      const off = () => {
+        if (uci.get("dhcp", sid, "dhcpv4") === "server") uci.set("dhcp", sid, "dhcpv4", "disabled");
+      };
+      return map.save((...args) => Promise.resolve(change?.(...args)).then(off), ...rest);
+    };
+  }
+
+  /** The leases of dnsmasq and odhcpd on the status overview. "Reserve IP"
+   * makes a static lease that Kea does not read. */
+  function markLeaseCard(mark) {
+    const { v4, v6 } = kea;
+    for (const [family, id] of [[v4, "status_leases"], [v6, "status_leases6"]]) {
+      if (!family.taken.length) continue;
+      for (const button of document.querySelectorAll(`#view #${id} .cbi-button-apply`)) mark.fields.add(button);
+    }
+    // Without leases the card holds nothing but a sentence: it is known by its
+    // title. LuCI fills the part below that again and again.
+    const title = moduleInstances.get("view/status/include/40_dhcp")?.title;
+    const head = title && [...document.querySelectorAll("#view .cbi-section > .cbi-title > h3")].find((h) => h.firstChild?.data === title);
+    if (head) noteLeases(mark, head.parentNode.parentNode, head.parentNode.nextElementSibling, [v4, v6]);
+  }
+
+  /** The Dashboard application lists the leases for DHCPv4 only. It fills its
+   * tabs again and again, so the notice stands behind them, and the theme shows
+   * it above the open one (luci-rs-compat.css). */
+  function markDashboard(mark) {
+    const group = document.querySelector('#view .Dashboard [data-tab-title][data-tab="dhcp"]')?.parentNode;
+    if (group) noteLeases(mark, group.parentNode, null, [kea.v4]);
+  }
+
   function installStatusHelpers() { // Adapted from LuCI's admin_status/index.ut, see NOTICE.
     const E = window.E;
     const pairs = (args, from) =>
@@ -1245,7 +1685,10 @@
     setCatalog(ready?.lang || LANG, ready?.i18n);
     const loading = document.querySelector("#view > .notice");
     if (loading) loading.textContent = format(_("Loading %s…"), APP_ID);
-    if (ready) restoreStorage(ready.storage);
+    if (ready) {
+      restoreStorage(ready.storage);
+      setDhcp(ready.dhcp);
+    }
     storageIsBack();
 
     if (typeof window.LuCI === "function" && window.L && !window.L.loaded) {

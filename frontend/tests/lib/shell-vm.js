@@ -203,7 +203,11 @@ function makeDocument(base) {
     createTextNode: (text) => new Text(text),
     querySelector: () => null,
     querySelectorAll: () => [],
-    addEventListener() {},
+    listeners: {},
+    addEventListener(type, fn) {
+      (this.listeners[type] = this.listeners[type] || []).push(fn);
+    },
+    visibilityState: "visible",
   };
   return { document, Node, Element };
 }
@@ -405,6 +409,13 @@ function startShell(options = {}) {
     /** A key at the window of the shell, as { key, shiftKey, ... }. */
     key(init) {
       dispatch("keydown", { preventDefault() {}, ...(typeof init === "string" ? { key: init } : init) });
+    },
+
+    /** The operator goes to another tab of the browser, or comes back. */
+    look(visibilityState) {
+      document.visibilityState = visibilityState;
+      for (const fn of document.listeners.visibilitychange || []) fn({});
+      return flush();
     },
 
     /** The "Back" button of the browser. */
