@@ -170,11 +170,11 @@ msgstr "0.0.0.0 (todas las IPv4), :: (IPv4 e IPv6) o una IP de la LAN para evita
 msgid "A loopback listen address would make the interface unreachable from this browser."
 msgstr "Con una dirección de bucle local, este navegador perdería el acceso a la interfaz."
 
-#: frontend/sandbox/shim.js:1554
+#: frontend/sandbox/shim.js:1568
 msgid "A name with an address still makes a DNS entry here."
 msgstr "Un nombre con una dirección sigue creando aquí un registro DNS."
 
-#: frontend/sandbox/shim.js:1519
+#: frontend/sandbox/shim.js:1533
 msgid "A relay for %s can conflict with Kea DHCP."
 msgstr "Un retransmisor para %s puede entrar en conflicto con Kea DHCP."
 
@@ -182,7 +182,7 @@ msgstr "Un retransmisor para %s puede entrar en conflicto con Kea DHCP."
 msgid "A sandboxed app requested a high-risk router operation."
 msgstr "Una aplicación aislada solicitó una operación de alto riesgo en el router."
 
-#: frontend/sandbox/shim.js:1392
+#: frontend/sandbox/shim.js:1397
 msgid "A second DHCPv4 server cannot run beside Kea, not even on another interface."
 msgstr "Un segundo servidor DHCPv4 no puede funcionar junto a Kea, ni siquiera en otra interfaz."
 
@@ -242,7 +242,7 @@ msgstr "Cabeceras Host permitidas (opcional)"
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "Una acción de %s requería confirmación. La página se cerró o recargó antes. La acción no se ejecutó."
 
-#: frontend/sandbox/shim.js:1767
+#: frontend/sandbox/shim.js:1781
 msgid "App '%s' mounted (%s)."
 msgstr "Aplicación «%s» cargada (%s)."
 
@@ -276,13 +276,17 @@ msgstr "Aplicar con reversión a los 90 s"
 msgid "Apply failed: %s"
 msgstr "Error al aplicar: %s"
 
-#: frontend/sandbox/shim.js:1436
+#: frontend/sandbox/shim.js:1441
 msgid "Apply the changes, then Kea can take over."
 msgstr "Aplique los cambios y Kea podrá hacerse cargo."
 
-#: frontend/sandbox/shim.js:1449
+#: frontend/sandbox/shim.js:1456
 msgid "Apply the changes, then restart Kea."
 msgstr "Aplique los cambios y después reinicie Kea."
+
+#: frontend/sandbox/shim.js:1470
+msgid "Apply the changes."
+msgstr "Aplique los cambios."
 
 #: frontend/shell/shell.js:3257
 msgid "Applying configuration changes… %ds"
@@ -300,7 +304,7 @@ msgstr "Atom One"
 msgid "Authentication failed"
 msgstr "Error de autenticación"
 
-#: frontend/sandbox/shim.js:1621
+#: frontend/sandbox/shim.js:1635
 msgid "Before you switch this off, set \"%s\" to \"%s\"."
 msgstr "Antes de desactivar esta opción, establezca «%s» en «%s»."
 
@@ -541,7 +545,7 @@ msgstr "No se pudo cargar /sandbox/mod/%s"
 msgid "Failed to load native plugin manifest: %s"
 msgstr "No se pudo cargar el manifiesto del complemento: %s"
 
-#: frontend/sandbox/shim.js:1781
+#: frontend/sandbox/shim.js:1795
 msgid "Failed to load view/%s:"
 msgstr "No se pudo cargar view/%s:"
 
@@ -574,7 +578,7 @@ msgstr "Ir a la configuración de la contraseña..."
 msgid "Gruvbox"
 msgstr "Gruvbox"
 
-#: frontend/sandbox/shim.js:1596
+#: frontend/sandbox/shim.js:1610
 msgid "HA Cluster has switched DHCPv4 off here. Change it on the page \"%s\"."
 msgstr "HA Cluster ha desactivado DHCPv4 aquí. Cámbielo en la página «%s»."
 
@@ -598,11 +602,11 @@ msgstr "Nombre de host"
 msgid "IPv6 is not available on this device; use 0.0.0.0"
 msgstr "IPv6 no está disponible. Use 0.0.0.0"
 
-#: frontend/sandbox/shim.js:1456
+#: frontend/sandbox/shim.js:1469
 msgid "If Kea is to take over, set \"%s\" there to \"%s\", then restart Kea."
 msgstr "Si Kea debe hacerse cargo, establezca allí «%s» en «%s» y después reinicie Kea."
 
-#: frontend/sandbox/shim.js:1433
+#: frontend/sandbox/shim.js:1437
 msgid "In /etc/config/dhcp, set the option dhcpv6 of these interfaces to \"disabled\", then Kea can take over."
 msgstr "Asigne para esas interfaces el valor «disabled» a la opción dhcpv6 en /etc/config/dhcp y Kea podrá hacerse cargo."
 
@@ -626,8 +630,8 @@ msgstr "Instale los paquetes acme y luci-app-acme de OpenWrt para gestionar cert
 msgid "Installed"
 msgstr "Instalado"
 
-#: frontend/sandbox/shim.js:1441
-#: frontend/sandbox/shim.js:1458
+#: frontend/sandbox/shim.js:1447
+#: frontend/sandbox/shim.js:1472
 msgid "Interfaces"
 msgstr "Interfaces"
 
@@ -639,23 +643,23 @@ msgstr "Solicitud no válida"
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "No se sabe si se aplicaron los cambios: %s. Los que siguen en la lista no están activos. Vuelva a aplicarlos o reviértalos."
 
-#: frontend/sandbox/shim.js:1425
+#: frontend/sandbox/shim.js:1430
 msgid "Kea DHCP and this router's own DHCP server are both set to hand out IPv4 addresses on: %s."
 msgstr "Tanto Kea DHCP como el servidor DHCP propio de este enrutador están configurados para asignar direcciones IPv4 en: %s."
 
-#: frontend/sandbox/shim.js:1428
+#: frontend/sandbox/shim.js:1432
 msgid "Kea DHCP and this router's own DHCP server are both set to hand out IPv6 addresses on: %s."
 msgstr "Tanto Kea DHCP como el servidor DHCP propio de este enrutador están configurados para asignar direcciones IPv6 en: %s."
 
-#: frontend/sandbox/shim.js:1388
+#: frontend/sandbox/shim.js:1393
 msgid "Kea DHCP hands out the IPv4 addresses on: %s."
 msgstr "Kea DHCP asigna las direcciones IPv4 en: %s."
 
-#: frontend/sandbox/shim.js:1389
+#: frontend/sandbox/shim.js:1394
 msgid "Kea DHCP hands out the IPv6 addresses on: %s."
 msgstr "Kea DHCP asigna las direcciones IPv6 en: %s."
 
-#: frontend/sandbox/shim.js:1447
+#: frontend/sandbox/shim.js:1454
 msgid "Kea is switched on for %s, but it does not run or does not listen. The settings here stay active."
 msgstr "Kea está activado para %s, pero no se está ejecutando o no escucha. Los ajustes siguen activos aquí."
 
@@ -695,7 +699,7 @@ msgstr "Escucha, política de seguridad y terminal"
 msgid "Load Average"
 msgstr "Carga media"
 
-#: frontend/sandbox/shim.js:1744
+#: frontend/sandbox/shim.js:1758
 msgid "Loading %s…"
 msgstr "Cargando %s…"
 
@@ -719,7 +723,7 @@ msgstr "Cerrar sesión"
 msgid "Main navigation"
 msgstr "Navegación principal"
 
-#: frontend/sandbox/shim.js:1391
+#: frontend/sandbox/shim.js:1396
 msgid "Managed by Kea DHCP."
 msgstr "Gestionado por Kea DHCP."
 
@@ -809,7 +813,7 @@ msgstr "No seguro"
 msgid "One hostname or IP per line (leave empty to allow any valid Host header)"
 msgstr "Un nombre de host o IP por línea. Vacío permite cualquier cabecera Host válida."
 
-#: frontend/sandbox/shim.js:1624
+#: frontend/sandbox/shim.js:1638
 msgid "Only entries that begin with \"option6:\" still count. Kea DHCP sends the options for IPv4."
 msgstr "Solo siguen contando las entradas que empiezan por «option6:». Kea DHCP envía las opciones para IPv4."
 
@@ -821,7 +825,7 @@ msgstr "Solo para la interfaz clásica de LuCI."
 msgid "Open %s now"
 msgstr "Abrir %s ahora"
 
-#: frontend/sandbox/shim.js:1351
+#: frontend/sandbox/shim.js:1356
 msgid "Open Kea DHCP"
 msgstr "Abrir Kea DHCP"
 
@@ -964,11 +968,11 @@ msgstr "Reemplazando LuCI en el puerto 443…"
 msgid "Requires confirmation"
 msgstr "Requiere confirmación"
 
-#: frontend/sandbox/shim.js:1554
+#: frontend/sandbox/shim.js:1568
 msgid "Reservations for %s are made in Kea DHCP."
 msgstr "Las reservas para %s se hacen en Kea DHCP."
 
-#: frontend/sandbox/shim.js:1448
+#: frontend/sandbox/shim.js:1455
 msgid "Restart Kea to let it try again."
 msgstr "Reinicie Kea para que vuelva a intentarlo."
 
@@ -1105,13 +1109,13 @@ msgstr "La sesión caducó al confirmar la aplicación de los cambios. Vuelva a 
 msgid "Session expired. Please sign in again."
 msgstr "La sesión caducó. Vuelva a iniciar sesión."
 
-#: frontend/sandbox/shim.js:1439
+#: frontend/sandbox/shim.js:1444
 msgid "Set \"%s\" there to \"%s\", then Kea can take over."
 msgstr "Establezca allí «%s» en «%s» y Kea podrá hacerse cargo."
 
-#: frontend/sandbox/shim.js:1457
+#: frontend/sandbox/shim.js:1471
 msgid "Set \"%s\" there to \"%s\". If devices there need addresses, let Kea hand them out."
-msgstr "Establezca allí «%s» en «%s». Si los dispositivos de esa red necesitan direcciones, deje que las asigne Kea."
+msgstr "Establezca allí «%s» en «%s». Si allí hay dispositivos que necesitan direcciones, deje que las asigne Kea."
 
 #: frontend/shell/shell.js:2820
 msgid "Settings saved and applied."
@@ -1121,7 +1125,7 @@ msgstr "Ajustes guardados y aplicados."
 msgid "Settings saved. Gateway is restarting to apply listener changes…"
 msgstr "Ajustes guardados. La puerta de enlace se reinicia para aplicar los cambios de escucha…"
 
-#: frontend/sandbox/shim.js:1395
+#: frontend/sandbox/shim.js:1400
 msgid "Settings that Kea has taken over are inactive here."
 msgstr "Los ajustes que Kea ha asumido están inactivos aquí."
 
@@ -1234,7 +1238,7 @@ msgstr "No se pudo crear el respaldo de la configuración: %s"
 msgid "The confirmation expired before it was used. %s"
 msgstr "La confirmación caducó antes de usarse. %s"
 
-#: frontend/sandbox/shim.js:1469
+#: frontend/sandbox/shim.js:1483
 msgid "The current leases are shown in Kea DHCP."
 msgstr "Las asignaciones actuales se muestran en la página de Kea DHCP."
 
@@ -1359,7 +1363,7 @@ msgstr "Se detuvo la página porque se recargaba continuamente. Vuelva a abrirla
 msgid "This privileged action requires confirmation."
 msgstr "Esta acción privilegiada requiere confirmación."
 
-#: frontend/sandbox/shim.js:1454
+#: frontend/sandbox/shim.js:1465
 msgid "This router's own DHCP server is still set to hand out IPv4 addresses on: %s."
 msgstr "El servidor DHCP propio de este enrutador sigue configurado para asignar direcciones IPv4 en: %s."
 
@@ -1390,7 +1394,7 @@ msgstr "Buscar ajustes, opciones o páginas…"
 msgid "UCI section is not a custom command"
 msgstr "La sección UCI no es un comando personalizado"
 
-#: frontend/sandbox/shim.js:1394
+#: frontend/sandbox/shim.js:1399
 msgid "Until this is changed, the DNS of this router may not work."
 msgstr "Hasta que se cambie esto, es posible que el DNS de este enrutador no funcione."
 
@@ -1466,7 +1470,7 @@ msgstr "Confirme la escritura en este archivo."
 msgid "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
 msgstr "Administra este router mediante luci-rs. Los ajustes de uHTTPd solo afectan al servidor web anterior de LuCI y no cambian los puertos, certificados TLS ni la integración ACME de luci-rs."
 
-#: frontend/sandbox/shim.js:1579
+#: frontend/sandbox/shim.js:1593
 msgid "\"Set up DHCP Server\" leaves DHCPv4 switched off here."
 msgstr "Al configurar el servidor DHCP, DHCPv4 sigue desactivado aquí."
 

@@ -168,11 +168,11 @@ msgstr "0.0.0.0（所有 IPv4）、::（IPv4 和 IPv6），或指定 LAN IP 以�
 msgid "A loopback listen address would make the interface unreachable from this browser."
 msgstr "监听回环地址后，此浏览器将无法访问界面。"
 
-#: frontend/sandbox/shim.js:1554
+#: frontend/sandbox/shim.js:1568
 msgid "A name with an address still makes a DNS entry here."
 msgstr "填写了名称和地址的条目仍会在此处生成 DNS 记录。"
 
-#: frontend/sandbox/shim.js:1519
+#: frontend/sandbox/shim.js:1533
 msgid "A relay for %s can conflict with Kea DHCP."
 msgstr "%s 中继可能与 Kea DHCP 冲突。"
 
@@ -180,7 +180,7 @@ msgstr "%s 中继可能与 Kea DHCP 冲突。"
 msgid "A sandboxed app requested a high-risk router operation."
 msgstr "沙箱中的应用请求在路由器上执行高风险操作。"
 
-#: frontend/sandbox/shim.js:1392
+#: frontend/sandbox/shim.js:1397
 msgid "A second DHCPv4 server cannot run beside Kea, not even on another interface."
 msgstr "无法在 Kea 之外再运行第二个 DHCPv4 服务器，即使在其他接口上也不行。"
 
@@ -240,7 +240,7 @@ msgstr "允许的 Host 标头（可选）"
 msgid "An action of %s needed a confirmation, but its page was closed or loaded again first. It was not carried out."
 msgstr "%s 的操作需要确认，但页面已提前关闭或重新加载。操作未执行。"
 
-#: frontend/sandbox/shim.js:1767
+#: frontend/sandbox/shim.js:1781
 msgid "App '%s' mounted (%s)."
 msgstr "已挂载应用“%s”（%s）。"
 
@@ -274,13 +274,17 @@ msgstr "应用更改，90 秒后可自动回滚"
 msgid "Apply failed: %s"
 msgstr "应用失败：%s"
 
-#: frontend/sandbox/shim.js:1436
+#: frontend/sandbox/shim.js:1441
 msgid "Apply the changes, then Kea can take over."
 msgstr "请应用更改，之后 Kea 即可接管。"
 
-#: frontend/sandbox/shim.js:1449
+#: frontend/sandbox/shim.js:1456
 msgid "Apply the changes, then restart Kea."
 msgstr "请先应用更改，然后重启 Kea。"
+
+#: frontend/sandbox/shim.js:1470
+msgid "Apply the changes."
+msgstr "请应用更改。"
 
 #: frontend/shell/shell.js:3257
 msgid "Applying configuration changes… %ds"
@@ -298,7 +302,7 @@ msgstr "Atom One"
 msgid "Authentication failed"
 msgstr "身份验证失败"
 
-#: frontend/sandbox/shim.js:1621
+#: frontend/sandbox/shim.js:1635
 msgid "Before you switch this off, set \"%s\" to \"%s\"."
 msgstr "关闭此选项之前，请将“%s”设为“%s”。"
 
@@ -538,7 +542,7 @@ msgstr "无法加载 /sandbox/mod/%s"
 msgid "Failed to load native plugin manifest: %s"
 msgstr "无法加载原生插件清单：%s"
 
-#: frontend/sandbox/shim.js:1781
+#: frontend/sandbox/shim.js:1795
 msgid "Failed to load view/%s:"
 msgstr "无法加载 view/%s:"
 
@@ -571,7 +575,7 @@ msgstr "转到密码配置…"
 msgid "Gruvbox"
 msgstr "Gruvbox"
 
-#: frontend/sandbox/shim.js:1596
+#: frontend/sandbox/shim.js:1610
 msgid "HA Cluster has switched DHCPv4 off here. Change it on the page \"%s\"."
 msgstr "HA Cluster 已在此处关闭 DHCPv4。请在“%s”页面中更改。"
 
@@ -595,11 +599,11 @@ msgstr "主机名"
 msgid "IPv6 is not available on this device; use 0.0.0.0"
 msgstr "此设备不支持 IPv6，请使用 0.0.0.0"
 
-#: frontend/sandbox/shim.js:1456
+#: frontend/sandbox/shim.js:1469
 msgid "If Kea is to take over, set \"%s\" there to \"%s\", then restart Kea."
 msgstr "如果要由 Kea 接管，请在相应接口上将“%s”设为“%s”，然后重启 Kea。"
 
-#: frontend/sandbox/shim.js:1433
+#: frontend/sandbox/shim.js:1437
 msgid "In /etc/config/dhcp, set the option dhcpv6 of these interfaces to \"disabled\", then Kea can take over."
 msgstr "请在 /etc/config/dhcp 中将相应接口的 dhcpv6 选项设为“disabled”，之后 Kea 即可接管。"
 
@@ -623,8 +627,8 @@ msgstr "安装 OpenWrt 的 acme 和 luci-app-acme 软件包以管理 Let's Encry
 msgid "Installed"
 msgstr "已安装"
 
-#: frontend/sandbox/shim.js:1441
-#: frontend/sandbox/shim.js:1458
+#: frontend/sandbox/shim.js:1447
+#: frontend/sandbox/shim.js:1472
 msgid "Interfaces"
 msgstr "接口"
 
@@ -636,23 +640,23 @@ msgstr "请求无效"
 msgid "It is not known whether the changes were applied: %s. Changes that are still listed here are not in force: apply them again or revert them."
 msgstr "无法确定更改是否已应用：%s。仍在列表中的更改尚未生效，请重新应用或撤销。"
 
-#: frontend/sandbox/shim.js:1425
+#: frontend/sandbox/shim.js:1430
 msgid "Kea DHCP and this router's own DHCP server are both set to hand out IPv4 addresses on: %s."
 msgstr "Kea DHCP 和此路由器自带的 DHCP 服务器都设置为在以下接口上分配 IPv4 地址：%s。"
 
-#: frontend/sandbox/shim.js:1428
+#: frontend/sandbox/shim.js:1432
 msgid "Kea DHCP and this router's own DHCP server are both set to hand out IPv6 addresses on: %s."
 msgstr "Kea DHCP 和此路由器自带的 DHCP 服务器都设置为在以下接口上分配 IPv6 地址：%s。"
 
-#: frontend/sandbox/shim.js:1388
+#: frontend/sandbox/shim.js:1393
 msgid "Kea DHCP hands out the IPv4 addresses on: %s."
 msgstr "Kea DHCP 在以下接口上分配 IPv4 地址：%s。"
 
-#: frontend/sandbox/shim.js:1389
+#: frontend/sandbox/shim.js:1394
 msgid "Kea DHCP hands out the IPv6 addresses on: %s."
 msgstr "Kea DHCP 在以下接口上分配 IPv6 地址：%s。"
 
-#: frontend/sandbox/shim.js:1447
+#: frontend/sandbox/shim.js:1454
 msgid "Kea is switched on for %s, but it does not run or does not listen. The settings here stay active."
 msgstr "Kea 已为 %s 启用，但未运行或未在监听。此处的设置继续生效。"
 
@@ -692,7 +696,7 @@ msgstr "监听、安全策略与终端"
 msgid "Load Average"
 msgstr "平均负载"
 
-#: frontend/sandbox/shim.js:1744
+#: frontend/sandbox/shim.js:1758
 msgid "Loading %s…"
 msgstr "正在加载 %s…"
 
@@ -716,7 +720,7 @@ msgstr "退出"
 msgid "Main navigation"
 msgstr "主导航"
 
-#: frontend/sandbox/shim.js:1391
+#: frontend/sandbox/shim.js:1396
 msgid "Managed by Kea DHCP."
 msgstr "由 Kea DHCP 管理。"
 
@@ -806,7 +810,7 @@ msgstr "不安全"
 msgid "One hostname or IP per line (leave empty to allow any valid Host header)"
 msgstr "每行一个主机名或 IP。留空允许任何有效的 Host 标头。"
 
-#: frontend/sandbox/shim.js:1624
+#: frontend/sandbox/shim.js:1638
 msgid "Only entries that begin with \"option6:\" still count. Kea DHCP sends the options for IPv4."
 msgstr "只有以“option6:”开头的条目仍然有效。IPv4 的选项由 Kea DHCP 发送。"
 
@@ -818,7 +822,7 @@ msgstr "仅适用于传统 LuCI 界面。"
 msgid "Open %s now"
 msgstr "立即打开 %s"
 
-#: frontend/sandbox/shim.js:1351
+#: frontend/sandbox/shim.js:1356
 msgid "Open Kea DHCP"
 msgstr "打开 Kea DHCP"
 
@@ -961,11 +965,11 @@ msgstr "正在替换端口 443 上的 LuCI…"
 msgid "Requires confirmation"
 msgstr "需要确认"
 
-#: frontend/sandbox/shim.js:1554
+#: frontend/sandbox/shim.js:1568
 msgid "Reservations for %s are made in Kea DHCP."
 msgstr "%s 的保留地址需在 Kea DHCP 中设置。"
 
-#: frontend/sandbox/shim.js:1448
+#: frontend/sandbox/shim.js:1455
 msgid "Restart Kea to let it try again."
 msgstr "请重启 Kea，让它再试一次。"
 
@@ -1101,11 +1105,11 @@ msgstr "确认应用更改时会话已过期。请重新登录。"
 msgid "Session expired. Please sign in again."
 msgstr "会话已过期。请重新登录。"
 
-#: frontend/sandbox/shim.js:1439
+#: frontend/sandbox/shim.js:1444
 msgid "Set \"%s\" there to \"%s\", then Kea can take over."
 msgstr "请在相应接口上将“%s”设为“%s”，之后 Kea 即可接管。"
 
-#: frontend/sandbox/shim.js:1457
+#: frontend/sandbox/shim.js:1471
 msgid "Set \"%s\" there to \"%s\". If devices there need addresses, let Kea hand them out."
 msgstr "请在相应接口上将“%s”设为“%s”。如果那里的设备需要地址，请让 Kea 分配。"
 
@@ -1117,7 +1121,7 @@ msgstr "设置已保存并应用。"
 msgid "Settings saved. Gateway is restarting to apply listener changes…"
 msgstr "设置已保存。网关正在重启以应用监听设置更改…"
 
-#: frontend/sandbox/shim.js:1395
+#: frontend/sandbox/shim.js:1400
 msgid "Settings that Kea has taken over are inactive here."
 msgstr "已由 Kea 接管的设置在此处不起作用。"
 
@@ -1229,7 +1233,7 @@ msgstr "无法创建配置备份：%s"
 msgid "The confirmation expired before it was used. %s"
 msgstr "确认在使用前已过期。 %s"
 
-#: frontend/sandbox/shim.js:1469
+#: frontend/sandbox/shim.js:1483
 msgid "The current leases are shown in Kea DHCP."
 msgstr "当前租约显示在 Kea DHCP 页面中。"
 
@@ -1354,7 +1358,7 @@ msgstr "此页面因反复刷新而被停止。请从菜单中重新打开。"
 msgid "This privileged action requires confirmation."
 msgstr "此特权操作需要确认。"
 
-#: frontend/sandbox/shim.js:1454
+#: frontend/sandbox/shim.js:1465
 msgid "This router's own DHCP server is still set to hand out IPv4 addresses on: %s."
 msgstr "此路由器自带的 DHCP 服务器仍设置为在以下接口上分配 IPv4 地址：%s。"
 
@@ -1385,7 +1389,7 @@ msgstr "输入关键词搜索设置、选项或页面…"
 msgid "UCI section is not a custom command"
 msgstr "此 UCI 节并非自定义命令"
 
-#: frontend/sandbox/shim.js:1394
+#: frontend/sandbox/shim.js:1399
 msgid "Until this is changed, the DNS of this router may not work."
 msgstr "在更改此设置之前，此路由器的 DNS 可能无法工作。"
 
@@ -1461,7 +1465,7 @@ msgstr "写入此文件需要确认。"
 msgid "You are currently managing this router through luci-rs. Settings for uHTTPd apply only to the legacy LuCI web server and do not change luci-rs ports, TLS certificates, or ACME integration."
 msgstr "您正在通过 luci-rs 管理此路由器。uHTTPd 设置仅适用于传统 LuCI Web 服务器，不会更改 luci-rs 的端口、TLS 证书或 ACME 集成。"
 
-#: frontend/sandbox/shim.js:1579
+#: frontend/sandbox/shim.js:1593
 msgid "\"Set up DHCP Server\" leaves DHCPv4 switched off here."
 msgstr "设置 DHCP 服务器时，此处的 DHCPv4 保持关闭。"
 
