@@ -29,6 +29,7 @@ luci-rs-broker = { path = "../luci-rs-broker" }
 luci-rs-lmo = { path = "../luci-rs-lmo" }
 luci-rs-plugin-sdk = { path = "../luci-rs-plugin-sdk" }
 luci-rs-policy = { path = "../luci-rs-policy" }
+ml-kem = { version = "0.3.8", default-features = false, features = ["hazmat", "zeroize"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 rustls-pemfile = "2.2"
@@ -42,6 +43,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"
 tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 tracing = { workspace = true }
+zeroize = "1.8"
 
 [dev-dependencies]
 h2 = "0.4"

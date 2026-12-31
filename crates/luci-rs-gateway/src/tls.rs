@@ -1,6 +1,7 @@
 //! TLS configuration (`rustls`, TLS 1.2/1.3, HTTP/2 ALPN), cached certificate
 //! metadata (zero per-request crypto), self-signed bootstrap, and SIGHUP reload.
 
+use crate::hybrid_kx::with_hybrid_group;
 use crate::security::sha256_hex;
 use crate::shared_buf::read_bounded;
 use luci_rs_broker::tls_pair::{check_der_pair, PairCheck};
@@ -150,17 +151,17 @@ impl TlsManager {
     }
 }
 
-fn select_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn select_crypto_provider() -> rustls::crypto::CryptoProvider {
     #[cfg(feature = "tls-ring")]
     {
         // `ring` is our deliberate compact TLS provider for embedded OpenWrt routers
         // (aws-lc-rs requires CMake/heavy build tooling; mips/mipsel can enable `tls-rustcrypto`).
         #[allow(deprecated)]
-        Arc::new(rustls::crypto::ring::default_provider())
+        rustls::crypto::ring::default_provider()
     }
     #[cfg(all(not(feature = "tls-ring"), feature = "tls-rustcrypto"))]
     {
-        Arc::new(rustls_rustcrypto::provider())
+        rustls_rustcrypto::provider()
     }
 }
 
@@ -230,7 +231,8 @@ fn tls_state_from_pair(
     let fingerprint = sha256_hex(leaf);
     let cert_count = certs.len();
 
-    let mut cfg = ServerConfig::builder_with_provider(select_crypto_provider())
+    let provider = with_hybrid_group(select_crypto_provider());
+    let mut cfg = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::Rustls(e.to_string()))?
         .with_no_client_auth()

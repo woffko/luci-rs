@@ -68,7 +68,7 @@
 
 ### Security by Construction
 - **Two-process privilege separation:**
-  - `luci-rs` (**unprivileged gateway**, `luci-rs:luci-rs`, `procd` `ujail`, `#![forbid(unsafe_code)]`, only `CAP_NET_BIND_SERVICE`) handles TLS 1.2/1.3, HTTP/2, static assets, JS module wrapping, and UI serving—with **zero access to `/var/run/ubus`**.
+  - `luci-rs` (**unprivileged gateway**, `luci-rs:luci-rs`, `procd` `ujail`, `#![forbid(unsafe_code)]`, only `CAP_NET_BIND_SERVICE`) handles TLS 1.2/1.3 (post-quantum key exchange `X25519MLKEM768` with browsers that offer it), HTTP/2, static assets, JS module wrapping, and UI serving—with **zero access to `/var/run/ubus`**.
   - `luci-rs-broker` (**privileged broker**, `root:root`, `SO_PEERCRED` peer authentication) is the sole holder of `ubus_rpc_session` tokens, enforcing ACLs and safe file/exec operations. Real `rpcd` session IDs **never reach the browser or gateway memory**.
 - **Per-app `null`-origin browser sandbox:** Every `luci-app-*` runs inside `<iframe sandbox="allow-scripts allow-forms allow-downloads allow-modals">` (without `allow-same-origin`) over a `MessagePort` that the shell hands to that page only.
 - **Zero `'unsafe-eval'`:** Server-side LuCI JS module wrapping (`/sandbox/mod/*.js` → `__luci_rs_define`) runs unmodified OpenWrt `luci-base` (`luci.js`, `form.js`, `ui.js`, `rpc.js`, `uci.js`, `fs.js`, `network.js`) under strict `script-src 'self'`.

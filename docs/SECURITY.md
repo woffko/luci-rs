@@ -61,6 +61,11 @@ Out of scope:
 - **Pages of a plugin have the origin of the shell** (`allow-same-origin`) and are therefore as trusted as the shell. The strict CSP keeps out inline scripts and other hosts, not the plugin itself. Manifests are only read from `/usr/share/luci-rs/apps`, which only root can write.
 - **Read rights are enough for a profile**, as far as `luci-rs` is concerned. A plugin whose profile changes the system has to grant that right through the `write` section of its ACL file ([PLUGINS.md](PLUGINS.md#rights)).
 
+### 2.6. TLS Key Exchange
+- **Recorded traffic:** With TLS 1.3 the gateway prefers `X25519MLKEM768` (RFC 10024), which joins X25519 and ML-KEM-768. Who records a connection now and has a quantum computer later has to break both. Browsers of today offer it. A client that does not, and any client with TLS 1.2, gets X25519, P-256 or P-384 as before; such a connection has no protection of this kind.
+- **The certificate stays classical.** Browsers take no post-quantum certificates yet (December 2026). Its signature only matters while a connection is being made, not for recorded traffic.
+- **ML-KEM comes from the `ml-kem` crate**, pure Rust and without an independent audit. A fault in it would leave what X25519 alone gives. The client's share is checked as FIPS 203 and the RFC demand, with both TLS providers.
+
 ---
 
 ## 3. What Has Been Hardened

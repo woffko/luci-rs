@@ -14,6 +14,7 @@ pub mod budget;
 pub mod cli;
 pub mod config;
 pub mod gate;
+mod hybrid_kx;
 pub mod js_wrap;
 pub mod plugin_ws;
 pub mod routes;
