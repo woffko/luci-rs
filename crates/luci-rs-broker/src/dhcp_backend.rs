@@ -88,8 +88,16 @@ pub struct Daemon {
     pub process: Process,
     /// The addresses with a socket on the port of the server. `None`: not known.
     pub listens_on: Option<BTreeSet<IpAddr>>,
+    /// The devices where the requests of clients get to it. An address in
+    /// `listens_on` does not say so: it stays there when netifd makes the
+    /// device anew, as with every restart of a network, and from then on Kea
+    /// hears nobody. With the number of sockets, for DHCPv6 those of other
+    /// programs as well. `None`: not known, or a Kea that only answers relays.
+    pub hears_on: Option<BTreeMap<String, u32>>,
     /// `None`: not known, for instance because the file includes another one.
     pub config: Option<Arc<KeaConfig>>,
+    /// Seconds since the file with it was changed.
+    pub config_age: u64,
 }
 
 /// A logical network as netifd has it.
@@ -170,7 +178,7 @@ impl Facts {
         let Some(listens_on) = kea.listens_on.as_ref().filter(|_| secs >= SETTLED_SECS) else {
             return state(KeaState::Starting);
         };
-        if listens_on.is_empty() {
+        if listens_on.is_empty() || kea.hears_on.as_ref().is_some_and(BTreeMap::is_empty) {
             return state(KeaState::Failing);
         }
         let leases_known = version == Version::V4 || self.odhcpd_v6_devices.is_some();
@@ -197,7 +205,9 @@ impl Facts {
             };
             if is_served(&net.name) {
                 family.conflict.insert(net.name.clone());
-            } else if !device_served() {
+            } else if !device_served()
+                && (version == Version::V4 || self.kea_is_among_the_listeners(kea, device))
+            {
                 family.taken.insert(net.name.clone());
             }
         }
@@ -218,16 +228,25 @@ impl Facts {
         let Some(config) = &kea.config else {
             return false;
         };
+        if !kea
+            .hears_on
+            .as_ref()
+            .is_some_and(|on| on.contains_key(device))
+        {
+            return false;
+        }
         let has_subnet = config.has_subnet_on(device);
         match version {
             // dnsmasq and odhcpd bind to any address, Kea to that of the
             // interface. By the kernel's rules only one of them has the port.
             Version::V4 => {
-                let first = net.addresses.first();
                 net.addresses
                     .iter()
                     .any(|a| listens_on.contains(&(*a).into()))
-                    && (has_subnet || first.is_some_and(|a| config.has_subnet_around(*a)))
+                    && (has_subnet
+                        || self
+                            .first_addresses(device)
+                            .all(|a| config.has_subnet_around(a)))
             }
             // Here the ports can be shared, and two devices can have the same
             // link-local address, so the configuration has to name the device.
@@ -240,6 +259,36 @@ impl Facts {
                         .any(|(dev, a)| dev == device && listens_on.contains(a))
             }
         }
+    }
+
+    /// Not all the listeners for DHCPv6 on this device can be others. dnsmasq
+    /// listens on every device once it serves or relays on one, and odhcpd also
+    /// as a relay without a master.
+    fn kea_is_among_the_listeners(&self, kea: &Daemon, device: &str) -> bool {
+        let is_here = |pool: &Value| {
+            let network = self.network(text(pool, "interface"));
+            network.is_some_and(|n| n.device.as_deref() == Some(device))
+        };
+        let odhcpd = self.odhcpd
+            && self
+                .pools()
+                .any(|(_, p)| !matches!(text(p, "dhcpv6"), "" | "disabled") && is_here(p));
+        let relays =
+            |s: &Value| text(s, ".type") == "relay" && text(s, "server_addr").contains(':');
+        let dnsmasq = self.sections().any(|(_, s)| relays(s))
+            || self.dnsmasq_does_v6() && self.pools().any(|(name, p)| self.pool_serves_v6(name, p));
+        let all = kea.hears_on.as_ref().and_then(|on| on.get(device));
+        all.is_some_and(|all| *all > u32::from(odhcpd) + u32::from(dnsmasq))
+    }
+
+    /// One of them is the first address of the device, which Kea goes by. Which
+    /// one is not known where several networks share a device.
+    fn first_addresses<'a>(&'a self, device: &'a str) -> impl Iterator<Item = Ipv4Addr> + 'a {
+        self.networks
+            .iter()
+            .flatten()
+            .filter(move |n| n.device.as_deref() == Some(device))
+            .filter_map(|n| n.addresses.first().copied())
     }
 
     fn odhcpd_is_on(&self, device: &str) -> bool {
@@ -329,9 +378,12 @@ impl Facts {
         self.dnsmasq
             && has_instance
             && !is_on(pool, "ignore")
-            && self
-                .network(text(pool, "interface"))
-                .is_none_or(|n| n.proto == "static")
+            && match self.network(text(pool, "interface")) {
+                Some(net) => net.proto == "static",
+                // Not in the answer of netifd: left over from a network that
+                // is gone. The init script passes over it.
+                None => self.networks.is_none(),
+            }
     }
 
     /// odhcpd relays requests to interfaces that are master and relay
@@ -419,6 +471,46 @@ pub fn bound_addresses(table: &str, port: u16, little_endian: bool) -> BTreeSet<
         .collect()
 }
 
+/// The devices where one of the packet `sockets` (inodes) receives, from
+/// `/proc/net/packet`. `None`: none of them is a packet socket. That is so with
+/// `dhcp-socket-type` `udp`, where Kea answers relays only. `devices` has the
+/// names by number.
+pub fn receiving_devices(
+    table: &str,
+    sockets: &BTreeSet<String>,
+    devices: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, u32>> {
+    let entry = |line: &str| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [_, _, _, _, device, running, _, _, inode, ..] = fields[..] else {
+            return None;
+        };
+        sockets
+            .contains(inode)
+            .then(|| devices.get(device).filter(|_| running == "1").cloned())
+    };
+    let own: Vec<_> = table.lines().filter_map(entry).collect();
+    (!own.is_empty()).then(|| {
+        own.into_iter()
+            .flatten()
+            .map(|device| (device, 1))
+            .collect()
+    })
+}
+
+/// How many sockets listen for the requests of DHCPv6 clients, which go to
+/// ff02::1:2, on each device, from `/proc/net/igmp6`.
+pub fn dhcpv6_listeners(table: &str) -> BTreeMap<String, u32> {
+    let entry = |line: &str| {
+        let mut fields = line.split_whitespace();
+        let device = fields.nth(1)?.to_owned();
+        let group = fields.next()?;
+        let users = fields.next()?.parse().ok()?;
+        (group == "ff020000000000000000000000010002").then_some((device, users))
+    };
+    table.lines().filter_map(entry).collect()
+}
+
 /// These tables show an address in words of 32 bits, each as the number that
 /// this CPU reads from its four bytes.
 fn kernel_address(hex: &str, little_endian: bool) -> Option<IpAddr> {
@@ -464,6 +556,8 @@ pub struct KeaConfig {
     interfaces: Vec<String>,
     /// Those of shared networks as well, with the interface they inherit.
     subnets: Vec<Subnet>,
+    /// Where Kea takes commands.
+    pub control_socket: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -494,6 +588,14 @@ impl KeaConfig {
             shared_networks: Vec<SharedNetwork>,
             #[serde(default, alias = "subnet6")]
             subnet4: Vec<Subnet>,
+            control_socket: Option<ControlSocket>,
+            #[serde(default)]
+            control_sockets: Vec<ControlSocket>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct ControlSocket {
+            socket_name: Option<String>,
         }
         #[derive(Default, Deserialize)]
         struct Interfaces {
@@ -522,6 +624,11 @@ impl KeaConfig {
         Some(Self {
             interfaces: server.interfaces_config.interfaces,
             subnets,
+            control_socket: server
+                .control_socket
+                .into_iter()
+                .chain(server.control_sockets)
+                .find_map(|s| s.socket_name),
         })
     }
 
@@ -639,12 +746,18 @@ mod tests {
         Daemon {
             process: Process::Running { secs: 60 },
             listens_on: None,
+            hears_on: devices(&["br-lan"]),
             config: KeaConfig::parse(&mut config.as_bytes().to_vec()).map(Arc::new),
+            config_age: 60,
         }
     }
 
     fn addresses(list: &[&str]) -> Option<BTreeSet<IpAddr>> {
         Some(list.iter().map(|a| a.parse().unwrap()).collect())
+    }
+
+    fn devices(list: &[&str]) -> Option<BTreeMap<String, u32>> {
+        Some(list.iter().map(|d| ((*d).to_owned(), 1)).collect())
     }
 
     /// A router where Kea has taken over on `lan` in both versions, `guest`
@@ -893,6 +1006,42 @@ mod tests {
                 "active",
             ),
             (
+                "netifd has made the only device anew",
+                |f| {
+                    f.dhcp4.hears_on = devices(&[]);
+                    f.dhcp6.hears_on = devices(&[]);
+                },
+                "failing",
+                "failing",
+            ),
+            (
+                "it hears clients on another device only",
+                |f| {
+                    f.dhcp4.hears_on = devices(&["br-guest"]);
+                    f.dhcp6.hears_on = devices(&["br-guest"]);
+                },
+                "active",
+                "active",
+            ),
+            (
+                "it answers relays only",
+                |f| f.dhcp4.hears_on = None,
+                "active",
+                TAKEN,
+            ),
+            (
+                "an alias has the only subnet, Kea goes by the address of `lan`",
+                |f| {
+                    f.dhcp4.listens_on = addresses(&["192.168.1.1", "192.168.2.1"]);
+                    network(f, "guest").device = Some("br-lan".into());
+                    f.dhcp4.config =
+                        kea(r#"{ "Dhcp4": { "subnet4": [{ "subnet": "192.168.2.0/24" }] } }"#)
+                            .config;
+                },
+                "active",
+                "active taken=guest,lan",
+            ),
+            (
                 "the subnet has the first address of the network",
                 |f| {
                     f.dhcp4.config =
@@ -1079,15 +1228,36 @@ mod tests {
             ),
             (
                 "odhcpd relays, but to nobody",
+                |f| {
+                    uci(f, &["lan.dhcpv6=relay"]);
+                    f.dhcp6.hears_on = Some(BTreeMap::from([("br-lan".into(), 2)]));
+                },
+                TAKEN,
+                TAKEN,
+            ),
+            (
+                "odhcpd relays to nobody, and is the only one that listens",
                 |f| uci(f, &["lan.dhcpv6=relay"]),
                 TAKEN,
+                "active",
+            ),
+            (
+                "dnsmasq serves another network and listens here as well, Kea does not",
+                |f| {
+                    uci(
+                        f,
+                        &["guest.ignore=0", "guest.dhcpv6=server", "guest.ra=server"],
+                    );
+                    f.odhcpd = false;
+                },
                 TAKEN,
+                "active",
             ),
             (
                 "two networks that relay, and no master",
                 |f| uci(f, &["lan.dhcpv6=relay", "guest.dhcpv6=relay"]),
                 TAKEN,
-                TAKEN,
+                "active",
             ),
             (
                 "odhcpd relays to a master",
@@ -1101,7 +1271,7 @@ mod tests {
                 "the master does not relay DHCPv6",
                 |f| uci(f, &["lan.dhcpv6=relay", "wan.ra=relay", "wan.master=1"]),
                 TAKEN,
-                TAKEN,
+                "active",
             ),
             (
                 "odhcpd is a server, whatever the configuration says",
@@ -1173,13 +1343,16 @@ mod tests {
         ]);
     }
 
-    /// The page keeps fields open that still count for the other version, so
-    /// "yes" is the answer in doubt.
+    /// The page keeps fields open that still count for the other version, and
+    /// warns of a second server, so "yes" is the answer in doubt. A network
+    /// that netifd does not have is no doubt.
     #[test]
-    fn a_network_that_is_not_known_counts_as_served() {
+    fn a_section_that_was_left_behind_serves_nobody() {
         let mut facts = handed_over();
         let gone = json!({ ".type": "dhcp", "interface": "usb" });
         facts.uci.as_mut().unwrap().insert("usb".into(), gone);
+        assert!(!facts.stock().served["usb"].v4);
+        facts.networks = None;
         assert!(facts.stock().served["usb"].v4);
         assert!(!facts.stock().served["usb"].v6);
         // Two sections for one network: one that serves is enough.
@@ -1231,6 +1404,36 @@ mod tests {
         ] {
             assert!(bound_addresses(broken, 67, true).is_empty(), "{broken}");
         }
+    }
+
+    /// Both tables are from Kea 3.0.4 on Linux, before and after netifd has
+    /// made br-lan anew.
+    #[test]
+    fn a_socket_does_not_hear_a_device_that_was_made_anew() {
+        let packet = |device: &str| {
+            format!(
+                "sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n\
+                 0000000000000000 3      3    0003   {device} 0      0      153195737\n\
+                 0000000000000000 3      3    0003   5     1 0      0      7\n"
+            )
+        };
+        let own = BTreeSet::from(["153195736".to_owned(), "153195737".to_owned()]);
+        let named = |index: &str| BTreeMap::from([(index.to_owned(), "br-lan".to_owned())]);
+        let on = |table: &str, index| receiving_devices(table, &own, &named(index));
+        assert_eq!(on(&packet("4     1"), "4"), devices(&["br-lan"]));
+        assert_eq!(on(&packet("-1    0"), "5"), devices(&[]));
+        // The device is down.
+        assert_eq!(on(&packet("4     0"), "4"), devices(&[]));
+        // Sockets of others only.
+        let none = BTreeSet::from(["1".to_owned()]);
+        assert_eq!(
+            receiving_devices(&packet("4     1"), &none, &named("4")),
+            None
+        );
+
+        let igmp6 = "4    br-lan          ff020000000000000000000000010002     1 00000004 0\n\
+                     5    br-guest        ff020000000000000000000000000001     1 0000000C 0\n";
+        assert_eq!(Some(dhcpv6_listeners(igmp6)), devices(&["br-lan"]));
     }
 
     #[test]

@@ -15,8 +15,11 @@ use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixListener;
 use tokio::task::JoinSet;
 
 const METHOD_NOT_FOUND: i32 = 3;
@@ -39,6 +42,8 @@ enum Answer {
 struct Bus {
     answers: Arc<Mutex<BTreeMap<String, Answer>>>,
     calls: Arc<Mutex<Vec<String>>>,
+    /// netifd takes 1.5 s.
+    slow: Arc<AtomicBool>,
 }
 
 impl Bus {
@@ -70,7 +75,11 @@ impl UbusTransport for Bus {
         };
         self.calls.lock().unwrap().push(call.clone());
         let answer = self.get(&call);
+        let slow = object == "network.interface" && self.slow.load(Ordering::Relaxed);
         Box::pin(async move {
+            if slow {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
             match answer.unwrap_or(Answer::Fails(Phase::Lookup, NOT_FOUND)) {
                 Answer::Is(value) => Ok(value.as_object().cloned().unwrap()),
                 Answer::Fails(phase, code) => {
@@ -142,6 +151,19 @@ impl Router {
             &format!("  sl  local_address\n  379: {lan:08X}:0043 00000000:0000 07 \n"),
         );
         router.write(
+            "proc/net/packet",
+            "sk RefCnt Type Proto  Iface R Rmem User Inode\n0 3 3 0003 4 1 0 0 902\n",
+        );
+        router.write("sys/class/net/br-lan/ifindex", "4\n");
+        fs::create_dir_all(router.root.join("proc/7334/fd")).unwrap();
+        for (fd, target) in [
+            ("3", "/dev/null"),
+            ("9", "socket:[901]"),
+            ("10", "socket:[902]"),
+        ] {
+            symlink(target, router.root.join("proc/7334/fd").join(fd)).unwrap();
+        }
+        router.write(
             "etc/kea/kea-dhcp4.conf",
             r#"{ "Dhcp4": { // comment
                 "interfaces-config": { "interfaces": ["br-lan"] },
@@ -192,7 +214,15 @@ impl Router {
     fn write(&self, file: &str, text: &str) {
         let path = self.root.join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
+        fs::write(&path, text).unwrap();
+        // Written before Kea was started.
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
     }
 
     fn kea(&self, instances: Value) {
@@ -211,6 +241,8 @@ impl Router {
                 "lan": { ".type": "dhcp", ".name": "lan", "interface": "lan", "start": "100",
                          "dhcpv4": dhcpv4, "dhcpv6": "server", "ra": "server" },
                 "wan": { ".type": "dhcp", ".name": "wan", "interface": "wan", "ignore": "1" },
+                // The network is gone, its section was left behind.
+                "old": { ".type": "dhcp", ".name": "old", "interface": "old", "dhcpv4": "server" },
             }})),
         );
     }
@@ -242,7 +274,11 @@ async fn kea_has_taken_over_ipv4() {
     let expected = json!({
         "v4": { "kea": "active", "taken": ["lan"] },
         "v6": { "kea": "off" },
-        "served": { "lan": { "v4": false, "v6": true }, "wan": { "v4": false, "v6": false } },
+        "served": {
+            "lan": { "v4": false, "v6": true },
+            "old": { "v4": false, "v6": false },
+            "wan": { "v4": false, "v6": false },
+        },
         "dnsmasq_ipv6": false,
         "odhcpd": true,
     });
@@ -400,6 +436,10 @@ async fn kea_has_taken_over_ipv6() {
         "proc/net/if_inet6",
         "fe80000000000000021122fffe334455 05 40 20 80   br-lan\n",
     );
+    let igmp6 = |device: &str| {
+        format!("4    {device:<15} ff020000000000000000000000010002     1 00000004 0\n")
+    };
+    t.write("proc/net/igmp6", &igmp6("br-lan"));
     t.write(
         "etc/kea/kea-dhcp6.conf",
         r#"{ "Dhcp6": { "interfaces-config": { "interfaces": ["br-lan"] },
@@ -506,4 +546,95 @@ async fn a_dnsmasq_that_does_not_answer_holds_nobody_up() {
     let begun = Instant::now();
     assert_eq!(t.backend().await["dnsmasq_ipv6"], json!(true));
     assert!(begun.elapsed() < Duration::from_secs(10));
+}
+
+/// The addresses stay in `/proc/net/udp` when netifd makes the device anew.
+#[tokio::test]
+async fn a_device_that_was_made_anew_is_not_served() {
+    let t = Router::new("anew").await;
+    assert_eq!(t.backend().await["v4"]["taken"], json!(["lan"]));
+    t.write("sys/class/net/br-lan/ifindex", "5\n");
+    t.write(
+        "proc/net/packet",
+        "sk RefCnt Type Proto  Iface R Rmem User Inode\n0 2 3 0003 -1 0 0 0 902\n",
+    );
+    assert_eq!(t.fresh_backend().await["v4"], json!({ "kea": "failing" }));
+}
+
+/// "Save" without "Apply": the file is there, and Kea has not read it.
+#[tokio::test]
+async fn a_configuration_counts_once_kea_has_read_it() {
+    let t = Router::new("saved").await;
+    t.write("var/run/kea/.keep", "");
+    let socket = UnixListener::bind(t.root.join("var/run/kea/kea4-ctrl-socket")).unwrap();
+    let reload = Arc::new(AtomicU32::new(950));
+    let asked = Arc::new(AtomicU32::new(0));
+    let (secs, count) = (Arc::clone(&reload), Arc::clone(&asked));
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = socket.accept().await {
+            let mut question = [0; 64];
+            let len = client.read(&mut question).await.unwrap();
+            let question: Value = serde_json::from_slice(&question[..len]).unwrap();
+            assert_eq!(question, json!({ "command": "status-get" }));
+            count.fetch_add(1, Ordering::Relaxed);
+            let secs = secs.load(Ordering::Relaxed);
+            let answer = json!({ "result": 0, "arguments": { "pid": 7334, "reload": secs } });
+            client
+                .write_all(answer.to_string().as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let taken = json!({ "kea": "active", "taken": ["lan"] });
+    let file = r#"{ "Dhcp4": { "interfaces-config": { "interfaces": ["*"] },
+        "control-socket": { "socket-type": "unix", "socket-name": "SOCKET" },
+        "subnet4": [{ "subnet": "192.168.1.0/24" }] } }"#;
+    // Kea was started after the file was written: there is nothing to ask.
+    t.write("etc/kea/kea-dhcp4.conf", file);
+    assert_eq!(t.backend().await["v4"], taken);
+    assert_eq!(asked.load(Ordering::Relaxed), 0);
+
+    let save = |name: &str| {
+        let path = "etc/kea/kea-dhcp4.conf";
+        fs::write(t.root.join(path), file.replace("SOCKET", name)).unwrap();
+    };
+    save("/var/run/kea/kea4-ctrl-socket");
+    assert_eq!(t.fresh_backend().await["v4"], json!({ "kea": "active" }));
+    reload.store(0, Ordering::Relaxed);
+    assert_eq!(t.fresh_backend().await["v4"], taken);
+    // Kea looks for a bare name in its own directory.
+    save("kea4-ctrl-socket");
+    assert_eq!(t.fresh_backend().await["v4"], taken);
+    assert_eq!(asked.load(Ordering::Relaxed), 3);
+    // Nobody answers there.
+    save("/var/run/kea/another");
+    assert_eq!(t.fresh_backend().await["v4"], json!({ "kea": "active" }));
+}
+
+/// Who asks after a change does not get what was collected before it.
+#[tokio::test]
+async fn a_slow_answer_is_not_given_to_those_who_ask_after_a_change() {
+    let t = Arc::new(Router::new("slow").await);
+    t.bus.slow.store(true, Ordering::Relaxed);
+    let ask = |t: &Arc<Router>| {
+        let t = Arc::clone(t);
+        tokio::spawn(async move { t.backend().await["v4"].clone() })
+    };
+    let before = ask(&t);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    t.uci("server");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after: Vec<_> = (0..5).map(|_| ask(&t)).collect();
+    assert_eq!(
+        before.await.unwrap(),
+        json!({ "kea": "active", "taken": ["lan"] })
+    );
+    for answer in after {
+        assert_eq!(
+            answer.await.unwrap(),
+            json!({ "kea": "active", "conflict": ["lan"] })
+        );
+    }
+    // One more collection for all of them.
+    assert_eq!(t.bus.calls().len(), 8);
 }

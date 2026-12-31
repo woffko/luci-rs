@@ -2,8 +2,8 @@
 
 use super::{BrokerEngine, UBUS_STATUS_NOT_FOUND};
 use crate::dhcp_backend::{
-    bound_addresses, dnsmasq_has_dhcpv6, link_local_addresses, networks, process_age, Daemon,
-    Facts, KeaConfig, Process,
+    bound_addresses, dhcpv6_listeners, dnsmasq_has_dhcpv6, link_local_addresses, networks,
+    process_age, receiving_devices, Daemon, Facts, KeaConfig, Process,
 };
 use crate::fs_safe::{open_regular_nofollow, run_bounded_command};
 use crate::protocol::BrokerResponse;
@@ -11,15 +11,18 @@ use crate::ubus_bridge::UbusTransport;
 use luci_rs_ubus::client::StatusError;
 use luci_rs_ubus::{Phase, UbusError};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, Metadata};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use tokio::task::{spawn_blocking, JoinError};
+use tokio::time::timeout;
 use tracing::info;
 
 /// So long an answer serves everybody who asks.
@@ -47,6 +50,7 @@ impl DhcpBackend {
 
 #[derive(Debug, Default)]
 struct Seen {
+    /// With the time when its collection began.
     answer: Option<(Instant, Value)>,
     configs: Configs,
     /// Whether the installed dnsmasq has DHCPv6.
@@ -88,17 +92,21 @@ impl<T: UbusTransport> BrokerEngine<T> {
         if let Err(resp) = self.lookup_session(cookie, false).await {
             return *resp;
         }
+        let asked = Instant::now();
         let mut seen = self.dhcp.seen.lock().await;
-        if let Some((_, answer)) = seen.answer.as_ref().filter(|(at, _)| at.elapsed() < FRESH) {
+        // Whoever has waited for a slow answer may have asked after a change.
+        let holds = |begun: Instant| begun >= asked || begun.elapsed() < FRESH;
+        if let Some((_, answer)) = seen.answer.as_ref().filter(|(begun, _)| holds(*begun)) {
             return BrokerResponse::ok(answer.clone());
         }
+        let begun = Instant::now();
         let facts = match self.dhcp_facts(&mut seen).await {
             Ok(facts) => facts,
             Err(e) => return BrokerResponse::err(500, format!("DHCP check failed: {e}")),
         };
         match serde_json::to_value(facts.backend()) {
             Ok(answer) => {
-                seen.answer = Some((Instant::now(), answer.clone()));
+                seen.answer = Some((begun, answer.clone()));
                 BrokerResponse::ok(answer)
             }
             Err(e) => BrokerResponse::err(500, e.to_string()),
@@ -129,12 +137,21 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let (files, interfaces, uci, v6_leases) = tokio::join!(
             files,
             ask("network.interface", "dump", Map::new()),
-            // No rpcd session: what one has staged is not in force.
+            // No rpcd session: what one has staged is not in force. What `uci`
+            // holds on the command line counts, as in the init scripts.
             ask("uci", "get", dhcp),
             ask("dhcp", "ipv6leases", Map::new()),
         );
         let mut facts;
         (facts, seen.configs) = files?;
+        for kea in [&mut facts.dhcp4, &mut facts.dhcp6] {
+            // A file can be saved long before Kea is told to read it.
+            let since_start =
+                matches!(kea.process, Process::Running { secs } if kea.config_age < secs);
+            if since_start && !self.kea_has_read(kea).await {
+                kea.config = None;
+            }
+        }
         facts.networks = interfaces.ok().and_then(|dump| networks(&dump));
         facts.uci = match status_of(&uci) {
             // There is no /etc/config/dhcp.
@@ -170,6 +187,30 @@ impl<T: UbusTransport> BrokerEngine<T> {
         Ok(facts)
     }
 
+    /// Whether Kea has read its file since the file was changed. It says when it
+    /// last took a configuration. Without an answer: no.
+    async fn kea_has_read(&self, kea: &Daemon) -> bool {
+        let Some(name) = kea.config.as_ref().and_then(|c| c.control_socket.as_ref()) else {
+            return false;
+        };
+        // A bare name is one in this directory.
+        let path = Path::new("var/run/kea").join(name);
+        let path = self.dhcp.root.join(path.strip_prefix("/").unwrap_or(&path));
+        let ask = async {
+            let mut socket = UnixStream::connect(path).await.ok()?;
+            socket
+                .write_all(br#"{ "command": "status-get" }"#)
+                .await
+                .ok()?;
+            let mut answer = Vec::new();
+            socket.take(64 * 1024).read_to_end(&mut answer).await.ok()?;
+            let answer: Value = serde_json::from_slice(&answer).ok()?;
+            answer.pointer("/arguments/reload")?.as_u64()
+        };
+        let read = timeout(PATIENCE, ask).await.ok().flatten();
+        read.is_some_and(|secs| secs <= kea.config_age)
+    }
+
     /// Asks the program itself, as its init script does, but once only.
     async fn installed_dnsmasq_has_dhcpv6(&self, known: &mut Option<(Stamp, bool)>) -> bool {
         let program = self.dhcp.root.join("usr/sbin/dnsmasq");
@@ -198,6 +239,7 @@ fn look_at_files(
     instances: Option<&Map<String, Value>>,
     configs: &mut Configs,
 ) -> Facts {
+    let read = |file: &str| fs::read_to_string(root.join("proc/net").join(file)).ok();
     let daemon = |name: &str, table: &str, port, known| {
         let process = match instances.map(|i| i.get(name)) {
             None => Process::NotKnown,
@@ -211,17 +253,26 @@ fn look_at_files(
                 ..Daemon::default()
             };
         }
-        let table = fs::read_to_string(root.join("proc/net").join(table)).ok();
+        let hears_on = if port == 67 {
+            let pid = instances.and_then(|i| i.get(name)?["pid"].as_u64());
+            read("packet").and_then(|t| receiving_devices(&t, &sockets(root, pid?), &devices(root)))
+        } else {
+            read("igmp6").map(|t| dhcpv6_listeners(&t))
+        };
         let little_endian = cfg!(target_endian = "little");
         Daemon {
             process,
-            listens_on: table.map(|t| bound_addresses(&t, port, little_endian)),
+            listens_on: read(table).map(|t| bound_addresses(&t, port, little_endian)),
+            hears_on,
+            config_age: fs::metadata(root.join(format!("etc/kea/kea-{name}.conf")))
+                .and_then(|meta| meta.modified())
+                .map_or(0, |at| at.elapsed().map_or(0, |age| age.as_secs())),
             config: read_kea_config(&root.join(format!("etc/kea/kea-{name}.conf")), known),
         }
     };
     let dhcp4 = daemon("dhcp4", "udp", 67, &mut configs.dhcp4);
     let dhcp6 = daemon("dhcp6", "udp6", 547, &mut configs.dhcp6);
-    let if_inet6 = fs::read_to_string(root.join("proc/net/if_inet6")).unwrap_or_default();
+    let if_inet6 = read("if_inet6").unwrap_or_default();
     let odhcpd_installed = root.join("usr/sbin/odhcpd").is_file();
     Facts {
         dhcp4,
@@ -232,6 +283,43 @@ fn look_at_files(
         odhcpd: odhcpd_installed && starts_with_the_device(root, "odhcpd"),
         ..Facts::default()
     }
+}
+
+/// The inodes of the sockets that a process has open, as `/proc/net` shows them.
+fn sockets(root: &Path, pid: u64) -> BTreeSet<String> {
+    let links = fs::read_dir(root.join(format!("proc/{pid}/fd")));
+    let inode = |link: fs::DirEntry| {
+        let target = fs::read_link(link.path()).ok()?;
+        let inode = target
+            .to_str()?
+            .strip_prefix("socket:[")?
+            .strip_suffix(']')?;
+        Some(inode.to_owned())
+    };
+    links
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(inode)
+        .collect()
+}
+
+/// The names of the network devices by their number.
+fn devices(root: &Path) -> BTreeMap<String, String> {
+    let links = fs::read_dir(root.join("sys/class/net"));
+    let device = |link: fs::DirEntry| {
+        let index = fs::read_to_string(link.path().join("ifindex")).ok()?;
+        Some((
+            index.trim().to_owned(),
+            link.file_name().to_str()?.to_owned(),
+        ))
+    };
+    links
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(device)
+        .collect()
 }
 
 fn running_for(root: &Path, pid: &Value) -> Process {
