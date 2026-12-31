@@ -21,7 +21,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-rs
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=23
+PKG_RELEASE:=24
 
 ifeq ($(strip $(LUCI_RS_REPO)),)
   PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
