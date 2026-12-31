@@ -15,6 +15,7 @@ pub mod cli;
 pub mod cmdline;
 pub mod confirm;
 pub mod cutover;
+pub mod dhcp_backend;
 pub mod fs_safe;
 pub mod logging;
 pub mod peercred;

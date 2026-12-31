@@ -54,6 +54,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tracing::{debug, error, info, warn};
 
+mod dhcp;
 mod plugin_ws;
 
 const MAX_INFLIGHT_CONNS: usize = 32;
@@ -730,6 +731,7 @@ pub struct BrokerEngine<T: UbusTransport> {
     staging_expected_uid: Option<u32>,
     /// The passwords of the accounts of the system.
     shadow_file: PathBuf,
+    dhcp: dhcp::DhcpBackend,
     rollback_secs: u64,
     cutover_in_progress: Arc<AtomicBool>,
     cutover_host: Arc<dyn CutoverHost>,
@@ -761,6 +763,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             staging_dir: staging_dir.into(),
             staging_expected_uid,
             shadow_file: PathBuf::from("/etc/shadow"),
+            dhcp: dhcp::DhcpBackend::new("/"),
             rollback_secs: UCI_ROLLBACK_SECS,
             cutover_in_progress: Arc::new(AtomicBool::new(false)),
             cutover_host: Arc::new(InertHost),
@@ -788,6 +791,14 @@ impl<T: UbusTransport> BrokerEngine<T> {
     #[must_use]
     pub fn with_shadow_file(mut self, file: impl Into<PathBuf>) -> Self {
         self.shadow_file = file.into();
+        self
+    }
+
+    /// For tests: another directory in place of `/`, where the files are that
+    /// tell which DHCP server is at work.
+    #[must_use]
+    pub fn with_dhcp_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.dhcp = dhcp::DhcpBackend::new(root);
         self
     }
 
@@ -1198,6 +1209,7 @@ impl<T: UbusTransport> BrokerEngine<T> {
             BrokerRequest::FilterMenuRoutes { cookie } => {
                 self.handle_filter_menu_routes(&cookie).await
             }
+            BrokerRequest::GetDhcpBackend { cookie } => self.handle_get_dhcp_backend(&cookie).await,
             BrokerRequest::GetServerMode { cookie } => self.handle_get_server_mode(&cookie).await,
             BrokerRequest::SetServerMode {
                 cookie,
@@ -1596,20 +1608,28 @@ impl<T: UbusTransport> BrokerEngine<T> {
         result
     }
 
-    /// Asks procd, like `/etc/init.d/uhttpd running`, but without a process:
-    /// every session may ask, at any rate.
-    async fn uhttpd_is_running(&self) -> bool {
-        let args = Map::from_iter([("name".to_owned(), Value::from("uhttpd"))]);
-        self.ubus
+    /// The instances of a service, by name. Asks procd, like
+    /// `/etc/init.d/NAME running`, but without a process: every session may
+    /// ask, at any rate.
+    async fn service_instances(&self, name: &str) -> Result<Map<String, Value>, UbusError> {
+        let args = Map::from_iter([("name".to_owned(), Value::from(name))]);
+        let mut services = self
+            .ubus
             .call("service", "list", args, Duration::from_secs(2))
-            .await
-            .is_ok_and(|services| {
-                services
-                    .get("uhttpd")
-                    .and_then(|s| s.get("instances"))
-                    .and_then(Value::as_object)
-                    .is_some_and(|i| i.values().any(|one| one["running"] == json!(true)))
-            })
+            .await?;
+        let instances = services
+            .get_mut(name)
+            .and_then(|s| s.get_mut("instances"))
+            .map(Value::take);
+        Ok(match instances {
+            Some(Value::Object(instances)) => instances,
+            _ => Map::new(),
+        })
+    }
+
+    async fn service_is_running(&self, name: &str) -> Result<bool, UbusError> {
+        let instances = self.service_instances(name).await?;
+        Ok(instances.values().any(|one| one["running"] == json!(true)))
     }
 
     async fn handle_get_server_mode(&self, cookie: &str) -> BrokerResponse {
@@ -1627,7 +1647,8 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let mode = parse_server_mode(&options);
         let config = parse_server_config(&options);
         let uhttpd_installed = self.cutover_host.has_service("uhttpd");
-        let uhttpd_running = uhttpd_installed && self.uhttpd_is_running().await;
+        let uhttpd_running =
+            uhttpd_installed && self.service_is_running("uhttpd").await.unwrap_or(false);
         BrokerResponse::ok(json!({
             "coexist": mode.coexist,
             "https_port": mode.https_port,

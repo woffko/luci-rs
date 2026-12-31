@@ -297,6 +297,7 @@ pub fn build_router_with_budget<B: BrokerClient>(
         .route("/api/bootstrap", get(api_bootstrap::<B>))
         .route("/api/search", get(api_search::<B>))
         .route("/api/uci/pending", get(api_uci_pending::<B>))
+        .route("/api/dhcp-backend", get(api_dhcp_backend::<B>))
         .route("/api/plugins", get(api_plugins_list::<B>))
         .route(
             "/api/plugins/{plugin_id}/manifest",
@@ -1696,6 +1697,35 @@ async fn api_uci_pending<B: BrokerClient>(
         .send(BrokerRequest::UciPending { cookie })
         .await
     {
+        Ok(r) => broker_json_response(r),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+/// Where Kea hands out the addresses, for the pages that set up dnsmasq and
+/// odhcpd.
+async fn api_dhcp_backend<B: BrokerClient>(
+    State(state): State<Arc<AppState<B>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(cookie) = extract_session_cookie(&headers) else {
+        return api_error(StatusCode::UNAUTHORIZED, "not authenticated");
+    };
+    let answer = state
+        .broker
+        .send(BrokerRequest::GetDhcpBackend { cookie })
+        .await;
+    match answer {
+        Ok(BrokerResponse {
+            ok: true,
+            result: Some(backend),
+            ..
+        }) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok": true, "backend": backend})),
+        )
+            .into_response(),
         Ok(r) => broker_json_response(r),
         Err(e) => api_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }

@@ -236,6 +236,11 @@ pub enum BrokerRequest {
     FilterMenuRoutes {
         cookie: String,
     },
+    /// Asks on which networks Kea hands out the addresses, and where dnsmasq
+    /// and odhcpd still do. Every session may ask.
+    GetDhcpBackend {
+        cookie: String,
+    },
     /// Reads `luci-rs.main` server port/coexistence configuration and `uhttpd` status.
     GetServerMode {
         cookie: String,

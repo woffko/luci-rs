@@ -1967,12 +1967,13 @@ async fn round3_a_request_too_large_for_the_broker_is_a_413() {
 /// against giving way to others.
 #[tokio::test]
 async fn round3_only_a_live_session_protects_a_connection() {
-    const READ_ROUTES: [&str; 12] = [
+    const READ_ROUTES: [&str; 13] = [
         "/api/auth/session",
         "/api/auth/sessions",
         "/api/bootstrap",
         "/api/search?q=demo",
         "/api/uci/pending",
+        "/api/dhcp-backend",
         "/api/plugins",
         "/api/plugins/native-demo/manifest",
         "/api/download/0000",

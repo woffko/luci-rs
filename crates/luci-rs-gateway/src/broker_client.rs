@@ -204,6 +204,7 @@ fn cookie_of(req: &BrokerRequest) -> Option<&str> {
         | R::SetTheme { cookie, .. }
         | R::RunConfiguredCommand { cookie, .. }
         | R::FilterMenuRoutes { cookie }
+        | R::GetDhcpBackend { cookie }
         | R::GetServerMode { cookie }
         | R::SetServerMode { cookie, .. }
         | R::GetTlsStatus { cookie }
