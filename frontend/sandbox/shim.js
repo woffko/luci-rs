@@ -1217,6 +1217,7 @@
       const { kea: how, taken = [], conflict = [] } = state[name] ?? {};
       return {
         title,
+        active: how === "active",
         failing: how === "failing",
         taken,
         conflict,
@@ -1258,7 +1259,10 @@
     for (const el of mark.fields) {
       if (el.hasAttribute(KEA_MARK)) continue;
       // Tabs only look different: all that is in their panes can be read.
-      el.inert = !el.matches(".cbi-tabmenu > li, :has(.cbi-tabmenu)");
+      const inert = !el.matches(".cbi-tabmenu > li, :has(.cbi-tabmenu)");
+      // What somebody is typing counts as a change once the field is left.
+      if (inert && el.contains(document.activeElement)) document.activeElement.blur();
+      el.inert = inert;
       el.setAttribute(KEA_MARK, "");
       taken.push(el);
     }
@@ -1284,15 +1288,16 @@
       widget.triggerValidation();
       widget.node.removeAttribute("data-changed");
     }
+    for (const input of el.querySelectorAll(".add-item > input")) input.value = "";
     for (const input of el.querySelectorAll(".cbi-input-invalid")) input.classList.remove("cbi-input-invalid");
   }
 
   // LuCI writes or deletes the value of every option of a form with "Save",
   // also of one that nobody touched or can touch. One option object serves all
   // sections of its type, hence the question for the section. When the value is
-  // left alone:
+  // left alone (somebody can have changed a field before it was hidden):
   const INACTIVE = () => true;
-  const NOT_SHOWN = (option, sid) => !option.isActive(sid);
+  const NOT_SHOWN = (option, sid) => !option.isActive(sid) && !option.getUIElement(sid)?.isChanged();
   const EMPTY = (option, sid) => !option.formvalue(sid);
   const prepared = new WeakSet();
   function holdOption(mark, option, sid, when) {
@@ -1423,7 +1428,6 @@
       const texts = [];
       if (family === kea.v4) {
         texts.push(format(_("Kea DHCP and this router's own DHCP server are both set to hand out IPv4 addresses on: %s."), names));
-        texts.push(dnsText());
       } else {
         texts.push(format(_("Kea DHCP and this router's own DHCP server are both set to hand out IPv6 addresses on: %s."), names));
       }
@@ -1433,28 +1437,38 @@
         texts.push(_("In /etc/config/dhcp, set the option dhcpv6 of these interfaces to \"disabled\", then Kea can take over."));
         route = null;
       } else if (both.every((name) => switchedOff(family, name))) {
+        if (family === kea.v4) texts.push(dnsText());
         texts.push(_("Apply the changes, then Kea can take over."));
       } else {
         const field = luciWord(family === kea.v4 ? "v4" : "v6");
         texts.push(format(_("Set \"%s\" there to \"%s\", then Kea can take over."), field, luciWord("off")));
+        if (family === kea.v4) texts.push(dnsText());
       }
       boxes.push({ look: "warning", texts, route, label: _("Interfaces") });
     }
     const { v4 } = kea;
-    const open = families.includes(v4) ? ownServers().filter((name) => !switchedOff(v4, name)) : [];
+    const own = families.includes(v4) ? ownServers() : [];
+    const open = own.filter((name) => !switchedOff(v4, name));
     const failing = families.filter((family) => family.failing);
     if (failing.length) {
       const texts = [format(_("Kea is switched on for %s, but it does not run or does not listen. The settings here stay active."), titlesOf(failing))];
-      if (!failing.includes(v4) || !ownServers().length) texts.push(_("Restart Kea to let it try again."));
+      if (!failing.includes(v4) || !own.length) texts.push(_("Restart Kea to let it try again."));
       else if (!open.length) texts.push(_("Apply the changes, then restart Kea."));
       boxes.push({ look: "warning", texts, route: kea.services });
     }
-    const here = open.filter((name) => !only || name === only);
-    if (here.length && (v4.failing || v4.taken.length || v4.conflict.length)) {
-      const texts = [format(_("This router's own DHCP server is still set to hand out IPv4 addresses on: %s."), here.join(", ")), secondText()];
+    const inQuestion = (name) => !only || name === only;
+    const todo = open.filter(inQuestion);
+    // Without anything to do there the changes wait: the router is as before.
+    const here = todo.length || v4.failing ? todo : own.filter(inQuestion);
+    // Kea has the port as soon as it is active, whatever networks it serves.
+    if (here.length && (v4.failing || v4.active)) {
+      const texts = [format(_("This router's own DHCP server is still set to hand out IPv4 addresses on: %s."), here.join(", "))];
+      if (!v4.failing) texts.push(dnsText());
+      texts.push(secondText());
       const words = [luciWord("v4"), luciWord("off")];
       if (v4.failing) texts.push(format(_("If Kea is to take over, set \"%s\" there to \"%s\", then restart Kea."), ...words));
-      else texts.push(dnsText(), format(_("Set \"%s\" there to \"%s\". If devices there need addresses, let Kea hand them out."), ...words));
+      else if (!todo.length) texts.push(_("Apply the changes."));
+      else texts.push(format(_("Set \"%s\" there to \"%s\". If devices there need addresses, let Kea hand them out."), ...words));
       const way = only ? { route: v4.failing ? null : kea.link4 } : { route: kea.interfaces, label: _("Interfaces") };
       boxes.push({ look: "warning", texts, ...way });
     }
@@ -1617,7 +1631,7 @@
         if (row) keaNote(mark, row.parentNode, row, { look: "caution", texts: [text] });
       };
       // On any interface: dnsmasq would want the port that Kea has.
-      if (v4.taken.length && rowOf(node, "dhcpv4") && stored("ignore") === "1" && stored("dhcpv4") !== "disabled") {
+      if (v4.active && rowOf(node, "dhcpv4") && stored("ignore") === "1" && stored("dhcpv4") !== "disabled") {
         caution("ignore", format(_("Before you switch this off, set \"%s\" to \"%s\"."), luciWord("v4"), luciWord("off")));
       }
       if (on4 && !names.includes("dhcp_option")) {
