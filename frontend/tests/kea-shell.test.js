@@ -141,18 +141,24 @@ test("coming back to the tab asks again, not more often than every 5 s and only 
   t.after(() => mock.restoreAll());
   const sh = await start(() => KEA.lan);
   await ready(sh);
-  time += 4900;
+  const soon = () => new Promise((r) => setTimeout(r, 60));
+  time += 4000;
   await sh.look("visible");
   assert.equal(asked(sh), 1);
-  time += 200;
+  await soon(); // One second, twenty times faster.
+  assert.equal(asked(sh), 2, "late, not left out");
+  time += 5200;
   await sh.look("hidden");
-  assert.equal(asked(sh), 1);
-  await sh.look("visible");
+  await soon();
   assert.equal(asked(sh), 2);
+  await sh.look("visible");
+  await soon();
+  assert.equal(asked(sh), 3);
   await sh.go(ELSEWHERE);
   time += 60000;
   await sh.look("visible");
-  assert.equal(asked(sh), 2);
+  await soon();
+  assert.equal(asked(sh), 3);
 });
 
 test("an answer from before the change does not bring the old state back", async () => {
@@ -175,16 +181,24 @@ test("an answer from before the change does not bring the old state back", async
   assert.deepEqual((await ready(sh)).v4, KEA.off.v4);
 });
 
-test("no answer changes nothing, and nothing is left for the next session", async () => {
+test("without an answer nothing is known, and nothing is left for the next session", async () => {
   let now = KEA.lan;
   const sh = await start(() => now);
   for (const failed of [{ status: 502, json: { ok: false, error: "broker timeout" } }, { status: 404, json: { ok: false } }]) {
     now = failed;
     await sh.go("admin/network/network");
-    assert.deepEqual((await ready(sh)).v4, KEA.lan.v4);
-    assert.deepEqual(synced(sh), []);
+    assert.equal(await ready(sh), null);
+    now = KEA.lan;
     await sh.go(DHCP);
     await ready(sh);
+    now = failed;
+    sh.send({ type: "uci.revert" });
+    await flush();
+    assert.equal(synced(sh).at(-1), null);
+    now = KEA.lan;
+    await new Promise((r) => setTimeout(r, 700));
+    await flush();
+    assert.deepEqual(synced(sh).at(-1).v4, KEA.lan.v4, "asked again after a while");
   }
   // The session ends while an answer is on its way.
   const late = deferred();
@@ -221,4 +235,16 @@ test("a Kea that has just started is looked at once more", async () => {
   await ready(slow);
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal(asked(slow), 2, "not for ever");
+});
+
+test("an open page asks again as long as Kea is not off", async () => {
+  let now = KEA.lan;
+  const sh = await start(() => now);
+  await ready(sh);
+  now = KEA.off;
+  const wait = () => new Promise((r) => setTimeout(r, 1700)); // Half a minute, twenty times faster.
+  await wait();
+  assert.deepEqual([asked(sh), synced(sh).at(-1).v4], [2, KEA.off.v4]);
+  await wait();
+  assert.equal(asked(sh), 2, "without Kea there is nothing to wait for");
 });

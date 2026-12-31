@@ -23,6 +23,8 @@ const links = (frame) => frame.$$eval(".luci-rs-kea a", (list) => list.map((a) =
 const TAGS = ["__settags__", "__tags__", "__tagsparent__", "__uc__", "__vc__"];
 const DEVICE_WIDE = ["__pxe__", ...TAGS, "authoritative", "dhcp_boot", "dhcpleasemax", "leasefile", "logdhcp", "maindhcp", "quietdhcp", "readethers", "sequential_ip"];
 const POOL = ["dhcp_option", "dhcp_option_force", "dhcpv4", "ipv6_only_preferred", "limit", "netmask", "start"];
+const guestPool = (more) => ({ ".type": "dhcp", ".name": "guest", ".index": 9, interface: "guest", start: "10", limit: "20", ...more });
+const DNS = "Until this is changed, the DNS of this router may not work.";
 const REASON = "Settings that Kea has taken over are inactive here.";
 
 async function openDhcp(h) {
@@ -51,6 +53,11 @@ async function save(h, frame, where = ".cbi-page-actions .cbi-button-save") {
   await h.until(async () => !(await frame.$(`${where}.spinning`)), "saved");
   await pause(300);
 }
+const pick = async (frame, name, value) => {
+  await frame.click(`#modal_overlay [data-name="${name}"] .cbi-dropdown`);
+  await frame.click(`#modal_overlay [data-name="${name}"] .cbi-dropdown > .dropdown > li[data-value="${value}"]`);
+  await pause(100);
+};
 const saveDialog = async (h, frame) => {
   await save(h, frame, "#modal_overlay .button-row .cbi-button-positive");
   await frame.waitForFunction(() => !document.body.classList.contains("modal-overlay-active"));
@@ -169,23 +176,49 @@ keaTest("DHCPv6 that is on for the interface is not locked, and dhcpv6=disabled 
 
 keaTest("two servers for one network: nothing is locked, the notice names the switch", {}, async (h) => {
   const { uci } = router(h.gw, { dhcp: KEA.conflict, change: (all) => (all.dhcp.lan.dhcpv4 = "server") });
-  const text =
-    "Kea DHCP and this router's own DHCP server are both set to hand out IPv4 addresses on: lan. " + 'Set "DHCPv4 Service" there to "disabled", then Kea can take over.';
+  const both = `Kea DHCP and this router's own DHCP server are both set to hand out IPv4 addresses on: lan. ${DNS}`;
+  const text = `${both} Set "DHCPv4 Service" there to "disabled", then Kea can take over.`;
   let frame = await openDhcp(h);
   assert.deepEqual([await inactive(frame), await mutedTabs(frame), await notes(frame), await links(frame)], [[], [], [text], [INTERFACES]]);
   frame = await openPool(h);
   assert.deepEqual([await inactive(frame), await notes(frame), await links(frame)], [[], [text], []]);
   // As the notice says.
   await frame.click('#modal_overlay li[data-tab="ipv4"] > a');
-  await frame.click('#modal_overlay [data-name="dhcpv4"] .cbi-dropdown');
-  await frame.click('#modal_overlay [data-name="dhcpv4"] .cbi-dropdown > .dropdown > li[data-value="disabled"]');
+  await pick(frame, "dhcpv4", "disabled");
   await saveDialog(h, frame);
   assert.equal(uci.dhcp.lan.dhcpv4, "disabled");
-  // LuCI cannot store "disabled" for DHCPv6 where dnsmasq is the server.
-  h.gw.state.dhcp = { ...KEA.conflict, v4: { kea: "off" }, v6: { kea: "active", conflict: ["lan"] }, dnsmasq_ipv6: true };
+  // Done, but not in force yet.
   frame = await openDhcp(h);
+  assert.deepEqual(await notes(frame), [`${both} Apply the changes, then Kea can take over.`]);
+  // LuCI cannot store "disabled" for DHCPv6 where dnsmasq is the server, so no
+  // button leads to that field.
+  h.gw.state.dhcp = { ...KEA.conflict, v4: { kea: "off" }, v6: { kea: "active", conflict: ["lan"] }, dnsmasq_ipv6: true };
+  await ask(h, frame);
   assert.match((await notes(frame))[0], /IPv6 addresses on: lan\. In \/etc\/config\/dhcp, set the option dhcpv6 of these interfaces to "disabled"/);
+  assert.deepEqual(await links(frame), []);
 });
+
+for (const ra of [true, false]) {
+  keaTest(`DHCPv6 goes to Kea as the notice says: only that option changes${ra ? "" : ", also without router advertisements"}`, {}, async (h) => {
+    const conflict = { ...KEA.conflict, v4: { kea: "off" }, v6: { kea: "active", conflict: ["lan"] } };
+    // LuCI stores the second one with every Save.
+    const more = { dhcpv4: "server", ipv6_only_preferred: "0", dhcpv6_pd: "0", dhcpv6_pd_min_len: "62", dns: ["2001:db8::53"], domain: ["lan.example"] };
+    const { uci } = router(h.gw, { dhcp: conflict, change: (all) => Object.assign(all.dhcp.lan, more) });
+    if (!ra) for (const name of ["ra", "ra_flags", "ra_preference"]) delete uci.dhcp.lan[name];
+    const { dhcpv6: _, ...rest } = structuredClone(uci.dhcp.lan);
+    let frame = await openPool(h);
+    assert.match((await notes(frame))[0], /IPv6 addresses on: lan\. Set "DHCPv6-Service" there to "disabled"/);
+    await frame.click('#modal_overlay li[data-tab="ipv6"] > a');
+    await pick(frame, "dhcpv6", "");
+    await saveDialog(h, frame);
+    assert.deepEqual(uci.dhcp.lan, rest);
+    h.gw.state.dhcp = KEA.lan6;
+    await h.open(DHCP);
+    frame = await openPool(h);
+    await saveDialog(h, frame);
+    assert.deepEqual(uci.dhcp.lan, rest, "with the next Save, too");
+  });
+}
 
 keaTest("the notice calls the switch as the page does in its language", {}, async (h) => {
   // As in LuCI's German catalog; the sentence itself is not translated here.
@@ -197,17 +230,73 @@ keaTest("the notice calls the switch as the page does in its language", {}, asyn
 });
 
 keaTest("a second server for DHCPv4 on another interface gets a warning, its switch is open", {}, async (h) => {
-  const guest = { ".type": "dhcp", ".name": "guest", ".index": 9, interface: "guest", start: "10", limit: "20", dhcpv4: "server" };
-  router(h.gw, { dhcp: { ...KEA.lan, served: served({ v6: true }, { v4: true }) }, change: (all) => (all.dhcp.guest = guest) });
-  let frame = await openPool(h, "guest");
-  assert.deepEqual(await inactive(frame, "#modal_overlay"), []);
-  assert.match((await notes(frame))[0], /on: lan\. A second DHCPv4 server cannot run beside Kea, not even on another interface\.$/);
-  // Off there as well: only the switch itself is locked.
+  const { uci } = router(h.gw, { dhcp: { ...KEA.lan, served: served({ v6: true }, { v4: true }) }, change: (all) => (all.dhcp.guest = guestPool()) });
+  const second = "A second DHCPv4 server cannot run beside Kea, not even on another interface.";
+  const text = `This router's own DHCP server is still set to hand out IPv4 addresses on: guest. ${second} ${DNS} Set "DHCPv4 Service" there to "disabled". If devices there need addresses, let Kea hand them out.`;
+  let frame = await openDhcp(h);
+  assert.deepEqual([(await notes(frame))[1], (await links(frame))[1]], [text, INTERFACES]);
+  frame = await openPool(h, "guest");
+  assert.deepEqual([await inactive(frame, "#modal_overlay"), await notes(frame), await links(frame)], [[], [text], ["admin/services/kea/dhcp4"]]);
+  // Off there as well: only the switch itself is locked, and the reason is
+  // not that Kea serves this network.
+  await frame.click('#modal_overlay li[data-tab="ipv4"] > a');
+  await pick(frame, "dhcpv4", "disabled");
+  await saveDialog(h, frame);
+  assert.equal(uci.dhcp.guest.dhcpv4, "disabled");
   h.gw.state.dhcp = KEA.lan;
-  guest.dhcpv4 = "disabled";
+  frame = await openDhcp(h);
+  assert.equal((await notes(frame)).some((note) => /guest/.test(note)), false);
+  frame = await openPool(h, "guest");
+  assert.deepEqual([await inactive(frame, "#modal_overlay"), await notes(frame)], [["dhcpv4"], [`Kea DHCP hands out the IPv4 addresses on: lan. ${second}`]]);
+  frame = await h.open(DHCP).then(() => openPool(h));
+  assert.equal((await notes(frame)).some((note) => /guest/.test(note)), false);
+});
+
+keaTest('"Ignore interface" beside Kea: a word before it is switched off, on any interface', {}, async (h) => {
+  const { uci } = router(h.gw, { dhcp: KEA.lan, change: (all) => (all.dhcp.guest = guestPool({ ignore: "1" })) });
+  let frame = await openPool(h, "guest");
+  assert.deepEqual(await notes(frame), ['Before you switch this off, set "DHCPv4 Service" to "disabled".']);
+  uci.dhcp.guest.dhcpv4 = "disabled";
   await h.open(DHCP);
   frame = await openPool(h, "guest");
-  assert.deepEqual(await inactive(frame, "#modal_overlay"), ["dhcpv4"]);
+  assert.equal((await notes(frame)).some((note) => /Before/.test(note)), false);
+});
+
+keaTest("a setting that Kea takes over while somebody edits it shows what is stored", {}, async (h) => {
+  const { uci } = router(h.gw, { dhcp: KEA.starting });
+  // LuCI stores this one with every Save.
+  uci.dhcp.lan.ipv6_only_preferred = "0";
+  const before = structuredClone(uci.dhcp.lan);
+  const frame = await openPool(h);
+  const field = (name) => `#modal_overlay [data-name="${name}"] input`;
+  const type = async (name, value, where = "") => {
+    await frame.fill(field(name).replace(" input", `${where} input`), value);
+    await frame.press(field(name).replace(" input", `${where} input`), where ? "Enter" : "Tab");
+  };
+  await type("dhcp_option", "3,192.0.2.9", " .add-item");
+  await frame.click('#modal_overlay li[data-tab="ipv4"] > a');
+  await type("start", "x9");
+  await type("limit", "77");
+  await frame.click('#modal_overlay [data-name="dhcpv4"] .cbi-dropdown');
+  await pause(200);
+  const state = () =>
+    frame.evaluate(() => {
+      const all = (selector) => [...document.querySelectorAll(`#modal_overlay ${selector}`)];
+      const shown = ["start", "limit", "dhcp_option"].map((name) => all(`[data-name="${name}"] input`).map((i) => i.value).filter(Boolean).join());
+      return { shown, errors: all("[data-errors], .cbi-input-invalid").length, open: all(".cbi-dropdown[open]").length };
+    });
+  const typed = await state();
+  assert.deepEqual([typed.shown.slice(0, 2), typed.errors > 0, typed.open], [["x9", "77"], true, 1]);
+  h.gw.state.dhcp = KEA.lan;
+  await ask(h, frame);
+  const stored = { shown: ["100", "150", "6,192.0.2.1"], errors: 0, open: 0 };
+  assert.deepEqual(await state(), stored);
+  // Nothing of it stays behind and stops the Save when Kea is off.
+  h.gw.state.dhcp = KEA.off;
+  await ask(h, frame);
+  assert.deepEqual(await state(), stored);
+  await saveDialog(h, frame);
+  assert.deepEqual(uci.dhcp.lan, before);
 });
 
 keaTest("the words beside settings that still count, or that HA Cluster has switched", {}, async (h) => {
@@ -229,16 +318,37 @@ keaTest("the words beside settings that still count, or that HA Cluster has swit
 });
 
 keaTest("a Kea that does not run locks nothing and says so; one that starts says nothing", {}, async (h) => {
-  router(h.gw, { dhcp: KEA.failing });
-  const text = "Kea is switched on for DHCPv4, but it does not run or does not listen. The settings here stay active.";
+  const { uci } = router(h.gw, { dhcp: { ...KEA.failing, served: served({ v6: true }) } });
+  const failing = "Kea is switched on for DHCPv4, but it does not run or does not listen. The settings here stay active.";
+  const text = `${failing} Restart Kea to let it try again.`;
+  const SERVICES = "admin/services/kea/services";
   let frame = await openDhcp(h);
-  assert.deepEqual([await inactive(frame), await mutedTabs(frame), await notes(frame), await links(frame)], [[], [], [text], ["admin/services/kea/services"]]);
+  assert.deepEqual([await inactive(frame), await mutedTabs(frame), await notes(frame), await links(frame)], [[], [], [text], [SERVICES]]);
   h.gw.state.dhcp = KEA.starting;
   await ask(h, frame);
   assert.deepEqual([await inactive(frame), await notes(frame)], [[], []]);
-  h.gw.state.dhcp = KEA.failing;
+  h.gw.state.dhcp = { ...KEA.failing, served: served({ v6: true }) };
   frame = await openPool(h);
   assert.deepEqual([await inactive(frame), await notes(frame)], [[], [text]]);
+  // dnsmasq was first and has the port.
+  const cause =
+    "This router's own DHCP server is still set to hand out IPv4 addresses on: lan. A second DHCPv4 server cannot run beside Kea, not even on another interface. " +
+    'If Kea is to take over, set "DHCPv4 Service" there to "disabled", then restart Kea.';
+  uci.dhcp.lan.dhcpv4 = "server";
+  h.gw.state.dhcp = KEA.failing;
+  frame = await openDhcp(h);
+  assert.deepEqual([await inactive(frame), await notes(frame), await links(frame)], [[], [failing, cause], [SERVICES, INTERFACES]]);
+  frame = await openPool(h);
+  assert.deepEqual([await notes(frame), await links(frame)], [[failing, cause], [SERVICES]]);
+  await frame.click('#modal_overlay li[data-tab="ipv4"] > a');
+  await pick(frame, "dhcpv4", "disabled");
+  await saveDialog(h, frame);
+  frame = await openDhcp(h);
+  assert.deepEqual(await notes(frame), [`${failing} Apply the changes, then restart Kea.`]);
+  // For DHCPv6 the port can be shared: no word about the other server.
+  h.gw.state.dhcp = { ...KEA.failing, v4: { kea: "off" }, v6: { kea: "failing" } };
+  await ask(h, frame);
+  assert.deepEqual(await notes(frame), [text.replace("DHCPv4", "DHCPv6")]);
 });
 
 keaTest("Kea is switched off while the page is open: everything is back, and works", {}, async (h) => {
@@ -350,6 +460,18 @@ keaTest("the status overview: no reservations for Kea's leases, and a way to the
   // "Hide" folds the notice in with the card.
   await frame.click("#view .cbi-title :is(button, .label)");
   assert.equal(await h.visible("#view .luci-rs-kea", frame), false);
+});
+
+keaTest("the status overview: odhcpd still serves another network", {}, async (h) => {
+  router(h.gw, { dhcp: { ...KEA.lan6, served: served({ v4: true }, { v6: true }) } });
+  const frame = await h.start("admin/status/overview");
+  await frame.waitForSelector("#status_leases6 .cbi-button-apply");
+  await settled(h);
+  assert.equal((await notes(frame)).length, 1);
+  assert.equal(await frame.$eval("#status_leases6 .cbi-button-apply", (button) => button.inert), false);
+  h.gw.state.dhcp = KEA.lan6;
+  await ask(h, frame);
+  assert.equal(await frame.$eval("#status_leases6 .cbi-button-apply", (button) => button.inert), true);
 });
 
 keaTest("the Dashboard application: the notice is with the leases, and stays", {}, async (h) => {

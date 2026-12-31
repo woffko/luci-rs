@@ -1864,6 +1864,7 @@ body.modal-overlay-active #modal_overlay {
   color: var(--text-muted);
 }
 .cbi-value[data-luci-rs-kea] .cbi-dynlist > .item::after { display: none; }
+.cbi-value[data-luci-rs-kea] input[type="checkbox"] { accent-color: var(--text-muted); }
 .cbi-value[data-luci-rs-kea] > .cbi-value-field > .cbi-checkbox > input:checked { background: var(--text-muted); }
 .cbi-value[data-luci-rs-kea] > .cbi-value-field > .cbi-checkbox > input:checked::after { background: var(--bg-surface); }
 .cbi-tabmenu > li[data-luci-rs-kea] > a {

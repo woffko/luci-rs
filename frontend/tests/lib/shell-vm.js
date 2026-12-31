@@ -349,7 +349,12 @@ function startShell(options = {}) {
     },
     fetch: fetchStub,
     // The pauses of the shell (arming a dialog, ...) run twenty times faster.
-    setTimeout: (fn, ms) => setTimeout(fn, (ms || 0) / 20),
+    setTimeout(fn, ms) {
+      const t = setTimeout(fn, (ms || 0) / 20);
+      // What asks again for ever does not keep the test running.
+      if (ms >= 30000) t.unref();
+      return t;
+    },
     clearTimeout,
     setInterval(fn, ms) {
       const t = setInterval(fn, ms);

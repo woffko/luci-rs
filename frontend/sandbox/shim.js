@@ -1244,6 +1244,7 @@
   // stays untouched, so a second run changes nothing and the runs end.
   function markKea() {
     const mark = { fields: new Set(), held: new Map(), notes: [] };
+    const taken = [];
     try {
       if (kea) KEA_PAGES[VIEW_PATH](mark);
     } catch (err) {
@@ -1259,12 +1260,31 @@
       // Tabs only look different: all that is in their panes can be read.
       el.inert = !el.matches(".cbi-tabmenu > li, :has(.cbi-tabmenu)");
       el.setAttribute(KEA_MARK, "");
-      for (const input of el.querySelectorAll(".cbi-input-invalid")) input.classList.remove("cbi-input-invalid");
+      taken.push(el);
     }
     for (const { node } of keaNotes) if (!mark.notes.some((n) => n.node === node)) node.remove();
     keaFields = mark.fields;
     keaHeld = mark.held;
     keaNotes = mark.notes;
+    if (!taken.length) return;
+    taken.forEach(showStored);
+    // LuCI counts the errors on its tabs again.
+    document.dispatchEvent(new CustomEvent("dependency-update"));
+  }
+
+  // What somebody has typed is not saved when Kea takes the setting over
+  // meanwhile: it shows what is stored. Nobody could correct an error there.
+  function showStored(el) {
+    for (const list of el.querySelectorAll(".cbi-dropdown[open]")) window.L.dom.findClassInstance(list)?.closeDropdown(list, true);
+    for (const field of [el, ...el.querySelectorAll("[data-field]")]) {
+      const option = field.dataset.field && optionOf(field);
+      const widget = option && option.getUIElement?.(sectionOf(field));
+      if (!widget?.isChanged()) continue;
+      widget.setValue(option.cfgvalue(sectionOf(field)) ?? option.default ?? "");
+      widget.triggerValidation();
+      widget.node.removeAttribute("data-changed");
+    }
+    for (const input of el.querySelectorAll(".cbi-input-invalid")) input.classList.remove("cbi-input-invalid");
   }
 
   // LuCI writes or deletes the value of every option of a form with "Save",
@@ -1369,6 +1389,9 @@
       : format(_("Kea DHCP hands out the IPv6 addresses on: %s."), names);
   };
   const managedText = () => _("Managed by Kea DHCP.");
+  const secondText = () => _("A second DHCPv4 server cannot run beside Kea, not even on another interface.");
+  // dnsmasq ends when it finds the port for DHCPv4 taken, and DNS ends with it.
+  const dnsText = () => _("Until this is changed, the DNS of this router may not work.");
   const inactiveText = () => _("Settings that Kea has taken over are inactive here.");
   // In the words of LuCI's own catalog, as the page shows them, without the
   // markup that some translations hold (<abbr>).
@@ -1377,32 +1400,63 @@
   const titlesOf = (families) => families.map((family) => family.title).join("/");
   const linkOf = (family) => (family === kea.v4 ? kea.link4 : kea.link6);
 
+  /** Whether the operator has switched the family off there, for the most part
+   * in changes that are not applied yet. */
+  function switchedOff(family, name) {
+    const pools = (moduleInstances.get("uci")?.sections("dhcp", "dhcp") ?? []).filter((pool) => pool.interface === name);
+    const off = family === kea.v4 ? (pool) => pool.dhcpv4 === "disabled" : (pool) => [undefined, "", "disabled"].includes(pool.dhcpv6);
+    return pools.length > 0 && pools.every(off);
+  }
+
+  /** Networks where the router's own server is to hand out IPv4 addresses, and
+   * Kea does not. The port for DHCPv4 goes to one server, for all interfaces. */
+  const ownServers = () => Object.keys(kea.served ?? {}).filter((name) => kea.served[name].v4 && !kea.v4.conflict.includes(name));
+
   /** What the operator has to know before any of the settings: two servers for
    * one network, or a Kea that does nothing. */
   function keaWarnings(families, only = null) {
     const boxes = [];
     for (const family of families) {
-      const names = family.conflict.filter((name) => !only || name === only).join(", ");
+      const both = family.conflict.filter((name) => !only || name === only);
+      const names = both.join(", ");
       if (!names) continue;
       const texts = [];
       if (family === kea.v4) {
         texts.push(format(_("Kea DHCP and this router's own DHCP server are both set to hand out IPv4 addresses on: %s."), names));
+        texts.push(dnsText());
       } else {
         texts.push(format(_("Kea DHCP and this router's own DHCP server are both set to hand out IPv6 addresses on: %s."), names));
       }
+      let route = only ? null : kea.interfaces;
       if (family === kea.v6 && kea.dnsmasq_ipv6) {
         // LuCI has no such choice: without the option dnsmasq goes on.
         texts.push(_("In /etc/config/dhcp, set the option dhcpv6 of these interfaces to \"disabled\", then Kea can take over."));
+        route = null;
+      } else if (both.every((name) => switchedOff(family, name))) {
+        texts.push(_("Apply the changes, then Kea can take over."));
       } else {
         const field = luciWord(family === kea.v4 ? "v4" : "v6");
         texts.push(format(_("Set \"%s\" there to \"%s\", then Kea can take over."), field, luciWord("off")));
       }
-      boxes.push({ look: "warning", texts, route: only ? null : kea.interfaces, label: _("Interfaces") });
+      boxes.push({ look: "warning", texts, route, label: _("Interfaces") });
     }
+    const { v4 } = kea;
+    const open = families.includes(v4) ? ownServers().filter((name) => !switchedOff(v4, name)) : [];
     const failing = families.filter((family) => family.failing);
     if (failing.length) {
       const texts = [format(_("Kea is switched on for %s, but it does not run or does not listen. The settings here stay active."), titlesOf(failing))];
+      if (!failing.includes(v4) || !ownServers().length) texts.push(_("Restart Kea to let it try again."));
+      else if (!open.length) texts.push(_("Apply the changes, then restart Kea."));
       boxes.push({ look: "warning", texts, route: kea.services });
+    }
+    const here = open.filter((name) => !only || name === only);
+    if (here.length && (v4.failing || v4.taken.length || v4.conflict.length)) {
+      const texts = [format(_("This router's own DHCP server is still set to hand out IPv4 addresses on: %s."), here.join(", ")), secondText()];
+      const words = [luciWord("v4"), luciWord("off")];
+      if (v4.failing) texts.push(format(_("If Kea is to take over, set \"%s\" there to \"%s\", then restart Kea."), ...words));
+      else texts.push(dnsText(), format(_("Set \"%s\" there to \"%s\". If devices there need addresses, let Kea hand them out."), ...words));
+      const way = only ? { route: v4.failing ? null : kea.link4 } : { route: kea.interfaces, label: _("Interfaces") };
+      boxes.push({ look: "warning", texts, ...way });
     }
     return boxes;
   }
@@ -1418,7 +1472,7 @@
 
   /** Marks the sub-tabs of a section whose fields are all inactive, and says
    * why. `mixed`: also says it in those with other fields. */
-  function markPanes(mark, node, route, { mixed = false, more = {} } = {}) {
+  function markPanes(mark, node, route, { mixed = false, more = {}, why = {} } = {}) {
     for (const pane of node.querySelectorAll(":scope > [data-tab]")) {
       const rows = [...pane.querySelectorAll(":scope > .cbi-value:not(.hidden)")];
       const inactive = rows.filter((row) => mark.fields.has(row)).length;
@@ -1427,8 +1481,9 @@
       const entry = node.previousElementSibling?.querySelector(`:scope > li[data-tab="${pane.dataset.tab}"]`);
       if (whole && entry) mark.fields.add(entry);
       if (!whole && !mixed) continue;
-      const texts = [whole ? managedText() : inactiveText()].concat(more[pane.dataset.tab] ?? []);
-      keaNote(mark, pane, pane.firstElementChild, { texts, route });
+      const own = why[pane.dataset.tab];
+      const texts = (own?.texts ?? [whole ? managedText() : inactiveText()]).concat(more[pane.dataset.tab] ?? []);
+      keaNote(mark, pane, pane.firstElementChild, { texts, route: own ? own.route : route });
     }
   }
 
@@ -1539,7 +1594,9 @@
       if (v4.taken.length && stored("dhcpv4") === "disabled" && !v4.conflict.includes(name)) names.push("dhcpv4");
       lockRows(mark, node, names);
       const byCluster = stored("ha_cluster_dhcpv4") ? format(_("HA Cluster has switched DHCPv4 off here. Change it on the page \"%s\"."), luciWord("ha")) : [];
-      markPanes(mark, node, on4 || !on6 ? kea.link4 : kea.link6, { mixed: true, more: { ipv4: byCluster } });
+      // Kea has taken over nothing here, but has the port.
+      const why = on4 || !v4.taken.length ? {} : { ipv4: { texts: [servesText(v4), secondText()], route: kea.link4 } };
+      markPanes(mark, node, on4 || !on6 ? kea.link4 : kea.link6, { mixed: true, more: { ipv4: byCluster }, why });
 
       const off6 = [undefined, null, "", "disabled"].includes(stored("dhcpv6"));
       if (on6 && off6) {
@@ -1551,14 +1608,16 @@
         // dnsmasq may serve DHCPv6 again.
         keepRows(mark, node, ["dhcpv6"], EMPTY);
       }
-      // LuCI hides these while DHCPv6 is off here, and would delete them.
-      if (on6) keepRows(mark, node, ["dhcpv6_pd", "dhcpv6_pd_min_len", "ntp"], NOT_SHOWN);
+      // LuCI hides these while DHCPv6 is off here, and would delete them. Before
+      // Kea has taken over, too: the notice asks for that step.
+      if (on6 || v6.conflict.includes(name)) keepRows(mark, node, ["dhcpv6_pd", "dhcpv6_pd_min_len", "ntp", "dns", "dns_service", "dnr", "domain"], NOT_SHOWN);
 
       const caution = (option, text) => {
         const row = rowOf(node, option);
         if (row) keaNote(mark, row.parentNode, row, { look: "caution", texts: [text] });
       };
-      if (on4 && stored("ignore") === "1" && stored("dhcpv4") !== "disabled") {
+      // On any interface: dnsmasq would want the port that Kea has.
+      if (v4.taken.length && rowOf(node, "dhcpv4") && stored("ignore") === "1" && stored("dhcpv4") !== "disabled") {
         caution("ignore", format(_("Before you switch this off, set \"%s\" to \"%s\"."), luciWord("v4"), luciWord("off")));
       }
       if (on4 && !names.includes("dhcp_option")) {
@@ -1569,9 +1628,6 @@
       if (!menu?.matches(".cbi-tabmenu")) continue;
       // An interface without a static address has no settings for DHCPv4.
       const boxes = keaWarnings([v4, v6].filter((family) => rowOf(node, family === v4 ? "dhcpv4" : "dhcpv6")), name);
-      if (v4.taken.length && !on4 && !v4.conflict.includes(name) && kea.served?.[name]?.v4) {
-        boxes.push({ look: "warning", texts: [servesText(v4), _("A second DHCPv4 server cannot run beside Kea, not even on another interface.")], route: kea.link4 });
-      }
       for (const box of boxes) keaNote(mark, menu.parentNode, menu, box);
     }
   }
@@ -1602,7 +1658,8 @@
   function markLeaseCard(mark) {
     const { v4, v6 } = kea;
     for (const [family, id] of [[v4, "status_leases"], [v6, "status_leases6"]]) {
-      if (!family.taken.length) continue;
+      // The port for DHCPv4 is Kea's on all interfaces, that for DHCPv6 is not.
+      if (!family.taken.length || (family === v6 && !v6.alone)) continue;
       for (const button of document.querySelectorAll(`#view #${id} .cbi-button-apply`)) mark.fields.add(button);
     }
     // Without leases the card holds nothing but a sentence: it is known by its

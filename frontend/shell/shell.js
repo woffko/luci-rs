@@ -434,6 +434,7 @@
   const DHCP_VIEWS = ["network/dhcp", "network/interfaces", "status/index", "dashboard/index"];
   const KEA_ROUTE = "admin/services/kea";
   const DHCP_SETTLE_MS = 11000; // the device judges a Kea that has run for 10 s
+  const DHCP_AGAIN_MS = 30000; // Kea can end without a word to this page
   const DHCP_LOOK_MS = 5000;
   const showsDhcp = () => DHCP_VIEWS.includes(state.channelParams?.get("view"));
   const changesKea = (call) => call.object === "luci.kea" && !/^(?:get|list|validate)/.test(call.method);
@@ -458,32 +459,40 @@
   let dhcpShown = 0;
   let dhcpAskedAt = 0;
   let dhcpTimer = null;
-  /** Asks the device. Without an answer the state stays as it is. A Kea that
-   * has only just started is asked about once more, `settled` is that time. */
+  /** Asks the device. Without an answer nothing is known, and the page locks
+   * nothing. As long as Kea is not off for certain, the open page asks again:
+   * after a while, or earlier once if Kea has only just started (`settled` is
+   * that time). On a device without Kea there is one question for each page. */
   async function refreshDhcp(settled = false) {
     const session = state.csrf;
     const turn = ++dhcpAsked;
     dhcpAskedAt = performance.now();
     clearTimeout(dhcpTimer);
     const { ok, json } = await apiFetch("/api/dhcp-backend");
-    if (!ok || !json?.ok || session !== state.csrf) return;
     // As above: what was asked later is newer.
-    if (turn < dhcpShown) return;
+    if (session !== state.csrf || turn < dhcpShown) return;
     dhcpShown = turn;
-    state.dhcp = json.backend || null;
-    if (state.channelPort && showsDhcp()) state.channelPort.postMessage({ type: "dhcp.sync", dhcp: dhcpForPage() });
-    if (settled || ![state.dhcp?.v4, state.dhcp?.v6].some((family) => family?.kea === "starting")) return;
-    clearTimeout(dhcpTimer);
-    dhcpTimer = setTimeout(() => {
-      if (state.csrf && showsDhcp()) refreshDhcp(true);
-    }, DHCP_SETTLE_MS);
+    const known = state.dhcp;
+    state.dhcp = (ok && json?.ok && json.backend) || null;
+    if ((known || state.dhcp) && state.channelPort && showsDhcp()) state.channelPort.postMessage({ type: "dhcp.sync", dhcp: dhcpForPage() });
+    const families = [state.dhcp?.v4?.kea, state.dhcp?.v6?.kea];
+    if (families.every((kea) => kea === "off")) return;
+    const soon = !settled && (!state.dhcp || families.includes("starting"));
+    askDhcpIn(soon ? DHCP_SETTLE_MS : DHCP_AGAIN_MS, soon);
   }
   const refreshShownDhcp = () => {
     if (state.csrf && showsDhcp()) refreshDhcp();
   };
+  function askDhcpIn(ms, settled = false) {
+    clearTimeout(dhcpTimer);
+    // Out of sight it can wait until the operator comes back.
+    dhcpTimer = setTimeout(() => {
+      if (state.csrf && showsDhcp() && document.visibilityState === "visible") refreshDhcp(settled);
+    }, ms);
+  }
   // Somebody may have switched Kea in another tab.
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && performance.now() - dhcpAskedAt >= DHCP_LOOK_MS) refreshShownDhcp();
+    if (document.visibilityState === "visible" && showsDhcp()) askDhcpIn(Math.max(0, dhcpAskedAt + DHCP_LOOK_MS - performance.now()));
   });
 
   function showLogin(errorMsg) {
