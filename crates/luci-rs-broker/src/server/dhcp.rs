@@ -17,7 +17,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
@@ -145,10 +145,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
         let mut facts;
         (facts, seen.configs) = files?;
         for kea in [&mut facts.dhcp4, &mut facts.dhcp6] {
-            // A file can be saved long before Kea is told to read it.
-            let since_start =
-                matches!(kea.process, Process::Running { secs } if kea.config_age < secs);
-            if since_start && !self.kea_has_read(kea).await {
+            // A file can be saved long before Kea is told to read it. All three
+            // times are of the wall clock: a step of it keeps their order.
+            let read = self.kea_read_at(kea).await.or(kea.started_at);
+            if read.is_none_or(|read| read < kea.config_changed_at) {
                 kea.config = None;
             }
         }
@@ -187,12 +187,10 @@ impl<T: UbusTransport> BrokerEngine<T> {
         Ok(facts)
     }
 
-    /// Whether Kea has read its file since the file was changed. It says when it
-    /// last took a configuration. Without an answer: no.
-    async fn kea_has_read(&self, kea: &Daemon) -> bool {
-        let Some(name) = kea.config.as_ref().and_then(|c| c.control_socket.as_ref()) else {
-            return false;
-        };
+    /// When Kea last took a configuration, if it says so.
+    async fn kea_read_at(&self, kea: &Daemon) -> Option<u64> {
+        let name = kea.config.as_ref()?.control_socket.as_ref()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         // A bare name is one in this directory.
         let path = Path::new("var/run/kea").join(name);
         let path = self.dhcp.root.join(path.strip_prefix("/").unwrap_or(&path));
@@ -205,10 +203,11 @@ impl<T: UbusTransport> BrokerEngine<T> {
             let mut answer = Vec::new();
             socket.take(64 * 1024).read_to_end(&mut answer).await.ok()?;
             let answer: Value = serde_json::from_slice(&answer).ok()?;
-            answer.pointer("/arguments/reload")?.as_u64()
+            // Less than nothing: the clock was set back since, no order is known.
+            let ago = answer.pointer("/arguments/reload")?.as_i64()?;
+            Some(u64::try_from(ago).map_or(0, |ago| now.saturating_sub(ago)))
         };
-        let read = timeout(PATIENCE, ask).await.ok().flatten();
-        read.is_some_and(|secs| secs <= kea.config_age)
+        timeout(PATIENCE, ask).await.ok().flatten()
     }
 
     /// Asks the program itself, as its init script does, but once only.
@@ -240,6 +239,11 @@ fn look_at_files(
     configs: &mut Configs,
 ) -> Facts {
     let read = |file: &str| fs::read_to_string(root.join("proc/net").join(file)).ok();
+    // A file that was put back has its old mtime.
+    let changed_at = |file: &str| {
+        let meta = fs::metadata(root.join(file)).ok()?;
+        u64::try_from(meta.mtime().max(meta.ctime())).ok()
+    };
     let daemon = |name: &str, table: &str, port, known| {
         let process = match instances.map(|i| i.get(name)) {
             None => Process::NotKnown,
@@ -264,9 +268,9 @@ fn look_at_files(
             process,
             listens_on: read(table).map(|t| bound_addresses(&t, port, little_endian)),
             hears_on,
-            config_age: fs::metadata(root.join(format!("etc/kea/kea-{name}.conf")))
-                .and_then(|meta| meta.modified())
-                .map_or(0, |at| at.elapsed().map_or(0, |age| age.as_secs())),
+            // Kea writes this file before it reads its configuration.
+            started_at: changed_at(&format!("var/run/kea/kea-{name}.kea-{name}.pid")),
+            config_changed_at: changed_at(&format!("etc/kea/kea-{name}.conf")).unwrap_or(u64::MAX),
             config: read_kea_config(&root.join(format!("etc/kea/kea-{name}.conf")), known),
         }
     };

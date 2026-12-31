@@ -17,7 +17,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::task::JoinSet;
@@ -223,6 +223,12 @@ impl Router {
             .unwrap()
             .set_modified(hour_ago)
             .unwrap();
+        // Kea was started after its file was written.
+        if file.starts_with("etc/kea/") {
+            for kea in ["kea-dhcp4", "kea-dhcp6"] {
+                self.write(&format!("var/run/kea/{kea}.{kea}.pid"), "7334");
+            }
+        }
     }
 
     fn kea(&self, instances: Value) {
@@ -567,9 +573,10 @@ async fn a_configuration_counts_once_kea_has_read_it() {
     let t = Router::new("saved").await;
     t.write("var/run/kea/.keep", "");
     let socket = UnixListener::bind(t.root.join("var/run/kea/kea4-ctrl-socket")).unwrap();
-    let reload = Arc::new(AtomicU32::new(950));
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let read_at = Arc::new(Mutex::new(now().as_secs() - 950));
     let asked = Arc::new(AtomicU32::new(0));
-    let (secs, count) = (Arc::clone(&reload), Arc::clone(&asked));
+    let (since, count) = (Arc::clone(&read_at), Arc::clone(&asked));
     tokio::spawn(async move {
         while let Ok((mut client, _)) = socket.accept().await {
             let mut question = [0; 64];
@@ -577,7 +584,7 @@ async fn a_configuration_counts_once_kea_has_read_it() {
             let question: Value = serde_json::from_slice(&question[..len]).unwrap();
             assert_eq!(question, json!({ "command": "status-get" }));
             count.fetch_add(1, Ordering::Relaxed);
-            let secs = secs.load(Ordering::Relaxed);
+            let secs = now().as_secs() - *since.lock().unwrap();
             let answer = json!({ "result": 0, "arguments": { "pid": 7334, "reload": secs } });
             client
                 .write_all(answer.to_string().as_bytes())
@@ -589,10 +596,11 @@ async fn a_configuration_counts_once_kea_has_read_it() {
     let file = r#"{ "Dhcp4": { "interfaces-config": { "interfaces": ["*"] },
         "control-socket": { "socket-type": "unix", "socket-name": "SOCKET" },
         "subnet4": [{ "subnet": "192.168.1.0/24" }] } }"#;
-    // Kea was started after the file was written: there is nothing to ask.
+    // Kea was started after the file was written, and does not say more.
     t.write("etc/kea/kea-dhcp4.conf", file);
     assert_eq!(t.backend().await["v4"], taken);
     assert_eq!(asked.load(Ordering::Relaxed), 0);
+    tokio::time::sleep(Duration::from_millis(1010)).await;
 
     let save = |name: &str| {
         let path = "etc/kea/kea-dhcp4.conf";
@@ -600,12 +608,26 @@ async fn a_configuration_counts_once_kea_has_read_it() {
     };
     save("/var/run/kea/kea4-ctrl-socket");
     assert_eq!(t.fresh_backend().await["v4"], json!({ "kea": "active" }));
-    reload.store(0, Ordering::Relaxed);
-    assert_eq!(t.fresh_backend().await["v4"], taken);
-    // Kea looks for a bare name in its own directory.
+    // The file of a backup is put back with its old time, or the clock was
+    // wrong when it was saved.
+    let conf = fs::File::options()
+        .write(true)
+        .open(t.root.join("etc/kea/kea-dhcp4.conf"));
+    let long_ago = SystemTime::now() - Duration::from_secs(864_000);
+    conf.unwrap().set_modified(long_ago).unwrap();
+    assert_eq!(t.fresh_backend().await["v4"], json!({ "kea": "active" }));
+    // Read in the second in which it was saved, late in that second. Kea looks
+    // for a bare name in its own directory.
+    while now().subsec_millis() < 800 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     save("kea4-ctrl-socket");
-    assert_eq!(t.fresh_backend().await["v4"], taken);
-    assert_eq!(asked.load(Ordering::Relaxed), 3);
+    *read_at.lock().unwrap() = now().as_secs();
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(170)).await;
+        assert_eq!(t.fresh_backend().await["v4"], taken);
+    }
+    assert_eq!(asked.load(Ordering::Relaxed), 6);
     // Nobody answers there.
     save("/var/run/kea/another");
     assert_eq!(t.fresh_backend().await["v4"], json!({ "kea": "active" }));

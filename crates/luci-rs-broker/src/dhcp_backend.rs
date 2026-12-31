@@ -96,8 +96,10 @@ pub struct Daemon {
     pub hears_on: Option<BTreeMap<String, u32>>,
     /// `None`: not known, for instance because the file includes another one.
     pub config: Option<Arc<KeaConfig>>,
-    /// Seconds since the file with it was changed.
-    pub config_age: u64,
+    /// When the file with it was changed, and when Kea was started, in seconds
+    /// of the wall clock.
+    pub config_changed_at: u64,
+    pub started_at: Option<u64>,
 }
 
 /// A logical network as netifd has it.
@@ -178,7 +180,13 @@ impl Facts {
         let Some(listens_on) = kea.listens_on.as_ref().filter(|_| secs >= SETTLED_SECS) else {
             return state(KeaState::Starting);
         };
-        if listens_on.is_empty() || kea.hears_on.as_ref().is_some_and(BTreeMap::is_empty) {
+        // The listeners for DHCPv6 are those of all programs: where Kea is told to
+        // listen there has to be one.
+        let hears_nobody = |on: &BTreeMap<String, u32>| match &kea.config {
+            Some(config) if version == Version::V6 => !on.keys().any(|d| config.listens_to(d)),
+            _ => on.is_empty(),
+        };
+        if listens_on.is_empty() || kea.hears_on.as_ref().is_some_and(hears_nobody) {
             return state(KeaState::Failing);
         }
         let leases_known = version == Version::V4 || self.odhcpd_v6_devices.is_some();
@@ -261,9 +269,10 @@ impl Facts {
         }
     }
 
-    /// Not all the listeners for DHCPv6 on this device can be others. dnsmasq
-    /// listens on every device once it serves or relays on one, and odhcpd also
-    /// as a relay without a master.
+    /// Not all the listeners for DHCPv6 on this device can be others. Each
+    /// instance of dnsmasq listens on every device once it serves or relays on
+    /// one, except where it is told to ignore the network, and odhcpd also as a
+    /// relay without a master.
     fn kea_is_among_the_listeners(&self, kea: &Daemon, device: &str) -> bool {
         let is_here = |pool: &Value| {
             let network = self.network(text(pool, "interface"));
@@ -277,8 +286,14 @@ impl Facts {
             |s: &Value| text(s, ".type") == "relay" && text(s, "server_addr").contains(':');
         let dnsmasq = self.sections().any(|(_, s)| relays(s))
             || self.dnsmasq_does_v6() && self.pools().any(|(name, p)| self.pool_serves_v6(name, p));
+        let is_ignored_by = |instance: &str| {
+            self.pools()
+                .any(|(_, p)| is_on(p, "ignore") && is_for(p, instance) && is_here(p))
+        };
+        let instances = self.instances().filter(|name| !is_ignored_by(name));
+        let others = usize::from(odhcpd) + if dnsmasq { instances.count() } else { 0 };
         let all = kea.hears_on.as_ref().and_then(|on| on.get(device));
-        all.is_some_and(|all| *all > u32::from(odhcpd) + u32::from(dnsmasq))
+        all.is_some_and(|all| *all as usize > others)
     }
 
     /// One of them is the first address of the device, which Kea goes by. Which
@@ -304,6 +319,12 @@ impl Facts {
     fn pools(&self) -> impl Iterator<Item = (&String, &Value)> {
         self.sections()
             .filter(|(_, s)| text(s, ".type") == "dhcp" && !text(s, "interface").is_empty())
+    }
+
+    /// Not in the answer of netifd: left over from a network that is gone. Both
+    /// the init script of dnsmasq and odhcpd pass over the section.
+    fn is_left_over(&self, pool: &Value) -> bool {
+        self.networks.is_some() && self.network(text(pool, "interface")).is_none()
     }
 
     /// odhcpd is to do DHCPv4 as well, whether it can or not. The init script
@@ -336,6 +357,9 @@ impl Facts {
     }
 
     fn pool_serves_v4(&self, pool: &Value) -> bool {
+        if self.is_left_over(pool) {
+            return false;
+        }
         let mode = text(pool, "dhcpv4");
         let main = self.odhcpd_is_main();
         let dnsmasq = self.dnsmasq_does_v6() || !main;
@@ -345,6 +369,9 @@ impl Facts {
     }
 
     fn pool_serves_v6(&self, section: &str, pool: &Value) -> bool {
+        if self.is_left_over(pool) {
+            return false;
+        }
         let mode = text(pool, "dhcpv6");
         // odhcpd has no `ignore` and does not look at the protocol.
         let odhcpd = self.odhcpd
@@ -367,23 +394,21 @@ impl Facts {
         odhcpd || device.is_some_and(|d| self.odhcpd_is_on(d)) || dnsmasq
     }
 
+    /// The instances of dnsmasq that the init script starts.
+    fn instances(&self) -> impl Iterator<Item = &str> {
+        self.sections()
+            .filter(|(_, s)| text(s, ".type") == "dnsmasq" && !is_on(s, "disabled"))
+            .map(|(name, _)| name.as_str())
+    }
+
     /// Whether the init script of dnsmasq makes anything of this section.
     fn dnsmasq_reads(&self, pool: &Value) -> bool {
-        let wanted = text(pool, "instance");
-        let has_instance = self.sections().any(|(name, s)| {
-            text(s, ".type") == "dnsmasq"
-                && !is_on(s, "disabled")
-                && (wanted.is_empty() || wanted == name)
-        });
         self.dnsmasq
-            && has_instance
+            && self.instances().any(|name| is_for(pool, name))
             && !is_on(pool, "ignore")
-            && match self.network(text(pool, "interface")) {
-                Some(net) => net.proto == "static",
-                // Not in the answer of netifd: left over from a network that
-                // is gone. The init script passes over it.
-                None => self.networks.is_none(),
-            }
+            && self
+                .network(text(pool, "interface"))
+                .is_none_or(|net| net.proto == "static")
     }
 
     /// odhcpd relays requests to interfaces that are master and relay
@@ -405,6 +430,12 @@ fn text<'a>(section: &'a Value, option: &str) -> &'a str {
         .get(option)
         .and_then(Value::as_str)
         .unwrap_or_default()
+}
+
+/// Whether an instance of dnsmasq gets this section: `filter_dnsmasq`.
+fn is_for(section: &Value, instance: &str) -> bool {
+    let wanted = text(section, "instance");
+    wanted.is_empty() || wanted == instance
 }
 
 /// `config_get_bool` of OpenWrt's shell library.
@@ -748,7 +779,7 @@ mod tests {
             listens_on: None,
             hears_on: devices(&["br-lan"]),
             config: KeaConfig::parse(&mut config.as_bytes().to_vec()).map(Arc::new),
-            config_age: 60,
+            ..Daemon::default()
         }
     }
 
@@ -835,6 +866,25 @@ mod tests {
             }
         }
         words
+    }
+
+    /// Two instances of dnsmasq serve `guest`, and so many listen on `lan`.
+    /// `ignored_by`: the instance that is told to ignore `lan`, "" for both.
+    fn two_of_dnsmasq(facts: &mut Facts, listeners: u32, ignored_by: Option<&str>) {
+        let sections = facts.uci.as_mut().unwrap();
+        sections.insert("second".into(), json!({ ".type": "dnsmasq" }));
+        uci(
+            facts,
+            &["guest.ignore=0", "guest.dhcpv6=server", "guest.ra=server"],
+        );
+        if let Some(instance) = ignored_by {
+            uci(
+                facts,
+                &["lan.ignore=1", &format!("lan.instance={instance}")],
+            );
+        }
+        facts.odhcpd = false;
+        facts.dhcp6.hears_on = Some(BTreeMap::from([("br-lan".into(), listeners)]));
     }
 
     type Change = fn(&mut Facts);
@@ -1021,7 +1071,7 @@ mod tests {
                     f.dhcp6.hears_on = devices(&["br-guest"]);
                 },
                 "active",
-                "active",
+                "failing",
             ),
             (
                 "it answers relays only",
@@ -1254,6 +1304,46 @@ mod tests {
                 "active",
             ),
             (
+                "two of them listen here, Kea does not",
+                |f| two_of_dnsmasq(f, 2, None),
+                TAKEN,
+                "active",
+            ),
+            (
+                "two of them listen here, and Kea",
+                |f| two_of_dnsmasq(f, 3, None),
+                TAKEN,
+                TAKEN,
+            ),
+            (
+                "both are told to ignore this network",
+                |f| two_of_dnsmasq(f, 1, Some("")),
+                TAKEN,
+                TAKEN,
+            ),
+            (
+                "one of them is told to ignore this network, the other listens",
+                |f| two_of_dnsmasq(f, 1, Some("second")),
+                TAKEN,
+                "active",
+            ),
+            (
+                "one of them is told to ignore this network, the other listens, and Kea",
+                |f| two_of_dnsmasq(f, 2, Some("second")),
+                TAKEN,
+                TAKEN,
+            ),
+            (
+                "netifd has made the device anew, odhcpd listens on another",
+                |f| {
+                    uci(f, &["guest.dhcpv6=server"]);
+                    f.odhcpd_v6_devices = Some(BTreeSet::from(["br-guest".into()]));
+                    f.dhcp6.hears_on = devices(&["br-guest"]);
+                },
+                TAKEN,
+                "failing",
+            ),
+            (
                 "two networks that relay, and no master",
                 |f| uci(f, &["lan.dhcpv6=relay", "guest.dhcpv6=relay"]),
                 TAKEN,
@@ -1349,12 +1439,17 @@ mod tests {
     #[test]
     fn a_section_that_was_left_behind_serves_nobody() {
         let mut facts = handed_over();
-        let gone = json!({ ".type": "dhcp", "interface": "usb" });
+        let gone = json!({ ".type": "dhcp", "interface": "usb", "dhcpv4": "server",
+                           "dhcpv6": "server", "ra": "server" });
         facts.uci.as_mut().unwrap().insert("usb".into(), gone);
-        assert!(!facts.stock().served["usb"].v4);
+        for maindhcp in ["odhcpd.maindhcp=0", "odhcpd.maindhcp=1"] {
+            uci(&mut facts, &[maindhcp]);
+            let usb = facts.stock().served["usb"];
+            assert!(!usb.v4 && !usb.v6, "{maindhcp}");
+        }
         facts.networks = None;
-        assert!(facts.stock().served["usb"].v4);
-        assert!(!facts.stock().served["usb"].v6);
+        let usb = facts.stock().served["usb"];
+        assert!(usb.v4 && usb.v6);
         // Two sections for one network: one that serves is enough.
         for name in ["before", "then"] {
             let mut facts = handed_over();
