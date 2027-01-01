@@ -1,20 +1,29 @@
 # `luci-rs` Architecture
 
-**Status:** Architecture Specification v1.0  
 **Target OS:** OpenWrt 25.12+ (`apk`, `procd`, `ubusd`, `rpcd`, `rpcd-mod-ucode`, `rpcd-mod-file`, `procd-ujail`)  
 **Target Architectures:** `aarch64_generic`, `x86_64`, `arm_cortex-*`, `mips` / `mipsel`, `riscv64`
 
 ---
 
-## 1. Context & Architectural Goals
+## 1. How luci-rs runs LuCI applications
 
-`luci-rs` is a pure-Rust WebUI gateway, privileged `ubus` broker, and modern browser sandbox runtime for OpenWrt 25.12+ designed to:
+The browser loads a shell and one isolated frame per application. The
+gateway serves the installed LuCI files, wraps their JavaScript modules
+and applies `luci-rs-compat.css`. The shell manages menus and separate
+choices for light or dark mode, palette and accent.
 
-1. **Replace `uhttpd`, `uhttpd-mod-ubus`, `cgi-io`, and legacy LuCI themes** and run the installed `luci-app-*` packages without edits to their files. What does not work is in the [matrix](COMPATIBILITY_MATRIX.md).
-2. **Modernize UX and visual presentation on the fly** across all installed `luci-app-*` packages via a unified Trusted App Shell, orthogonal theming (`light`/`dark`/`auto`, surfaces, and `luci.main.accent` color accents), and a drop-in theme stylesheet (`luci-rs-compat.css`).
-3. **Strengthen the security model** compared to stock LuCI (browser-exposed `sid`, zero cross-app isolation, LAN-exposed `ttyd`) and compared to designs that grant an unprivileged web server direct `/usr/share/acl.d/` access to `ubusd`.
-4. **Stay compact on embedded routers** (including `mt7621` / `mipsel_24kc` with 16–32 MB flash): `opt-level = "z"`, LTO, stripped binaries that use the musl of the device, a single-threaded Tokio runtime, and a few MB of RAM when idle.
-5. **Enable incremental migration to native modules** via a declarative JSON & Unix-socket Plugin SDK (`luci-rs-plugin-sdk`) with `replaces` route shadowing.
+The broker keeps the rpcd session and checks each request. The gateway
+has no direct access to ubus. You can run luci-rs without uhttpd,
+uhttpd-mod-ubus, cgi-io or a LuCI theme. External programs that need
+`/ubus` still need a separate server. See the [matrix](COMPATIBILITY_MATRIX.md).
+
+On devices such as mt7621 (mipsel_24kc with 16–32 MB of flash), size
+matters. The Rust build uses `opt-level = "z"`, LTO, stripped binaries
+and the device's musl. Tokio runs on a single thread. At idle the
+processes use a few MB of memory.
+
+The `luci-rs-plugin-sdk` supports JSON forms and Unix socket services.
+A plugin can use `replaces` to take over one route at a time.
 
 ### Design Rationale (OpenWrt 25.12 Ecosystem)
 
@@ -30,7 +39,7 @@ The architecture is shaped by how modern OpenWrt 25.12 LuCI applications work in
 ```mermaid
 flowchart TB
     subgraph Browser["Browser (LAN / Management)"]
-        subgraph Shell["Trusted App Shell (origin: https://router, strict CSP: script-src 'self')"]
+        subgraph Shell["shell (origin: https://router, strict CSP: script-src 'self')"]
             Nav["Sidebar (menu.d + native) · Ctrl+K · Theme & Accent · Pending Changes / Diff / Rollback"]
             Auth["Auth UI · Out-of-iframe Confirm (HTTP 428) · Native Modules (Commands, OpenVPN, Plugins)"]
             Bridge["RPC & Storage Bridge (one MessagePort per mounted page)"]
@@ -46,7 +55,7 @@ flowchart TB
     Shell <-->|"HTTPS (TLS 1.2/1.3, HTTP/2) · HttpOnly Cookie + X-CSRF-Token\nWSS /ws/app/{id}"| Gateway
 
     subgraph Router["OpenWrt 25.12+ Router"]
-        Gateway["luci-rs (webui-gateway)\nUser: luci-rs:luci-rs · procd ujail + CAP_NET_BIND_SERVICE\n#![forbid(unsafe_code)] · NO access to /var/run/ubus!"]
+        Gateway["luci-rs (gateway)\nUser: luci-rs:luci-rs · procd ujail + CAP_NET_BIND_SERVICE\n#![forbid(unsafe_code)] · NO access to /var/run/ubus!"]
         Broker["luci-rs-broker\nUser: root:root · /var/run/luci-rs-broker/broker.sock (0750 root:luci-rs)\nSO_PEERCRED · Session Store (cookie <-> rpcd_sid) · Capability Firewall"]
         Ubusd["ubusd / rpcd / rpcd-mod-ucode / rpcd-mod-file / netifd / procd"]
         Ttyd["ttyd (127.0.0.1:7681 / local WS)"]
@@ -89,11 +98,12 @@ Both processes run `/usr/libexec/luci-rs-bin` (`crates/luci-rs-bin`). The instal
      - Logout, session revocation, and password changes immediately invoke `session.destroy`, unless the `rpcd` session is still in use. While an apply waits for its confirmation, `rpcd` answers every log-in of the account with the session that applied; the last web session that has it takes it along, and one of stock LuCI is never destroyed.
      - Login uses a fail-closed decoy probe against passwordless `rpcd` and a concurrency-safe rate limiter (applied to both login and password verification). It counts wrong passwords and attempts in flight per client address (5 and 2), wrong passwords and attempts in flight together per IPv6 `/64` (20 a minute) and wrong passwords in total (40 a minute). An address that logged in within the last 7 days is exempt from the limit of its `/64` and from the total of the strangers, so nobody can lock the administrator out by guessing; known addresses share a total of their own (40 a minute).
    - Reads `/etc/shadow` for one thing: whether `root` has an empty password. Only yes or no leaves the process, to a signed-in session, and the shell shows LuCI's warning over every page until a password is set.
-   - Tells on which networks Kea DHCP has taken over from dnsmasq and odhcpd (`GET /api/dhcp-backend`), so that their settings there can be shown as inactive. It asks `procd`, `netifd`, `rpcd` and odhcpd, looks for Kea's sockets in `/proc` and reads Kea's configuration; the rules are in `dhcp_backend.rs`. Taken over means proven: Kea has run for 10 s, has a socket that receives the requests of clients on the device of the network and a subnet for it, and dnsmasq and odhcpd are set not to serve it. The address of a socket is no proof: it stays listed when `netifd` makes the device anew, and Kea hears nobody from then on. A configuration that Kea has not read yet does not count: Kea is asked over its control socket when it last read one, and without an answer the time of its start is taken. Whatever is not known leaves the settings open. One answer serves for a second, and without Kea the question costs one look at `/etc/init.d/kea`.
+   - Tells on which networks [Kea DHCP](https://kea.readthedocs.io/) has taken over from dnsmasq and odhcpd (`GET /api/dhcp-backend`), so that their settings there can be shown as inactive. It asks `procd`, `netifd`, `rpcd` and odhcpd, looks for Kea's sockets in `/proc` and reads Kea's configuration; the rules are in `dhcp_backend.rs`. Taken over means proven: Kea has run for 10 s, has a socket that receives the requests of clients on the device of the network and a subnet for it, and dnsmasq and odhcpd are set not to serve it. The address of a socket is no proof: it stays listed when `netifd` makes the device anew, and Kea hears nobody from then on. A configuration that Kea has not read yet does not count: Kea is asked over its control socket when it last read one, and without an answer the time of its start is taken. Whatever is not known leaves the settings open. One answer serves for a second, and without Kea the question costs one look at `/etc/init.d/kea`.
+   - OpenWrt packages suffice for detection. [luci-app-kea](https://github.com/woffko/luci-app-kea) supplies the pages linked from the notices.
 
 ### 3.2. Browser Per-App Sandbox
 
-- **Trusted App Shell** runs on the router origin with strict CSP:
+- **The shell** runs on the router origin with strict CSP:
   ```http
   Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://<this host>:443 https://<this host>:8443; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'
   X-Frame-Options: DENY
@@ -101,7 +111,7 @@ Both processes run `/usr/libexec/luci-rs-bin` (`crates/luci-rs-bin`). The instal
   Referrer-Policy: no-referrer
   Cache-Control: no-store
   ```
-  The two ports are for a change of the server mode: the Shell asks there whether the gateway has arrived.
+  The two ports are for a change of the server mode: the shell asks there whether the gateway has arrived.
 - **Each `luci-app-*`** runs inside:
   ```html
   <iframe
@@ -110,7 +120,7 @@ Both processes run `/usr/libexec/luci-rs-bin` (`crates/luci-rs-bin`). The instal
     src="/sandbox/app/<app-id>?route=<route>&view=<view>&nonce=<ephemeral>"
   ></iframe>
   ```
-  - **Without `allow-same-origin`:** the iframe has a unique opaque `null` origin — no access to `document.cookie`, parent DOM, Shell storage, CSRF token, or credentialed `fetch`.
+  - **Without `allow-same-origin`:** the iframe has a unique opaque `null` origin. It has no access to `document.cookie`, parent DOM, the shell's storage, CSRF token, or credentialed `fetch`.
   - **Zero `'unsafe-eval'`:** stock `luci.js` uses `eval()` inside `LuCI.prototype.require`. `luci-rs` serves wrapped modules from `/sandbox/mod/<path>.js` (`window.__luci_rs_define(id, deps, function(window, document, L, ...) { ... })`, cached by `(mtime, size, ino)` with line numbers preserved) and overrides `LuCI.prototype.require` before `new LuCI(env)`. Real OpenWrt 25.12 `cbi.js`, `luci.js`, `rpc.js`, `uci.js`, `fs.js`, and `validation.js` execute cleanly under V8 `codeGeneration: { strings: false }`.
   - **Per-App CSP Profiles (`CspProfile`):**
     - Default (most apps): `connect-src 'none'; frame-src 'none'`.
@@ -122,20 +132,22 @@ Both processes run `/usr/libexec/luci-rs-bin` (`crates/luci-rs-bin`). The instal
     - *What a policy cannot stop:* a document opened as a page of its own can navigate to any address (`location`, a link, `<meta http-equiv=refresh>`, a download link). Inside the interface the shell's `frame-src 'self'` refuses that request, but Chromium may already have looked up the host name and opened a connection. `<link rel=preconnect>`, `<link rel=dns-prefetch>` and WebRTC (STUN) reach other hosts from every sandboxed document, app pages included; Chromium implements neither CSP `webrtc 'block'` nor `X-DNS-Prefetch-Control` for them.
   - **Page address:** the policy follows from `<app-id>` alone, so the gateway serves the page document only when the menu entry `<route>` belongs to that app and opens that `<view>` (plus LuCI's own status overview for the Dashboard). Any other mix gets a plain 404 document without script: a page cannot have its own code run under the wider policy of another app.
   - **Bridge:**
-    - The page document makes a `MessageChannel` and hands one end to the Trusted Shell with its first message, `sandbox.ready`. The Shell takes it once per mount, and only with the 256-bit nonce and the app it mounted; the document does this before any code of the app runs. Everything else goes over that port. A page may send its own frame to any document of the router, but the port ends with the page document, so no other document can speak for the app or receive an answer meant for it.
-    - A second `sandbox.ready` means that the page loaded itself again, as stock LuCI does after every "Save & Apply". The Shell then mounts the same page anew, with a new nonce and a new port; menu position, address and stored values stay. More than 5 times in 10 seconds stops the page. The Shell reports a confirmation that was still open for the old document as not carried out.
-    - At the window itself the Shell only accepts `sandbox.ready` and `nav.request`, and only from the page frame. `nav.request` comes from the document the gateway serves for addresses of stock LuCI inside the frame (`/cgi-bin/luci/...`, a relative address, `/`) and names a page to open, as a link does.
-    - A page may send `rpc.call`, `rpc.batch`, `cgi.exec`, `cgi.read`, `cgi.backup`, `cgi.download` (single-use 30 s ticket), `cgi.upload` (`Transferable ArrayBuffer`), `static.get`, `storage.op` (values of its own app), `menu.get`, `nav.push`, `nav.external`, `theme.open`, `uci.apply`, `uci.confirm`, `uci.revert` and `uci.dirty`. The Shell sends `theme.sync` on its own.
-    - The stored values of a page live in the `sessionStorage` of the Shell, at most 256 KiB per app, and end with the session.
+    - The page document makes a `MessageChannel` and hands one end to the shell with its first message, `sandbox.ready`. The shell takes it once per mount, and only with the 256-bit nonce and the app it mounted; the document does this before any code of the app runs. Everything else goes over that port. A page may send its own frame to any document of the router, but the port ends with the page document, so no other document can speak for the app or receive an answer meant for it.
+    - A second `sandbox.ready` means that the page loaded itself again, as stock LuCI does after every "Save & Apply". The shell then mounts the same page anew, with a new nonce and a new port; menu position, address and stored values stay. More than 5 times in 10 seconds stops the page. The shell reports a confirmation that was still open for the old document as not carried out.
+    - At the window itself the shell only accepts `sandbox.ready` and `nav.request`, and only from the page frame. `nav.request` comes from the document the gateway serves for addresses of stock LuCI inside the frame (`/cgi-bin/luci/...`, a relative address, `/`) and names a page to open, as a link does.
+    - A page may send `rpc.call`, `rpc.batch`, `cgi.exec`, `cgi.read`, `cgi.backup`, `cgi.download` (single-use 30 s ticket), `cgi.upload` (`Transferable ArrayBuffer`), `static.get`, `storage.op` (values of its own app), `menu.get`, `nav.push`, `nav.external`, `theme.open`, `uci.apply`, `uci.confirm`, `uci.revert` and `uci.dirty`. The shell sends `theme.sync` on its own.
+    - The stored values of a page live in the `sessionStorage` of the shell, at most 256 KiB per app, and end with the session.
   - **Confirmation dialog:** the broker answers a high-risk request with HTTP 428, a one-time `confirm_id`, a reason and, where the request alone does not say what it does, details in `result` (`path`: the real file behind a link; `command`: the command line). An acceptance covers exactly what the dialog showed, is used once, and ends when its page is left. One save has one dialog that lists its calls; a call that the broker describes differently when it is repeated, or whose confirmation has expired, is shown again. Characters that hide or turn text are written out as `\uXXXX`. While the dialog is up it has the keyboard: `Escape` answers "no" and closes nothing else, `Ctrl+K` does nothing.
-  - **Pages of the Shell itself** (Commands, OpenVPN, plugins, Web Server) follow the same rules. They share one element of the window, so each asks after every wait whether it is still open.
-  - **End of the session:** a 401 stops the open page and brings up the log-in form. `invalid CSRF token` means that the session was renewed in another tab: the Shell loads itself again, once. A log-out that the broker did not confirm is not shown as done, and the browser keeps its cookie.
-  - **Menus and panels:** the theme panel is open or a menu is, not both. A click elsewhere closes either; one into the page reaches the Shell only as the loss of the focus. The order of the layers is written down in `shell.css` and tested in `assets.rs`. The log-in form closes all of them and removes the list of the pending changes, which may hold passwords.
-  - **"Save & Apply":** `rpcd` restores the previous configuration unless the Shell confirms within 90 s. The Shell does so as soon as the device answers again, also when the answer to the apply itself was lost. `rpcd` does not notice a change that it could not write, and with a full flash an empty file is left. The broker therefore compares the configuration after the apply with the one it had to become; if they differ, it has `rpcd` restore the previous one and answers `507`. "Apply unchecked" goes the same way, but the broker confirms.
+  - **Pages of the shell itself** (Commands, OpenVPN, plugins, Web Server) follow the same rules. They share one element of the window, so each asks after every wait whether it is still open.
+  - **End of the session:** a 401 stops the open page and brings up the log-in form. `invalid CSRF token` means that the session was renewed in another tab: the shell loads itself again, once. A log-out that the broker did not confirm is not shown as done, and the browser keeps its cookie.
+  - **Menus and panels:** the theme panel is open or a menu is, not both. A click elsewhere closes either; one into the page reaches the shell only as the loss of the focus. The order of the layers is written down in `shell.css` and tested in `assets.rs`. The log-in form closes all of them and removes the list of the pending changes, which may hold passwords.
+  - **"Save & Apply":** `rpcd` restores the previous configuration unless the shell confirms within 90 s. The shell does so as soon as the device answers again, also when the answer to the apply itself was lost. `rpcd` does not notice a change that it could not write, and with a full flash an empty file is left. The broker therefore compares the configuration after the apply with the one it had to become; if they differ, it has `rpcd` restore the previous one and answers `507`. "Apply unchecked" goes the same way, but the broker confirms.
 
 ### 3.3. Per-App Capability Firewall
 
-For every RPC from `<app-id>`, `luci-rs-broker` enforces the intersection:
+In enforcing mode, the broker allows a call only when the account and
+the application both have permission. This application policy is separate
+from the network firewall.
 
 $$\text{Allowed}(sid, app, scope, obj, fn) = \text{rpcd.session.access}(sid, scope, obj, fn) \;\land\; \text{AppPolicy}(app, scope, obj, fn)$$
 
@@ -150,7 +162,7 @@ $$\text{Allowed}(sid, app, scope, obj, fn) = \text{rpcd.session.access}(sid, sco
   - `enforcing` (default) — rejects out-of-policy calls and returns structured audit violation details.
   - `learning` — permits within the operator's `rpcd` ACL while logging a ready-to-paste minimal `acl.d` JSON snippet.
   - `admin-unrestricted` — explicit opt-in for root-equivalent admin tools (`filemanager`, `acl`).
-- **Confirmations, in every mode:** high-risk actions (`system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` write, writing `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/apk/keys/*` or a device below `/dev`, removing a directory that holds such a file) return `HTTP 428 Precondition Required` for out-of-iframe confirmation in Trusted Shell. Commands are not among them (`file.exec`, `cgi-exec`): status pages run them all the time, and they need a grant in an ACL file like everything else.
+- **Confirmations, in every mode:** high-risk actions (`system.reboot`, `rpc-sys.upgrade_start`, `luci.setPassword`, `uci:rpcd` write, writing `/etc/shadow`, `/etc/dropbear/authorized_keys`, `/etc/rc.local`, `/etc/apk/keys/*` or a device below `/dev`, removing a directory that holds such a file) return `HTTP 428 Precondition Required` for out-of-iframe confirmation in the shell. Commands are not among them (`file.exec`, `cgi-exec`): status pages run them all the time, and they need a grant in an ACL file like everything else.
 
 ### 3.4. Hardened `cgi-io` & WebSocket Reverse Proxy
 
@@ -159,7 +171,7 @@ $$\text{Allowed}(sid, app, scope, obj, fn) = \text{rpcd.session.access}(sid, sco
 - **Backup Inspection (`inspect_backup_tar_gz`):** `POST /api/app/<id>/inspect-backup`, not used by any page yet: LuCI's own page restores a backup with `sysupgrade`. Streaming decompression cap against gzip bombs (checking both declared tar sizes and actual decompressed byte limit + gzip CRC32 trailer) and strict rejection of absolute paths, `..`, devices, FIFOs, and unsafe symlinks/hardlinks.
 - **The connection of the browser (`luci-peeraddr`):** This one program gets `REMOTE_ADDR` and `SERVER_ADDR` in addition to the fixed environment, as from the web server of stock LuCI. The gateway takes both from the socket of the request, never from its text. With the answer LuCI warns before an apply that changes the interface the browser is connected through. The panel of the pending changes, which applies without a page, asks the same question.
 - **Signing in at a new address:** Every apply with rollback has an id that the shell chooses. The broker keeps the last ones: the account, the `rpcd` session, the time that is left and what became of it, once it has seen that the files were written. A shell of that account that starts meanwhile, at the new address of the device or in a reloaded tab, confirms the apply after the usual pause, as stock LuCI does. A confirmation names its apply, so a forgotten tab cannot confirm a later one, and the shell says "restored" only when the broker has said so.
-- **Subprocess Execution (`run_bounded_command`):** Direct `exec` without shell (or broker-fetched UCI command for `RunConfiguredCommand`), `env_clear()`, fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `process_group(0)` with `SIGKILL` of the entire process group on timeout, on output cap overflow, and when the client is gone. The package manager is the exception, because it may be replacing luci-rs itself: it goes on without its client, and it leaves the cgroup of the broker, whose members procd kills when the broker ends. For that a shell starts it, with a fixed script and the command line as arguments. Only one such operation runs at a time, whether its caller still waits or not. Output is cut (`truncated` in the answer of `RunConfiguredCommand`) or sent as base64 (`CgiExec`) when its JSON text would not fit the 24 MiB that the gateway takes.
+- **Subprocess Execution (`run_bounded_command`):** Direct `exec` without a shell (or broker-fetched UCI command for `RunConfiguredCommand`), `env_clear()`, fixed `PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `process_group(0)` with `SIGKILL` of the entire process group on timeout, on output cap overflow, and when the client is gone. The package manager is the exception, because it may be replacing luci-rs itself: it goes on without its client, and it leaves the cgroup of the broker, whose members procd kills when the broker ends. For that a shell starts it, with a fixed script and the command line as arguments. Only one such operation runs at a time, whether its caller still waits or not. Output is cut (`truncated` in the answer of `RunConfiguredCommand`) or sent as base64 (`CgiExec`) when its JSON text would not fit the 24 MiB that the gateway takes.
 - **WebSocket Proxy (`/ws/app/{app_id}`):** Requires valid `HttpOnly` session cookie, mandatory same-origin `Origin` header (anti-CSWSH), and broker `AuthorizeWs` write-level ACL verification before `101 Switching Protocols` to local `ttyd` (`Sec-WebSocket-Protocol: tty`). The proxy speaks plain `ws://`, so it connects only to a loopback address; `localhost` is mapped, not looked up. Another `ttyd_upstream` in an older configuration is logged at start and refused with 403, while the web interface itself still starts. At most 8 sessions, 4 per address; a message or frame above 1 MiB in either direction ends the session.
 - **Unified `Host` Validation:** Enforced before `:80 -> :443` redirect and on every request, blocking host-header injection and open redirects.
 
@@ -228,25 +240,32 @@ A socket plugin can bring its own pages and hold sessions over a WebSocket. [PLU
 - **Login and apply.** The English form works immediately. A background language request followed by `/api/i18n/<lang>?part=shell` has a shared 300 ms deadline. This part leaves out the texts of the LuCI pages, which are most of the merged map. Bootstrap supplies the shell and frames with the merged map. After a successful apply that included the language option, the shell asks for the language again, up to three times while the setting is unknown or still the old one, and reloads the same route if the language changed. If the operator has opened another page meanwhile, a notice asks for the reload instead, because that page may hold input. With rollback enabled, this happens only after confirmation.
 - **Runtime and search.** The shell and page frames load the same content-tagged `frontend/common/i18n.js` before their controllers. It implements LuCI's canonical hash, indexed plural keys, a bounded expression parser and placeholder formatting. Each document sets its own language. Route keys, icons, stored section IDs and `menu.get` stay independent of display text. Search matches both languages and returns the visible labels for highlighting. See [Translating luci-rs](TRANSLATING.md) for catalog maintenance and testing.
 - **Built-in Native Replacements (`replaces`) for the 2 Non-JS Legacy Packages:**
-  - `builtin-commands` (`replaces: admin/system/commands/dashboard`) — replaces `commands.ut` / `commands.uc`; broker fetches `luci.@command[section_id]` from UCI and executes with Trusted Shell confirmation (`HTTP 428`).
+  - `builtin-commands` (`replaces: admin/system/commands/dashboard`) · replaces `commands.ut` / `commands.uc`; broker fetches `luci.@command[section_id]` from UCI and executes with confirmation in the shell (`HTTP 428`).
   - `builtin-openvpn` (`replaces: admin/vpn/openvpn`) — replaces OpenWrt 25.12's only Lua CBI app (`luci-app-openvpn`), supporting instance management, `rc:init`, `openvpn_recipes`, and `.ovpn` uploads without Lua or `luci-compat`.
-- **Notices in place of a page.** `builtin-uhttpd-notice` and `builtin-ttyd-notice` stand in for the pages of `luci-app-uhttpd` and `luci-app-ttyd`. The one for ttyd says why that terminal is not secure and names `luci-rs-terminal`; its settings stay one click away, so that the service can be switched off. A plugin that names the page in `replaces` takes the entry out of the menu (`MenuIndex::supersede`), and links to it open the plugin. The notice and the way to the ttyd settings go with the entry; the `ttyd` service itself is not touched.
+- **Notices in place of a page.** `builtin-uhttpd-notice` and `builtin-ttyd-notice` stand in for the pages of `luci-app-uhttpd` and `luci-app-ttyd`. The one for ttyd says why that terminal is not secure and names [`luci-rs-terminal`](https://github.com/woffko/luci-rs-terminal); its settings stay one click away, so that the service can be switched off. A plugin that names the page in `replaces` takes the entry out of the menu (`MenuIndex::supersede`), and links to it open the plugin. The notice and the way to the ttyd settings go with the entry; the `ttyd` service itself is not touched.
 
 ---
 
 ## 5. Theming & `luci.main.accent` Compatibility (`luci-color-patch`)
 
+The optional [`luci-color-patch`](https://github.com/woffko/luci-color-theme-patch) package lets stock LuCI use the same accent.
+
 The visual layer is organized along two orthogonal axes plus optional cluster context:
 
 1. **Mode & Surface:** `auto` / `light` / `dark` combined with one of 15 palettes (`Surface` in the policy crate, blocks in `themes/tokens.css`). Ten follow the mode (`neutral`, `graphite`, `sand`, `nord`, `gruvbox`, `solarized`, `everforest`, `rose-pine`, `atom-one`, `contrast`), `catppuccin-latte` is always light, and `tokyo-night`, `catppuccin-mocha`, `dracula` and `midnight` are always dark.
 2. **Color Accent (`luci.main.accent`):**
-   - One colour for stock LuCI and `luci-rs`: the 48 names of the "Interface Color" field that `luci-color-patch` adds to System > System. The theme panel offers all of them and any `#RRGGBB` value.
+   - One color for stock LuCI and `luci-rs`: the 48 names of the "Interface Color" field that [`luci-color-patch`](https://github.com/woffko/luci-color-theme-patch) adds to System > System. The theme panel offers all of them and any `#RRGGBB` value.
    - Stock LuCI knows names only. For a value, `luci-rs` stores the nearest name in `luci.main.accent` and the value in `luci-rs.ui.accent`. The value counts as long as that name stands; another name was chosen later, on the System page, and counts instead. The shell reads the theme again after every apply.
    - A change of the theme is stored in both configs or in neither. It is refused while the session has other staged changes of them, which the commit would store unseen, and while an apply waits for its confirmation.
    - The accent may be any colour, so a rule does not use it as it is where text is involved: `--accent-text` is the accent as text, `--accent-fill` with `--on-accent` a button, `--accent-bar` a bar below the text of the page, `--sidebar-accent` a mark in the menu. `themes/tokens.css` derives them with relative colours; a browser without these gets a simple mix. An accent that can be read keeps its shade.
    - Text has a contrast of at least 4.5 on every surface with every accent, and of 7 on `contrast`. `frontend/tests/theme-contrast.test.js` computes it from the style sheets, also for a new surface, accent or rule.
    - Corners have three sizes, tokens in `themes/tokens.css`: `--radius-xs` (4 px) for labels and chips, `--radius-sm` (6 px) for buttons, fields, tabs and entries of a menu, `--radius-md` (8 px) for cards, dialogs and messages. There are no pills: applications use buttons as cards with a whole paragraph. `luci-rs-compat.css` brings the corners that some applications set themselves to these sizes, and `frontend/tests/theme-corners.test.js` checks both style sheets.
-3. **Optional HA Cluster Role Accent (`luci-rs.ui.ha_role_accent`):** Probes `ha-cluster:status` to dynamically tint `BACKUP` (`orange`) and `MAINTENANCE` (`red`) nodes.
+3. **Cluster role.** The broker reads `role` from `ubus call ha-cluster status`.
+   Install `luci-app-ha-cluster` from [the woffko feed](https://github.com/woffko/openwrt-ha-feed) or
+   [upstream](https://github.com/pgaufillet/openwrt-ha-feed). The version badge shows `master`, `backup` or
+   `maintenance` even if role colors are off. With `luci-rs.ui.ha_role_accent`
+   on, BACKUP is orange and FAULT appears as `maintenance` in red.
+   MIXED and UNKNOWN have no badge.
 4. **Menu layout (`luci-rs.ui.menu`):** `sidebar` (the default: a rail at the side, an off-canvas drawer on narrow screens) or `classic` (a bar across the top whose sections open drop-down lists, as in the stock LuCI themes; on narrow screens the bar wraps and a list is a panel below it). The choice is made in the Themes panel and stored with the other theme options. Which sections of the side menu are folded is kept in the browser (`localStorage` key `luci-rs.nav.collapsed`), never on the device.
 5. **Live Sync & Anti-Injection:** Every accent is validated server-side against the preset allowlist or `^#[0-9a-fA-F]{6}$`, then synced live into the active sandbox iframe via `theme.sync`.
 6. **Tables of LuCI pages (`luci-rs-compat.css`, with two marks set by the shim):** a table of nine or more columns is set tighter; the filter row of a table section takes the widths of its columns; the shim marks a cell that holds a long unbreakable value (`data-luci-rs-long`: an IPv6 address, a path) so that only such a cell may break a value. Up to 720 px a table is a list of records, one line per field with the column name to the left, and the filter row shows only while a filter is set; a table of two columns without column names stays a table; a DHCP lease list shows a lease in two lines, in every language: the shim finds the columns by their names in the loaded catalog and marks the cells (`data-luci-rs-lease`); a line that LuCI keeps whole (`nowrap`) may wrap. The boxes of the Dashboard's Network card take the width of their longest line.
@@ -271,8 +290,8 @@ luci-rs/
 │   ├── luci-rs-gateway/            # Unprivileged gateway (#![forbid(unsafe_code)]): TLS/H2/WS/Shell/Shim
 │   └── luci-rs-bin/                # The installed executable: starts one of the two, by its name
 ├── frontend/
-│   ├── common/                     # Translation runtime of shell and pages (i18n.js)
-│   ├── shell/                      # Trusted App Shell (index.html, shell.css, shell.js)
+│   ├── common/                     # Translation runtime of the shell and pages (i18n.js)
+│   ├── shell/                      # shell (index.html, shell.css, shell.js)
 │   ├── sandbox/                    # Zero-eval Bootstrap Shim (shim.js), navigation stub (nav.js)
 │   ├── themes/                     # Design tokens (tokens.css) + LuCI compat theme (luci-rs-compat.css)
 │   └── tests/                      # Tests of the scripts, with and without a browser (see its README.md)

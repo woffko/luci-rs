@@ -2,7 +2,7 @@
 
 Local container lab for testing `luci-rs` and `luci-rs-broker` alongside real OpenWrt `ubusd`, `rpcd`, `luci-base`, and installed `luci-app-*` packages.
 
-> **Security note:** The container intentionally runs **without `--privileged`** (protecting the host watchdog and hardware devices).
+> **Security note:** Run the container **without `--privileged`** to protect the host watchdog and hardware devices.
 
 ## Running
 
@@ -31,4 +31,4 @@ The image has no `luci-rs` catalogs, so with a LuCI language pack in the contain
 
 1. By default the lab runs with `LUCI_RS_POLICY_MODE=learning`, logging out-of-policy RPC calls along with minimal suggested `acl.d` JSON diffs.
 2. Switch to `LUCI_RS_POLICY_MODE=enforcing` in `docker-compose.yml` to test strict Capability Firewall enforcement.
-3. To test local packages (e.g. `luci-app-kea`, `luci-app-haproxy-advanced`, `luci-app-network-topology`), mount their `htdocs/luci-static/resources/...`, `root/usr/share/luci/menu.d/...`, and `root/usr/share/rpcd/acl.d/...` directories read-only into the container.
+3. To test local packages (e.g. [`luci-app-kea`](https://github.com/woffko/luci-app-kea), [`luci-app-haproxy-advanced`](https://github.com/woffko/luci-app-haproxy-advanced), [`luci-app-network-topology`](https://github.com/woffko/network-topology)), mount their `htdocs/luci-static/resources/...`, `root/usr/share/luci/menu.d/...`, and `root/usr/share/rpcd/acl.d/...` directories read-only into the container.
