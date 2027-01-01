@@ -69,12 +69,11 @@ define Package/luci-rs
 endef
 
 define Package/luci-rs/description
-  Privilege-separated Rust WebUI engine for OpenWrt 25.12+ that runs unmodified
-  luci-app-* packages inside null-origin browser sandboxes with a Per-App
-  Capability Firewall, zero unsafe-eval JS module wrapping, full-text settings
-  search, Port 443 cutover with automatic rollback, OpenWrt ACME TLS integration,
-  native Commands/OpenVPN replacements, and luci.main.accent theming. No ambient
-  ubus access is granted to the web server.
+  Web interface for OpenWrt 25.12 and later. Run installed LuCI applications
+  in separate browser sandboxes, search settings and manage certificates.
+  Try it alongside LuCI or switch to port 443 with automatic rollback.
+  A separate broker checks access to ubus. Includes OpenVPN and Custom
+  Commands pages, theme settings and OpenWrt ACME support.
 endef
 
 define Package/luci-rs/conffiles
