@@ -1,6 +1,6 @@
 # Security Model
 
-`luci-rs` takes the place of OpenWrt's web stack (`uhttpd` + `uhttpd-mod-ubus` + `cgi-io`). This document says what it protects against and how, what has been hardened, and what is not covered.
+`luci-rs` serves the LuCI pages without `uhttpd`, `uhttpd-mod-ubus` and `cgi-io`. This document says what it protects against and how, what has been hardened, and what is not covered.
 
 ---
 
